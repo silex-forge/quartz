@@ -3,6 +3,42 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.4.0 — 2026-12-12 · « Rien n'est reporté »
+
+Les écarts relevés à la fin du jalon Q.1 sont fermés.
+
+- `quartz-ps2` : tables du jeu de codes 2 **vérifiées contre une source
+  indépendante**. `scripts/capture-set2.py` démarre QEMU 11.1.3 sur un
+  secteur d'amorçage de 44 octets qui coupe la traduction de l'i8042 et
+  recopie le port `0x60` ; 105 touches et 2 combinaisons envoyées par
+  `send-key`, octets relus. Le fichier `tests/donnees/qemu-set2.tsv` est
+  rejoué par `tests/capture_qemu.rs` : chaque touche donne son usage, sans
+  anomalie, et chaque entrée des tables a été vue dans la capture.
+- Défaut trouvé par la capture : le code `84` (Alt + Impr. écran, « Syst »)
+  manquait ; il était compté comme une anomalie. Ajouté.
+- `quartz-virtio` : négociation des fonctionnalités (`features`).
+  `VERSION_1` exigée ; `EVENT_IDX` et `ACCESS_PLATFORM` acceptées si
+  offertes ; **descripteurs indirects et file compacte jamais acceptés**,
+  quoi qu'offre le périphérique ; les bits du transport sont fermés aux
+  pilotes de périphérique. La file est déplacée dans `queue.rs`, sans
+  changement d'interface.
+- `quartz-essai` : **campagnes guidées** (`guided`) par des marques
+  déclarées, avec corpus, mutations et dictionnaire ; entrée fautive
+  imprimée, rejouée par `QUARTZ_FUZZ_INPUT`. Limite écrite : ce n'est pas
+  la couverture mesurée par le compilateur, qui demanderait du C
+  (`compiler-rt`) ou de l'`unsafe`.
+- Campagne guidée du clavier : la suite de Pause (huit octets exacts) et
+  Impr. écran sont atteintes, modèle d'état vérifié à chaque octet.
+- **Mutants dans la porte** : `scripts/mutants.py`, 43 défauts écrits à la
+  main, joués sur une copie des sources (`target/mutants/`), espace
+  d'adressage plafonné, délai ; survivant, motif absent ou mutant qui ne
+  compile pas = porte rouge. `./check.sh --mutants-only`, `MUTANTS=0`,
+  travail à part dans l'intégration continue.
+- **Manuel HTML** `docs/manual/` : accueil, utilisateur, administrateur,
+  développeur ; la porte vérifie que chaque page porte la version.
+- Décision du contrôleur inscrite : PS/2 reste dans le périmètre, QB-1 et
+  QB-2 transmises à Basalte (conception §6, exigences).
+
 ## 0.3.0 — 2026-12-12 · « Le périphérique ment »
 
 - `quartz-virtio` : file virtio partagée (split virtqueue de virtio 1.2),

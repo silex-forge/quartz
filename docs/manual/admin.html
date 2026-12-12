@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Manuel de Quartz — guide de l'administrateur</title>
+<meta name="description" content="Guide de l'administrateur de Quartz : un processus par pilote, ses droits, et le comportement face à un périphérique qui ment.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="admin.html#contenu">Aller au contenu</a>
+
+<header class="site-header">
+  <div class="inner">
+    <p class="brand">
+      <a href="index.html">Quartz</a>
+      <span class="sub">Manuel</span>
+      <span class="version">0.4.0</span>
+    </p>
+    <nav class="site-nav" aria-label="Pages du manuel">
+      <ul>
+        <li><a href="index.html">Accueil</a></li>
+        <li><a href="user.html">Utilisateur</a></li>
+        <li><a href="admin.html" aria-current="page">Administrateur</a></li>
+        <li><a href="dev.html">Développeur</a></li>
+      </ul>
+    </nav>
+  </div>
+</header>
+
+<div class="layout">
+  <nav class="toc" aria-labelledby="toc-titre">
+    <details open>
+      <summary id="toc-titre">Sur cette page</summary>
+      <ol>
+        <li><a href="admin.html#droits">Un processus par pilote, et ses droits</a></li>
+        <li><a href="admin.html#mensonge">Quand un périphérique ment</a></li>
+        <li><a href="admin.html#virtio">Fonctionnalités virtio</a></li>
+        <li><a href="admin.html#reglages">Réglages</a></li>
+      </ol>
+    </details>
+  </nav>
+
+  <main id="contenu">
+    <article>
+      <header>
+        <p class="eyebrow">Guide de l'administrateur</p>
+        <h1>Des pilotes confinés</h1>
+        <p class="lede">Chaque pilote est un processus ordinaire de Silex : il ne détient que les capacités de son périphérique, a un quota et se relance. Cette page décrit la règle ; les processus eux-mêmes ne sont pas encore construits.</p>
+      </header>
+
+      <section id="droits" aria-labelledby="droits-titre">
+        <h2 id="droits-titre">Un processus par pilote, et ses droits</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th scope="col">Processus</th><th scope="col">Reçoit</th><th scope="col">Ne reçoit jamais</th></tr></thead>
+            <tbody>
+            <tr><td>pilote du tampon d'écran</td><td>la mémoire du tampon, sa géométrie, son point de service</td><td>interruption, DMA, autre mémoire de périphérique</td></tr>
+            <tr><td>pilote PS/2</td><td>les ports <code>0x60</code> et <code>0x64</code>, les interruptions du clavier et de la souris</td><td>tout autre port, DMA</td></tr>
+            <tr><td>gestionnaire de périphériques</td><td>racine mémoire des périphériques, racine des interruptions, arène DMA, tables ACPI, ECAM</td><td>le tampon d'écran, toute capacité de service</td></tr>
+            <tr><td>pilote virtio</td><td>la mémoire de ses BAR, sa part de l'arène DMA, ses interruptions</td><td>l'ECAM, les autres fonctions</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <aside class="callout planned" aria-label="Prévu">
+          <p class="callout-title">Prévu</p>
+          <p>Ces processus attendent de Basalte ce que liste <code>docs/design/exigences-basalte.md</code> (QB-1 à QB-12 et suivantes) : ports bornés, interruptions héritées, géométrie de l'écran, IOMMU, révocation.</p>
+        </aside>
+      </section>
+
+      <section id="mensonge" aria-labelledby="mensonge-titre">
+        <h2 id="mensonge-titre">Quand un périphérique ment</h2>
+        <p>Un index qui recule, un identifiant jamais soumis, une longueur plus grande que le tampon, une table hors de sa fenêtre : au premier mensonge, l'objet touché est <strong>cassé</strong>. Il refuse tout et n'écrit plus rien. Le pilote sort en échec ; son superviseur le relance, périphérique remis à zéro.</p>
+        <p>Un pilote ne s'accommode jamais d'une incohérence : il n'y a pas de mode dégradé silencieux.</p>
+      </section>
+
+      <section id="virtio" aria-labelledby="virtio-titre">
+        <h2 id="virtio-titre">Fonctionnalités virtio</h2>
+        <p>Le pilote n'accepte que ce qu'il sait faire : <code>VERSION_1</code> (exigée), <code>EVENT_IDX</code> et <code>ACCESS_PLATFORM</code>. Les descripteurs indirects et la file compacte ne sont <strong>jamais acceptés</strong>, quoi qu'offre le périphérique. Un périphérique d'avant la norme 1.0 est refusé.</p>
+      </section>
+
+      <section id="reglages" aria-labelledby="reglages-titre">
+        <h2 id="reglages-titre">Réglages</h2>
+        <p>Aucun réglage aujourd'hui : ni fichier de configuration, ni variable.</p>
+      </section>
+    </article>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <div class="inner">
+    <p>Quartz — pilotes en espace utilisateur de Silex. Licence : MIT OR Apache-2.0.</p>
+    <p><a href="admin.html#contenu">Haut de page</a></p>
+  </div>
+</footer>
+</body>
+</html>

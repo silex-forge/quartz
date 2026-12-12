@@ -2,6 +2,10 @@
 //!
 //! Des `match`, pas des tableaux indexés : un octet hors table donne `None`,
 //! jamais un accès hors bornes.
+//!
+//! Chaque entrée est confirmée par une capture de l'i8042 de QEMU, touche
+//! par touche (`tests/capture_qemu.rs`) : aucune ne repose sur la seule
+//! mémoire de la norme.
 
 use crate::Key;
 
@@ -94,6 +98,9 @@ pub(crate) const fn base(code: u8) -> Option<Key> {
         0x7D => Key::KEYPAD_9,
         0x7E => Key::SCROLL_LOCK,
         0x83 => Key::F7,
+        // Alt + Impr. écran (Syst) : la même touche, vue sur l'i8042 de
+        // QEMU (`tests/capture_qemu.rs`).
+        0x84 => Key::PRINT_SCREEN,
         _ => return None,
     })
 }

@@ -4,25 +4,25 @@ version = 4
 
 [[package]]
 name = "quartz-essai"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "quartz-pci"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "quartz-essai",
 ]
 
 [[package]]
 name = "quartz-ps2"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "quartz-essai",
 ]
 
 [[package]]
 name = "quartz-virtio"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "quartz-essai",
 ]

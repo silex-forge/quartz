@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Mutants écrits à la main : chaque défaut injecté doit faire échouer les
+tests de sa crate.
+
+Chaque mutant retire ou fausse un contrôle précis (une borne, un refus, une
+ligne de table). Il est joué sur une **copie** des sources, dans
+`target/mutants/` : l'arbre de travail n'est jamais modifié, même si le
+script est interrompu.
+
+La porte échoue si un mutant survit (les tests ne voient pas le défaut), si
+son motif n'est plus dans les sources (la liste est périmée) ou s'il ne
+compile pas (ce n'est pas un mutant).
+
+Ce que cela vaut : les contrôles listés ici sont tenus par un test. Ce que
+cela ne vaut pas : la liste est écrite à la main, ce n'est pas une mutation
+systématique de tout le code.
+
+Usage : mutants.py [crate…]   (toutes les crates sans argument)
+
+Mémoire : les tests d'un mutant tournent avec un plafond d'espace
+d'adressage (un mutant qui retire une borne doit échouer vite, pas remplir
+la machine) et un délai.
+"""
+import os
+import pathlib
+import resource
+import shutil
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+WORK = ROOT / "target" / "mutants"
+TREE = WORK / "tree"
+# Plafond d'espace d'adressage des tests d'un mutant, et délai.
+ADDRESS_SPACE = 3 << 30
+TIMEOUT_SECONDS = 600
+
+# (crate, fichier, texte d'origine, texte muté). Le texte d'origine doit
+# apparaître une seule fois dans le fichier.
+MUTANTS = [
+    # --- quartz-ps2
+    ("quartz-ps2", "src/keyboard.rs", "Transition::Repeated\n", "Transition::Pressed\n"),
+    ("quartz-ps2", "src/keyboard.rs", "if matched >= PAUSE_PRESSED {", "if false {"),
+    ("quartz-ps2", "src/keyboard.rs", "0x00 | 0xFF => self.lose(),", "0x00 => self.lose(),"),
+    ("quartz-ps2", "src/keyboard.rs", "if set2::is_fake_shift(byte) {", "if false {"),
+    ("quartz-ps2", "src/keyboard.rs", "if is_special(byte) {", "if false {"),
+    ("quartz-ps2", "src/keyboard.rs", "Key::CAPS_LOCK => self.locks.caps ^= true,", "Key::CAPS_LOCK => self.locks.caps = true,"),
+    ("quartz-ps2", "src/mouse.rs", "if self.filled == 0 && byte & 0x08 == 0 {", "if false {"),
+    ("quartz-ps2", "src/mouse.rs", "if extra & 0b1100_0000 != 0 {", "if false {"),
+    ("quartz-ps2", "src/mouse.rs", "let overflowed = first & 0b1100_0000 != 0;", "let overflowed = false;"),
+    ("quartz-ps2", "src/mouse.rs", "if negative { 0xFF } else { 0x00 }", "0x00"),
+    # Tables : une ligne fausse, une ligne absente, deux codes échangés.
+    ("quartz-ps2", "src/set2.rs", "0x1C => Key::A,", "0x1C => Key::B,"),
+    ("quartz-ps2", "src/set2.rs", "        0x84 => Key::PRINT_SCREEN,\n", ""),
+    ("quartz-ps2", "src/set2.rs", "0x2F => Key::APPLICATION,", "0x2E => Key::APPLICATION,"),
+    ("quartz-ps2", "src/set2.rs", "0x7E => Key::PAUSE,\n", "0x7E => Key::SCROLL_LOCK,\n"),
+    # --- quartz-pci
+    ("quartz-pci", "src/lib.rs", "if vendor == 0xFFFF || vendor == 0x0000 {", "if vendor == 0xFFFF {"),
+    ("quartz-pci", "src/lib.rs", "u32::from(header.command & !COMMAND_DECODE)", "u32::from(header.command)"),
+    ("quartz-pci", "src/lib.rs", "if !size.is_power_of_two() {", "if false {"),
+    ("quartz-pci", "src/lib.rs", "if aligned && end <= limit", "if end <= limit"),
+    ("quartz-pci", "src/lib.rs", "if slot.saturating_add(1) >= slots {", "if false {"),
+    ("quartz-pci", "src/lib.rs", "if pointer < 0x40 {", "if false {"),
+    ("quartz-pci", "src/lib.rs", "seen & bit == 0)", "true)"),
+    ("quartz-pci", "src/lib.rs", "let mut pointer = first & 0xFC;", "let mut pointer = first;"),
+    ("quartz-pci", "src/lib.rs", "if end > bar.size {", "if false {"),
+    ("quartz-pci", "src/lib.rs", "Some(Some(bar)) if bar.kind != BarKind::Io => bar,", "Some(Some(bar)) => bar,"),
+    ("quartz-pci", "src/lib.rs", "_ => return Err(Error::MsiVectors),", "_ => 32,"),
+    ("quartz-pci", "src/lib.rs", "if address.bus < self.first_bus || address.bus > self.last_bus {", "if false {"),
+    ("quartz-pci", "src/lib.rs", "config.write(offset, low);\n            config.write(next, high);", "config.write(next, high);"),
+    # --- quartz-virtio : file
+    ("quartz-virtio", "src/queue.rs", "if pending > self.in_flight {", "if false {"),
+    ("quartz-virtio", "src/queue.rs", "let Ok(head) = u16::try_from(id) else {\n            return Err(self.fail(Error::UsedId));\n        };", "let head = id.to_le_bytes()[0] as u16 | (id.to_le_bytes()[1] as u16) << 8;"),
+    ("quartz-virtio", "src/queue.rs", "if count == 0 {\n            return Err(self.fail(Error::UsedId));", "if false {\n            return Err(self.fail(Error::UsedId));"),
+    ("quartz-virtio", "src/queue.rs", "if u64::from(written) > capacity {", "if false {"),
+    ("quartz-virtio", "src/queue.rs", "self.set_flight(head, 0, 0)?;", "self.set_flight(head, count, 0)?;"),
+    ("quartz-virtio", "src/queue.rs", "if writing && !buffer.writable {", "if false {"),
+    ("quartz-virtio", "src/queue.rs", "self.broken = true;", "self.broken = false;"),
+    ("quartz-virtio", "src/queue.rs", "*entry = self.free_head;", "*entry = head;"),
+    ("quartz-virtio", "src/queue.rs", "Ok(new.wrapping_sub(event).wrapping_sub(1) < new.wrapping_sub(old))", "Ok(new.wrapping_sub(event) < new.wrapping_sub(old))"),
+    ("quartz-virtio", "src/queue.rs", "if self.event_index && self.interrupts {", "if self.event_index {"),
+    ("quartz-virtio", "src/queue.rs", "            if buffer.writable {\n                capacity", "            if true {\n                capacity"),
+    # --- quartz-virtio : négociation
+    ("quartz-virtio", "src/features.rs", "if wanted.0 & !DEVICE_BITS != 0 {", "if false {"),
+    ("quartz-virtio", "src/features.rs", "if offered.0 & VERSION_1 == 0 {", "if false {"),
+    ("quartz-virtio", "src/features.rs", "VERSION_1 | EVENT_IDX | ACCESS_PLATFORM;", "VERSION_1 | EVENT_IDX | ACCESS_PLATFORM | INDIRECT_DESC;"),
+    ("quartz-virtio", "src/features.rs", "pub const DEVICE_BITS: u64 = 0x00FF_FFFF |", "pub const DEVICE_BITS: u64 = 0x1FFF_FFFF |"),
+    ("quartz-virtio", "src/features.rs", "Ok(Features(offered.0 & (wanted.0 | SUPPORTED_TRANSPORT)))", "Ok(Features(wanted.0 | SUPPORTED_TRANSPORT))"),
+]
+
+
+def cargo(arguments, limited=False):
+    """Lance cargo dans la copie ; `limited` plafonne l'espace d'adressage."""
+    env = dict(os.environ)
+    env["CARGO_TARGET_DIR"] = str(WORK / "target")
+    env["CARGO_INCREMENTAL"] = "0"
+
+    def limit():
+        resource.setrlimit(resource.RLIMIT_AS, (ADDRESS_SPACE, ADDRESS_SPACE))
+
+    try:
+        done = subprocess.run(
+            ["cargo", *arguments, "--locked", "--offline"],
+            cwd=TREE,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT_SECONDS,
+            preexec_fn=limit if limited else None,
+        )
+    except subprocess.TimeoutExpired:
+        # Un mutant qui ne finit pas est vu : le délai le tue.
+        return 1
+    return done.returncode
+
+
+def copy_tree():
+    if TREE.exists():
+        shutil.rmtree(TREE)
+    TREE.mkdir(parents=True)
+    for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "clippy.toml"):
+        shutil.copy2(ROOT / name, TREE / name)
+    shutil.copytree(ROOT / "crates", TREE / "crates")
+
+
+def main() -> int:
+    only = sys.argv[1:]
+    copy_tree()
+    failures = []
+    played = 0
+    for crate, relative, old, new in MUTANTS:
+        if only and crate not in only:
+            continue
+        label = f"{crate} {relative} : {old.strip().splitlines()[0][:60]}"
+        path = TREE / "crates" / crate / relative
+        text = path.read_text()
+        if text.count(old) != 1:
+            print(f"ABSENT       {label} ({text.count(old)} fois)", flush=True)
+            failures.append(label)
+            continue
+        played += 1
+        path.write_text(text.replace(old, new))
+        try:
+            if cargo(["test", "-q", "-p", crate, "--no-run"]) != 0:
+                print(f"NE COMPILE PAS {label}", flush=True)
+                failures.append(label)
+                continue
+            killed = cargo(["test", "-q", "-p", crate], limited=True) != 0
+        finally:
+            path.write_text(text)
+        print(("tué          " if killed else "SURVIT       ") + label, flush=True)
+        if not killed:
+            failures.append(label)
+    print(f"{played} mutants joués, {len(failures)} en défaut")
+    return 1 if failures or played == 0 else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -9,6 +9,10 @@ révision `b2e9fc5`. « Vérifié » : cherché dans les sources à cette révis
 Silex (étape 2, écarts E1 à E9, relevés sur le noyau du 2026-12-09), non
 revérifié ligne à ligne ici.
 
+Décision du contrôleur (2026-12-12) : PS/2 reste dans le périmètre ;
+**QB-1 et QB-2 sont transmises à Basalte**. Le processus pilote PS/2 les
+attend.
+
 | N° | Exigence | Pour quel jalon | État |
 |---|---|---|---|
 | **QB-1** | **Objet de ports d'entrée-sortie** borné à une liste de ports (`0x60`, `0x64` pour le contrôleur i8042), avec lecture et écriture d'un octet ; jamais un accès général aux ports | Q.3 | **absent** (vérifié : aucun appel ni objet de port ; un `IoPort` n'est que proposé par Silex, pour le seul service d'arrêt) |

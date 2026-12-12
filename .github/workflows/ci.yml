@@ -1,6 +1,6 @@
-# Intégration continue de Quartz : les mêmes étapes que ./check.sh, en deux
-# travaux parallèles (vérifications sur la chaîne stable ; Miri sur la chaîne
-# nocturne figée).
+# Intégration continue de Quartz : les mêmes étapes que ./check.sh, en trois
+# travaux parallèles (vérifications sur la chaîne stable ; mutants ; Miri sur
+# la chaîne nocturne figée).
 name: ci
 
 # Pas de déclencheur sur les tags : un tag ne se pose que sur un SHA déjà
@@ -32,7 +32,24 @@ jobs:
       - name: ./check.sh --no-miri
         env:
           CARGO_BUILD_JOBS: "4"
+          # Les mutants ont leur travail.
+          MUTANTS: "0"
         run: ./check.sh --no-miri
+
+  mutants:
+    name: mutants
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Chaîne de rust-toolchain.toml
+        run: rustup toolchain install
+      # La copie des sources est construite hors ligne : rien à télécharger,
+      # il n'y a aucune dépendance tierce.
+      - name: ./check.sh --mutants-only
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: ./check.sh --mutants-only
 
   miri:
     name: Miri

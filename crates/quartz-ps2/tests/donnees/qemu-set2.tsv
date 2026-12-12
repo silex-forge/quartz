@@ -1,0 +1,110 @@
+# Jeu de codes 2 relu sur le port 0x60 de l'i8042 de QEMU 11.1.3, traduction coupée.
+# Produit par scripts/capture-set2.py ; ne pas éditer à la main.
+# nom QEMU <TAB> appui <TAB> relâchement
+a	1c	f0 1c
+b	32	f0 32
+c	21	f0 21
+d	23	f0 23
+e	24	f0 24
+f	2b	f0 2b
+g	34	f0 34
+h	33	f0 33
+i	43	f0 43
+j	3b	f0 3b
+k	42	f0 42
+l	4b	f0 4b
+m	3a	f0 3a
+n	31	f0 31
+o	44	f0 44
+p	4d	f0 4d
+q	15	f0 15
+r	2d	f0 2d
+s	1b	f0 1b
+t	2c	f0 2c
+u	3c	f0 3c
+v	2a	f0 2a
+w	1d	f0 1d
+x	22	f0 22
+y	35	f0 35
+z	1a	f0 1a
+1	16	f0 16
+2	1e	f0 1e
+3	26	f0 26
+4	25	f0 25
+5	2e	f0 2e
+6	36	f0 36
+7	3d	f0 3d
+8	3e	f0 3e
+9	46	f0 46
+0	45	f0 45
+ret	5a	f0 5a
+esc	76	f0 76
+backspace	66	f0 66
+tab	0d	f0 0d
+spc	29	f0 29
+minus	4e	f0 4e
+equal	55	f0 55
+bracket_left	54	f0 54
+bracket_right	5b	f0 5b
+backslash	5d	f0 5d
+semicolon	4c	f0 4c
+apostrophe	52	f0 52
+grave_accent	0e	f0 0e
+comma	41	f0 41
+dot	49	f0 49
+slash	4a	f0 4a
+caps_lock	58	f0 58
+f1	05	f0 05
+f2	06	f0 06
+f3	04	f0 04
+f4	0c	f0 0c
+f5	03	f0 03
+f6	0b	f0 0b
+f7	83	f0 83
+f8	0a	f0 0a
+f9	01	f0 01
+f10	09	f0 09
+f11	78	f0 78
+f12	07	f0 07
+print	e0 12 e0 7c	e0 f0 7c e0 f0 12
+scroll_lock	7e	f0 7e
+pause	e1 14 77 e1 f0 14 f0 77	
+insert	e0 70	e0 f0 70
+home	e0 6c	e0 f0 6c
+pgup	e0 7d	e0 f0 7d
+delete	e0 71	e0 f0 71
+end	e0 69	e0 f0 69
+pgdn	e0 7a	e0 f0 7a
+right	e0 74	e0 f0 74
+left	e0 6b	e0 f0 6b
+down	e0 72	e0 f0 72
+up	e0 75	e0 f0 75
+num_lock	77	f0 77
+kp_divide	e0 4a	e0 f0 4a
+kp_multiply	7c	f0 7c
+kp_subtract	7b	f0 7b
+kp_add	79	f0 79
+kp_enter	e0 5a	e0 f0 5a
+kp_1	69	f0 69
+kp_2	72	f0 72
+kp_3	7a	f0 7a
+kp_4	6b	f0 6b
+kp_5	73	f0 73
+kp_6	74	f0 74
+kp_7	6c	f0 6c
+kp_8	75	f0 75
+kp_9	7d	f0 7d
+kp_0	70	f0 70
+kp_decimal	71	f0 71
+less	61	f0 61
+compose	e0 2f	e0 f0 2f
+ctrl	14	f0 14
+shift	12	f0 12
+alt	11	f0 11
+meta_l	e0 1f	e0 f0 1f
+ctrl_r	e0 14	e0 f0 14
+shift_r	59	f0 59
+alt_r	e0 11	e0 f0 11
+meta_r	e0 27	e0 f0 27
+ctrl+pause	14 e0 7e e0 f0 7e f0 14	
+alt+print	11 f0 11 11 84 f0 84 f0 11 11 f0 11	

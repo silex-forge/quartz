@@ -5,28 +5,29 @@ un système d'exploitation écrit en Rust autour du micro-noyau à capacités
 Basalte (x86_64, UEFI). Chaque pilote vit **hors du noyau**, dans son propre
 processus confiné, avec les seuls droits de son périphérique.
 
-**État : 0.3.0 — jalon Q.1 (logique pure, sur l'hôte) terminé.** Aucun pilote
-ne tourne encore : ce dépôt contient de la logique testée sur l'hôte, pas
-encore de processus pour Basalte.
+**État : 0.4.0 — jalon Q.1 (logique pure, sur l'hôte) terminé, ses écarts
+fermés.** Aucun pilote ne tourne encore : ce dépôt contient de la logique
+testée sur l'hôte, pas encore de processus pour Basalte.
 
 ## À lire avant tout : ce qui existe, ce qui n'existe pas
 
-Ce qui existe, testé sur l'hôte (tests, campagnes de fuzzing maison, Miri) :
+Ce qui existe, testé sur l'hôte (tests, campagnes de fuzzing maison,
+mutants, Miri) :
 
 | Crate | Contenu |
 |---|---|
-| `quartz-ps2` | Décodeur du clavier PS/2 en jeu de codes 2 (touches étendues, Pause, Impr. écran, répétition, modificateurs, verrous, réponses du clavier) et des paquets de la souris (3 octets, 4 octets avec molette, 5 boutons), durci contre un flux hostile |
+| `quartz-ps2` | Décodeur du clavier PS/2 en jeu de codes 2 (touches étendues, Pause, Impr. écran, répétition, modificateurs, verrous, réponses du clavier) et des paquets de la souris (3 octets, 4 octets avec molette, 5 boutons), durci contre un flux hostile ; tables confirmées, entrée par entrée, par une capture de l'i8042 de QEMU (107 touches et combinaisons) |
 | `quartz-pci` | Analyse de l'espace de configuration d'une fonction PCI : en-tête (point final, pont), BAR et leur taille (ports, mémoire 32 et 64 bits), chaîne des capacités, MSI, MSI-X vérifiée contre les BAR, adresses ECAM ; tout est borné, une fonction qui ment est refusée |
-| `quartz-virtio` | File virtio partagée (split virtqueue), côté pilote : descripteurs, chaînes, index, événements (`EVENT_IDX`), sans aucune allocation ; liste libre et chaînes tenues en privé ; au premier mensonge du périphérique (index, identifiant, longueur) la file est cassée et refuse tout |
-| `quartz-essai` | Banc d'essai : générateur déterministe et campagnes de fuzzing (dépendance de développement seulement) |
+| `quartz-virtio` | File virtio partagée (split virtqueue), côté pilote : descripteurs, chaînes, index, événements (`EVENT_IDX`), sans aucune allocation ; liste libre et chaînes tenues en privé ; au premier mensonge du périphérique (index, identifiant, longueur) la file est cassée et refuse tout ; négociation des fonctionnalités : `VERSION_1` exigée, descripteurs indirects et file compacte jamais acceptés |
+| `quartz-essai` | Banc d'essai : générateur déterministe, campagnes de fuzzing aléatoires et campagnes guidées par des marques déclarées (dépendance de développement seulement) |
 
 Ce qui **n'existe pas** :
 
 - aucun processus pilote, aucun appel à Basalte, aucune entrée-sortie réelle :
   rien ici n'a touché un contrôleur i8042, un bus PCI ni un périphérique
   virtio, même sous QEMU ;
-- les descripteurs indirects et la file compacte de virtio ; les capacités
-  PCI étendues et le parcours des bus ; le tampon d'écran, le pilote du contrôleur i8042,
+- les descripteurs indirects et la file compacte de virtio (refusés à la
+  négociation, par décision) ; les capacités PCI étendues et le parcours des bus ; le tampon d'écran, le pilote du contrôleur i8042,
   l'énumération PCI, le transport virtio et les pilotes de bloc, d'entrée et
   d'affichage (jalons Q.2 à Q.8) ; NVMe, AHCI, USB HID (plus tard) ;
 - ce que Basalte doit encore offrir pour qu'un pilote vive hors du noyau :
@@ -51,25 +52,59 @@ Ce qui **n'existe pas** :
 ## Porte de qualité
 
 ```sh
-./check.sh             # tout
-./check.sh --no-miri   # sans Miri, pour itérer
-./check.sh --miri-only # Miri seul
+./check.sh                # tout
+./check.sh --no-miri      # sans Miri
+./check.sh --miri-only    # Miri seul
+./check.sh --mutants-only # mutants seuls
+MUTANTS=0 ./check.sh --no-miri   # pour itérer vite
 ```
 
-Étapes : version identique partout et liens des documents, `cargo fmt`,
+Étapes : version identique partout (manifestes, journal, README, manuel) et
+liens des documents, `cargo fmt`,
 `clippy -D warnings` (lints de `Cargo.toml` : ni panique, ni indexation non
 vérifiée, ni arithmétique qui déborde dans les bibliothèques), tests,
 documentation, construction des bibliothèques pour `x86_64-unknown-none`,
 aucune dépendance tierce, aucun code C, rien de personnel dans les fichiers
-suivis, fuzzing court, Miri (chaîne nocturne figée). L'intégration continue
-joue les mêmes étapes.
+suivis, fuzzing court, mutants, Miri (chaîne nocturne figée). L'intégration
+continue joue les mêmes étapes, en trois travaux.
 
 Le fuzzing est fait maison (`quartz-essai`) : un générateur déterministe,
 20 000 cas par campagne dans les tests, 200 000 dans la porte, 20 sous
 Miri. Une graine
 fautive est imprimée ; `QUARTZ_FUZZ_SEED=0x… cargo test` la rejoue,
-`QUARTZ_FUZZ_CASES=10000000` allonge une campagne. Ce n'est pas un fuzzing
-guidé par la couverture.
+`QUARTZ_FUZZ_CASES=10000000` allonge une campagne.
+
+Les campagnes **guidées** (`quartz_essai::guided`) gardent un corpus : le
+corps du test déclare des marques (un état, une sorte de sortie, une
+profondeur), une entrée qui atteint une marque nouvelle entre au corpus et
+les suivantes en sont des mutations. La suite de huit octets de la touche
+Pause, hors de portée du hasard, est atteinte ainsi. Une entrée fautive est
+imprimée ; `QUARTZ_FUZZ_INPUT=…` la rejoue. **Limite** : les marques sont
+déclarées à la main, ce n'est pas la couverture du code mesurée par le
+compilateur. Celle-ci demanderait un support d'exécution en C
+(`compiler-rt` pour `-C instrument-coverage`) ou des symboles exportés par
+du code `unsafe` (rappels de `sancov`) : refusé ici.
+
+### Mutants
+
+`scripts/mutants.py` tient une liste de défauts écrits à la main (une borne
+retirée, un refus neutralisé, une ligne de table faussée : 43 à cette
+version). Chacun est joué sur une copie des sources dans `target/mutants/`,
+avec un plafond d'espace d'adressage et un délai ; les tests de sa crate
+doivent échouer. La porte échoue si un mutant survit, si son motif a disparu
+ou s'il ne compile pas. Ce n'est pas une mutation systématique de tout le
+code.
+
+### Tables du clavier
+
+`scripts/capture-set2.py` démarre QEMU sur un secteur d'amorçage de
+44 octets (code machine écrit dans le script) qui coupe la traduction de
+l'i8042 et recopie chaque octet du port `0x60` ; chaque touche est envoyée
+par `send-key`. Le fichier produit, `crates/quartz-ps2/tests/donnees/qemu-set2.tsv`,
+est rejoué par les tests : chaque touche capturée doit donner son usage, et
+chaque entrée des tables doit avoir été vue dans la capture. La capture a
+fait trouver un code absent (`84`, Alt + Impr. écran). Elle vaut pour QEMU
+11.1.3, pas pour tout clavier réel.
 
 ### Aucun code C
 
@@ -89,6 +124,8 @@ hors du dépôt, une source lue par un moyen que son analyse ne connaît pas.
 - [Exigences pour Basalte](docs/design/exigences-basalte.md) : ce qu'un
   pilote hors du noyau exige et que le noyau n'offre pas encore.
 - [Plans par jalon](docs/plans/README.md).
+- [Manuel](docs/manual/index.html) : utilisateur, administrateur,
+  développeur (HTML, sans ressource externe).
 - [Journal des versions](CHANGELOG.md).
 
 ## Licence

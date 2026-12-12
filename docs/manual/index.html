@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Manuel de Quartz — accueil</title>
+<meta name="description" content="Manuel de Quartz, les pilotes en espace utilisateur du système Silex : ce qui existe, ce qui n'existe pas, et les guides.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="index.html#contenu">Aller au contenu</a>
+
+<header class="site-header">
+  <div class="inner">
+    <p class="brand">
+      <a href="index.html">Quartz</a>
+      <span class="sub">Manuel</span>
+      <span class="version">0.4.0</span>
+    </p>
+    <nav class="site-nav" aria-label="Pages du manuel">
+      <ul>
+        <li><a href="index.html" aria-current="page">Accueil</a></li>
+        <li><a href="user.html">Utilisateur</a></li>
+        <li><a href="admin.html">Administrateur</a></li>
+        <li><a href="dev.html">Développeur</a></li>
+      </ul>
+    </nav>
+  </div>
+</header>
+
+<div class="layout">
+  <nav class="toc" aria-labelledby="toc-titre">
+    <details open>
+      <summary id="toc-titre">Sur cette page</summary>
+      <ol>
+        <li><a href="index.html#bref">Quartz en bref</a></li>
+        <li><a href="index.html#etat">Où en est Quartz</a></li>
+        <li><a href="index.html#guides">Les guides</a></li>
+        <li><a href="index.html#version">Version et licence</a></li>
+      </ol>
+    </details>
+  </nav>
+
+  <main id="contenu">
+    <article>
+      <header>
+        <p class="eyebrow">Manuel des pilotes</p>
+        <h1>Quartz, les pilotes de Silex hors du noyau</h1>
+        <p class="lede">Quartz réunit les pilotes du système Silex. Chacun vit hors du noyau Basalte, dans son propre processus confiné, avec les seuls droits de son périphérique. Aujourd'hui, ce dépôt contient leur logique, testée sur l'hôte ; aucun pilote ne tourne encore.</p>
+      </header>
+
+      <section id="bref" aria-labelledby="bref-titre">
+        <h2 id="bref-titre">Quartz en bref</h2>
+        <ul>
+          <li><strong>Un périphérique est hostile.</strong> Ce qu'il écrit est copié une fois, vérifié, puis seulement utilisé. Rien de ce qu'il écrit ne pilote une allocation ni un indice non vérifié.</li>
+          <li><strong>Logique pure.</strong> Chaque crate est <code>no_std</code>, sans allocation, sans <code>unsafe</code>, sans entrée-sortie : elle se teste sur l'hôte, derrière un trait étroit que le processus pilote réalisera.</li>
+          <li><strong>Un processus par pilote.</strong> Un pilote qui échoue sort ; son superviseur le relance.</li>
+          <li><strong>Aucune dépendance tierce, aucun code C.</strong></li>
+        </ul>
+      </section>
+
+      <section id="etat" aria-labelledby="etat-titre">
+        <h2 id="etat-titre">Où en est Quartz</h2>
+        <p>Ce qui existe est de la logique testée sur l'hôte : tests, campagnes de fuzzing, mutants, Miri.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th scope="col">Crate</th><th scope="col">Rôle</th><th scope="col">État</th></tr></thead>
+            <tbody>
+            <tr><td><code>quartz-ps2</code></td><td>Clavier PS/2 en jeu de codes 2 (tables confirmées par une capture de l'i8042 de QEMU) et paquets de la souris</td><td><span class="state done">testé sur l'hôte</span></td></tr>
+            <tr><td><code>quartz-pci</code></td><td>Espace de configuration d'une fonction PCI : en-tête, BAR, capacités, MSI, MSI-X, adresses ECAM</td><td><span class="state done">testé sur l'hôte</span></td></tr>
+            <tr><td><code>quartz-virtio</code></td><td>File virtio partagée côté pilote, négociation des fonctionnalités</td><td><span class="state done">testé sur l'hôte</span></td></tr>
+            <tr><td><code>quartz-essai</code></td><td>Banc d'essai : campagnes de fuzzing aléatoires et guidées (développement seulement)</td><td><span class="state done">testé sur l'hôte</span></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th scope="col">Jalon</th><th scope="col">Contenu</th><th scope="col">État</th></tr></thead>
+            <tbody>
+            <tr><td>Q.1</td><td>Logique pure : PS/2, espace de configuration PCI, file virtio</td><td><span class="state done">testé sur l'hôte</span></td></tr>
+            <tr><td>Q.2</td><td>Tampon d'écran : présentation, zones abîmées, curseur</td><td><span class="state todo">à faire</span></td></tr>
+            <tr><td>Q.3</td><td>Contrôleur i8042 (attend QB-1 et QB-2 chez Basalte)</td><td><span class="state todo">à faire</span></td></tr>
+            <tr><td>Q.4</td><td>PCI/ECAM : énumération</td><td><span class="state todo">à faire</span></td></tr>
+            <tr><td>Q.5</td><td>Transport virtio 1.x sur PCI</td><td><span class="state todo">à faire</span></td></tr>
+            <tr><td>Q.6</td><td>virtio-blk</td><td><span class="state todo">à faire</span></td></tr>
+            <tr><td>Q.7</td><td>virtio-input</td><td><span class="state todo">à faire</span></td></tr>
+            <tr><td>Q.8</td><td>virtio-gpu 2D</td><td><span class="state todo">à faire</span></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <aside class="callout warning" aria-label="Attention">
+          <p class="callout-title">Ce qui n'est pas prouvé</p>
+          <p>Rien n'a tourné sur Basalte : aucun processus pilote, aucune mesure. Le fuzzing guidé suit des marques déclarées à la main, pas la couverture du code mesurée par le compilateur. La capture du jeu 2 vaut pour QEMU ; un clavier réel peut différer (touches multimédias, claviers japonais).</p>
+        </aside>
+      </section>
+
+      <section id="guides" aria-labelledby="guides-titre">
+        <h2 id="guides-titre">Les guides</h2>
+        <ul>
+          <li><a href="user.html">Utilisateur</a> : ce que Quartz apportera au bureau, et ce qu'il reconnaît déjà.</li>
+          <li><a href="admin.html">Administrateur</a> : les processus pilotes, leurs droits, ce qui se passe quand un périphérique ment.</li>
+          <li><a href="dev.html">Développeur</a> : écrire et prouver un pilote ; la porte de qualité.</li>
+        </ul>
+      </section>
+
+      <section id="version" aria-labelledby="version-titre">
+        <h2 id="version-titre">Version et licence</h2>
+        <p>Chaque commit est une version ; le journal est dans <code>CHANGELOG.md</code>. La conception, les plans par jalon et les exigences pour Basalte et pour Jaspe sont dans <code>docs/design/</code> et <code>docs/plans/</code>.</p>
+        <p>Licence : MIT ou Apache-2.0, au choix.</p>
+      </section>
+    </article>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <div class="inner">
+    <p>Quartz — pilotes en espace utilisateur de Silex. Licence : MIT OR Apache-2.0.</p>
+    <p><a href="index.html#contenu">Haut de page</a></p>
+  </div>
+</footer>
+</body>
+</html>

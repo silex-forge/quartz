@@ -5,11 +5,25 @@
 //! graine de base. Si le corps panique, la graine fautive est imprimée avec
 //! la commande qui la rejoue.
 //!
+//! Une campagne **guidée** ([`guided`]) garde un corpus : une entrée qui
+//! atteint une marque jamais vue y entre, et les suivantes en sont des
+//! mutations. Les marques sont **déclarées à la main** par le corps
+//! ([`Marks::mark`]) : ce n'est pas la couverture du code mesurée par le
+//! compilateur. Celle-ci demanderait une instrumentation (`sancov`,
+//! `-C instrument-coverage`) dont le support d'exécution est du C
+//! (`compiler-rt`) ou des symboles exportés par du code `unsafe` : refusé
+//! ici.
+//!
 //! Variables d'environnement :
 //! - `QUARTZ_FUZZ_CASES` : nombre de cas par campagne (20 000 par défaut,
 //!   20 sous Miri, où chaque cas coûte mille fois plus) ;
-//! - `QUARTZ_FUZZ_SEED` : rejoue cette seule graine (décimale ou `0x…`).
+//! - `QUARTZ_FUZZ_SEED` : rejoue cette seule graine (décimale ou `0x…`) ;
+//!   pour une campagne guidée, c'est la graine de toute la campagne ;
+//! - `QUARTZ_FUZZ_INPUT` : rejoue cette seule entrée (hexadécimal) dans
+//!   les campagnes guidées.
 #![forbid(unsafe_code)]
+
+use std::collections::BTreeSet;
 
 /// Nombre de cas par défaut d'une campagne.
 pub const DEFAULT_CASES: u64 = if cfg!(miri) { 20 } else { 20_000 };
@@ -145,6 +159,243 @@ pub fn campaign(name: &str, mut body: impl FnMut(&mut XorShift)) {
     }
 }
 
+/// Marques atteintes par une entrée d'une campagne guidée.
+#[derive(Debug, Default)]
+pub struct Marks {
+    hit: BTreeSet<u64>,
+}
+
+impl Marks {
+    /// Déclare la marque `value` atteinte : un état, une branche ou une
+    /// sortie que le corps observe.
+    pub fn mark(&mut self, value: u64) {
+        // Borne : un corps qui marquerait une valeur par entrée ferait
+        // grossir le relevé sans fin.
+        if self.hit.len() < MAX_MARKS_PER_INPUT {
+            self.hit.insert(value);
+        }
+    }
+}
+
+/// Plus grand nombre de marques relevées pour une entrée.
+const MAX_MARKS_PER_INPUT: usize = 4096;
+/// Plus grand nombre de marques distinctes d'une campagne.
+const MAX_MARKS: usize = 1 << 20;
+/// Plus grand corpus ; au-delà, une entrée nouvelle en remplace une autre.
+const MAX_CORPUS: usize = 4096;
+
+/// Bilan d'une campagne guidée.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Guided {
+    /// Entrées jouées.
+    pub cases: u64,
+    /// Entrées gardées au corpus.
+    pub corpus: usize,
+    /// Marques distinctes atteintes.
+    pub marks: usize,
+}
+
+/// Imprime l'entrée d'un cas guidé qui panique.
+struct InputReport<'a> {
+    name: &'a str,
+    input: &'a [u8],
+}
+
+impl Drop for InputReport<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let hex: String = self
+                .input
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            eprintln!(
+                "{} : échec sur l'entrée {hex} ; pour rejouer : QUARTZ_FUZZ_INPUT={hex}",
+                self.name
+            );
+        }
+    }
+}
+
+fn hex_input() -> Option<Vec<u8>> {
+    let text = std::env::var("QUARTZ_FUZZ_INPUT").ok()?;
+    let text = text.trim();
+    let digits: Vec<u32> = text.chars().map_while(|c| c.to_digit(16)).collect();
+    if digits.len() != text.chars().count() || !digits.len().is_multiple_of(2) {
+        eprintln!("QUARTZ_FUZZ_INPUT={text:?} : hexadécimal illisible");
+        std::process::exit(2);
+    }
+    Some(
+        digits
+            .chunks(2)
+            .map(|pair| {
+                let value = pair.iter().fold(0_u32, |value, digit| {
+                    value.wrapping_mul(16).wrapping_add(*digit)
+                });
+                u8::try_from(value).unwrap_or(0)
+            })
+            .collect(),
+    )
+}
+
+/// Mute `input` : quelques retouches parmi inversion d'un bit, octet
+/// remplacé (quelconque ou du dictionnaire), insertion, ajout en fin,
+/// suppression,
+/// répétition d'une plage, greffe d'une autre entrée du corpus.
+fn mutate(
+    rng: &mut XorShift,
+    input: &mut Vec<u8>,
+    corpus: &[Vec<u8>],
+    dictionary: &[u8],
+    max_len: usize,
+) {
+    let pick = |rng: &mut XorShift| {
+        if !dictionary.is_empty() && rng.chance(1, 2) {
+            dictionary
+                .get(rng.index(dictionary.len()))
+                .copied()
+                .unwrap_or(0)
+        } else {
+            rng.byte()
+        }
+    };
+    // Une seule retouche une fois sur deux : une entrée qui est allée loin
+    // ne doit pas être défaite par la retouche suivante.
+    let extra = if rng.chance(1, 2) { 0 } else { rng.below(3) };
+    for _ in 0..=extra {
+        let at = rng.index(input.len().max(1));
+        match rng.below(8) {
+            7 => {
+                let value = pick(rng);
+                input.push(value);
+            }
+            0 => {
+                if let Some(byte) = input.get_mut(at) {
+                    *byte ^= 1 << rng.below(8);
+                }
+            }
+            1 | 2 => {
+                let value = pick(rng);
+                match input.get_mut(at) {
+                    Some(byte) => *byte = value,
+                    None => input.push(value),
+                }
+            }
+            3 => {
+                let value = pick(rng);
+                let at = rng.index(input.len().saturating_add(1));
+                input.insert(at, value);
+            }
+            4 => {
+                if at < input.len() {
+                    input.remove(at);
+                }
+            }
+            5 => {
+                let len = rng.index(input.len().saturating_sub(at).min(8).saturating_add(1));
+                let range: Vec<u8> = input.iter().skip(at).take(len).copied().collect();
+                input.splice(at..at, range);
+            }
+            _ => {
+                if let Some(other) = corpus.get(rng.index(corpus.len())) {
+                    let from = rng.index(other.len().max(1));
+                    input.truncate(at);
+                    input.extend(other.iter().skip(from));
+                }
+            }
+        }
+    }
+    input.truncate(max_len);
+}
+
+/// Campagne guidée de `cases` entrées, de graine `seed`.
+fn guided_with(
+    name: &str,
+    cases: u64,
+    seed: u64,
+    dictionary: &[u8],
+    max_len: usize,
+    mut body: impl FnMut(&[u8], &mut Marks),
+) -> Guided {
+    let mut rng = XorShift::new(seed);
+    let mut corpus: Vec<Vec<u8>> = vec![Vec::new()];
+    let mut known: BTreeSet<u64> = BTreeSet::new();
+    for _ in 0..cases {
+        // Une fois sur deux la dernière entrée gardée : c'est elle qui est
+        // allée le plus loin.
+        let chosen = if rng.chance(1, 2) {
+            corpus.len().saturating_sub(1)
+        } else {
+            rng.index(corpus.len())
+        };
+        let mut input = corpus.get(chosen).cloned().unwrap_or_default();
+        mutate(&mut rng, &mut input, &corpus, dictionary, max_len);
+        let mut marks = Marks::default();
+        {
+            let _report = InputReport {
+                name,
+                input: &input,
+            };
+            body(&input, &mut marks);
+        }
+        let before = known.len();
+        if known.len() < MAX_MARKS {
+            known.extend(marks.hit);
+        }
+        if known.len() > before {
+            if corpus.len() < MAX_CORPUS {
+                corpus.push(input);
+            } else if let Some(slot) = corpus.get_mut(rng.index(MAX_CORPUS)) {
+                *slot = input;
+            }
+        }
+    }
+    Guided {
+        cases,
+        corpus: corpus.len(),
+        marks: known.len(),
+    }
+}
+
+/// Campagne guidée par des marques déclarées : `body` reçoit une entrée
+/// d'au plus `max_len` octets et déclare ce qu'elle atteint ; une entrée
+/// qui atteint une marque nouvelle entre au corpus, dont les suivantes
+/// sont des mutations. `dictionary` : octets qui comptent pour le
+/// protocole, tirés une fois sur deux.
+///
+/// Avec `QUARTZ_FUZZ_INPUT`, seule cette entrée est jouée.
+///
+/// # Panics
+///
+/// Si `body` panique : l'entrée fautive est imprimée avant.
+pub fn guided(
+    name: &str,
+    dictionary: &[u8],
+    max_len: usize,
+    mut body: impl FnMut(&[u8], &mut Marks),
+) -> Guided {
+    if let Some(input) = hex_input() {
+        let mut marks = Marks::default();
+        let _report = InputReport {
+            name,
+            input: &input,
+        };
+        body(&input, &mut marks);
+        return Guided {
+            cases: 1,
+            corpus: 1,
+            marks: marks.hit.len(),
+        };
+    }
+    let cases = number("QUARTZ_FUZZ_CASES").unwrap_or(DEFAULT_CASES);
+    let seed = number("QUARTZ_FUZZ_SEED").unwrap_or_else(|| {
+        name.bytes().fold(0xCBF2_9CE4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01B3)
+        })
+    });
+    guided_with(name, cases, seed, dictionary, max_len, body)
+}
+
 #[cfg(test)]
 #[allow(clippy::arithmetic_side_effects)]
 mod tests {
@@ -193,5 +444,66 @@ mod tests {
         let mut runs = 0_usize;
         campaign("essai", |_| runs += 1);
         assert_eq!(runs, seeds.len());
+    }
+
+    /// Cible jouet : un mot de six octets, reconnu préfixe par préfixe.
+    fn depth(input: &[u8]) -> usize {
+        input
+            .iter()
+            .zip(b"QUARTZ")
+            .take_while(|(a, b)| a == b)
+            .count()
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "campagne trop longue sous Miri")]
+    fn guided_campaign_reaches_what_chance_cannot() {
+        // Au hasard : une chance sur 2⁴⁸ par entrée. Guidée par la
+        // profondeur atteinte : quelques dizaines de milliers d'entrées.
+        let mut found = false;
+        let run = guided_with("jouet", 400_000, 1, &[], 16, |input, marks| {
+            let depth = depth(input);
+            marks.mark(depth as u64);
+            found |= depth == 6;
+        });
+        assert!(found, "mot jamais atteint : {run:?}");
+        assert_eq!(run.marks, 7);
+        assert!(run.corpus >= 7);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "campagne trop longue sous Miri")]
+    fn without_marks_the_same_campaign_finds_nothing() {
+        let mut found = false;
+        let run = guided_with("jouet", 400_000, 1, &[], 16, |input, _| {
+            found |= depth(input) == 6;
+        });
+        assert!(!found);
+        assert_eq!(run.corpus, 1);
+        assert_eq!(run.marks, 0);
+    }
+
+    #[test]
+    fn guided_inputs_respect_the_length_bound() {
+        let run = guided_with("borne", 2_000, 3, b"ab", 5, |input, marks| {
+            assert!(input.len() <= 5);
+            marks.mark(input.len() as u64);
+        });
+        assert_eq!(run.cases, 2_000);
+        assert!(run.marks <= 6);
+    }
+
+    #[test]
+    fn guided_campaign_is_deterministic() {
+        let trace = |seed| {
+            let mut all = Vec::new();
+            guided_with("trace", 300, seed, b"x", 8, |input, marks| {
+                marks.mark(input.len() as u64);
+                all.push(input.to_vec());
+            });
+            all
+        };
+        assert_eq!(trace(5), trace(5));
+        assert_ne!(trace(5), trace(6));
     }
 }

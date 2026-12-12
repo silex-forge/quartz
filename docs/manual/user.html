@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Manuel de Quartz — guide de l'utilisateur</title>
+<meta name="description" content="Guide de l'utilisateur de Quartz : ce que les pilotes apporteront au bureau de Silex et ce qu'ils reconnaissent déjà.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="user.html#contenu">Aller au contenu</a>
+
+<header class="site-header">
+  <div class="inner">
+    <p class="brand">
+      <a href="index.html">Quartz</a>
+      <span class="sub">Manuel</span>
+      <span class="version">0.4.0</span>
+    </p>
+    <nav class="site-nav" aria-label="Pages du manuel">
+      <ul>
+        <li><a href="index.html">Accueil</a></li>
+        <li><a href="user.html" aria-current="page">Utilisateur</a></li>
+        <li><a href="admin.html">Administrateur</a></li>
+        <li><a href="dev.html">Développeur</a></li>
+      </ul>
+    </nav>
+  </div>
+</header>
+
+<div class="layout">
+  <nav class="toc" aria-labelledby="toc-titre">
+    <details open>
+      <summary id="toc-titre">Sur cette page</summary>
+      <ol>
+        <li><a href="user.html#aujourdhui">Aujourd'hui</a></li>
+        <li><a href="user.html#clavier">Clavier</a></li>
+        <li><a href="user.html#souris">Souris</a></li>
+        <li><a href="user.html#limites">Limites connues</a></li>
+      </ol>
+    </details>
+  </nav>
+
+  <main id="contenu">
+    <article>
+      <header>
+        <p class="eyebrow">Guide de l'utilisateur</p>
+        <h1>Ce que Quartz change pour vous</h1>
+        <p class="lede">Quartz est ce qui relie le bureau à la machine : l'écran, le clavier, la souris, le disque. Aujourd'hui, rien de tout cela ne tourne ; cette page dit ce qui est déjà reconnu et ce qui est prévu.</p>
+      </header>
+
+      <section id="aujourdhui" aria-labelledby="aujourdhui-titre">
+        <h2 id="aujourdhui-titre">Aujourd'hui</h2>
+        <p>Quartz n'a encore aucun effet visible : aucun pilote ne tourne dans Silex. Ce qui existe est la logique des pilotes, vérifiée sur une autre machine.</p>
+        <aside class="callout planned" aria-label="Prévu">
+          <p class="callout-title">Prévu</p>
+          <p>Un écran par le tampon que le chargeur remet au système, puis par virtio-gpu ; un clavier et une souris par le contrôleur i8042 des portables et par virtio-input ; un disque par virtio-blk. Les pilotes de matériel réel (NVMe, AHCI, USB) viendront après.</p>
+        </aside>
+      </section>
+
+      <section id="clavier" aria-labelledby="clavier-titre">
+        <h2 id="clavier-titre">Clavier</h2>
+        <p>Une touche est reconnue par sa <strong>position</strong>, pas par le caractère gravé dessus : la disposition (AZERTY, BÉPO…) est appliquée plus haut, par le bureau. Les touches sont nommées comme sur un clavier USB.</p>
+        <p>Touches reconnues sur un clavier PS/2 (le clavier interne de la plupart des portables) : lettres, chiffres, ponctuation, F1 à F12, pavé numérique, flèches, Inser, Suppr, Début, Fin, pages, Impr. écran (et Syst, avec Alt), Arrêt défil, Pause (et Attn, avec Contrôle), Verr. maj, Verr. num, les deux Maj, Contrôle, Alt, les deux touches Silex et la touche de menu. La touche de plus des claviers européens, à droite du Maj de gauche, est reconnue.</p>
+        <p>Touches <strong>non reconnues</strong> : multimédia, veille, navigateur. Elles sont ignorées sans gêner les autres.</p>
+        <p>Une touche maintenue se répète ; un clavier débranché ou saturé relâche toutes les touches plutôt que d'en laisser une enfoncée.</p>
+      </section>
+
+      <section id="souris" aria-labelledby="souris-titre">
+        <h2 id="souris-titre">Souris</h2>
+        <p>Souris PS/2 à deux ou trois boutons, molette, et souris à cinq boutons. Un paquet incohérent est écarté : le pointeur ne saute pas.</p>
+      </section>
+
+      <section id="limites" aria-labelledby="limites-titre">
+        <h2 id="limites-titre">Limites connues</h2>
+        <ul>
+          <li>Rien n'a tourné sur Basalte : aucun processus pilote, aucune mesure.</li>
+          <li>Le fuzzing guidé suit des marques déclarées à la main, pas la couverture du code mesurée par le compilateur.</li>
+          <li>La capture du jeu 2 vaut pour QEMU ; un clavier réel peut différer (touches multimédias, claviers japonais).</li>
+          <li>Ni USB, ni NVMe, ni AHCI, ni son, ni réseau.</li>
+        </ul>
+      </section>
+    </article>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <div class="inner">
+    <p>Quartz — pilotes en espace utilisateur de Silex. Licence : MIT OR Apache-2.0.</p>
+    <p><a href="user.html#contenu">Haut de page</a></p>
+  </div>
+</footer>
+</body>
+</html>

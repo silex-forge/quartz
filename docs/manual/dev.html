@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Manuel de Quartz — guide du développeur</title>
+<meta name="description" content="Guide du développeur de Quartz : écrire la logique d'un pilote, la prouver sur l'hôte, passer la porte de qualité.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="dev.html#contenu">Aller au contenu</a>
+
+<header class="site-header">
+  <div class="inner">
+    <p class="brand">
+      <a href="index.html">Quartz</a>
+      <span class="sub">Manuel</span>
+      <span class="version">0.4.0</span>
+    </p>
+    <nav class="site-nav" aria-label="Pages du manuel">
+      <ul>
+        <li><a href="index.html">Accueil</a></li>
+        <li><a href="user.html">Utilisateur</a></li>
+        <li><a href="admin.html">Administrateur</a></li>
+        <li><a href="dev.html" aria-current="page">Développeur</a></li>
+      </ul>
+    </nav>
+  </div>
+</header>
+
+<div class="layout">
+  <nav class="toc" aria-labelledby="toc-titre">
+    <details open>
+      <summary id="toc-titre">Sur cette page</summary>
+      <ol>
+        <li><a href="dev.html#regles">Règles</a></li>
+        <li><a href="dev.html#traits">Les traits d'entrée-sortie</a></li>
+        <li><a href="dev.html#porte">La porte de qualité</a></li>
+        <li><a href="dev.html#fuzzing">Fuzzing</a></li>
+        <li><a href="dev.html#mutants">Mutants</a></li>
+        <li><a href="dev.html#capture">Capture du jeu de codes 2</a></li>
+        <li><a href="dev.html#ajouter">Ajouter une crate de logique</a></li>
+      </ol>
+    </details>
+  </nav>
+
+  <main id="contenu">
+    <article>
+      <header>
+        <p class="eyebrow">Guide du développeur</p>
+        <h1>Écrire et prouver un pilote</h1>
+        <p class="lede">Un pilote de Quartz est d'abord une crate de logique pure, prouvée sur l'hôte face à un périphérique simulé qui ment. Le processus pilote ne contient que la réalisation d'un trait étroit et la boucle d'attente.</p>
+      </header>
+
+      <section id="regles" aria-labelledby="regles-titre">
+        <h2 id="regles-titre">Règles</h2>
+        <ul>
+          <li>Code en anglais ; commentaires, documents et commits en français.</li>
+          <li><code>#![no_std]</code>, <code>#![forbid(unsafe_code)]</code>, aucune allocation, aucune dépendance tierce, aucun code C.</li>
+          <li>Les lints refusent la panique, l'indexation non vérifiée, l'arithmétique qui déborde et les conversions qui tronquent.</li>
+          <li>Tout ce qui vient du périphérique est lu une fois, par copie, vérifié, puis utilisé.</li>
+          <li>TDD : le test d'abord. Chaque commit est une version, avec son entrée en tête du journal.</li>
+        </ul>
+      </section>
+
+      <section id="traits" aria-labelledby="traits-titre">
+        <h2 id="traits-titre">Les traits d'entrée-sortie</h2>
+        <p>La logique ne touche jamais le matériel : elle passe par un trait, que les tests réalisent avec un périphérique simulé et que le processus pilote réalisera avec les capacités de Basalte.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th scope="col">Trait</th><th scope="col">Ce qu'il demande</th><th scope="col">Réalisé par</th></tr></thead>
+            <tbody>
+            <tr><td><code>quartz_pci::ConfigAccess</code></td><td>lire et écrire 32 bits dans les 4 Kio de configuration d'une fonction</td><td>l'ECAM projeté, chez le gestionnaire de périphériques</td></tr>
+            <tr><td><code>quartz_virtio::RingMemory</code></td><td>copier depuis et vers la zone partagée d'une file</td><td>la zone DMA de la file, accès volatils et barrières mémoire</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="porte" aria-labelledby="porte-titre">
+        <h2 id="porte-titre">La porte de qualité</h2>
+        <pre><code>./check.sh                # tout
+./check.sh --no-miri      # sans Miri
+./check.sh --miri-only    # Miri seul
+./check.sh --mutants-only # mutants seuls
+MUTANTS=0 ./check.sh --no-miri   # pour itérer vite</code></pre>
+        <p>Étapes : version identique partout (manifestes, journal, README, manuel) et liens des documents, format, clippy, tests, documentation, construction pour <code>x86_64-unknown-none</code>, aucune dépendance tierce, aucun code C, rien de personnel, fuzzing court, mutants, Miri.</p>
+      </section>
+
+      <section id="fuzzing" aria-labelledby="fuzzing-titre">
+        <h2 id="fuzzing-titre">Fuzzing</h2>
+        <p><code>quartz-essai</code> offre deux sortes de campagnes, sans dépendance.</p>
+        <ul>
+          <li><code>campaign(nom, corps)</code> : le corps reçoit un générateur déterministe ; 20 000 graines par défaut.</li>
+          <li><code>guided(nom, dictionnaire, longueur, corps)</code> : le corps reçoit une entrée et <strong>déclare des marques</strong> (un état, une sortie, une profondeur) ; une entrée qui atteint une marque nouvelle entre au corpus, et les suivantes en sont des mutations. C'est ainsi que la suite de huit octets de la touche Pause est atteinte.</li>
+        </ul>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th scope="col">Variable</th><th scope="col">Effet</th></tr></thead>
+            <tbody>
+            <tr><td><code>QUARTZ_FUZZ_CASES</code></td><td>cas par campagne (20 000 ; 200 000 dans la porte ; 20 sous Miri)</td></tr>
+            <tr><td><code>QUARTZ_FUZZ_SEED</code></td><td>rejoue cette graine (imprimée à l'échec)</td></tr>
+            <tr><td><code>QUARTZ_FUZZ_INPUT</code></td><td>rejoue cette entrée en hexadécimal dans une campagne guidée (imprimée à l'échec)</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <aside class="callout warning" aria-label="Attention">
+          <p class="callout-title">Limite</p>
+          <p>Les marques sont déclarées à la main. La couverture mesurée par le compilateur demanderait un support d'exécution en C (<code>compiler-rt</code>) ou des symboles exportés par du code <code>unsafe</code> : refusé ici.</p>
+        </aside>
+      </section>
+
+      <section id="mutants" aria-labelledby="mutants-titre">
+        <h2 id="mutants-titre">Mutants</h2>
+        <p><code>scripts/mutants.py</code> tient une liste de défauts écrits à la main : une borne retirée, un refus neutralisé, une ligne de table faussée. Chacun est joué sur une copie des sources, dans <code>target/mutants/</code> ; les tests de sa crate doivent échouer. La porte échoue si un mutant survit, si son motif a disparu des sources ou s'il ne compile pas.</p>
+        <p>Tout contrôle nouveau face au périphérique vient avec son mutant.</p>
+      </section>
+
+      <section id="capture" aria-labelledby="capture-titre">
+        <h2 id="capture-titre">Capture du jeu de codes 2</h2>
+        <p><code>scripts/capture-set2.py</code> démarre QEMU sur un secteur d'amorçage de 44 octets qui coupe la traduction de l'i8042 et recopie chaque octet du port <code>0x60</code> ; il envoie chaque touche par <code>send-key</code> et écrit <code>crates/quartz-ps2/tests/donnees/qemu-set2.tsv</code>. Le test <code>capture_qemu</code> rejoue ce fichier dans le décodeur et vérifie que toute entrée des tables y est confirmée.</p>
+        <pre><code>python3 -I scripts/capture-set2.py RÉPERTOIRE_DE_TRAVAIL crates/quartz-ps2/tests/donnees/qemu-set2.tsv</code></pre>
+      </section>
+
+      <section id="ajouter" aria-labelledby="ajouter-titre">
+        <h2 id="ajouter-titre">Ajouter une crate de logique</h2>
+        <ul>
+          <li>La créer sous <code>crates/</code>, l'inscrire dans <code>Cargo.toml</code> et dans <code>LIBRARIES</code> de <code>check.sh</code>.</li>
+          <li>Écrire son périphérique simulé (honnête et adversaire) et ses campagnes dans <code>tests/</code>.</li>
+          <li>Ajouter ses mutants à <code>scripts/mutants.py</code>.</li>
+          <li>Mettre à jour le README, la conception, le plan du jalon, ce manuel, et les exigences pour Basalte à chaque besoin nouveau.</li>
+        </ul>
+      </section>
+    </article>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <div class="inner">
+    <p>Quartz — pilotes en espace utilisateur de Silex. Licence : MIT OR Apache-2.0.</p>
+    <p><a href="dev.html#contenu">Haut de page</a></p>
+  </div>
+</footer>
+</body>
+</html>

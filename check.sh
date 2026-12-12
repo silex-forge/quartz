@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # Porte de qualité de Quartz : versions et documents, format, lints, tests,
 # documentation, construction sans `std`, aucune dépendance tierce, aucun
-# code C, rien de personnel, fuzzing court, Miri.
+# code C, rien de personnel, fuzzing court, mutants, Miri.
 #
-# Usage : ./check.sh              (tout)
-#         ./check.sh --no-miri    (sans Miri, pour itérer vite)
-#         ./check.sh --miri-only  (Miri seul)
+# Usage : ./check.sh                 (tout)
+#         ./check.sh --no-miri       (sans Miri)
+#         ./check.sh --miri-only     (Miri seul)
+#         ./check.sh --mutants-only  (mutants seuls)
 #
+# MUTANTS=0 : saute les mutants (pour itérer vite ; l'intégration continue
+# les joue dans un travail à part).
+
 # REQUIRE_MIRI=1 : échec si la chaîne de Miri manque (au lieu de sauter).
 # FUZZ_CASES : cas par campagne du fuzzing court (200 000 par défaut, 0 pour
 # sauter) ; les tests ordinaires en jouent déjà 20 000, Miri 20.
@@ -28,9 +32,9 @@ LIBRARIES=(quartz-ps2 quartz-pci quartz-virtio)
 
 mode="${1:-all}"
 case "$mode" in
-    all | --no-miri | --miri-only) ;;
+    all | --no-miri | --miri-only | --mutants-only) ;;
     *)
-        echo "usage : ./check.sh [--no-miri | --miri-only]" >&2
+        echo "usage : ./check.sh [--no-miri | --miri-only | --mutants-only]" >&2
         exit 2
         ;;
 esac
@@ -58,9 +62,14 @@ versions() {
         grep -qx 'version.workspace = true' "$manifest" || fail "$manifest n'hérite pas la version"
         grep -qx 'workspace = true' "$manifest" || fail "$manifest n'hérite pas les lints"
     done
+    # Chaque page du manuel porte la version.
+    local page
+    for page in docs/manual/*.html; do
+        grep -q "<span class=\"version\">$version</span>" "$page" || fail "$page n'est pas en $version"
+    done
     # Chaque lien relatif des documents mène à un fichier.
     python3 -I scripts/liens.py
-    echo "version $version partout ; liens des documents résolus"
+    echo "version $version partout (manifestes, journal, README, manuel) ; liens des documents résolus"
 }
 
 # Aucune dépendance tierce : toute crate de Cargo.lock est locale.
@@ -93,6 +102,23 @@ miri() {
     fi
     cargo "+$MIRI_TOOLCHAIN" miri test --workspace --locked
 }
+
+# Mutants écrits à la main, joués sur une copie des sources : chacun doit
+# faire échouer les tests de sa crate.
+mutants() {
+    if [[ "${MUTANTS:-1}" == 0 ]]; then
+        step "mutants : sautés (MUTANTS=0)"
+        return
+    fi
+    step "mutants (scripts/mutants.py)"
+    python3 -I scripts/mutants.py
+}
+
+if [[ "$mode" == --mutants-only ]]; then
+    mutants
+    printf '\nporte : verte (%s)\n' "$mode"
+    exit 0
+fi
 
 if [[ "$mode" != --miri-only ]]; then
     step "versions et documents"
@@ -133,6 +159,8 @@ if [[ "$mode" != --miri-only ]]; then
         step "fuzzing court ($FUZZ_CASES cas par campagne)"
         QUARTZ_FUZZ_CASES="$FUZZ_CASES" cargo test --workspace --locked --release -- fuzz_
     fi
+
+    mutants
 fi
 
 if [[ "$mode" != --no-miri ]]; then

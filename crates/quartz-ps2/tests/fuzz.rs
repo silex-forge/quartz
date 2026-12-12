@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 
-use quartz_essai::{XorShift, campaign};
+use quartz_essai::{XorShift, campaign, guided};
 use quartz_ps2::Key;
 use quartz_ps2::keyboard::{Keyboard, Output, Response, Transition};
 use quartz_ps2::mouse::{Decoder, Protocol};
@@ -35,37 +35,105 @@ fn modifiers_of(held: &BTreeSet<u8>) -> u8 {
         .fold(0, |bits, &usage| bits | 1 << (usage - 0xE0))
 }
 
+/// Ce que les sorties du clavier disent de son état.
+#[derive(Default)]
+struct Model {
+    held: BTreeSet<u8>,
+    caps: bool,
+}
+
+impl Model {
+    /// Suit une sortie, puis compare l'état du clavier à celui du modèle.
+    fn observe(&mut self, keyboard: &Keyboard, output: Output) {
+        match output {
+            Output::None | Output::Response(Response::Acknowledge | Response::Echo) => {}
+            Output::Response(Response::Resend | Response::SelfTestFailed) => {}
+            Output::Response(Response::SelfTestPassed) | Output::Lost => self.held.clear(),
+            Output::Key(event) => {
+                let usage = event.key.usage();
+                match event.transition {
+                    Transition::Pressed => {
+                        assert!(self.held.insert(usage), "appui d'une touche déjà tenue");
+                        self.caps ^= event.key == Key::CAPS_LOCK;
+                    }
+                    Transition::Repeated => assert!(self.held.contains(&usage)),
+                    Transition::Released => assert!(self.held.remove(&usage)),
+                }
+                assert_eq!(event.modifiers.bits(), modifiers_of(&self.held));
+                assert_eq!(event.locks.caps, self.caps);
+            }
+        }
+        let listed: Vec<u8> = keyboard.pressed().map(Key::usage).collect();
+        assert_eq!(listed, self.held.iter().copied().collect::<Vec<_>>());
+        assert_eq!(keyboard.modifiers().bits(), modifiers_of(&self.held));
+        assert_eq!(keyboard.locks().caps, self.caps);
+    }
+}
+
 #[test]
 fn fuzz_keyboard_state_matches_its_outputs() {
     campaign("ps2-clavier", |rng| {
         let mut keyboard = Keyboard::new();
-        let mut held = BTreeSet::new();
-        let mut caps = false;
+        let mut model = Model::default();
         for _ in 0..rng.below(96) {
-            match keyboard.feed(hostile_byte(rng)) {
-                Output::None | Output::Response(Response::Acknowledge | Response::Echo) => {}
-                Output::Response(Response::Resend | Response::SelfTestFailed) => {}
-                Output::Response(Response::SelfTestPassed) | Output::Lost => held.clear(),
-                Output::Key(event) => {
-                    let usage = event.key.usage();
-                    match event.transition {
-                        Transition::Pressed => {
-                            assert!(held.insert(usage), "appui d'une touche déjà tenue");
-                            caps ^= event.key == Key::CAPS_LOCK;
-                        }
-                        Transition::Repeated => assert!(held.contains(&usage)),
-                        Transition::Released => assert!(held.remove(&usage)),
-                    }
-                    assert_eq!(event.modifiers.bits(), modifiers_of(&held));
-                    assert_eq!(event.locks.caps, caps);
-                }
-            }
-            let listed: Vec<u8> = keyboard.pressed().map(Key::usage).collect();
-            assert_eq!(listed, held.iter().copied().collect::<Vec<_>>());
-            assert_eq!(keyboard.modifiers().bits(), modifiers_of(&held));
-            assert_eq!(keyboard.locks().caps, caps);
+            let output = keyboard.feed(hostile_byte(rng));
+            model.observe(&keyboard, output);
         }
     });
+}
+
+/// Campagne guidée : les marques sont la sorte de sortie de chaque octet,
+/// Pause tenue ou non, et la longueur de la suite muette qui la précède (la profondeur atteinte dans
+/// une suite du jeu 2). La suite de Pause, huit octets exacts, est hors de
+/// portée du hasard ; le corpus y mène octet par octet.
+#[test]
+fn fuzz_guided_keyboard_reaches_the_long_sequences() {
+    let mut pause_pressed = false;
+    let mut pause_released = false;
+    let mut print_screen = false;
+    let run = guided(
+        "ps2-clavier-guide",
+        &[0xE0, 0xE1, 0xF0, 0x14, 0x77, 0x12, 0x7C],
+        48,
+        |input, marks| {
+            let mut keyboard = Keyboard::new();
+            let mut model = Model::default();
+            let mut silent = 0_u64;
+            for &byte in input {
+                let anomalies = keyboard.anomalies();
+                let output = keyboard.feed(byte);
+                model.observe(&keyboard, output);
+                let anomaly = u64::from(keyboard.anomalies() != anomalies);
+                let kind = match output {
+                    Output::None => 0,
+                    Output::Lost => 1,
+                    Output::Response(_) => 2,
+                    Output::Key(event) => {
+                        let pause = event.key == Key::PAUSE;
+                        pause_pressed |= pause && event.transition == Transition::Pressed;
+                        pause_released |= pause && event.transition == Transition::Released;
+                        print_screen |= event.key == Key::PRINT_SCREEN;
+                        // Sans la touche : une marque par touche noierait
+                        // le corpus sous des entrées d'un octet.
+                        0x100 | event.transition as u64
+                    }
+                };
+                // Pause tenue : son relâchement est une seconde suite muette,
+                // à distinguer de celles qui la précèdent.
+                let pause = u64::from(keyboard.is_pressed(Key::PAUSE));
+                marks.mark(kind << 8 | pause << 5 | anomaly << 4 | silent.min(8));
+                silent = if output == Output::None && anomaly == 0 {
+                    silent + 1
+                } else {
+                    0
+                };
+            }
+        },
+    );
+    // Sous Miri la campagne est trop courte pour aller loin.
+    if run.cases >= 20_000 {
+        assert!(pause_pressed && pause_released && print_screen, "{run:?}");
+    }
 }
 
 #[test]

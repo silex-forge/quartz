@@ -80,26 +80,38 @@ virtio : c'est le chemin le plus court. Les plans sont dans
 [`../plans/`](../plans/README.md). La relance des pilotes et l'IOMMU (jalons
 2.4 et 2.5 de Silex) s'appliquent à chaque pilote de Q.6 à Q.8.
 
-## 6. Écart avec la conception de l'étape 2 de Silex
+## 6. PS/2 : décision du contrôleur (2026-12-12)
 
-Cette conception-là range PS/2 et les ports d'entrée-sortie parmi ses
-anti-objectifs (tout y passe par virtio, en mémoire projetée). La commande
-de Quartz (2026-12-12) demande le clavier et la souris PS/2 avant virtio.
-Les deux se concilient ainsi, **à confirmer par le contrôleur** :
+La conception de l'étape 2 de Silex rangeait PS/2 et les ports
+d'entrée-sortie parmi ses anti-objectifs. **Décision : PS/2 reste dans le
+périmètre.** Le clavier interne d'un portable réel passe par l'i8042, et
+l'USB HID est lointain. L'anti-objectif est levé pour l'i8042 seul :
 
-- la logique PS/2 (pure) ne coûte rien au noyau et sert aussi sur matériel
-  réel ;
-- le processus pilote PS/2 exige deux choses que Basalte n'a pas : un objet
-  de ports limité à `0x60` et `0x64`, et des interruptions héritées livrées
-  par notification (QB-1 et QB-2 des
-  [exigences pour Basalte](exigences-basalte.md)). Tant qu'elles manquent,
-  Q.3 s'arrête à l'hôte et le clavier du bureau passe par virtio-input
-  (Q.7).
+- QB-1 (ports bornés à `0x60` et `0x64`) et QB-2 (IRQ 1 et 12 livrées par
+  notification) sont transmises à Basalte
+  ([exigences](exigences-basalte.md)) ;
+- le processus pilote PS/2 attend ces deux objets ; tant qu'ils manquent,
+  Q.3 s'arrête à l'hôte et le clavier du bureau sous QEMU passe par
+  virtio-input (Q.7).
+
+## 6 bis. Ce que la file virtio refuse
+
+Les descripteurs indirects et la file compacte ne sont pas réalisés.
+Plutôt que de les laisser « pour plus tard », la négociation les refuse :
+`features::negotiate` n'accepte que `VERSION_1` (exigée), `EVENT_IDX` et
+`ACCESS_PLATFORM`, plus les bits propres au type de périphérique que son
+pilote demande ; les bits du transport sont fermés aux pilotes de
+périphérique. Un périphérique ne peut donc pas attendre de la file ce
+qu'elle ne sait pas faire. Coût : une chaîne occupe un descripteur par
+tampon (pas de table indirecte) ; les files sont dimensionnées pour.
 
 ## 7. Ce que la preuve sur l'hôte vaut, et ne vaut pas
 
 Elle établit que la logique ne panique pas, ne sort pas de ses bornes et
 garde un état cohérent face à des entrées quelconques, dans la limite des
-cas joués (un fuzzing aléatoire n'est pas une preuve). Elle n'établit rien
+cas joués (un fuzzing n'est pas une preuve ; les campagnes guidées suivent
+des marques déclarées à la main, pas la couverture mesurée du code). Les
+mutants de la porte établissent que les contrôles listés sont tenus par un
+test, pas que tout défaut possible serait vu. Elle n'établit rien
 sur le matériel : ordre des accès, délais, barrières mémoire, comportement
 réel de QEMU. Chaque jalon dit ce qui reste à prouver sous QEMU.
