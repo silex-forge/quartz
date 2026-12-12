@@ -3,33 +3,44 @@
 version = 4
 
 [[package]]
+name = "quartz-banc"
+version = "0.6.0"
+dependencies = [
+ "quartz-pci",
+ "quartz-virtio",
+]
+
+[[package]]
 name = "quartz-essai"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "quartz-fb"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "quartz-essai",
 ]
 
 [[package]]
 name = "quartz-pci"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
+ "quartz-banc",
  "quartz-essai",
 ]
 
 [[package]]
 name = "quartz-ps2"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "quartz-essai",
 ]
 
 [[package]]
 name = "quartz-virtio"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
+ "quartz-banc",
  "quartz-essai",
+ "quartz-pci",
 ]

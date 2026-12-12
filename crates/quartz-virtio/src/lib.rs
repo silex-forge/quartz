@@ -26,15 +26,17 @@
 //!
 //! Les descripteurs indirects et la file compacte (packed virtqueue) sont
 //! **refusés à la négociation** : [`features::negotiate`] ne les accepte
-//! jamais, quoi qu'offre le périphérique. Hors de cette crate pour
-//! l'instant : le transport sur PCI. L'ordre des accès vu par le
+//! jamais, quoi qu'offre le périphérique. Le transport sur PCI (interface
+//! moderne) est dans [`transport`] : place des structures du périphérique,
+//! initialisation dans l'ordre de la norme. L'ordre des accès vu par le
 //! périphérique (barrières mémoire) est l'affaire de la réalisation de
-//! [`RingMemory`].
+//! [`RingMemory`] et de [`transport::Registers`].
 #![no_std]
 #![forbid(unsafe_code)]
 
 pub mod features;
 mod queue;
+pub mod transport;
 
 pub use queue::{
     Buffer, Completion, Error, Fault, Head, Layout, MAX_QUEUE_SIZE, Queue, RingMemory,

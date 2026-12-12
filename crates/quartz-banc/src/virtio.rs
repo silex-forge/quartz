@@ -4,7 +4,6 @@
 //! vérifier ce que le pilote écrit ; adversaire (`push_used`,
 //! `set_used_index`, `scribble`…), pour écrire n'importe quoi dans la zone
 //! partagée.
-#![allow(dead_code)]
 
 use quartz_virtio::{Fault, Layout, RingMemory};
 

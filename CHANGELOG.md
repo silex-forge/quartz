@@ -3,6 +3,54 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.6.0 — 2026-12-12 · « Le transport »
+
+Jalon Q.5, logique pure.
+
+- `quartz-virtio::transport` : transport virtio 1.x sur PCI, interface
+  moderne. `quartz-virtio` dépend désormais de `quartz-pci`.
+- `locate` : lit les capacités propres au fabricant d'une fonction déjà
+  analysée et rend la place de la configuration commune, des
+  notifications (avec leur multiplicateur), de l'état d'interruption et
+  de la configuration propre au type. Refusé : structure requise absente,
+  capacité trop courte ou qui sort de l'espace de configuration, BAR
+  absent ou de ports, plage hors du BAR, structure plus courte que la
+  norme ou mal alignée, **structure qui recouvre la table MSI-X ou ses
+  bits en attente**. La première capacité de chaque type compte ; rien
+  n'est écrit.
+- `Transport` : remise à zéro (au plus 100 lectures du statut, l'attente
+  entre deux est au pilote), annonce, négociation, `FEATURES_OK` relu,
+  nombre de files, taille maximale d'une file (puissance de deux d'au plus
+  32 768, file pas déjà en service), pose d'une file (taille, vecteur et
+  mise en service **relus**, décalage de notification vérifié dans sa
+  zone), vecteur de configuration, `DRIVER_OK`, surveillance de
+  `NEEDS_RESET`, lecture de la configuration propre au type sous une
+  génération stable (au plus 8 relectures).
+- Le statut est tenu par le pilote, jamais relu pour être modifié. Au
+  premier mensonge le transport écrit `FAILED`, passe en échec et ne fait
+  plus aucun accès jusqu'à une remise à zéro. Un appel hors de l'ordre est
+  refusé sans toucher le périphérique.
+- Trait `Registers` : lectures et écritures de 8, 16 et 32 bits dans une
+  structure projetée.
+- **Constantes et dispositions vérifiées contre une source indépendante** :
+  `scripts/table-virtio.py` extrait des en-têtes publiés de Linux
+  (`linux/virtio_*.h`) 299 constantes et 75 structures ; les tests y
+  comparent les 19 registres de la configuration commune, les champs des
+  capacités, les types de structure, les bits de statut et de
+  fonctionnalité.
+- `quartz-banc`, crate de développement : la fonction PCI simulée, la file
+  virtio simulée et la table de référence y sont rangées, pour qu'aucun
+  test ne lise un fichier hors de sa crate (la porte « aucun C » refuse un
+  `#[path]` qui en sort, et a refusé le premier essai).
+- Preuves : périphérique simulé complet, honnête puis menteur à chaque
+  étape ; campagne où les registres répondent n'importe quoi (accès
+  bornés par opération, aucun accès une fois en échec, invariants de tout
+  ce qui est accepté) ; campagne sur des capacités quelconques ; 27
+  mutants de plus dans la porte (92 en tout).
+- Non prouvé : rien n'a négocié avec un périphérique réel, même sous
+  QEMU ; l'ordre des accès vu du périphérique dépend de la réalisation de
+  `Registers`.
+
 ## 0.5.0 — 2026-12-12 · « Le premier écran, sur l'hôte »
 
 Jalon Q.2, logique pure.

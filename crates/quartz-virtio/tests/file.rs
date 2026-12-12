@@ -10,9 +10,7 @@
     clippy::expect_used
 )]
 
-mod commun;
-
-use commun::{Device, Memory, Seen};
+use quartz_banc::virtio::{Device, Memory, Seen};
 use quartz_virtio::{Buffer, Completion, Error, Layout, Queue};
 
 fn readable(address: u64, len: u32) -> Buffer {

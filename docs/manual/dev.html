@@ -15,7 +15,7 @@
     <p class="brand">
       <a href="index.html">Quartz</a>
       <span class="sub">Manuel</span>
-      <span class="version">0.5.0</span>
+      <span class="version">0.6.0</span>
     </p>
     <nav class="site-nav" aria-label="Pages du manuel">
       <ul>
@@ -39,6 +39,7 @@
         <li><a href="dev.html#porte">La porte de qualité</a></li>
         <li><a href="dev.html#fuzzing">Fuzzing</a></li>
         <li><a href="dev.html#mutants">Mutants</a></li>
+        <li><a href="dev.html#norme">Constantes et structures de virtio</a></li>
         <li><a href="dev.html#capture">Capture du jeu de codes 2</a></li>
         <li><a href="dev.html#ajouter">Ajouter une crate de logique</a></li>
       </ol>
@@ -73,6 +74,7 @@
             <tbody>
             <tr><td><code>quartz_pci::ConfigAccess</code></td><td>lire et écrire 32 bits dans les 4 Kio de configuration d'une fonction</td><td>l'ECAM projeté, chez le gestionnaire de périphériques</td></tr>
             <tr><td><code>quartz_fb::Source</code>, <code>Target</code></td><td>lire l'image du compositeur, écrire le tampon d'écran, par copie</td><td>l'image partagée et le tampon projeté en écriture combinée</td></tr>
+            <tr><td><code>quartz_virtio::transport::Registers</code></td><td>lire et écrire 8, 16 ou 32 bits dans une structure du périphérique</td><td>la fenêtre projetée du BAR, accès volatils</td></tr>
             <tr><td><code>quartz_virtio::RingMemory</code></td><td>copier depuis et vers la zone partagée d'une file</td><td>la zone DMA de la file, accès volatils et barrières mémoire</td></tr>
             </tbody>
           </table>
@@ -127,6 +129,12 @@ MUTANTS=0 ./check.sh --no-miri   # pour itérer vite</code></pre>
         <h2 id="mutants-titre">Mutants</h2>
         <p><code>scripts/mutants.py</code> tient une liste de défauts écrits à la main : une borne retirée, un refus neutralisé, une ligne de table faussée. Chacun est joué sur une copie des sources, dans <code>target/mutants/</code> ; les tests de sa crate doivent échouer. La porte échoue si un mutant survit, si son motif a disparu des sources ou s'il ne compile pas.</p>
         <p>Tout contrôle nouveau face au périphérique vient avec son mutant.</p>
+      </section>
+
+      <section id="norme" aria-labelledby="norme-titre">
+        <h2 id="norme-titre">Constantes et structures de virtio</h2>
+        <p><code>scripts/table-virtio.py</code> extrait des en-têtes publiés de Linux (<code>linux/virtio_*.h</code>) les constantes et le décalage de chaque champ des structures de virtio, dans <code>crates/quartz-banc/donnees/linux-virtio.tsv</code>. Les tests y comparent ce que les crates lisent et écrivent (<code>quartz_banc::norme</code>) : aucune valeur de la norme ne repose sur la seule mémoire.</p>
+        <pre><code>python3 -I scripts/table-virtio.py /usr/include/linux crates/quartz-banc/donnees/linux-virtio.tsv</code></pre>
       </section>
 
       <section id="capture" aria-labelledby="capture-titre">

@@ -29,6 +29,16 @@ attend.
 | **QB-13** | **Format par masques** : le noyau ne transmet que RGB ou BGR ; un micrologiciel qui annonce `PixelBitMask` (10 bits par canal, 5-6-5) doit donner ses trois masques, ou l'écran doit être refusé explicitement. `quartz-fb` sait les traiter | Q.2, matériel réel | absent (relu à `2f5a682` : deux formats seulement) |
 | **QB-12** | **ABI consommable par un autre dépôt** : `basalte-abi` et `basalte-sys` épinglables par révision (dépôt git de l'organisation), avec une règle de compatibilité écrite ; aujourd'hui ce sont des crates internes | premier processus pilote (Q.2) | à décider (vérifié : crates présentes, `publish = false`, aucune règle de compatibilité lue) |
 
+## Jalon Q.5 : rien de nouveau
+
+Le transport virtio sur PCI (0.6.0) ne demande rien de plus : l'espace de
+configuration d'une fonction est une page de la fenêtre ECAM, dérivée par
+`memory_derive` (son adresse vient de la table MCFG, donc de QB-5 ; cherché
+dans Basalte à `d164a52` : ni `ecam` ni `mcfg` dans les sources, la table
+n'est pas encore lue) ; les registres sont une part du BAR ; les vecteurs
+MSI-X passent par `interrupt_msi_message` ; l'attente entre deux lectures du
+statut pendant la remise à zéro est QB-10.
+
 ## Déjà offert (rien à demander)
 
 Relevé par Silex et recoupé ici sur la liste des appels de `basalte-sys` :

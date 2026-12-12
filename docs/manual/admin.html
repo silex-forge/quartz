@@ -15,7 +15,7 @@
     <p class="brand">
       <a href="index.html">Quartz</a>
       <span class="sub">Manuel</span>
-      <span class="version">0.5.0</span>
+      <span class="version">0.6.0</span>
     </p>
     <nav class="site-nav" aria-label="Pages du manuel">
       <ul>
@@ -36,6 +36,7 @@
         <li><a href="admin.html#droits">Un processus par pilote, et ses droits</a></li>
         <li><a href="admin.html#mensonge">Quand un périphérique ment</a></li>
         <li><a href="admin.html#virtio">Fonctionnalités virtio</a></li>
+        <li><a href="admin.html#transport">virtio sur PCI : ce qui est refusé</a></li>
         <li><a href="admin.html#ecran">Écran : ce qui est accepté</a></li>
         <li><a href="admin.html#reglages">Réglages</a></li>
       </ol>
@@ -78,6 +79,12 @@
       <section id="virtio" aria-labelledby="virtio-titre">
         <h2 id="virtio-titre">Fonctionnalités virtio</h2>
         <p>Le pilote n'accepte que ce qu'il sait faire : <code>VERSION_1</code> (exigée), <code>EVENT_IDX</code> et <code>ACCESS_PLATFORM</code>. Les descripteurs indirects et la file compacte ne sont <strong>jamais acceptés</strong>, quoi qu'offre le périphérique. Un périphérique d'avant la norme 1.0 est refusé.</p>
+      </section>
+
+      <section id="transport" aria-labelledby="transport-titre">
+        <h2 id="transport-titre">virtio sur PCI : ce qui est refusé</h2>
+        <p>Avant toute écriture, le pilote vérifie où le périphérique dit avoir ses registres. Sont refusés : une structure requise absente, une plage qui sort de son BAR, un BAR de ports, une structure qui recouvre la table MSI-X (un périphérique pourrait sinon faire écrire le pilote dans la table des interruptions).</p>
+        <p>Pendant l'initialisation, chaque réponse est relue : un statut qui ne suit pas, une taille de file qui n'est pas une puissance de deux ou qui change, un vecteur non gardé, un registre de notification hors de sa zone, une remise à zéro qui ne finit pas (100 essais), une configuration dont la génération bouge sans cesse (8 relectures). Dans chaque cas le pilote écrit <code>FAILED</code>, n'accède plus au périphérique et sort.</p>
       </section>
 
       <section id="ecran" aria-labelledby="ecran-titre">

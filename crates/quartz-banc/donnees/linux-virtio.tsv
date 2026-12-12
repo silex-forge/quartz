@@ -1,0 +1,1023 @@
+# Constantes et structures de virtio, extraites de linux/virtio_*.h.
+# Produit par scripts/table-virtio.py ; ne pas éditer à la main.
+C	VIRTIO_ADMIN_CMD_CAP_ID_LIST_QUERY	7
+C	VIRTIO_ADMIN_CMD_DEVICE_CAP_GET	8
+C	VIRTIO_ADMIN_CMD_DEV_MODE_F_STOPPED	0
+C	VIRTIO_ADMIN_CMD_DEV_MODE_SET	17
+C	VIRTIO_ADMIN_CMD_DEV_PARTS_GET	15
+C	VIRTIO_ADMIN_CMD_DEV_PARTS_GET_TYPE_ALL	1
+C	VIRTIO_ADMIN_CMD_DEV_PARTS_GET_TYPE_SELECTED	0
+C	VIRTIO_ADMIN_CMD_DEV_PARTS_METADATA_GET	14
+C	VIRTIO_ADMIN_CMD_DEV_PARTS_METADATA_TYPE_COUNT	1
+C	VIRTIO_ADMIN_CMD_DEV_PARTS_METADATA_TYPE_LIST	2
+C	VIRTIO_ADMIN_CMD_DEV_PARTS_METADATA_TYPE_SIZE	0
+C	VIRTIO_ADMIN_CMD_DEV_PARTS_SET	16
+C	VIRTIO_ADMIN_CMD_DRIVER_CAP_SET	9
+C	VIRTIO_ADMIN_CMD_LEGACY_COMMON_CFG_READ	3
+C	VIRTIO_ADMIN_CMD_LEGACY_COMMON_CFG_WRITE	2
+C	VIRTIO_ADMIN_CMD_LEGACY_DEV_CFG_READ	5
+C	VIRTIO_ADMIN_CMD_LEGACY_DEV_CFG_WRITE	4
+C	VIRTIO_ADMIN_CMD_LEGACY_NOTIFY_INFO	6
+C	VIRTIO_ADMIN_CMD_LIST_QUERY	0
+C	VIRTIO_ADMIN_CMD_LIST_USE	1
+C	VIRTIO_ADMIN_CMD_MAX_NOTIFY_INFO	4
+C	VIRTIO_ADMIN_CMD_NOTIFY_INFO_FLAGS_END	0
+C	VIRTIO_ADMIN_CMD_NOTIFY_INFO_FLAGS_OWNER_DEV	1
+C	VIRTIO_ADMIN_CMD_NOTIFY_INFO_FLAGS_OWNER_MEM	2
+C	VIRTIO_ADMIN_CMD_RESOURCE_OBJ_CREATE	10
+C	VIRTIO_ADMIN_CMD_RESOURCE_OBJ_DESTROY	13
+C	VIRTIO_ADMIN_GROUP_TYPE_SELF	0
+C	VIRTIO_ADMIN_GROUP_TYPE_SRIOV	1
+C	VIRTIO_ADMIN_STATUS_OK	0
+C	VIRTIO_BLK_F_BARRIER	0
+C	VIRTIO_BLK_F_BLK_SIZE	6
+C	VIRTIO_BLK_F_CONFIG_WCE	11
+C	VIRTIO_BLK_F_DISCARD	13
+C	VIRTIO_BLK_F_FLUSH	9
+C	VIRTIO_BLK_F_GEOMETRY	4
+C	VIRTIO_BLK_F_MQ	12
+C	VIRTIO_BLK_F_RO	5
+C	VIRTIO_BLK_F_SCSI	7
+C	VIRTIO_BLK_F_SECURE_ERASE	16
+C	VIRTIO_BLK_F_SEG_MAX	2
+C	VIRTIO_BLK_F_SIZE_MAX	1
+C	VIRTIO_BLK_F_TOPOLOGY	10
+C	VIRTIO_BLK_F_WCE	9
+C	VIRTIO_BLK_F_WRITE_ZEROES	14
+C	VIRTIO_BLK_F_ZONED	17
+C	VIRTIO_BLK_ID_BYTES	20
+C	VIRTIO_BLK_S_IOERR	1
+C	VIRTIO_BLK_S_OK	0
+C	VIRTIO_BLK_S_UNSUPP	2
+C	VIRTIO_BLK_S_ZONE_ACTIVE_RESOURCE	6
+C	VIRTIO_BLK_S_ZONE_INVALID_CMD	3
+C	VIRTIO_BLK_S_ZONE_OPEN_RESOURCE	5
+C	VIRTIO_BLK_S_ZONE_UNALIGNED_WP	4
+C	VIRTIO_BLK_T_BARRIER	2147483648
+C	VIRTIO_BLK_T_DISCARD	11
+C	VIRTIO_BLK_T_FLUSH	4
+C	VIRTIO_BLK_T_GET_ID	8
+C	VIRTIO_BLK_T_IN	0
+C	VIRTIO_BLK_T_OUT	1
+C	VIRTIO_BLK_T_SCSI_CMD	2
+C	VIRTIO_BLK_T_SECURE_ERASE	14
+C	VIRTIO_BLK_T_WRITE_ZEROES	13
+C	VIRTIO_BLK_T_ZONE_APPEND	15
+C	VIRTIO_BLK_T_ZONE_CLOSE	20
+C	VIRTIO_BLK_T_ZONE_FINISH	22
+C	VIRTIO_BLK_T_ZONE_OPEN	18
+C	VIRTIO_BLK_T_ZONE_REPORT	16
+C	VIRTIO_BLK_T_ZONE_RESET	24
+C	VIRTIO_BLK_T_ZONE_RESET_ALL	26
+C	VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP	1
+C	VIRTIO_BLK_ZS_CLOSED	4
+C	VIRTIO_BLK_ZS_EMPTY	1
+C	VIRTIO_BLK_ZS_EOPEN	3
+C	VIRTIO_BLK_ZS_FULL	14
+C	VIRTIO_BLK_ZS_IOPEN	2
+C	VIRTIO_BLK_ZS_NOT_WP	0
+C	VIRTIO_BLK_ZS_OFFLINE	15
+C	VIRTIO_BLK_ZS_RDONLY	13
+C	VIRTIO_BLK_ZT_CONV	1
+C	VIRTIO_BLK_ZT_SWP	3
+C	VIRTIO_BLK_ZT_SWR	2
+C	VIRTIO_BLK_Z_HA	2
+C	VIRTIO_BLK_Z_HM	1
+C	VIRTIO_BLK_Z_NONE	0
+C	VIRTIO_CONFIG_S_ACKNOWLEDGE	1
+C	VIRTIO_CONFIG_S_DRIVER	2
+C	VIRTIO_CONFIG_S_DRIVER_OK	4
+C	VIRTIO_CONFIG_S_FAILED	128
+C	VIRTIO_CONFIG_S_FEATURES_OK	8
+C	VIRTIO_CONFIG_S_NEEDS_RESET	64
+C	VIRTIO_DEV_PARTS_CAP	0
+C	VIRTIO_DEV_PART_F_OPTIONAL	0
+C	VIRTIO_F_ACCESS_PLATFORM	33
+C	VIRTIO_F_ADMIN_VQ	41
+C	VIRTIO_F_ANY_LAYOUT	27
+C	VIRTIO_F_IN_ORDER	35
+C	VIRTIO_F_IOMMU_PLATFORM	33
+C	VIRTIO_F_NOTIFICATION_DATA	38
+C	VIRTIO_F_NOTIFY_ON_EMPTY	24
+C	VIRTIO_F_NOTIF_CONFIG_DATA	39
+C	VIRTIO_F_ORDER_PLATFORM	36
+C	VIRTIO_F_RING_PACKED	34
+C	VIRTIO_F_RING_RESET	40
+C	VIRTIO_F_SR_IOV	37
+C	VIRTIO_F_VERSION_1	32
+C	VIRTIO_GPU_BLOB_FLAG_USE_CROSS_DEVICE	4
+C	VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE	1
+C	VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE	2
+C	VIRTIO_GPU_BLOB_MEM_GUEST	1
+C	VIRTIO_GPU_BLOB_MEM_HOST3D	2
+C	VIRTIO_GPU_BLOB_MEM_HOST3D_GUEST	3
+C	VIRTIO_GPU_CAPSET_CROSS_DOMAIN	5
+C	VIRTIO_GPU_CAPSET_DRM	6
+C	VIRTIO_GPU_CAPSET_GFXSTREAM_VULKAN	3
+C	VIRTIO_GPU_CAPSET_VENUS	4
+C	VIRTIO_GPU_CAPSET_VIRGL	1
+C	VIRTIO_GPU_CAPSET_VIRGL2	2
+C	VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE	514
+C	VIRTIO_GPU_CMD_CTX_CREATE	512
+C	VIRTIO_GPU_CMD_CTX_DESTROY	513
+C	VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE	515
+C	VIRTIO_GPU_CMD_GET_CAPSET	265
+C	VIRTIO_GPU_CMD_GET_CAPSET_INFO	264
+C	VIRTIO_GPU_CMD_GET_DISPLAY_INFO	256
+C	VIRTIO_GPU_CMD_GET_EDID	266
+C	VIRTIO_GPU_CMD_MOVE_CURSOR	769
+C	VIRTIO_GPU_CMD_RESOURCE_ASSIGN_UUID	267
+C	VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING	262
+C	VIRTIO_GPU_CMD_RESOURCE_CREATE_2D	257
+C	VIRTIO_GPU_CMD_RESOURCE_CREATE_3D	516
+C	VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB	268
+C	VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING	263
+C	VIRTIO_GPU_CMD_RESOURCE_FLUSH	260
+C	VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB	520
+C	VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB	521
+C	VIRTIO_GPU_CMD_RESOURCE_UNREF	258
+C	VIRTIO_GPU_CMD_SET_SCANOUT	259
+C	VIRTIO_GPU_CMD_SET_SCANOUT_BLOB	269
+C	VIRTIO_GPU_CMD_SUBMIT_3D	519
+C	VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D	518
+C	VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D	261
+C	VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D	517
+C	VIRTIO_GPU_CMD_UPDATE_CURSOR	768
+C	VIRTIO_GPU_CONTEXT_INIT_CAPSET_ID_MASK	255
+C	VIRTIO_GPU_EVENT_DISPLAY	1
+C	VIRTIO_GPU_FLAG_FENCE	1
+C	VIRTIO_GPU_FLAG_INFO_RING_IDX	2
+C	VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM	121
+C	VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM	3
+C	VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM	1
+C	VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM	2
+C	VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM	67
+C	VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM	134
+C	VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM	68
+C	VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM	4
+C	VIRTIO_GPU_F_BLOB_ALIGNMENT	5
+C	VIRTIO_GPU_F_CONTEXT_INIT	4
+C	VIRTIO_GPU_F_EDID	1
+C	VIRTIO_GPU_F_RESOURCE_BLOB	3
+C	VIRTIO_GPU_F_RESOURCE_UUID	2
+C	VIRTIO_GPU_F_VIRGL	0
+C	VIRTIO_GPU_MAP_CACHE_CACHED	1
+C	VIRTIO_GPU_MAP_CACHE_MASK	15
+C	VIRTIO_GPU_MAP_CACHE_NONE	0
+C	VIRTIO_GPU_MAP_CACHE_UNCACHED	2
+C	VIRTIO_GPU_MAP_CACHE_WC	3
+C	VIRTIO_GPU_MAX_SCANOUTS	16
+C	VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP	1
+C	VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID	4612
+C	VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER	4613
+C	VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID	4611
+C	VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID	4610
+C	VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY	4609
+C	VIRTIO_GPU_RESP_ERR_UNSPEC	4608
+C	VIRTIO_GPU_RESP_OK_CAPSET	4355
+C	VIRTIO_GPU_RESP_OK_CAPSET_INFO	4354
+C	VIRTIO_GPU_RESP_OK_DISPLAY_INFO	4353
+C	VIRTIO_GPU_RESP_OK_EDID	4356
+C	VIRTIO_GPU_RESP_OK_MAP_INFO	4358
+C	VIRTIO_GPU_RESP_OK_NODATA	4352
+C	VIRTIO_GPU_RESP_OK_RESOURCE_UUID	4357
+C	VIRTIO_GPU_SHM_ID_HOST_VISIBLE	1
+C	VIRTIO_GPU_SHM_ID_UNDEFINED	0
+C	VIRTIO_GPU_UNDEFINED	0
+C	VIRTIO_ID_9P	9
+C	VIRTIO_ID_AUDIO_POLICY	39
+C	VIRTIO_ID_BALLOON	5
+C	VIRTIO_ID_BLOCK	2
+C	VIRTIO_ID_BT	40
+C	VIRTIO_ID_CAIF	12
+C	VIRTIO_ID_CAN	36
+C	VIRTIO_ID_CLOCK	17
+C	VIRTIO_ID_CONSOLE	3
+C	VIRTIO_ID_CRYPTO	20
+C	VIRTIO_ID_DMABUF	37
+C	VIRTIO_ID_FS	26
+C	VIRTIO_ID_GPIO	41
+C	VIRTIO_ID_GPU	16
+C	VIRTIO_ID_I2C_ADAPTER	34
+C	VIRTIO_ID_INPUT	18
+C	VIRTIO_ID_IOMEM	6
+C	VIRTIO_ID_IOMMU	23
+C	VIRTIO_ID_MAC80211_HWSIM	29
+C	VIRTIO_ID_MAC80211_WLAN	10
+C	VIRTIO_ID_MEDIA	48
+C	VIRTIO_ID_MEM	24
+C	VIRTIO_ID_MEMORY_BALLOON	13
+C	VIRTIO_ID_NET	1
+C	VIRTIO_ID_NITRO_SEC_MOD	33
+C	VIRTIO_ID_PARAM_SERV	38
+C	VIRTIO_ID_PMEM	27
+C	VIRTIO_ID_PSTORE	22
+C	VIRTIO_ID_RNG	4
+C	VIRTIO_ID_RPMB	28
+C	VIRTIO_ID_RPMSG	7
+C	VIRTIO_ID_RPROC_SERIAL	11
+C	VIRTIO_ID_SCMI	32
+C	VIRTIO_ID_SCSI	8
+C	VIRTIO_ID_SIGNAL_DIST	21
+C	VIRTIO_ID_SOUND	25
+C	VIRTIO_ID_SPI	45
+C	VIRTIO_ID_VIDEO_DECODER	31
+C	VIRTIO_ID_VIDEO_ENCODER	30
+C	VIRTIO_ID_VSOCK	19
+C	VIRTIO_ID_WATCHDOG	35
+C	VIRTIO_INPUT_CFG_ABS_INFO	18
+C	VIRTIO_INPUT_CFG_EV_BITS	17
+C	VIRTIO_INPUT_CFG_ID_DEVIDS	3
+C	VIRTIO_INPUT_CFG_ID_NAME	1
+C	VIRTIO_INPUT_CFG_ID_SERIAL	2
+C	VIRTIO_INPUT_CFG_PROP_BITS	16
+C	VIRTIO_INPUT_CFG_UNSET	0
+C	VIRTIO_MSI_CONFIG_VECTOR	20
+C	VIRTIO_MSI_NO_VECTOR	65535
+C	VIRTIO_MSI_QUEUE_VECTOR	22
+C	VIRTIO_PCI_ABI_VERSION	0
+C	VIRTIO_PCI_CAP_BAR	4
+C	VIRTIO_PCI_CAP_CFG_TYPE	3
+C	VIRTIO_PCI_CAP_COMMON_CFG	1
+C	VIRTIO_PCI_CAP_DEVICE_CFG	4
+C	VIRTIO_PCI_CAP_ISR_CFG	3
+C	VIRTIO_PCI_CAP_LEN	2
+C	VIRTIO_PCI_CAP_LENGTH	12
+C	VIRTIO_PCI_CAP_NEXT	1
+C	VIRTIO_PCI_CAP_NOTIFY_CFG	2
+C	VIRTIO_PCI_CAP_OFFSET	8
+C	VIRTIO_PCI_CAP_PCI_CFG	5
+C	VIRTIO_PCI_CAP_SHARED_MEMORY_CFG	8
+C	VIRTIO_PCI_CAP_VENDOR_CFG	9
+C	VIRTIO_PCI_CAP_VNDR	0
+C	VIRTIO_PCI_COMMON_ADM_Q_IDX	60
+C	VIRTIO_PCI_COMMON_ADM_Q_NUM	62
+C	VIRTIO_PCI_COMMON_CFGGENERATION	21
+C	VIRTIO_PCI_COMMON_DF	4
+C	VIRTIO_PCI_COMMON_DFSELECT	0
+C	VIRTIO_PCI_COMMON_GF	12
+C	VIRTIO_PCI_COMMON_GFSELECT	8
+C	VIRTIO_PCI_COMMON_MSIX	16
+C	VIRTIO_PCI_COMMON_NUMQ	18
+C	VIRTIO_PCI_COMMON_Q_AVAILHI	44
+C	VIRTIO_PCI_COMMON_Q_AVAILLO	40
+C	VIRTIO_PCI_COMMON_Q_DESCHI	36
+C	VIRTIO_PCI_COMMON_Q_DESCLO	32
+C	VIRTIO_PCI_COMMON_Q_ENABLE	28
+C	VIRTIO_PCI_COMMON_Q_MSIX	26
+C	VIRTIO_PCI_COMMON_Q_NDATA	56
+C	VIRTIO_PCI_COMMON_Q_NOFF	30
+C	VIRTIO_PCI_COMMON_Q_RESET	58
+C	VIRTIO_PCI_COMMON_Q_SELECT	22
+C	VIRTIO_PCI_COMMON_Q_SIZE	24
+C	VIRTIO_PCI_COMMON_Q_USEDHI	52
+C	VIRTIO_PCI_COMMON_Q_USEDLO	48
+C	VIRTIO_PCI_COMMON_STATUS	20
+C	VIRTIO_PCI_GUEST_FEATURES	4
+C	VIRTIO_PCI_HOST_FEATURES	0
+C	VIRTIO_PCI_ISR	19
+C	VIRTIO_PCI_ISR_CONFIG	2
+C	VIRTIO_PCI_NOTIFY_CAP_MULT	16
+C	VIRTIO_PCI_QUEUE_ADDR_SHIFT	12
+C	VIRTIO_PCI_QUEUE_NOTIFY	16
+C	VIRTIO_PCI_QUEUE_NUM	12
+C	VIRTIO_PCI_QUEUE_PFN	8
+C	VIRTIO_PCI_QUEUE_SEL	14
+C	VIRTIO_PCI_STATUS	18
+C	VIRTIO_PCI_VRING_ALIGN	4096
+C	VIRTIO_RESOURCE_OBJ_DEV_PARTS	0
+C	VIRTIO_RESOURCE_OBJ_DEV_PARTS_TYPE_GET	0
+C	VIRTIO_RESOURCE_OBJ_DEV_PARTS_TYPE_SET	1
+C	VIRTIO_RING_F_EVENT_IDX	29
+C	VIRTIO_RING_F_INDIRECT_DESC	28
+C	VIRTIO_TRANSPORT_F_END	42
+C	VIRTIO_TRANSPORT_F_START	28
+C	VIRTIO_TRANS_ID_9P	4105
+C	VIRTIO_TRANS_ID_BALLOON	4098
+C	VIRTIO_TRANS_ID_BLOCK	4097
+C	VIRTIO_TRANS_ID_CONSOLE	4099
+C	VIRTIO_TRANS_ID_NET	4096
+C	VIRTIO_TRANS_ID_RNG	4101
+C	VIRTIO_TRANS_ID_SCSI	4100
+S	virtio_admin_cmd_cap_get_data	8
+F	virtio_admin_cmd_cap_get_data.id	0	2
+F	virtio_admin_cmd_cap_get_data.reserved	2	6
+S	virtio_admin_cmd_cap_set_data	8
+F	virtio_admin_cmd_cap_set_data.id	0	2
+F	virtio_admin_cmd_cap_set_data.reserved	2	6
+F	virtio_admin_cmd_cap_set_data.cap_specific_data	8	0
+S	virtio_admin_cmd_dev_mode_set_data	1
+F	virtio_admin_cmd_dev_mode_set_data.flags	0	1
+S	virtio_admin_cmd_dev_parts_get_data	16
+F	virtio_admin_cmd_dev_parts_get_data.hdr	0	8
+F	virtio_admin_cmd_dev_parts_get_data.hdr.type	0	2
+F	virtio_admin_cmd_dev_parts_get_data.hdr.reserved	2	2
+F	virtio_admin_cmd_dev_parts_get_data.hdr.id	4	4
+F	virtio_admin_cmd_dev_parts_get_data.type	8	1
+F	virtio_admin_cmd_dev_parts_get_data.reserved	9	7
+F	virtio_admin_cmd_dev_parts_get_data.hdr_list	16	0
+F	virtio_admin_cmd_dev_parts_get_data.hdr_list.part_type	16	2
+F	virtio_admin_cmd_dev_parts_get_data.hdr_list.flags	18	1
+F	virtio_admin_cmd_dev_parts_get_data.hdr_list.reserved	19	1
+F	virtio_admin_cmd_dev_parts_get_data.hdr_list.selector	20	8
+F	virtio_admin_cmd_dev_parts_get_data.hdr_list.selector.pci_common_cfg	20	8
+F	virtio_admin_cmd_dev_parts_get_data.hdr_list.selector.pci_common_cfg.offset	20	4
+F	virtio_admin_cmd_dev_parts_get_data.hdr_list.selector.pci_common_cfg.reserved	24	4
+F	virtio_admin_cmd_dev_parts_get_data.hdr_list.selector.vq_index	20	8
+F	virtio_admin_cmd_dev_parts_get_data.hdr_list.selector.vq_index.index	20	2
+F	virtio_admin_cmd_dev_parts_get_data.hdr_list.selector.vq_index.reserved	22	6
+F	virtio_admin_cmd_dev_parts_get_data.hdr_list.length	28	4
+S	virtio_admin_cmd_dev_parts_metadata_data	16
+F	virtio_admin_cmd_dev_parts_metadata_data.hdr	0	8
+F	virtio_admin_cmd_dev_parts_metadata_data.hdr.type	0	2
+F	virtio_admin_cmd_dev_parts_metadata_data.hdr.reserved	2	2
+F	virtio_admin_cmd_dev_parts_metadata_data.hdr.id	4	4
+F	virtio_admin_cmd_dev_parts_metadata_data.type	8	1
+F	virtio_admin_cmd_dev_parts_metadata_data.reserved	9	7
+S	virtio_admin_cmd_dev_parts_metadata_result	8
+F	virtio_admin_cmd_dev_parts_metadata_result.	0	8
+F	virtio_admin_cmd_dev_parts_metadata_result..parts_size	0	8
+F	virtio_admin_cmd_dev_parts_metadata_result..parts_size.size	0	4
+F	virtio_admin_cmd_dev_parts_metadata_result..parts_size.reserved	4	4
+F	virtio_admin_cmd_dev_parts_metadata_result..hdr_list_count	0	8
+F	virtio_admin_cmd_dev_parts_metadata_result..hdr_list_count.count	0	4
+F	virtio_admin_cmd_dev_parts_metadata_result..hdr_list_count.reserved	4	4
+F	virtio_admin_cmd_dev_parts_metadata_result..hdr_list	0	8
+F	virtio_admin_cmd_dev_parts_metadata_result..hdr_list.count	0	4
+F	virtio_admin_cmd_dev_parts_metadata_result..hdr_list.reserved	4	4
+F	virtio_admin_cmd_dev_parts_metadata_result..hdr_list.hdrs	8	0
+F	virtio_admin_cmd_dev_parts_metadata_result..hdr_list.hdrs.part_type	8	2
+F	virtio_admin_cmd_dev_parts_metadata_result..hdr_list.hdrs.flags	10	1
+F	virtio_admin_cmd_dev_parts_metadata_result..hdr_list.hdrs.reserved	11	1
+F	virtio_admin_cmd_dev_parts_metadata_result..hdr_list.hdrs.selector	12	8
+F	virtio_admin_cmd_dev_parts_metadata_result..hdr_list.hdrs.selector.pci_common_cfg	12	8
+F	virtio_admin_cmd_dev_parts_metadata_result..hdr_list.hdrs.selector.pci_common_cfg.offset	12	4
+F	virtio_admin_cmd_dev_parts_metadata_result..hdr_list.hdrs.selector.pci_common_cfg.reserved	16	4
+F	virtio_admin_cmd_dev_parts_metadata_result..hdr_list.hdrs.selector.vq_index	12	8
+F	virtio_admin_cmd_dev_parts_metadata_result..hdr_list.hdrs.selector.vq_index.index	12	2
+F	virtio_admin_cmd_dev_parts_metadata_result..hdr_list.hdrs.selector.vq_index.reserved	14	6
+F	virtio_admin_cmd_dev_parts_metadata_result..hdr_list.hdrs.length	20	4
+S	virtio_admin_cmd_dev_parts_set_data	8
+F	virtio_admin_cmd_dev_parts_set_data.hdr	0	8
+F	virtio_admin_cmd_dev_parts_set_data.hdr.type	0	2
+F	virtio_admin_cmd_dev_parts_set_data.hdr.reserved	2	2
+F	virtio_admin_cmd_dev_parts_set_data.hdr.id	4	4
+F	virtio_admin_cmd_dev_parts_set_data.parts	8	0
+F	virtio_admin_cmd_dev_parts_set_data.parts.hdr	8	16
+F	virtio_admin_cmd_dev_parts_set_data.parts.hdr.part_type	8	2
+F	virtio_admin_cmd_dev_parts_set_data.parts.hdr.flags	10	1
+F	virtio_admin_cmd_dev_parts_set_data.parts.hdr.reserved	11	1
+F	virtio_admin_cmd_dev_parts_set_data.parts.hdr.selector	12	8
+F	virtio_admin_cmd_dev_parts_set_data.parts.hdr.selector.pci_common_cfg	12	8
+F	virtio_admin_cmd_dev_parts_set_data.parts.hdr.selector.pci_common_cfg.offset	12	4
+F	virtio_admin_cmd_dev_parts_set_data.parts.hdr.selector.pci_common_cfg.reserved	16	4
+F	virtio_admin_cmd_dev_parts_set_data.parts.hdr.selector.vq_index	12	8
+F	virtio_admin_cmd_dev_parts_set_data.parts.hdr.selector.vq_index.index	12	2
+F	virtio_admin_cmd_dev_parts_set_data.parts.hdr.selector.vq_index.reserved	14	6
+F	virtio_admin_cmd_dev_parts_set_data.parts.hdr.length	20	4
+F	virtio_admin_cmd_dev_parts_set_data.parts.value	24	0
+S	virtio_admin_cmd_hdr	24
+F	virtio_admin_cmd_hdr.opcode	0	2
+F	virtio_admin_cmd_hdr.group_type	2	2
+F	virtio_admin_cmd_hdr.reserved1	4	12
+F	virtio_admin_cmd_hdr.group_member_id	16	8
+S	virtio_admin_cmd_legacy_rd_data	1
+F	virtio_admin_cmd_legacy_rd_data.offset	0	1
+S	virtio_admin_cmd_legacy_wr_data	8
+F	virtio_admin_cmd_legacy_wr_data.offset	0	1
+F	virtio_admin_cmd_legacy_wr_data.reserved	1	7
+F	virtio_admin_cmd_legacy_wr_data.registers	8	0
+S	virtio_admin_cmd_notify_info_data	16
+F	virtio_admin_cmd_notify_info_data.flags	0	1
+F	virtio_admin_cmd_notify_info_data.bar	1	1
+F	virtio_admin_cmd_notify_info_data.padding	2	6
+F	virtio_admin_cmd_notify_info_data.offset	8	8
+S	virtio_admin_cmd_notify_info_result	64
+F	virtio_admin_cmd_notify_info_result.entries	0	64
+F	virtio_admin_cmd_notify_info_result.entries.flags	0	1
+F	virtio_admin_cmd_notify_info_result.entries.bar	1	1
+F	virtio_admin_cmd_notify_info_result.entries.padding	2	6
+F	virtio_admin_cmd_notify_info_result.entries.offset	8	8
+S	virtio_admin_cmd_resource_obj_cmd_hdr	8
+F	virtio_admin_cmd_resource_obj_cmd_hdr.type	0	2
+F	virtio_admin_cmd_resource_obj_cmd_hdr.reserved	2	2
+F	virtio_admin_cmd_resource_obj_cmd_hdr.id	4	4
+S	virtio_admin_cmd_resource_obj_create_data	16
+F	virtio_admin_cmd_resource_obj_create_data.hdr	0	8
+F	virtio_admin_cmd_resource_obj_create_data.hdr.type	0	2
+F	virtio_admin_cmd_resource_obj_create_data.hdr.reserved	2	2
+F	virtio_admin_cmd_resource_obj_create_data.hdr.id	4	4
+F	virtio_admin_cmd_resource_obj_create_data.flags	8	8
+F	virtio_admin_cmd_resource_obj_create_data.resource_obj_specific_data	16	0
+S	virtio_admin_cmd_status	8
+F	virtio_admin_cmd_status.status	0	2
+F	virtio_admin_cmd_status.status_qualifier	2	2
+F	virtio_admin_cmd_status.reserved2	4	4
+S	virtio_blk_config	96
+F	virtio_blk_config.capacity	0	8
+F	virtio_blk_config.size_max	8	4
+F	virtio_blk_config.seg_max	12	4
+F	virtio_blk_config.geometry	16	4
+F	virtio_blk_config.geometry.cylinders	16	2
+F	virtio_blk_config.geometry.heads	18	1
+F	virtio_blk_config.geometry.sectors	19	1
+F	virtio_blk_config.blk_size	20	4
+F	virtio_blk_config.physical_block_exp	24	1
+F	virtio_blk_config.alignment_offset	25	1
+F	virtio_blk_config.min_io_size	26	2
+F	virtio_blk_config.opt_io_size	28	4
+F	virtio_blk_config.wce	32	1
+F	virtio_blk_config.unused	33	1
+F	virtio_blk_config.num_queues	34	2
+F	virtio_blk_config.max_discard_sectors	36	4
+F	virtio_blk_config.max_discard_seg	40	4
+F	virtio_blk_config.discard_sector_alignment	44	4
+F	virtio_blk_config.max_write_zeroes_sectors	48	4
+F	virtio_blk_config.max_write_zeroes_seg	52	4
+F	virtio_blk_config.write_zeroes_may_unmap	56	1
+F	virtio_blk_config.unused1	57	3
+F	virtio_blk_config.max_secure_erase_sectors	60	4
+F	virtio_blk_config.max_secure_erase_seg	64	4
+F	virtio_blk_config.secure_erase_sector_alignment	68	4
+F	virtio_blk_config.zoned	72	24
+F	virtio_blk_config.zoned.zone_sectors	72	4
+F	virtio_blk_config.zoned.max_open_zones	76	4
+F	virtio_blk_config.zoned.max_active_zones	80	4
+F	virtio_blk_config.zoned.max_append_sectors	84	4
+F	virtio_blk_config.zoned.write_granularity	88	4
+F	virtio_blk_config.zoned.model	92	1
+F	virtio_blk_config.zoned.unused2	93	3
+S	virtio_blk_discard_write_zeroes	16
+F	virtio_blk_discard_write_zeroes.sector	0	8
+F	virtio_blk_discard_write_zeroes.num_sectors	8	4
+F	virtio_blk_discard_write_zeroes.flags	12	4
+S	virtio_blk_geometry	4
+F	virtio_blk_geometry.cylinders	0	2
+F	virtio_blk_geometry.heads	2	1
+F	virtio_blk_geometry.sectors	3	1
+S	virtio_blk_outhdr	16
+F	virtio_blk_outhdr.type	0	4
+F	virtio_blk_outhdr.ioprio	4	4
+F	virtio_blk_outhdr.sector	8	8
+S	virtio_blk_zone_descriptor	64
+F	virtio_blk_zone_descriptor.z_cap	0	8
+F	virtio_blk_zone_descriptor.z_start	8	8
+F	virtio_blk_zone_descriptor.z_wp	16	8
+F	virtio_blk_zone_descriptor.z_type	24	1
+F	virtio_blk_zone_descriptor.z_state	25	1
+F	virtio_blk_zone_descriptor.reserved	26	38
+S	virtio_blk_zone_report	64
+F	virtio_blk_zone_report.nr_zones	0	8
+F	virtio_blk_zone_report.reserved	8	56
+F	virtio_blk_zone_report.zones	64	0
+F	virtio_blk_zone_report.zones.z_cap	64	8
+F	virtio_blk_zone_report.zones.z_start	72	8
+F	virtio_blk_zone_report.zones.z_wp	80	8
+F	virtio_blk_zone_report.zones.z_type	88	1
+F	virtio_blk_zone_report.zones.z_state	89	1
+F	virtio_blk_zone_report.zones.reserved	90	38
+S	virtio_blk_zoned_characteristics	24
+F	virtio_blk_zoned_characteristics.zone_sectors	0	4
+F	virtio_blk_zoned_characteristics.max_open_zones	4	4
+F	virtio_blk_zoned_characteristics.max_active_zones	8	4
+F	virtio_blk_zoned_characteristics.max_append_sectors	12	4
+F	virtio_blk_zoned_characteristics.write_granularity	16	4
+F	virtio_blk_zoned_characteristics.model	20	1
+F	virtio_blk_zoned_characteristics.unused2	21	3
+S	virtio_dev_part	16
+F	virtio_dev_part.hdr	0	16
+F	virtio_dev_part.hdr.part_type	0	2
+F	virtio_dev_part.hdr.flags	2	1
+F	virtio_dev_part.hdr.reserved	3	1
+F	virtio_dev_part.hdr.selector	4	8
+F	virtio_dev_part.hdr.selector.pci_common_cfg	4	8
+F	virtio_dev_part.hdr.selector.pci_common_cfg.offset	4	4
+F	virtio_dev_part.hdr.selector.pci_common_cfg.reserved	8	4
+F	virtio_dev_part.hdr.selector.vq_index	4	8
+F	virtio_dev_part.hdr.selector.vq_index.index	4	2
+F	virtio_dev_part.hdr.selector.vq_index.reserved	6	6
+F	virtio_dev_part.hdr.length	12	4
+F	virtio_dev_part.value	16	0
+S	virtio_dev_part_hdr	16
+F	virtio_dev_part_hdr.part_type	0	2
+F	virtio_dev_part_hdr.flags	2	1
+F	virtio_dev_part_hdr.reserved	3	1
+F	virtio_dev_part_hdr.selector	4	8
+F	virtio_dev_part_hdr.selector.pci_common_cfg	4	8
+F	virtio_dev_part_hdr.selector.pci_common_cfg.offset	4	4
+F	virtio_dev_part_hdr.selector.pci_common_cfg.reserved	8	4
+F	virtio_dev_part_hdr.selector.vq_index	4	8
+F	virtio_dev_part_hdr.selector.vq_index.index	4	2
+F	virtio_dev_part_hdr.selector.vq_index.reserved	6	6
+F	virtio_dev_part_hdr.length	12	4
+S	virtio_dev_parts_cap	2
+F	virtio_dev_parts_cap.get_parts_resource_objects_limit	0	1
+F	virtio_dev_parts_cap.set_parts_resource_objects_limit	1	1
+S	virtio_gpu_cmd_get_edid	32
+F	virtio_gpu_cmd_get_edid.hdr	0	24
+F	virtio_gpu_cmd_get_edid.hdr.type	0	4
+F	virtio_gpu_cmd_get_edid.hdr.flags	4	4
+F	virtio_gpu_cmd_get_edid.hdr.fence_id	8	8
+F	virtio_gpu_cmd_get_edid.hdr.ctx_id	16	4
+F	virtio_gpu_cmd_get_edid.hdr.ring_idx	20	1
+F	virtio_gpu_cmd_get_edid.hdr.padding	21	3
+F	virtio_gpu_cmd_get_edid.scanout	24	4
+F	virtio_gpu_cmd_get_edid.padding	28	4
+S	virtio_gpu_cmd_submit	32
+F	virtio_gpu_cmd_submit.hdr	0	24
+F	virtio_gpu_cmd_submit.hdr.type	0	4
+F	virtio_gpu_cmd_submit.hdr.flags	4	4
+F	virtio_gpu_cmd_submit.hdr.fence_id	8	8
+F	virtio_gpu_cmd_submit.hdr.ctx_id	16	4
+F	virtio_gpu_cmd_submit.hdr.ring_idx	20	1
+F	virtio_gpu_cmd_submit.hdr.padding	21	3
+F	virtio_gpu_cmd_submit.size	24	4
+F	virtio_gpu_cmd_submit.padding	28	4
+S	virtio_gpu_config	20
+F	virtio_gpu_config.events_read	0	4
+F	virtio_gpu_config.events_clear	4	4
+F	virtio_gpu_config.num_scanouts	8	4
+F	virtio_gpu_config.num_capsets	12	4
+F	virtio_gpu_config.blob_alignment	16	4
+S	virtio_gpu_ctrl_hdr	24
+F	virtio_gpu_ctrl_hdr.type	0	4
+F	virtio_gpu_ctrl_hdr.flags	4	4
+F	virtio_gpu_ctrl_hdr.fence_id	8	8
+F	virtio_gpu_ctrl_hdr.ctx_id	16	4
+F	virtio_gpu_ctrl_hdr.ring_idx	20	1
+F	virtio_gpu_ctrl_hdr.padding	21	3
+S	virtio_gpu_ctx_create	96
+F	virtio_gpu_ctx_create.hdr	0	24
+F	virtio_gpu_ctx_create.hdr.type	0	4
+F	virtio_gpu_ctx_create.hdr.flags	4	4
+F	virtio_gpu_ctx_create.hdr.fence_id	8	8
+F	virtio_gpu_ctx_create.hdr.ctx_id	16	4
+F	virtio_gpu_ctx_create.hdr.ring_idx	20	1
+F	virtio_gpu_ctx_create.hdr.padding	21	3
+F	virtio_gpu_ctx_create.nlen	24	4
+F	virtio_gpu_ctx_create.context_init	28	4
+F	virtio_gpu_ctx_create.debug_name	32	64
+S	virtio_gpu_ctx_destroy	24
+F	virtio_gpu_ctx_destroy.hdr	0	24
+F	virtio_gpu_ctx_destroy.hdr.type	0	4
+F	virtio_gpu_ctx_destroy.hdr.flags	4	4
+F	virtio_gpu_ctx_destroy.hdr.fence_id	8	8
+F	virtio_gpu_ctx_destroy.hdr.ctx_id	16	4
+F	virtio_gpu_ctx_destroy.hdr.ring_idx	20	1
+F	virtio_gpu_ctx_destroy.hdr.padding	21	3
+S	virtio_gpu_ctx_resource	32
+F	virtio_gpu_ctx_resource.hdr	0	24
+F	virtio_gpu_ctx_resource.hdr.type	0	4
+F	virtio_gpu_ctx_resource.hdr.flags	4	4
+F	virtio_gpu_ctx_resource.hdr.fence_id	8	8
+F	virtio_gpu_ctx_resource.hdr.ctx_id	16	4
+F	virtio_gpu_ctx_resource.hdr.ring_idx	20	1
+F	virtio_gpu_ctx_resource.hdr.padding	21	3
+F	virtio_gpu_ctx_resource.resource_id	24	4
+F	virtio_gpu_ctx_resource.padding	28	4
+S	virtio_gpu_cursor_pos	16
+F	virtio_gpu_cursor_pos.scanout_id	0	4
+F	virtio_gpu_cursor_pos.x	4	4
+F	virtio_gpu_cursor_pos.y	8	4
+F	virtio_gpu_cursor_pos.padding	12	4
+S	virtio_gpu_display_one	24
+F	virtio_gpu_display_one.r	0	16
+F	virtio_gpu_display_one.r.x	0	4
+F	virtio_gpu_display_one.r.y	4	4
+F	virtio_gpu_display_one.r.width	8	4
+F	virtio_gpu_display_one.r.height	12	4
+F	virtio_gpu_display_one.enabled	16	4
+F	virtio_gpu_display_one.flags	20	4
+S	virtio_gpu_get_capset	32
+F	virtio_gpu_get_capset.hdr	0	24
+F	virtio_gpu_get_capset.hdr.type	0	4
+F	virtio_gpu_get_capset.hdr.flags	4	4
+F	virtio_gpu_get_capset.hdr.fence_id	8	8
+F	virtio_gpu_get_capset.hdr.ctx_id	16	4
+F	virtio_gpu_get_capset.hdr.ring_idx	20	1
+F	virtio_gpu_get_capset.hdr.padding	21	3
+F	virtio_gpu_get_capset.capset_id	24	4
+F	virtio_gpu_get_capset.capset_version	28	4
+S	virtio_gpu_get_capset_info	32
+F	virtio_gpu_get_capset_info.hdr	0	24
+F	virtio_gpu_get_capset_info.hdr.type	0	4
+F	virtio_gpu_get_capset_info.hdr.flags	4	4
+F	virtio_gpu_get_capset_info.hdr.fence_id	8	8
+F	virtio_gpu_get_capset_info.hdr.ctx_id	16	4
+F	virtio_gpu_get_capset_info.hdr.ring_idx	20	1
+F	virtio_gpu_get_capset_info.hdr.padding	21	3
+F	virtio_gpu_get_capset_info.capset_index	24	4
+F	virtio_gpu_get_capset_info.padding	28	4
+S	virtio_gpu_mem_entry	16
+F	virtio_gpu_mem_entry.addr	0	8
+F	virtio_gpu_mem_entry.length	8	4
+F	virtio_gpu_mem_entry.padding	12	4
+S	virtio_gpu_rect	16
+F	virtio_gpu_rect.x	0	4
+F	virtio_gpu_rect.y	4	4
+F	virtio_gpu_rect.width	8	4
+F	virtio_gpu_rect.height	12	4
+S	virtio_gpu_resource_assign_uuid	32
+F	virtio_gpu_resource_assign_uuid.hdr	0	24
+F	virtio_gpu_resource_assign_uuid.hdr.type	0	4
+F	virtio_gpu_resource_assign_uuid.hdr.flags	4	4
+F	virtio_gpu_resource_assign_uuid.hdr.fence_id	8	8
+F	virtio_gpu_resource_assign_uuid.hdr.ctx_id	16	4
+F	virtio_gpu_resource_assign_uuid.hdr.ring_idx	20	1
+F	virtio_gpu_resource_assign_uuid.hdr.padding	21	3
+F	virtio_gpu_resource_assign_uuid.resource_id	24	4
+F	virtio_gpu_resource_assign_uuid.padding	28	4
+S	virtio_gpu_resource_attach_backing	32
+F	virtio_gpu_resource_attach_backing.hdr	0	24
+F	virtio_gpu_resource_attach_backing.hdr.type	0	4
+F	virtio_gpu_resource_attach_backing.hdr.flags	4	4
+F	virtio_gpu_resource_attach_backing.hdr.fence_id	8	8
+F	virtio_gpu_resource_attach_backing.hdr.ctx_id	16	4
+F	virtio_gpu_resource_attach_backing.hdr.ring_idx	20	1
+F	virtio_gpu_resource_attach_backing.hdr.padding	21	3
+F	virtio_gpu_resource_attach_backing.resource_id	24	4
+F	virtio_gpu_resource_attach_backing.nr_entries	28	4
+S	virtio_gpu_resource_create_2d	40
+F	virtio_gpu_resource_create_2d.hdr	0	24
+F	virtio_gpu_resource_create_2d.hdr.type	0	4
+F	virtio_gpu_resource_create_2d.hdr.flags	4	4
+F	virtio_gpu_resource_create_2d.hdr.fence_id	8	8
+F	virtio_gpu_resource_create_2d.hdr.ctx_id	16	4
+F	virtio_gpu_resource_create_2d.hdr.ring_idx	20	1
+F	virtio_gpu_resource_create_2d.hdr.padding	21	3
+F	virtio_gpu_resource_create_2d.resource_id	24	4
+F	virtio_gpu_resource_create_2d.format	28	4
+F	virtio_gpu_resource_create_2d.width	32	4
+F	virtio_gpu_resource_create_2d.height	36	4
+S	virtio_gpu_resource_create_3d	72
+F	virtio_gpu_resource_create_3d.hdr	0	24
+F	virtio_gpu_resource_create_3d.hdr.type	0	4
+F	virtio_gpu_resource_create_3d.hdr.flags	4	4
+F	virtio_gpu_resource_create_3d.hdr.fence_id	8	8
+F	virtio_gpu_resource_create_3d.hdr.ctx_id	16	4
+F	virtio_gpu_resource_create_3d.hdr.ring_idx	20	1
+F	virtio_gpu_resource_create_3d.hdr.padding	21	3
+F	virtio_gpu_resource_create_3d.resource_id	24	4
+F	virtio_gpu_resource_create_3d.target	28	4
+F	virtio_gpu_resource_create_3d.format	32	4
+F	virtio_gpu_resource_create_3d.bind	36	4
+F	virtio_gpu_resource_create_3d.width	40	4
+F	virtio_gpu_resource_create_3d.height	44	4
+F	virtio_gpu_resource_create_3d.depth	48	4
+F	virtio_gpu_resource_create_3d.array_size	52	4
+F	virtio_gpu_resource_create_3d.last_level	56	4
+F	virtio_gpu_resource_create_3d.nr_samples	60	4
+F	virtio_gpu_resource_create_3d.flags	64	4
+F	virtio_gpu_resource_create_3d.padding	68	4
+S	virtio_gpu_resource_detach_backing	32
+F	virtio_gpu_resource_detach_backing.hdr	0	24
+F	virtio_gpu_resource_detach_backing.hdr.type	0	4
+F	virtio_gpu_resource_detach_backing.hdr.flags	4	4
+F	virtio_gpu_resource_detach_backing.hdr.fence_id	8	8
+F	virtio_gpu_resource_detach_backing.hdr.ctx_id	16	4
+F	virtio_gpu_resource_detach_backing.hdr.ring_idx	20	1
+F	virtio_gpu_resource_detach_backing.hdr.padding	21	3
+F	virtio_gpu_resource_detach_backing.resource_id	24	4
+F	virtio_gpu_resource_detach_backing.padding	28	4
+S	virtio_gpu_resource_flush	48
+F	virtio_gpu_resource_flush.hdr	0	24
+F	virtio_gpu_resource_flush.hdr.type	0	4
+F	virtio_gpu_resource_flush.hdr.flags	4	4
+F	virtio_gpu_resource_flush.hdr.fence_id	8	8
+F	virtio_gpu_resource_flush.hdr.ctx_id	16	4
+F	virtio_gpu_resource_flush.hdr.ring_idx	20	1
+F	virtio_gpu_resource_flush.hdr.padding	21	3
+F	virtio_gpu_resource_flush.r	24	16
+F	virtio_gpu_resource_flush.r.x	24	4
+F	virtio_gpu_resource_flush.r.y	28	4
+F	virtio_gpu_resource_flush.r.width	32	4
+F	virtio_gpu_resource_flush.r.height	36	4
+F	virtio_gpu_resource_flush.resource_id	40	4
+F	virtio_gpu_resource_flush.padding	44	4
+S	virtio_gpu_resource_map_blob	40
+F	virtio_gpu_resource_map_blob.hdr	0	24
+F	virtio_gpu_resource_map_blob.hdr.type	0	4
+F	virtio_gpu_resource_map_blob.hdr.flags	4	4
+F	virtio_gpu_resource_map_blob.hdr.fence_id	8	8
+F	virtio_gpu_resource_map_blob.hdr.ctx_id	16	4
+F	virtio_gpu_resource_map_blob.hdr.ring_idx	20	1
+F	virtio_gpu_resource_map_blob.hdr.padding	21	3
+F	virtio_gpu_resource_map_blob.resource_id	24	4
+F	virtio_gpu_resource_map_blob.padding	28	4
+F	virtio_gpu_resource_map_blob.offset	32	8
+S	virtio_gpu_resource_unmap_blob	32
+F	virtio_gpu_resource_unmap_blob.hdr	0	24
+F	virtio_gpu_resource_unmap_blob.hdr.type	0	4
+F	virtio_gpu_resource_unmap_blob.hdr.flags	4	4
+F	virtio_gpu_resource_unmap_blob.hdr.fence_id	8	8
+F	virtio_gpu_resource_unmap_blob.hdr.ctx_id	16	4
+F	virtio_gpu_resource_unmap_blob.hdr.ring_idx	20	1
+F	virtio_gpu_resource_unmap_blob.hdr.padding	21	3
+F	virtio_gpu_resource_unmap_blob.resource_id	24	4
+F	virtio_gpu_resource_unmap_blob.padding	28	4
+S	virtio_gpu_resource_unref	32
+F	virtio_gpu_resource_unref.hdr	0	24
+F	virtio_gpu_resource_unref.hdr.type	0	4
+F	virtio_gpu_resource_unref.hdr.flags	4	4
+F	virtio_gpu_resource_unref.hdr.fence_id	8	8
+F	virtio_gpu_resource_unref.hdr.ctx_id	16	4
+F	virtio_gpu_resource_unref.hdr.ring_idx	20	1
+F	virtio_gpu_resource_unref.hdr.padding	21	3
+F	virtio_gpu_resource_unref.resource_id	24	4
+F	virtio_gpu_resource_unref.padding	28	4
+S	virtio_gpu_resp_capset	24
+F	virtio_gpu_resp_capset.hdr	0	24
+F	virtio_gpu_resp_capset.hdr.type	0	4
+F	virtio_gpu_resp_capset.hdr.flags	4	4
+F	virtio_gpu_resp_capset.hdr.fence_id	8	8
+F	virtio_gpu_resp_capset.hdr.ctx_id	16	4
+F	virtio_gpu_resp_capset.hdr.ring_idx	20	1
+F	virtio_gpu_resp_capset.hdr.padding	21	3
+F	virtio_gpu_resp_capset.capset_data	24	0
+S	virtio_gpu_resp_capset_info	40
+F	virtio_gpu_resp_capset_info.hdr	0	24
+F	virtio_gpu_resp_capset_info.hdr.type	0	4
+F	virtio_gpu_resp_capset_info.hdr.flags	4	4
+F	virtio_gpu_resp_capset_info.hdr.fence_id	8	8
+F	virtio_gpu_resp_capset_info.hdr.ctx_id	16	4
+F	virtio_gpu_resp_capset_info.hdr.ring_idx	20	1
+F	virtio_gpu_resp_capset_info.hdr.padding	21	3
+F	virtio_gpu_resp_capset_info.capset_id	24	4
+F	virtio_gpu_resp_capset_info.capset_max_version	28	4
+F	virtio_gpu_resp_capset_info.capset_max_size	32	4
+F	virtio_gpu_resp_capset_info.padding	36	4
+S	virtio_gpu_resp_display_info	408
+F	virtio_gpu_resp_display_info.hdr	0	24
+F	virtio_gpu_resp_display_info.hdr.type	0	4
+F	virtio_gpu_resp_display_info.hdr.flags	4	4
+F	virtio_gpu_resp_display_info.hdr.fence_id	8	8
+F	virtio_gpu_resp_display_info.hdr.ctx_id	16	4
+F	virtio_gpu_resp_display_info.hdr.ring_idx	20	1
+F	virtio_gpu_resp_display_info.hdr.padding	21	3
+F	virtio_gpu_resp_display_info.pmodes	24	384
+F	virtio_gpu_resp_display_info.pmodes.r	24	16
+F	virtio_gpu_resp_display_info.pmodes.r.x	24	4
+F	virtio_gpu_resp_display_info.pmodes.r.y	28	4
+F	virtio_gpu_resp_display_info.pmodes.r.width	32	4
+F	virtio_gpu_resp_display_info.pmodes.r.height	36	4
+F	virtio_gpu_resp_display_info.pmodes.enabled	40	4
+F	virtio_gpu_resp_display_info.pmodes.flags	44	4
+S	virtio_gpu_resp_edid	1056
+F	virtio_gpu_resp_edid.hdr	0	24
+F	virtio_gpu_resp_edid.hdr.type	0	4
+F	virtio_gpu_resp_edid.hdr.flags	4	4
+F	virtio_gpu_resp_edid.hdr.fence_id	8	8
+F	virtio_gpu_resp_edid.hdr.ctx_id	16	4
+F	virtio_gpu_resp_edid.hdr.ring_idx	20	1
+F	virtio_gpu_resp_edid.hdr.padding	21	3
+F	virtio_gpu_resp_edid.size	24	4
+F	virtio_gpu_resp_edid.padding	28	4
+F	virtio_gpu_resp_edid.edid	32	1024
+S	virtio_gpu_resp_map_info	32
+F	virtio_gpu_resp_map_info.hdr	0	24
+F	virtio_gpu_resp_map_info.hdr.type	0	4
+F	virtio_gpu_resp_map_info.hdr.flags	4	4
+F	virtio_gpu_resp_map_info.hdr.fence_id	8	8
+F	virtio_gpu_resp_map_info.hdr.ctx_id	16	4
+F	virtio_gpu_resp_map_info.hdr.ring_idx	20	1
+F	virtio_gpu_resp_map_info.hdr.padding	21	3
+F	virtio_gpu_resp_map_info.map_info	24	4
+F	virtio_gpu_resp_map_info.padding	28	4
+S	virtio_gpu_resp_resource_uuid	40
+F	virtio_gpu_resp_resource_uuid.hdr	0	24
+F	virtio_gpu_resp_resource_uuid.hdr.type	0	4
+F	virtio_gpu_resp_resource_uuid.hdr.flags	4	4
+F	virtio_gpu_resp_resource_uuid.hdr.fence_id	8	8
+F	virtio_gpu_resp_resource_uuid.hdr.ctx_id	16	4
+F	virtio_gpu_resp_resource_uuid.hdr.ring_idx	20	1
+F	virtio_gpu_resp_resource_uuid.hdr.padding	21	3
+F	virtio_gpu_resp_resource_uuid.uuid	24	16
+S	virtio_gpu_set_scanout	48
+F	virtio_gpu_set_scanout.hdr	0	24
+F	virtio_gpu_set_scanout.hdr.type	0	4
+F	virtio_gpu_set_scanout.hdr.flags	4	4
+F	virtio_gpu_set_scanout.hdr.fence_id	8	8
+F	virtio_gpu_set_scanout.hdr.ctx_id	16	4
+F	virtio_gpu_set_scanout.hdr.ring_idx	20	1
+F	virtio_gpu_set_scanout.hdr.padding	21	3
+F	virtio_gpu_set_scanout.r	24	16
+F	virtio_gpu_set_scanout.r.x	24	4
+F	virtio_gpu_set_scanout.r.y	28	4
+F	virtio_gpu_set_scanout.r.width	32	4
+F	virtio_gpu_set_scanout.r.height	36	4
+F	virtio_gpu_set_scanout.scanout_id	40	4
+F	virtio_gpu_set_scanout.resource_id	44	4
+S	virtio_gpu_set_scanout_blob	96
+F	virtio_gpu_set_scanout_blob.hdr	0	24
+F	virtio_gpu_set_scanout_blob.hdr.type	0	4
+F	virtio_gpu_set_scanout_blob.hdr.flags	4	4
+F	virtio_gpu_set_scanout_blob.hdr.fence_id	8	8
+F	virtio_gpu_set_scanout_blob.hdr.ctx_id	16	4
+F	virtio_gpu_set_scanout_blob.hdr.ring_idx	20	1
+F	virtio_gpu_set_scanout_blob.hdr.padding	21	3
+F	virtio_gpu_set_scanout_blob.r	24	16
+F	virtio_gpu_set_scanout_blob.r.x	24	4
+F	virtio_gpu_set_scanout_blob.r.y	28	4
+F	virtio_gpu_set_scanout_blob.r.width	32	4
+F	virtio_gpu_set_scanout_blob.r.height	36	4
+F	virtio_gpu_set_scanout_blob.scanout_id	40	4
+F	virtio_gpu_set_scanout_blob.resource_id	44	4
+F	virtio_gpu_set_scanout_blob.width	48	4
+F	virtio_gpu_set_scanout_blob.height	52	4
+F	virtio_gpu_set_scanout_blob.format	56	4
+F	virtio_gpu_set_scanout_blob.padding	60	4
+F	virtio_gpu_set_scanout_blob.strides	64	16
+F	virtio_gpu_set_scanout_blob.offsets	80	16
+S	virtio_gpu_transfer_to_host_2d	56
+F	virtio_gpu_transfer_to_host_2d.hdr	0	24
+F	virtio_gpu_transfer_to_host_2d.hdr.type	0	4
+F	virtio_gpu_transfer_to_host_2d.hdr.flags	4	4
+F	virtio_gpu_transfer_to_host_2d.hdr.fence_id	8	8
+F	virtio_gpu_transfer_to_host_2d.hdr.ctx_id	16	4
+F	virtio_gpu_transfer_to_host_2d.hdr.ring_idx	20	1
+F	virtio_gpu_transfer_to_host_2d.hdr.padding	21	3
+F	virtio_gpu_transfer_to_host_2d.r	24	16
+F	virtio_gpu_transfer_to_host_2d.r.x	24	4
+F	virtio_gpu_transfer_to_host_2d.r.y	28	4
+F	virtio_gpu_transfer_to_host_2d.r.width	32	4
+F	virtio_gpu_transfer_to_host_2d.r.height	36	4
+F	virtio_gpu_transfer_to_host_2d.offset	40	8
+F	virtio_gpu_transfer_to_host_2d.resource_id	48	4
+F	virtio_gpu_transfer_to_host_2d.padding	52	4
+S	virtio_gpu_update_cursor	56
+F	virtio_gpu_update_cursor.hdr	0	24
+F	virtio_gpu_update_cursor.hdr.type	0	4
+F	virtio_gpu_update_cursor.hdr.flags	4	4
+F	virtio_gpu_update_cursor.hdr.fence_id	8	8
+F	virtio_gpu_update_cursor.hdr.ctx_id	16	4
+F	virtio_gpu_update_cursor.hdr.ring_idx	20	1
+F	virtio_gpu_update_cursor.hdr.padding	21	3
+F	virtio_gpu_update_cursor.pos	24	16
+F	virtio_gpu_update_cursor.pos.scanout_id	24	4
+F	virtio_gpu_update_cursor.pos.x	28	4
+F	virtio_gpu_update_cursor.pos.y	32	4
+F	virtio_gpu_update_cursor.pos.padding	36	4
+F	virtio_gpu_update_cursor.resource_id	40	4
+F	virtio_gpu_update_cursor.hot_x	44	4
+F	virtio_gpu_update_cursor.hot_y	48	4
+F	virtio_gpu_update_cursor.padding	52	4
+S	virtio_input_absinfo	20
+F	virtio_input_absinfo.min	0	4
+F	virtio_input_absinfo.max	4	4
+F	virtio_input_absinfo.fuzz	8	4
+F	virtio_input_absinfo.flat	12	4
+F	virtio_input_absinfo.res	16	4
+S	virtio_input_config	136
+F	virtio_input_config.select	0	1
+F	virtio_input_config.subsel	1	1
+F	virtio_input_config.size	2	1
+F	virtio_input_config.reserved	3	5
+F	virtio_input_config.u	8	128
+F	virtio_input_config.u.string	8	128
+F	virtio_input_config.u.bitmap	8	128
+F	virtio_input_config.u.abs	8	20
+F	virtio_input_config.u.abs.min	8	4
+F	virtio_input_config.u.abs.max	12	4
+F	virtio_input_config.u.abs.fuzz	16	4
+F	virtio_input_config.u.abs.flat	20	4
+F	virtio_input_config.u.abs.res	24	4
+F	virtio_input_config.u.ids	8	8
+F	virtio_input_config.u.ids.bustype	8	2
+F	virtio_input_config.u.ids.vendor	10	2
+F	virtio_input_config.u.ids.product	12	2
+F	virtio_input_config.u.ids.version	14	2
+S	virtio_input_devids	8
+F	virtio_input_devids.bustype	0	2
+F	virtio_input_devids.vendor	2	2
+F	virtio_input_devids.product	4	2
+F	virtio_input_devids.version	6	2
+S	virtio_input_event	8
+F	virtio_input_event.type	0	2
+F	virtio_input_event.code	2	2
+F	virtio_input_event.value	4	4
+S	virtio_pci_cap	16
+F	virtio_pci_cap.cap_vndr	0	1
+F	virtio_pci_cap.cap_next	1	1
+F	virtio_pci_cap.cap_len	2	1
+F	virtio_pci_cap.cfg_type	3	1
+F	virtio_pci_cap.bar	4	1
+F	virtio_pci_cap.id	5	1
+F	virtio_pci_cap.padding	6	2
+F	virtio_pci_cap.offset	8	4
+F	virtio_pci_cap.length	12	4
+S	virtio_pci_cap64	24
+F	virtio_pci_cap64.cap	0	16
+F	virtio_pci_cap64.cap.cap_vndr	0	1
+F	virtio_pci_cap64.cap.cap_next	1	1
+F	virtio_pci_cap64.cap.cap_len	2	1
+F	virtio_pci_cap64.cap.cfg_type	3	1
+F	virtio_pci_cap64.cap.bar	4	1
+F	virtio_pci_cap64.cap.id	5	1
+F	virtio_pci_cap64.cap.padding	6	2
+F	virtio_pci_cap64.cap.offset	8	4
+F	virtio_pci_cap64.cap.length	12	4
+F	virtio_pci_cap64.offset_hi	16	4
+F	virtio_pci_cap64.length_hi	20	4
+S	virtio_pci_cfg_cap	20
+F	virtio_pci_cfg_cap.cap	0	16
+F	virtio_pci_cfg_cap.cap.cap_vndr	0	1
+F	virtio_pci_cfg_cap.cap.cap_next	1	1
+F	virtio_pci_cfg_cap.cap.cap_len	2	1
+F	virtio_pci_cfg_cap.cap.cfg_type	3	1
+F	virtio_pci_cfg_cap.cap.bar	4	1
+F	virtio_pci_cfg_cap.cap.id	5	1
+F	virtio_pci_cfg_cap.cap.padding	6	2
+F	virtio_pci_cfg_cap.cap.offset	8	4
+F	virtio_pci_cfg_cap.cap.length	12	4
+F	virtio_pci_cfg_cap.pci_cfg_data	16	4
+S	virtio_pci_common_cfg	56
+F	virtio_pci_common_cfg.device_feature_select	0	4
+F	virtio_pci_common_cfg.device_feature	4	4
+F	virtio_pci_common_cfg.guest_feature_select	8	4
+F	virtio_pci_common_cfg.guest_feature	12	4
+F	virtio_pci_common_cfg.msix_config	16	2
+F	virtio_pci_common_cfg.num_queues	18	2
+F	virtio_pci_common_cfg.device_status	20	1
+F	virtio_pci_common_cfg.config_generation	21	1
+F	virtio_pci_common_cfg.queue_select	22	2
+F	virtio_pci_common_cfg.queue_size	24	2
+F	virtio_pci_common_cfg.queue_msix_vector	26	2
+F	virtio_pci_common_cfg.queue_enable	28	2
+F	virtio_pci_common_cfg.queue_notify_off	30	2
+F	virtio_pci_common_cfg.queue_desc_lo	32	4
+F	virtio_pci_common_cfg.queue_desc_hi	36	4
+F	virtio_pci_common_cfg.queue_avail_lo	40	4
+F	virtio_pci_common_cfg.queue_avail_hi	44	4
+F	virtio_pci_common_cfg.queue_used_lo	48	4
+F	virtio_pci_common_cfg.queue_used_hi	52	4
+S	virtio_pci_modern_common_cfg	64
+F	virtio_pci_modern_common_cfg.cfg	0	56
+F	virtio_pci_modern_common_cfg.cfg.device_feature_select	0	4
+F	virtio_pci_modern_common_cfg.cfg.device_feature	4	4
+F	virtio_pci_modern_common_cfg.cfg.guest_feature_select	8	4
+F	virtio_pci_modern_common_cfg.cfg.guest_feature	12	4
+F	virtio_pci_modern_common_cfg.cfg.msix_config	16	2
+F	virtio_pci_modern_common_cfg.cfg.num_queues	18	2
+F	virtio_pci_modern_common_cfg.cfg.device_status	20	1
+F	virtio_pci_modern_common_cfg.cfg.config_generation	21	1
+F	virtio_pci_modern_common_cfg.cfg.queue_select	22	2
+F	virtio_pci_modern_common_cfg.cfg.queue_size	24	2
+F	virtio_pci_modern_common_cfg.cfg.queue_msix_vector	26	2
+F	virtio_pci_modern_common_cfg.cfg.queue_enable	28	2
+F	virtio_pci_modern_common_cfg.cfg.queue_notify_off	30	2
+F	virtio_pci_modern_common_cfg.cfg.queue_desc_lo	32	4
+F	virtio_pci_modern_common_cfg.cfg.queue_desc_hi	36	4
+F	virtio_pci_modern_common_cfg.cfg.queue_avail_lo	40	4
+F	virtio_pci_modern_common_cfg.cfg.queue_avail_hi	44	4
+F	virtio_pci_modern_common_cfg.cfg.queue_used_lo	48	4
+F	virtio_pci_modern_common_cfg.cfg.queue_used_hi	52	4
+F	virtio_pci_modern_common_cfg.queue_notify_data	56	2
+F	virtio_pci_modern_common_cfg.queue_reset	58	2
+F	virtio_pci_modern_common_cfg.admin_queue_index	60	2
+F	virtio_pci_modern_common_cfg.admin_queue_num	62	2
+S	virtio_pci_notify_cap	20
+F	virtio_pci_notify_cap.cap	0	16
+F	virtio_pci_notify_cap.cap.cap_vndr	0	1
+F	virtio_pci_notify_cap.cap.cap_next	1	1
+F	virtio_pci_notify_cap.cap.cap_len	2	1
+F	virtio_pci_notify_cap.cap.cfg_type	3	1
+F	virtio_pci_notify_cap.cap.bar	4	1
+F	virtio_pci_notify_cap.cap.id	5	1
+F	virtio_pci_notify_cap.cap.padding	6	2
+F	virtio_pci_notify_cap.cap.offset	8	4
+F	virtio_pci_notify_cap.cap.length	12	4
+F	virtio_pci_notify_cap.notify_off_multiplier	16	4
+S	virtio_pci_vndr_data	6
+F	virtio_pci_vndr_data.cap_vndr	0	1
+F	virtio_pci_vndr_data.cap_next	1	1
+F	virtio_pci_vndr_data.cap_len	2	1
+F	virtio_pci_vndr_data.cfg_type	3	1
+F	virtio_pci_vndr_data.vendor_id	4	2
+S	virtio_resource_obj_dev_parts	8
+F	virtio_resource_obj_dev_parts.type	0	1
+F	virtio_resource_obj_dev_parts.reserved	1	7
+S	virtio_scsi_inhdr	16
+F	virtio_scsi_inhdr.errors	0	4
+F	virtio_scsi_inhdr.data_len	4	4
+F	virtio_scsi_inhdr.sense_len	8	4
+F	virtio_scsi_inhdr.residual	12	4
+S	vring_avail	4
+F	vring_avail.flags	0	2
+F	vring_avail.idx	2	2
+F	vring_avail.ring	4	0
+S	vring_desc	16
+F	vring_desc.addr	0	8
+F	vring_desc.len	8	4
+F	vring_desc.flags	12	2
+F	vring_desc.next	14	2
+S	vring_packed_desc	16
+F	vring_packed_desc.addr	0	8
+F	vring_packed_desc.len	8	4
+F	vring_packed_desc.id	12	2
+F	vring_packed_desc.flags	14	2
+S	vring_packed_desc_event	4
+F	vring_packed_desc_event.off_wrap	0	2
+F	vring_packed_desc_event.flags	2	2
+S	vring_used_elem	8
+F	vring_used_elem.id	0	4
+F	vring_used_elem.len	4	4

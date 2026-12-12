@@ -1,6 +1,5 @@
 //! Fonction PCI simulée : 256 octets d'espace de configuration, avec le
 //! comportement des BAR à l'écriture (seuls les bits d'adresse changent).
-#![allow(dead_code)]
 
 use quartz_pci::ConfigAccess;
 

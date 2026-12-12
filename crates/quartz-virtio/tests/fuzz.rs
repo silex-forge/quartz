@@ -13,11 +13,9 @@
     clippy::expect_used
 )]
 
-mod commun;
-
 use std::collections::{BTreeMap, BTreeSet};
 
-use commun::{Device, Memory};
+use quartz_banc::virtio::{Device, Memory};
 use quartz_essai::{XorShift, campaign};
 use quartz_virtio::{Buffer, Error, Queue};
 

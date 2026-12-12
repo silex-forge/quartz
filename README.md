@@ -5,7 +5,7 @@ un système d'exploitation écrit en Rust autour du micro-noyau à capacités
 Basalte (x86_64, UEFI). Chaque pilote vit **hors du noyau**, dans son propre
 processus confiné, avec les seuls droits de son périphérique.
 
-**État : 0.5.0 — jalons Q.1 et Q.2 faits sur l'hôte (logique pure).** Aucun
+**État : 0.6.0 — jalons Q.1, Q.2 et Q.5 faits sur l'hôte (logique pure).** Aucun
 pilote ne tourne encore : ce dépôt contient de la logique
 testée sur l'hôte, pas encore de processus pour Basalte.
 
@@ -18,9 +18,10 @@ mutants, Miri) :
 |---|---|
 | `quartz-ps2` | Décodeur du clavier PS/2 en jeu de codes 2 (touches étendues, Pause, Impr. écran, répétition, modificateurs, verrous, réponses du clavier) et des paquets de la souris (3 octets, 4 octets avec molette, 5 boutons), durci contre un flux hostile ; tables confirmées, entrée par entrée, par une capture de l'i8042 de QEMU (107 touches et combinaisons) |
 | `quartz-pci` | Analyse de l'espace de configuration d'une fonction PCI : en-tête (point final, pont), BAR et leur taille (ports, mémoire 32 et 64 bits), chaîne des capacités, MSI, MSI-X vérifiée contre les BAR, adresses ECAM ; tout est borné, une fonction qui ment est refusée |
-| `quartz-virtio` | File virtio partagée (split virtqueue), côté pilote : descripteurs, chaînes, index, événements (`EVENT_IDX`), sans aucune allocation ; liste libre et chaînes tenues en privé ; au premier mensonge du périphérique (index, identifiant, longueur) la file est cassée et refuse tout ; négociation des fonctionnalités : `VERSION_1` exigée, descripteurs indirects et file compacte jamais acceptés |
+| `quartz-virtio` | File virtio partagée (split virtqueue), côté pilote : descripteurs, chaînes, index, événements (`EVENT_IDX`), sans aucune allocation ; liste libre et chaînes tenues en privé ; au premier mensonge du périphérique (index, identifiant, longueur) la file est cassée et refuse tout ; négociation des fonctionnalités : `VERSION_1` exigée, descripteurs indirects et file compacte jamais acceptés ; transport sur PCI (interface moderne) : structures du périphérique trouvées et vérifiées dans les BAR, initialisation dans l'ordre de la norme, remise à zéro bornée, files posées et relues, vecteurs MSI-X, génération de la configuration |
 | `quartz-fb` | Tampon d'écran : géométrie reçue traitée comme hostile (dimensions, pas, taille, formats BGRX, RGBX et masques), zones abîmées rognées à l'écran et bornées à 16 rectangles, présentation de l'image du compositeur sans jamais sortir de la partie visible, curseur logiciel avec sauvegarde du fond ; aucune allocation |
 | `quartz-essai` | Banc d'essai : générateur déterministe, campagnes de fuzzing aléatoires et campagnes guidées par des marques déclarées (dépendance de développement seulement) |
+| `quartz-banc` | Ce que les tests de plusieurs crates partagent : fonction PCI simulée, file virtio simulée (honnête ou adversaire), constantes et dispositions tirées des en-têtes publiés de Linux (dépendance de développement seulement) |
 
 Ce qui **n'existe pas** :
 
@@ -29,8 +30,8 @@ Ce qui **n'existe pas** :
   virtio, même sous QEMU ;
 - les descripteurs indirects et la file compacte de virtio (refusés à la
   négociation, par décision) ; les capacités PCI étendues et le parcours des bus ; le processus pilote du tampon
-  d'écran, le pilote du contrôleur i8042, l'énumération PCI, le transport virtio et les pilotes de bloc, d'entrée et
-  d'affichage (jalons Q.2 à Q.8) ; NVMe, AHCI, USB HID (plus tard) ;
+  d'écran, le pilote du contrôleur i8042, l'énumération PCI, les pilotes
+  de bloc, d'entrée et d'affichage (jalons Q.2 à Q.8) ; NVMe, AHCI, USB HID (plus tard) ;
 - ce que Basalte doit encore offrir pour qu'un pilote vive hors du noyau :
   voir [les exigences pour Basalte](docs/design/exigences-basalte.md) ;
 - aucune mesure : les seuils du placement des pilotes (K-A1 à K-A6) ne se
@@ -89,7 +90,7 @@ du code `unsafe` (rappels de `sancov`) : refusé ici.
 ### Mutants
 
 `scripts/mutants.py` tient une liste de défauts écrits à la main (une borne
-retirée, un refus neutralisé, une ligne de table faussée : 65 à cette
+retirée, un refus neutralisé, une ligne de table faussée : 92 à cette
 version). Chacun est joué sur une copie des sources dans `target/mutants/`,
 avec un plafond d'espace d'adressage et un délai ; les tests de sa crate
 doivent échouer. La porte échoue si un mutant survit, si son motif a disparu
@@ -106,6 +107,16 @@ est rejoué par les tests : chaque touche capturée doit donner son usage, et
 chaque entrée des tables doit avoir été vue dans la capture. La capture a
 fait trouver un code absent (`84`, Alt + Impr. écran). Elle vaut pour QEMU
 11.1.3, pas pour tout clavier réel.
+
+### Constantes et structures de virtio
+
+`scripts/table-virtio.py` extrait des en-têtes publiés de Linux
+(`linux/virtio_*.h`, paquet `linux-api-headers` 7.3) les constantes et le
+décalage de chaque champ des structures de virtio, dans
+`crates/quartz-banc/donnees/linux-virtio.tsv`. Les tests comparent
+à ce fichier ce que les crates lisent et écrivent : registres de la
+configuration commune, capacités PCI, bits de statut et de fonctionnalité.
+Aucune de ces valeurs ne repose sur la seule mémoire de la norme.
 
 ### Aucun code C
 

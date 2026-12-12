@@ -10,9 +10,7 @@
     clippy::cast_possible_truncation
 )]
 
-mod commun;
-
-use commun::Sim;
+use quartz_banc::pci::Sim;
 use quartz_essai::{XorShift, campaign};
 use quartz_pci::{BarKind, ConfigAccess, Function, MAX_CAPABILITIES, inspect};
 

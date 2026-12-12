@@ -8,9 +8,7 @@
     clippy::cast_possible_truncation
 )]
 
-mod commun;
-
-use commun::Sim;
+use quartz_banc::pci::Sim;
 use quartz_pci::{
     Address, Bar, BarKind, ConfigAccess, Ecam, Error, Kind, Location, bars, capabilities, header,
     inspect, msi, msix,
