@@ -86,6 +86,31 @@ MUTANTS = [
     ("quartz-virtio", "src/features.rs", "VERSION_1 | EVENT_IDX | ACCESS_PLATFORM;", "VERSION_1 | EVENT_IDX | ACCESS_PLATFORM | INDIRECT_DESC;"),
     ("quartz-virtio", "src/features.rs", "pub const DEVICE_BITS: u64 = 0x00FF_FFFF |", "pub const DEVICE_BITS: u64 = 0x1FFF_FFFF |"),
     ("quartz-virtio", "src/features.rs", "Ok(Features(offered.0 & (wanted.0 | SUPPORTED_TRANSPORT)))", "Ok(Features(wanted.0 | SUPPORTED_TRANSPORT))"),
+    # --- quartz-fb : géométrie
+    ("quartz-fb", "src/geometry.rs", "            || raw.width > MAX_DIMENSION\n", ""),
+    ("quartz-fb", "src/geometry.rs", "if raw.stride < row || !raw.stride.is_multiple_of(PIXEL_BYTES) || raw.stride > MAX_STRIDE {", "if !raw.stride.is_multiple_of(PIXEL_BYTES) || raw.stride > MAX_STRIDE {"),
+    ("quartz-fb", "src/geometry.rs", "if raw.stride < row || !raw.stride.is_multiple_of(PIXEL_BYTES) || raw.stride > MAX_STRIDE {", "if raw.stride < row || raw.stride > MAX_STRIDE {"),
+    ("quartz-fb", "src/geometry.rs", "if u64::from(geometry.bytes()) > raw.bytes {", "if false {"),
+    ("quartz-fb", "src/geometry.rs", "if red & green != 0 || red & blue != 0 || green & blue != 0 {", "if false {"),
+    ("quartz-fb", "src/geometry.rs", "if mask == 0 || bits > 16 || !low.wrapping_add(1).is_power_of_two() {", "if mask == 0 || bits > 16 {"),
+    ("quartz-fb", "src/geometry.rs", "Self::Bgrx => argb & 0x00FF_FFFF,", "Self::Bgrx => argb,"),
+    ("quartz-fb", "src/geometry.rs", "            .saturating_add(self.width.saturating_mul(PIXEL_BYTES))\n    }\n\n    /// Décalage, dans le tampon", "            .saturating_add(self.stride)\n    }\n\n    /// Décalage, dans le tampon"),
+    # --- quartz-fb : zones
+    ("quartz-fb", "src/damage.rs", "u32::try_from(value).map_or(0, |value| value.min(limit))", "u32::try_from(value).unwrap_or(0)"),
+    ("quartz-fb", "src/damage.rs", "if rect.x0 >= rect.x1 || rect.y0 >= rect.y1 {", "if false {"),
+    ("quartz-fb", "src/damage.rs", "if self.rects().iter().any(|kept| kept.covers(&rect)) {", "if !self.is_empty() {"),
+    ("quartz-fb", "src/damage.rs", "            *kept = kept.union(&rect);", "            *kept = rect;"),
+    ("quartz-fb", "src/damage.rs", "if !rect.covers(&current) {", "if rect.covers(&current) {"),
+    # --- quartz-fb : présentation et curseur
+    ("quartz-fb", "src/present.rs", "            && shape.hot_x < shape.width\n", ""),
+    ("quartz-fb", "src/present.rs", "if !valid || count != Some(shape.pixels.len()) {", "if !valid {"),
+    ("quartz-fb", "src/present.rs", "u32::try_from(value).map_or(0, |value| value.min(size.saturating_sub(1)))", "u32::try_from(value).map_or(0, |value| value.min(size))"),
+    ("quartz-fb", "src/present.rs", "                                    *saved = background;", "                                    *saved = 0;"),
+    ("quartz-fb", "src/present.rs", "    if sum > 255 { 255 } else { sum }", "    sum"),
+    ("quartz-fb", "src/present.rs", "let rest = 255_u32.saturating_sub(cursor >> 24);", "let rest = 255_u32;"),
+    ("quartz-fb", "src/present.rs", "        let part = if self.drawn {\n            self.visible_part()\n        } else {\n            None\n        };", "        let part = self.visible_part();"),
+    ("quartz-fb", "src/present.rs", "        self.visible = false;\n        self.erase(target)", "        self.visible = false;\n        Ok(())"),
+    ("quartz-fb", "src/present.rs", "column: u32::try_from(left.saturating_neg().max(0)).unwrap_or(0),", "column: 0,"),
 ]
 
 

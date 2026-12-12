@@ -37,7 +37,7 @@ hors du noyau**, chacun dans son processus confiné.
 | `quartz-ps2` | jeu de codes 2, état du clavier, paquets de la souris ; puis machine d'initialisation du contrôleur i8042 | aucun pour le décodeur (octet → événement) ; `Port` (lire donnée, lire état, écrire donnée, écrire commande) pour le contrôleur | Q.1, Q.3 |
 | `quartz-pci` | espace de configuration : en-têtes, BAR et leur taille, capacités, MSI, MSI-X ; puis parcours des bus | `ConfigAccess` (lire et écrire 32 bits dans les 4 Kio d'une fonction) | Q.1, Q.4 |
 | `quartz-virtio` | file partagée (split virtqueue) ; puis transport virtio 1.x sur PCI | `RingMemory` (copier depuis et vers la zone partagée de la file) | Q.1, Q.5 |
-| `quartz-fb` | tampon d'écran : géométrie, formats, présentation, zones abîmées | `Surface` (écrire une ligne de pixels) | Q.2 |
+| `quartz-fb` | tampon d'écran : géométrie, formats, zones abîmées, présentation, curseur logiciel ; sert l'[interface de sortie](surface-de-sortie.md) que le compositeur de Jaspe consomme | `Source` (lire l'image du compositeur) et `Target` (écrire le tampon d'écran), par copie | Q.2 |
 | `quartz-virtio-blk`, `-input`, `-gpu` | logique de chaque périphérique virtio | celles de `quartz-virtio` | Q.6 à Q.8 |
 
 Les processus pilotes (`quartz-…-driver`, binaires pour Basalte) viendront

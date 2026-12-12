@@ -28,7 +28,7 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 export CARGO_INCREMENTAL=0
 FUZZ_CASES="${FUZZ_CASES:-200000}"
 # Bibliothèques de logique : `no_std`, construites pour la cible nue.
-LIBRARIES=(quartz-ps2 quartz-pci quartz-virtio)
+LIBRARIES=(quartz-ps2 quartz-pci quartz-virtio quartz-fb)
 
 mode="${1:-all}"
 case "$mode" in

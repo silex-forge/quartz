@@ -15,7 +15,7 @@
     <p class="brand">
       <a href="index.html">Quartz</a>
       <span class="sub">Manuel</span>
-      <span class="version">0.4.0</span>
+      <span class="version">0.5.0</span>
     </p>
     <nav class="site-nav" aria-label="Pages du manuel">
       <ul>
@@ -36,6 +36,7 @@
         <li><a href="user.html#aujourdhui">Aujourd'hui</a></li>
         <li><a href="user.html#clavier">Clavier</a></li>
         <li><a href="user.html#souris">Souris</a></li>
+        <li><a href="user.html#ecran">Écran</a></li>
         <li><a href="user.html#limites">Limites connues</a></li>
       </ol>
     </details>
@@ -71,9 +72,17 @@
         <p>Souris PS/2 à deux ou trois boutons, molette, et souris à cinq boutons. Un paquet incohérent est écarté : le pointeur ne saute pas.</p>
       </section>
 
+      <section id="ecran" aria-labelledby="ecran-titre">
+        <h2 id="ecran-titre">Écran</h2>
+        <p>L'écran est celui que le micrologiciel a allumé : une seule résolution, celle du démarrage. Le bureau y est recopié zone par zone : seul ce qui a changé est réécrit.</p>
+        <p>Le pointeur appartient au pilote, pas au bureau : le déplacer ne redessine rien d'autre que lui. Il mesure au plus 64 × 64 pixels.</p>
+        <p>Le rendu est opaque et sans animation. Une déchirure est possible pendant qu'une zone est recopiée : ce tampon n'offre pas de synchronisation verticale.</p>
+      </section>
+
       <section id="limites" aria-labelledby="limites-titre">
         <h2 id="limites-titre">Limites connues</h2>
         <ul>
+          <li>Le temps d'une présentation plein écran n'est pas mesuré.</li>
           <li>Rien n'a tourné sur Basalte : aucun processus pilote, aucune mesure.</li>
           <li>Le fuzzing guidé suit des marques déclarées à la main, pas la couverture du code mesurée par le compilateur.</li>
           <li>La capture du jeu 2 vaut pour QEMU ; un clavier réel peut différer (touches multimédias, claviers japonais).</li>

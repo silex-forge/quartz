@@ -15,7 +15,7 @@
     <p class="brand">
       <a href="index.html">Quartz</a>
       <span class="sub">Manuel</span>
-      <span class="version">0.4.0</span>
+      <span class="version">0.5.0</span>
     </p>
     <nav class="site-nav" aria-label="Pages du manuel">
       <ul>
@@ -36,6 +36,7 @@
         <li><a href="admin.html#droits">Un processus par pilote, et ses droits</a></li>
         <li><a href="admin.html#mensonge">Quand un périphérique ment</a></li>
         <li><a href="admin.html#virtio">Fonctionnalités virtio</a></li>
+        <li><a href="admin.html#ecran">Écran : ce qui est accepté</a></li>
         <li><a href="admin.html#reglages">Réglages</a></li>
       </ol>
     </details>
@@ -77,6 +78,24 @@
       <section id="virtio" aria-labelledby="virtio-titre">
         <h2 id="virtio-titre">Fonctionnalités virtio</h2>
         <p>Le pilote n'accepte que ce qu'il sait faire : <code>VERSION_1</code> (exigée), <code>EVENT_IDX</code> et <code>ACCESS_PLATFORM</code>. Les descripteurs indirects et la file compacte ne sont <strong>jamais acceptés</strong>, quoi qu'offre le périphérique. Un périphérique d'avant la norme 1.0 est refusé.</p>
+      </section>
+
+      <section id="ecran" aria-labelledby="ecran-titre">
+        <h2 id="ecran-titre">Écran : ce qui est accepté</h2>
+        <p>Le mode d'affichage reçu au démarrage est vérifié avant tout usage ; un mode refusé laisse l'écran au noyau.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th scope="col">Grandeur</th><th scope="col">Règle</th></tr></thead>
+            <tbody>
+            <tr><td>largeur, hauteur</td><td>de 1 à 16 384 pixels</td></tr>
+            <tr><td>pas</td><td>multiple de 4, au moins une ligne, au plus 131 072 octets</td></tr>
+            <tr><td>mémoire</td><td>le dernier pixel doit tenir dans la mémoire reçue</td></tr>
+            <tr><td>format</td><td>BGRX, RGBX, ou masques contigus et disjoints de 1 à 16 bits par canal ; sans tampon linéaire : refusé</td></tr>
+            <tr><td>zones présentées</td><td>rognées à l'écran ; au plus 16, fusionnées au-delà</td></tr>
+            <tr><td>curseur</td><td>au plus 64 × 64 ; position ramenée dans l'écran</td></tr>
+            </tbody>
+          </table>
+        </div>
       </section>
 
       <section id="reglages" aria-labelledby="reglages-titre">

@@ -3,6 +3,46 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.5.0 — 2026-12-12 · « Le premier écran, sur l'hôte »
+
+Jalon Q.2, logique pure.
+
+- `quartz-fb` : logique du tampon d'écran linéaire, 32 bits par pixel,
+  sans allocation, derrière deux traits par copie : `Source` (l'image du
+  compositeur, `0xFFRRGGBB`, pas = largeur × 4) et `Target` (le tampon
+  d'écran).
+- Géométrie reçue traitée comme hostile (`Geometry::new`) : dimensions de
+  1 à 16 384, pas multiple de 4, au moins une ligne, au plus 131 072
+  octets, dernier pixel dans la mémoire reçue ; ensuite aucun décalage ne
+  dépasse `Geometry::bytes()` ni ne touche le remplissage de fin de ligne.
+- Formats : BGRX, RGBX, et masques par canal (contigus, disjoints, 1 à
+  16 bits ; ramenés à BGRX ou RGBX quand ils leur sont égaux) ;
+  `PixelBltOnly` refusé. Les bits réservés sont écrits à zéro.
+- Zones abîmées (`Damage`) : rectangles demandés en `i32`, rognés à
+  l'écran, vides ignorés, couverts absorbés, au plus 16, fusionnés au-delà
+  avec celui qui fait présenter le moins de pixels en trop ; jamais moins
+  que la demande, jamais hors de son enveloppe.
+- Présentation (`Presenter::present`) par morceaux de 1 024 pixels.
+- Curseur logiciel : forme d'au plus 64 × 64, prémultipliée, vérifiée ;
+  fond sauvegardé à la pose, rendu au départ ; le déplacer ne lit de
+  l'image que ce qui est sous sa nouvelle place et ne demande aucune
+  présentation ; position ramenée dans l'écran ; rogné aux bords ; un
+  pixel non prémultiplié sature sans déborder.
+- Preuves : écran simulé qui relève toute écriture hors de la partie
+  visible ; modèle de référence indépendant (fond présenté de chaque pixel,
+  curseur par-dessus) comparé pixel à pixel après chaque demande d'une
+  campagne de fuzzing (géométries, formats, rectangles et positions
+  hostiles) ; 22 mutants de plus dans la porte (65 en tout).
+- `docs/design/surface-de-sortie.md` : l'interface de sortie que le
+  compositeur de Jaspe consommera, écrite comme exigence partagée (SJ-1 à
+  SJ-7 offertes, QJ-1 à QJ-6 attendues de Jaspe), d'après Jaspe 0.44.0 lu
+  en lecture seule.
+- Exigences pour Basalte relues à 0.6.24 (`2f5a682`) : QB-3 et QB-4 sont
+  offertes à `init` ; QB-13 ajoutée (format par masques non transmis) ;
+  le droit `DMA` relevé parmi ce qui est déjà offert.
+- Non prouvé : le temps d'une présentation plein écran, et tout ce qui
+  touche la machine (aucun processus pilote).
+
 ## 0.4.0 — 2026-12-12 · « Rien n'est reporté »
 
 Les écarts relevés à la fin du jalon Q.1 sont fermés.

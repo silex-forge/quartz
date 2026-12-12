@@ -15,7 +15,7 @@
     <p class="brand">
       <a href="index.html">Quartz</a>
       <span class="sub">Manuel</span>
-      <span class="version">0.4.0</span>
+      <span class="version">0.5.0</span>
     </p>
     <nav class="site-nav" aria-label="Pages du manuel">
       <ul>
@@ -35,6 +35,7 @@
       <ol>
         <li><a href="dev.html#regles">Règles</a></li>
         <li><a href="dev.html#traits">Les traits d'entrée-sortie</a></li>
+        <li><a href="dev.html#sortie">La surface de sortie</a></li>
         <li><a href="dev.html#porte">La porte de qualité</a></li>
         <li><a href="dev.html#fuzzing">Fuzzing</a></li>
         <li><a href="dev.html#mutants">Mutants</a></li>
@@ -71,10 +72,22 @@
             <thead><tr><th scope="col">Trait</th><th scope="col">Ce qu'il demande</th><th scope="col">Réalisé par</th></tr></thead>
             <tbody>
             <tr><td><code>quartz_pci::ConfigAccess</code></td><td>lire et écrire 32 bits dans les 4 Kio de configuration d'une fonction</td><td>l'ECAM projeté, chez le gestionnaire de périphériques</td></tr>
+            <tr><td><code>quartz_fb::Source</code>, <code>Target</code></td><td>lire l'image du compositeur, écrire le tampon d'écran, par copie</td><td>l'image partagée et le tampon projeté en écriture combinée</td></tr>
             <tr><td><code>quartz_virtio::RingMemory</code></td><td>copier depuis et vers la zone partagée d'une file</td><td>la zone DMA de la file, accès volatils et barrières mémoire</td></tr>
             </tbody>
           </table>
         </div>
+      </section>
+
+      <section id="sortie" aria-labelledby="sortie-titre">
+        <h2 id="sortie-titre">La surface de sortie</h2>
+        <p><code>quartz-fb</code> sert l'interface que le compositeur de Jaspe consommera, décrite dans <code>docs/design/surface-de-sortie.md</code> : <code>info</code>, <code>present</code> (au plus 16 rectangles), <code>cursor_set</code>, <code>cursor_move</code>, <code>cursor_hide</code>, <code>cursor_show</code>. Le compositeur compose dans une image <code>0xFFRRGGBB</code> que le pilote lui cède ; le format de l'écran est l'affaire du pilote.</p>
+        <pre><code>let geometry = Geometry::new(&amp;raw_mode)?;      // mode hostile, vérifié
+let mut presenter = Presenter::new(geometry);
+let mut damage = Damage::new(&amp;geometry);
+damage.add(RawRect { x0, y0, x1, y1 });       // rogné, borné
+presenter.present(&amp;frame, &amp;mut screen, &amp;damage)?;
+presenter.move_cursor(&amp;frame, &amp;mut screen, x, y)?;</code></pre>
       </section>
 
       <section id="porte" aria-labelledby="porte-titre">
