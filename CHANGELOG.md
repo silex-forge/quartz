@@ -3,6 +3,30 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.2.0 — 2026-12-12 · « Ce que dit une fonction »
+
+- `quartz-pci` : analyse de l'espace de configuration d'une fonction PCI,
+  derrière le trait `ConfigAccess` (lire et écrire un registre de 32 bits).
+- En-tête : identité, classe, commande et statut, fonction multiple, point
+  final (sous-système) ou pont PCI-PCI (bus) ; fonction absente reconnue en
+  une lecture ; type d'en-tête inconnu refusé.
+- BAR : ports, mémoire de 32 et de 64 bits, taille mesurée par l'écriture de
+  uns, décodage coupé pendant la mesure, commande et BAR rendus à leur
+  valeur même en cas de refus, aucune écriture dans le statut. Refusés :
+  type réservé, bits inscriptibles troués, BAR de 64 bits dans le dernier
+  emplacement, adresse non alignée sur la taille, fin qui déborde.
+- Capacités : chaîne suivie avec au plus 48 entrées, pointeur vers l'en-tête
+  et boucle refusés.
+- MSI (nombre de vecteurs, 64 bits, masquage) et MSI-X : table et bits en
+  attente dans un BAR mémoire accepté, sans dépassement ni recouvrement.
+- ECAM : adresse de la page d'une fonction, plage à projeter, plage
+  incohérente refusée.
+- Fuzzing : contenus quelconques, fonctions plausibles abîmées, réponses
+  qui changent à chaque lecture ; au plus 71 lectures par analyse, fonction
+  laissée telle qu'elle était, invariants de tout ce qui est accepté.
+- Limites connues : ni capacités étendues, ni parcours des bus, ni fenêtres
+  des ponts ; rien n'a lu un vrai espace de configuration, même sous QEMU.
+
 ## 0.1.0 — 2026-12-12 · « Premier éclat »
 
 - Dépôt créé : licences MIT et Apache-2.0, porte de qualité `check.sh`
