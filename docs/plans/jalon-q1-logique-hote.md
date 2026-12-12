@@ -20,7 +20,11 @@ et arithmétique qui déborde.
 ## Ce que ce jalon ne prouve pas
 
 Rien sur le matériel ni sous QEMU. Le fuzzing est aléatoire, non guidé par
-la couverture. Aucune campagne de mutations n'est dans la porte.
+la couverture. Aucune campagne de mutations n'est dans la porte : 35
+mutants écrits à la main ont été joués une fois, hors du dépôt, à la
+version 0.3.0 : 33 tués, 2 survivants. L'un était un contrôle redondant,
+retiré ; l'autre, pris à tort pour redondant, a reçu le test qui lui
+manquait.
 
 ## Exigences pour Basalte
 

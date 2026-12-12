@@ -9,10 +9,11 @@ members = [
     "crates/quartz-essai",
     "crates/quartz-ps2",
     "crates/quartz-pci",
+    "crates/quartz-virtio",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/silex-forge/quartz"

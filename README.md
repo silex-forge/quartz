@@ -5,7 +5,7 @@ un système d'exploitation écrit en Rust autour du micro-noyau à capacités
 Basalte (x86_64, UEFI). Chaque pilote vit **hors du noyau**, dans son propre
 processus confiné, avec les seuls droits de son périphérique.
 
-**État : 0.2.0 — jalon Q.1 (logique pure, sur l'hôte) en cours.** Aucun pilote
+**État : 0.3.0 — jalon Q.1 (logique pure, sur l'hôte) terminé.** Aucun pilote
 ne tourne encore : ce dépôt contient de la logique testée sur l'hôte, pas
 encore de processus pour Basalte.
 
@@ -17,6 +17,7 @@ Ce qui existe, testé sur l'hôte (tests, campagnes de fuzzing maison, Miri) :
 |---|---|
 | `quartz-ps2` | Décodeur du clavier PS/2 en jeu de codes 2 (touches étendues, Pause, Impr. écran, répétition, modificateurs, verrous, réponses du clavier) et des paquets de la souris (3 octets, 4 octets avec molette, 5 boutons), durci contre un flux hostile |
 | `quartz-pci` | Analyse de l'espace de configuration d'une fonction PCI : en-tête (point final, pont), BAR et leur taille (ports, mémoire 32 et 64 bits), chaîne des capacités, MSI, MSI-X vérifiée contre les BAR, adresses ECAM ; tout est borné, une fonction qui ment est refusée |
+| `quartz-virtio` | File virtio partagée (split virtqueue), côté pilote : descripteurs, chaînes, index, événements (`EVENT_IDX`), sans aucune allocation ; liste libre et chaînes tenues en privé ; au premier mensonge du périphérique (index, identifiant, longueur) la file est cassée et refuse tout |
 | `quartz-essai` | Banc d'essai : générateur déterministe et campagnes de fuzzing (dépendance de développement seulement) |
 
 Ce qui **n'existe pas** :
@@ -24,8 +25,8 @@ Ce qui **n'existe pas** :
 - aucun processus pilote, aucun appel à Basalte, aucune entrée-sortie réelle :
   rien ici n'a touché un contrôleur i8042, un bus PCI ni un périphérique
   virtio, même sous QEMU ;
-- les files virtio (suite du jalon Q.1) ; les capacités PCI étendues et le
-  parcours des bus ; le tampon d'écran, le pilote du contrôleur i8042,
+- les descripteurs indirects et la file compacte de virtio ; les capacités
+  PCI étendues et le parcours des bus ; le tampon d'écran, le pilote du contrôleur i8042,
   l'énumération PCI, le transport virtio et les pilotes de bloc, d'entrée et
   d'affichage (jalons Q.2 à Q.8) ; NVMe, AHCI, USB HID (plus tard) ;
 - ce que Basalte doit encore offrir pour qu'un pilote vive hors du noyau :
@@ -64,7 +65,8 @@ suivis, fuzzing court, Miri (chaîne nocturne figée). L'intégration continue
 joue les mêmes étapes.
 
 Le fuzzing est fait maison (`quartz-essai`) : un générateur déterministe,
-20 000 cas par campagne dans les tests, 200 000 dans la porte. Une graine
+20 000 cas par campagne dans les tests, 200 000 dans la porte, 20 sous
+Miri. Une graine
 fautive est imprimée ; `QUARTZ_FUZZ_SEED=0x… cargo test` la rejoue,
 `QUARTZ_FUZZ_CASES=10000000` allonge une campagne. Ce n'est pas un fuzzing
 guidé par la couverture.

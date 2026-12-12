@@ -9,7 +9,8 @@
 //! configuration et même s'il change d'une lecture à l'autre :
 //!
 //! - aucune panique, et un nombre borné de lectures (la chaîne des
-//!   capacités ne peut ni boucler ni dépasser [`MAX_CAPABILITIES`]) ;
+//!   capacités ne passe jamais deux fois par le même décalage, donc compte
+//!   au plus [`MAX_CAPABILITIES`] entrées) ;
 //! - chaque registre est lu une fois, puis sa copie est vérifiée et
 //!   utilisée ;
 //! - un BAR accepté a une taille puissance de deux, une adresse alignée sur
@@ -508,7 +509,9 @@ pub fn capabilities(
     if header.status & STATUS_CAPABILITIES == 0 {
         return Ok(list);
     }
-    // Une capacité par mot de 32 bits : un bit par mot déjà vu.
+    // Une capacité par mot de 32 bits : un bit par mot déjà vu. Le plafond
+    // du tableau ne suffit pas : une fonction dont les réponses changent
+    // peut repasser par une capacité puis finir la chaîne.
     let mut seen = 0_u64;
     let [first, ..] = config.read(CAPABILITIES_POINTER).to_le_bytes();
     let mut pointer = first & 0xFC;
@@ -517,8 +520,6 @@ pub fn capabilities(
             return Err(Error::CapabilityPointer(pointer));
         }
         let bit = 1_u64.rotate_left(u32::from(pointer >> 2));
-        // Le tableau a une place par mot : il ne déborde que si la chaîne
-        // boucle, ce que `seen` voit d'abord.
         let (Some(entry), true) = (list.items.get_mut(list.len), seen & bit == 0) else {
             return Err(Error::CapabilityLoop);
         };

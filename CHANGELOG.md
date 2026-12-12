@@ -3,6 +3,45 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.3.0 — 2026-12-12 · « Le périphérique ment »
+
+- `quartz-virtio` : file virtio partagée (split virtqueue de virtio 1.2),
+  côté pilote, derrière le trait `RingMemory` (copier depuis et vers la zone
+  partagée). Aucune allocation : `Queue<N>` tient dans des tableaux dont la
+  place est choisie à la compilation ; la taille négociée peut être plus
+  petite.
+- Disposition (`Layout`) : table des descripteurs, anneau des tampons
+  disponibles, anneau des tampons utilisés, pour toute taille puissance de
+  deux jusqu'à 32 768.
+- Soumission : chaînes de tampons lisibles puis inscriptibles, entrée
+  écrite avant l'index ; chaîne vide, tampon nul, ordre inversé ou file
+  pleine refusés sans rien écrire.
+- Périphérique hostile : la liste libre, les chaînes et les index du pilote
+  sont privés, jamais relus de la zone partagée ; l'index des tampons
+  utilisés ne peut pas avancer plus que le nombre de chaînes en vol, un
+  identifiant doit être la tête d'une chaîne en vol (mot de 32 bits
+  entier), une longueur ne peut pas dépasser les tampons inscriptibles de
+  la chaîne ; au premier mensonge la file est cassée, refuse tout et
+  n'écrit plus rien.
+- Événements : notification du périphérique d'après son drapeau ou
+  d'après `avail_event` (`EVENT_IDX`, arithmétique modulo 2¹⁶),
+  interruptions suspendues par le drapeau ou par `used_event`.
+- Périphérique simulé (tests) : honnête, il relit ce que le pilote a
+  écrit ; adversaire, il avance ou recule l'index, rend des identifiants
+  hors file, libres, internes à une chaîne ou déjà rendus, ment sur les
+  longueurs, écrase la table, l'anneau ou toute la zone. Sous fuzzing, le
+  pilote ne rend que des têtes soumises, une fois chacune, et garde le
+  compte exact de ses descripteurs.
+- `quartz-pci` : test d'une fonction qui se désigne elle-même à une lecture
+  puis finit sa chaîne à la suivante. Un essai de retirer le relevé des
+  capacités déjà vues (un mutant y survivait) a été rattrapé par le fuzzing
+  des réponses instables, à 200 000 cas : la liste rendue portait deux fois
+  le même décalage. Le relevé est gardé, et ce cas a son test.
+- Jalon Q.1 terminé sur l'hôte. Limites connues : ni descripteurs
+  indirects, ni file compacte, ni transport sur PCI ; l'ordre des accès vu
+  par un vrai périphérique (barrières mémoire) reste à la charge de la
+  réalisation de `RingMemory` et n'est pas prouvé ici.
+
 ## 0.2.0 — 2026-12-12 · « Ce que dit une fonction »
 
 - `quartz-pci` : analyse de l'espace de configuration d'une fonction PCI,

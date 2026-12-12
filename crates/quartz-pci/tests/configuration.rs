@@ -364,6 +364,41 @@ fn capability_loop_is_refused() {
     );
 }
 
+/// Fonction dont la capacité à `0x40` se désigne elle-même à la première
+/// lecture, puis finit la chaîne à la seconde.
+struct Fickle {
+    sim: Sim,
+    asked: bool,
+}
+
+impl ConfigAccess for Fickle {
+    fn read(&mut self, offset: u16) -> u32 {
+        if offset == 0x40 && !self.asked {
+            self.asked = true;
+            return 0x0000_4009;
+        }
+        self.sim.read(offset)
+    }
+
+    fn write(&mut self, offset: u16, value: u32) {
+        self.sim.write(offset, value);
+    }
+}
+
+#[test]
+fn capability_seen_twice_is_refused_even_if_the_chain_then_ends() {
+    // Trouvé par le fuzzing des réponses instables : sans le relevé des
+    // capacités déjà vues, la liste rendue portait deux fois `0x40`.
+    let mut sim = Sim::endpoint();
+    sim.capability(0x40, 0x09, &[]);
+    let mut fickle = Fickle { sim, asked: false };
+    let header = header(&mut fickle).unwrap();
+    assert_eq!(
+        capabilities(&mut fickle, &header).unwrap_err(),
+        Error::CapabilityLoop
+    );
+}
+
 #[test]
 fn longest_possible_chain_is_accepted() {
     let mut sim = Sim::endpoint();
