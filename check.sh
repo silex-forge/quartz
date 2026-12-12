@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# Porte de qualité de Quartz : versions et documents, format, lints, tests,
+# documentation, construction sans `std`, aucune dépendance tierce, aucun
+# code C, rien de personnel, fuzzing court, Miri.
+#
+# Usage : ./check.sh              (tout)
+#         ./check.sh --no-miri    (sans Miri, pour itérer vite)
+#         ./check.sh --miri-only  (Miri seul)
+#
+# REQUIRE_MIRI=1 : échec si la chaîne de Miri manque (au lieu de sauter).
+# FUZZ_CASES : cas par campagne du fuzzing court (200 000 par défaut, 0 pour
+# sauter) ; les tests ordinaires en jouent déjà 20 000, Miri 20.
+# CARGO_BUILD_JOBS : tâches de compilation (2 par défaut).
+#
+# Sur une machine partagée, lancer dans un cgroup à mémoire plafonnée : rien
+# ici n'alloue selon une donnée hostile, un plafond atteint est un défaut.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+# Chaîne nocturne figée qui porte Miri (la chaîne stable vient de
+# `rust-toolchain.toml`).
+MIRI_TOOLCHAIN="${MIRI_TOOLCHAIN:-nightly-2026-12-06}"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+export CARGO_INCREMENTAL=0
+FUZZ_CASES="${FUZZ_CASES:-200000}"
+# Bibliothèques de logique : `no_std`, construites pour la cible nue.
+LIBRARIES=(quartz-ps2)
+
+mode="${1:-all}"
+case "$mode" in
+    all | --no-miri | --miri-only) ;;
+    *)
+        echo "usage : ./check.sh [--no-miri | --miri-only]" >&2
+        exit 2
+        ;;
+esac
+
+step() { printf '\n== %s\n' "$*"; }
+fail() {
+    echo "porte : $*" >&2
+    exit 1
+}
+
+# La version est la même partout où elle est écrite.
+versions() {
+    local version changelog readme
+    version="$(tr -d '[:space:]' <VERSION)"
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "VERSION illisible : $version"
+    grep -qx "version = \"$version\"" Cargo.toml || fail "Cargo.toml n'est pas en $version"
+    changelog="$(grep -m1 '^## ' CHANGELOG.md)"
+    [[ "$changelog" == "## $version — "????-??-??" · « "*" »" ]] ||
+        fail "tête de CHANGELOG.md : « $changelog », attendu « ## $version — AAAA-MM-JJ · « titre » »"
+    readme="$(grep -m1 '^\*\*État : ' README.md)"
+    [[ "$readme" == "**État : $version — "* ]] || fail "README.md n'annonce pas $version : $readme"
+    # Chaque crate hérite la version de l'espace de travail.
+    local manifest
+    for manifest in crates/*/Cargo.toml; do
+        grep -qx 'version.workspace = true' "$manifest" || fail "$manifest n'hérite pas la version"
+        grep -qx 'workspace = true' "$manifest" || fail "$manifest n'hérite pas les lints"
+    done
+    # Chaque lien relatif des documents mène à un fichier.
+    python3 -I scripts/liens.py
+    echo "version $version partout ; liens des documents résolus"
+}
+
+# Aucune dépendance tierce : toute crate de Cargo.lock est locale.
+no_third_party() {
+    local packages sourced
+    packages="$(grep -c '^\[\[package\]\]' Cargo.lock)"
+    sourced="$(grep -c '^source = ' Cargo.lock || true)"
+    [[ "$packages" -ge 1 ]] || fail "Cargo.lock sans crate"
+    [[ "$sourced" -eq 0 ]] || fail "Cargo.lock : $sourced crate(s) non locale(s)"
+    echo "aucune dépendance tierce : $packages crates, toutes locales"
+}
+
+# Rien de personnel dans les fichiers du dépôt (suivis, ou à suivre) : ni
+# chemin de machine, ni adresse électronique.
+nothing_personal() {
+    local found
+    found="$(git ls-files -z --cached --others --exclude-standard | xargs -0 grep -nIE '/home/[a-z]|/Users/[A-Za-z]|[A-Za-z0-9._-]+@[A-Za-z0-9-]+\.[a-z]{2,}' -- |
+        grep -vE 'actions/[a-z-]+@v[0-9]' | head -n 20 || true)"
+    [[ -z "$found" ]] || fail "chemin de machine ou adresse dans un fichier suivi :
+$found"
+    echo "ni chemin de machine ni adresse dans les fichiers du dépôt"
+}
+
+miri() {
+    step "Miri ($MIRI_TOOLCHAIN)"
+    if ! cargo "+$MIRI_TOOLCHAIN" miri --version >/dev/null 2>&1; then
+        [[ "${REQUIRE_MIRI:-0}" == 1 ]] && fail "chaîne de Miri absente ($MIRI_TOOLCHAIN)"
+        echo "Miri absent ($MIRI_TOOLCHAIN) : étape sautée (REQUIRE_MIRI=1 pour l'exiger)"
+        return
+    fi
+    cargo "+$MIRI_TOOLCHAIN" miri test --workspace --locked
+}
+
+if [[ "$mode" != --miri-only ]]; then
+    step "versions et documents"
+    versions
+
+    step "format"
+    cargo fmt --all --check
+
+    step "clippy (-D warnings)"
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+
+    step "tests"
+    cargo test --workspace --locked
+
+    step "documentation (-D warnings)"
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+
+    step "construction sans std (x86_64-unknown-none)"
+    for library in "${LIBRARIES[@]}"; do
+        grep -qx '#!\[no_std\]' "crates/$library/src/lib.rs" || fail "$library n'est pas no_std"
+        grep -qx '#!\[forbid(unsafe_code)\]' "crates/$library/src/lib.rs" ||
+            fail "$library ne verrouille pas unsafe_code"
+        cargo build -p "$library" --target x86_64-unknown-none --locked
+    done
+
+    step "aucune dépendance tierce"
+    no_third_party
+
+    # Aucun code C (décision du 2026-12-11) : voir l'en-tête du script pour
+    # la politique et pour ce que le contrôle ne voit pas.
+    step "aucun code C (scripts/aucun-c.py)"
+    python3 -I scripts/aucun-c.py
+
+    step "rien de personnel"
+    nothing_personal
+
+    if [[ "$FUZZ_CASES" != 0 ]]; then
+        step "fuzzing court ($FUZZ_CASES cas par campagne)"
+        QUARTZ_FUZZ_CASES="$FUZZ_CASES" cargo test --workspace --locked --release -- fuzz_
+    fi
+fi
+
+if [[ "$mode" != --no-miri ]]; then
+    miri
+fi
+
+printf '\nporte : verte (%s)\n' "$mode"

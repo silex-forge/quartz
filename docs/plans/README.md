@@ -1,0 +1,25 @@
+# Plans par jalon
+
+Chaque plan dit ce qui est livré, comment c'est prouvé, ce qui reste à
+prouver ailleurs, et ce qu'il exige de Basalte
+([exigences QB](../design/exigences-basalte.md)). La conception est dans
+[`../design/conception.md`](../design/conception.md).
+
+| Jalon | Plan | État |
+|---|---|---|
+| Q.1 | [logique pure sur l'hôte](jalon-q1-logique-hote.md) | en cours (0.1.0 : PS/2) |
+| Q.2 | [tampon d'écran](jalon-q2-tampon-ecran.md) | à faire |
+| Q.3 | [contrôleur i8042, clavier et souris](jalon-q3-i8042.md) | à faire ; bloqué sous QEMU par QB-1 et QB-2 |
+| Q.4 | [PCI/ECAM : énumération](jalon-q4-pci.md) | à faire |
+| Q.5 | [transport virtio](jalon-q5-virtio-transport.md) | à faire |
+| Q.6 | [virtio-blk](jalon-q6-virtio-blk.md) | à faire |
+| Q.7 | [virtio-input](jalon-q7-virtio-input.md) | à faire |
+| Q.8 | [virtio-gpu 2D](jalon-q8-virtio-gpu.md) | à faire |
+
+Plus tard, sans plan encore : NVMe, AHCI, USB HID (xHCI). Ils demandent du
+matériel réel ou des émulations que le banc n'a pas.
+
+Règles communes : TDD ; périphérique simulé qui ment et campagne de fuzzing
+pour chaque crate de logique ; chaque commit est une version, avec son
+entrée en tête du journal ; la porte `./check.sh` est verte avant chaque
+commit.

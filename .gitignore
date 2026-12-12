@@ -1,0 +1,10 @@
+# Construction Rust
+/target/
+**/*.rs.bk
+
+# Éditeurs et système
+.idea/
+.vscode/
+*.swp
+.DS_Store
+__pycache__/

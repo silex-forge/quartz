@@ -1,0 +1,50 @@
+# Quartz : les pilotes en espace utilisateur de Silex.
+#
+# Chaque crate de logique est pure (`no_std`, sans `alloc`, sans `unsafe`,
+# sans entrée-sortie) et testée sur l'hôte. Aucune dépendance tierce, ni à
+# l'exécution, ni en développement.
+[workspace]
+resolver = "3"
+members = [
+    "crates/quartz-essai",
+    "crates/quartz-ps2",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/silex-forge/quartz"
+rust-version = "1.96"
+publish = false
+
+[workspace.dependencies]
+quartz-essai = { path = "crates/quartz-essai" }
+
+# `unsafe_code` est refusé partout ; chaque bibliothèque le verrouille en
+# plus par `#![forbid(unsafe_code)]`.
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "deny"
+
+# Le code des bibliothèques ne peut ni paniquer, ni déborder, ni indexer
+# sans vérifier : un périphérique est hostile, et ce qu'il écrit arrive ici.
+[workspace.lints.clippy]
+arithmetic_side_effects = "deny"
+indexing_slicing = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+
+# Les campagnes de fuzzing tournent dans les tests : optimisées, mais avec
+# les contrôles de débordement.
+[profile.test]
+opt-level = 2
+overflow-checks = true
+
+[profile.release]
+overflow-checks = true
+debug = 1

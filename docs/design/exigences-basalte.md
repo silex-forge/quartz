@@ -1,0 +1,41 @@
+# Exigences pour Basalte
+
+Ce qu'un pilote hors du noyau exige de Basalte et qui manque. Ce sont des
+exigences à porter chez Basalte, **pas à contourner ici**.
+
+État du noyau lu le 2026-12-12 : Basalte 0.6.23 (jalon 1.7 en cours),
+révision `b2e9fc5`. « Vérifié » : cherché dans les sources à cette révision
+(`user/sys`, `lib/abi`, `kernel/src`). « Repris » : écart déjà consigné par
+Silex (étape 2, écarts E1 à E9, relevés sur le noyau du 2026-12-09), non
+revérifié ligne à ligne ici.
+
+| N° | Exigence | Pour quel jalon | État |
+|---|---|---|---|
+| **QB-1** | **Objet de ports d'entrée-sortie** borné à une liste de ports (`0x60`, `0x64` pour le contrôleur i8042), avec lecture et écriture d'un octet ; jamais un accès général aux ports | Q.3 | **absent** (vérifié : aucun appel ni objet de port ; un `IoPort` n'est que proposé par Silex, pour le seul service d'arrêt) |
+| **QB-2** | **Interruptions héritées** : une `Interrupt` liée à une ligne de l'IOAPIC (clavier : IRQ 1, souris : IRQ 12, redirections du MADT appliquées), livrée par notification, démasquée à l'acquittement | Q.3 | **absent** (vérifié : `interrupt_create(racine, cœur)` ne donne que des vecteurs pour messages MSI ; le noyau masque toutes les entrées des IOAPIC) |
+| **QB-3** | **Géométrie du tampon GOP** en espace utilisateur : largeur, hauteur, pas, format (écart E4 de Silex) | Q.2 | **absent** (vérifié : `init` reçoit la `Memory` du tampon, capacité 4, sans géométrie) |
+| **QB-4** | **Cession de l'écran** : quand un pilote prend le tampon, le noyau cesse d'y dessiner sa console, sauf l'écran de panique ; règle écrite et testée | Q.2 | à définir (vérifié : la console du noyau dessine dans ce tampon ; aucune cession cherchée ni trouvée) |
+| **QB-5** | **Fin du jalon 1.7** : `init`, manifeste, surveillance et relance, tables ACPI lisibles (N10) — sans quoi aucun processus pilote ne peut être lancé ni relancé | Q.2 et suivants | en cours chez Basalte |
+| **QB-6** | **Plusieurs cœurs** (jalon 1.8), interruptions dirigées vers un cœur, et **affinité par fil** (écart E2 : `ThreadSpec` n'a pas de masque de cœurs — vérifié) | Q.6 | à faire (1.8) ; affinité par fil absente |
+| **QB-7** | **IOMMU** : traduction DMA par fonction et remappage des interruptions (écart E1). Sans elle, un pilote DMA compromis lit et écrit toute la mémoire | Q.6 à Q.8 | absent (vérifié : aucun appel d'attache DMA) ; jalon 2.5 de Silex |
+| **QB-8** | **Révocation des projections** d'une `Memory` dérivée (écart E3) : après la relance d'un pilote, un ancien client ne doit plus voir ses anneaux | Q.6 | absent (vérifié : aucun appel de révocation de mémoire) |
+| **QB-9** | **Mort d'un superviseur = mort de ses descendants**, même spontanée (écart E8) : aucun pilote orphelin ne garde un périphérique | Q.4 | repris, à confirmer |
+| **QB-10** | **Attente courte** sans attendre le battement (écart E5) : délais du contrôleur i8042 et remise à zéro d'un périphérique virtio, de l'ordre de la milliseconde | Q.3, Q.5 | repris (résolution du battement seulement) |
+| **QB-11** | **Banc `irq-latency`** : coût mesuré d'une interruption livrée à un processus (estimé à 1 µs dans le dossier du placement des pilotes, jamais mesuré) ; les seuils K-A1 et K-A4 en dépendent | Q.6, Q.7 | absent (repris) |
+| **QB-12** | **ABI consommable par un autre dépôt** : `basalte-abi` et `basalte-sys` épinglables par révision (dépôt git de l'organisation), avec une règle de compatibilité écrite ; aujourd'hui ce sont des crates internes | premier processus pilote (Q.2) | à décider (vérifié : crates présentes, `publish = false`, aucune règle de compatibilité lue) |
+
+## Déjà offert (rien à demander)
+
+Relevé par Silex et recoupé ici sur la liste des appels de `basalte-sys` :
+dérivation d'une `Memory` de périphérique avec l'attribut de cache
+(`memory_derive`), adresse physique d'une part DMA (`memory_physical`),
+`interrupt_create`, `interrupt_bind` vers une notification, `interrupt_ack`,
+`interrupt_msi_message`, `notification_create`, `wait` avec échéance,
+`endpoint_create`, `call`, `receive`, `reply_receive`, `process_create`,
+`process_grant`, `process_kill`, `process_set_budget`, `clock_now`.
+
+## Ce qui n'est pas pour Basalte
+
+L'accès volatil et atomique aux fenêtres partagées, les fils et les verrous
+(`silex-rt`), le lancement d'un processus (`silex-spawn`) et les messages
+typés (`silex-ipc`) sont attendus de Silex, pas du noyau.

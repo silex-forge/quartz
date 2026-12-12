@@ -1,0 +1,15 @@
+[package]
+name = "quartz-ps2"
+description = "Logique pure du clavier et de la souris PS/2 : décodeur du jeu de codes 2, état du clavier, paquets de la souris"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+quartz-essai.workspace = true
+
+[lints]
+workspace = true

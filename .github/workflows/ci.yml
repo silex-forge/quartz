@@ -1,0 +1,51 @@
+# Intégration continue de Quartz : les mêmes étapes que ./check.sh, en deux
+# travaux parallèles (vérifications sur la chaîne stable ; Miri sur la chaîne
+# nocturne figée).
+name: ci
+
+# Pas de déclencheur sur les tags : un tag ne se pose que sur un SHA déjà
+# vert de main.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Chaîne nocturne figée qui porte Miri : la même que dans check.sh.
+  MIRI_TOOLCHAIN: nightly-2026-12-06
+
+jobs:
+  check:
+    name: versions, fmt, clippy, tests, doc, no_std, aucune dépendance, aucun C, fuzzing court
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # Sans argument, rustup installe la chaîne de rust-toolchain.toml
+      # (1.96.0, rustfmt, clippy, cible x86_64-unknown-none).
+      - name: Chaîne de rust-toolchain.toml
+        run: rustup toolchain install
+      - name: ./check.sh --no-miri
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: ./check.sh --no-miri
+
+  miri:
+    name: Miri
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Chaîne nocturne et Miri
+        run: |
+          rustup toolchain install
+          rustup toolchain install "$MIRI_TOOLCHAIN" --profile minimal --component miri,rust-src
+          cargo "+$MIRI_TOOLCHAIN" miri setup
+      - name: ./check.sh --miri-only
+        env:
+          REQUIRE_MIRI: "1"
+        run: ./check.sh --miri-only
