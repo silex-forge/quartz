@@ -1,0 +1,17 @@
+[package]
+name = "quartz-image"
+description = "Outil de l'hôte : assemble l'image de démarrage de Basalte avec les services de Quartz"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+basalte-bootimg = { path = "../../target/basalte/lib/bootimg" }
+basalte-elf = { path = "../../target/basalte/lib/elf" }
+basalte-manifest = { path = "../../target/basalte/lib/manifest" }
+
+[lints]
+workspace = true

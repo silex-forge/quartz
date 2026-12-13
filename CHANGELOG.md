@@ -3,6 +3,46 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.10.0 — 2026-12-13 · « Le premier pilote qui tourne »
+
+Jalon Q.3, seconde moitié : le service PS/2 sur Basalte, sous QEMU.
+
+- `quartz_ps2::driver`, logique de la boucle du pilote, sur l'hôte :
+  `Driver::start` (mise en service et un décodeur par périphérique qui
+  répond), `Driver::pump` (256 octets au plus par appel, triés par port,
+  décodés, rendus en `Event`), `Driver::silence` quand la souris se tait
+  au milieu d'un paquet (`mouse::Decoder::in_packet`, nouveau). Un octet
+  abîmé remet le décodeur de son port au début ; un clavier qui redémarre
+  (`AA`) ou perd son état donne `Event::KeyboardLost` — cas trouvé par la
+  campagne, qui a vu deux appuis sans relâchement. 7 essais de plus (29).
+- `services/`, espace de travail à part, lié au Basalte de `basalte.rev`
+  (0.7.4, `33c20c5`) :
+  - `quartz-ps2d`, binaire `no_std` : ports `0x60` et `0x64` par
+    `ioports_read` et `ioports_write`, attente courte par `spin_delay`,
+    lignes 1 et 12 liées à une notification, acquittées après la lecture ;
+    paquet de souris abandonné après 100 ms de silence ; toute erreur finit
+    le processus, que son superviseur relance (`restart = 5/30s`). Un seul
+    attribut `unsafe` : le nom du point d'entrée ;
+  - `quartz-image`, outil de l'hôte : image de démarrage faite de l'`init`
+    de Basalte, des services et du manifeste validé puis relu.
+- `scripts/basalte.sh` (clone épinglé, jamais le dépôt source),
+  `scripts/services.sh` (service, image, partition), `scripts/essai-ps2.py`
+  (scénario).
+- **Prouvé sous QEMU 11.1** : le service annonce le clavier (jeu 2) et la
+  souris (molette, cinq boutons), puis rend A, Maj gauche tenue pendant Z,
+  flèche droite (préfixe `E0`), un mouvement (+7, −5), le bouton gauche et
+  un cran de molette, injectés par le moniteur.
+- Non prouvé : aucun contrôleur réel ; le scénario n'a pas été vu rouge
+  par mutation du service ; relance après une mort du pilote non essayée ;
+  les événements n'ont pas de consommateur (interface avec le compositeur
+  à arrêter) ; les voyants du clavier ne sont pas pilotés ; mutants, Miri
+  et fuzzing long du contrôleur et de la boucle : à la clôture du jalon.
+- Porte : `./check.sh` contrôle aussi la version, le format et les lints
+  de `services/` quand le clone de Basalte est là.
+- Exigences pour Basalte : QB-1, QB-2 et QB-10 **essayées** et tenues
+  (ports, lignes 1 et 12, attente courte) ; QB-14 ajoutée (assembler une
+  image avec des programmes d'un autre dépôt).
+
 ## 0.9.0 — 2026-12-13 · « Le contrôleur i8042 »
 
 Jalon Q.3, première moitié : la logique du contrôleur, sur l'hôte.

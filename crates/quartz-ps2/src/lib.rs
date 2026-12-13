@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod controller;
+pub mod driver;
 pub mod keyboard;
 pub mod mouse;
 mod set2;

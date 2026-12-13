@@ -1,7 +1,10 @@
 # Jalon Q.3 — contrôleur i8042, clavier et souris PS/2
 
-État : **logique du contrôleur faite sur l'hôte (0.9.0)** (`quartz_ps2::controller`) ;
-le processus pilote suit.
+État : **service en marche sous QEMU (0.10.0)** : `quartz_ps2::controller` et
+`quartz_ps2::driver` sur l'hôte, `quartz-ps2d` sur Basalte, scénario
+`scripts/essai-ps2.py` vert. Restent : le consommateur des événements
+(interface avec le compositeur), un contrôleur réel, la relance après une
+mort, les voyants, et la clôture (mutants, Miri, fuzzing long).
 
 ## Livré
 

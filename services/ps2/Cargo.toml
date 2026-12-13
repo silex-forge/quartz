@@ -1,0 +1,27 @@
+[package]
+name = "quartz-ps2d"
+description = "Service de Basalte : pilote du contrôleur i8042, du clavier et de la souris PS/2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "quartz-ps2d"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# Écrit chaque événement dans le journal du noyau : pour les scénarios
+# seulement. Un service livré ne journalise jamais une frappe.
+trace = []
+
+[dependencies]
+basalte-sys = { path = "../../target/basalte/user/sys" }
+quartz-ps2 = { path = "../../crates/quartz-ps2" }
+
+[lints]
+workspace = true

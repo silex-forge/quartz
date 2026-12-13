@@ -62,6 +62,7 @@ versions() {
         grep -qx 'version.workspace = true' "$manifest" || fail "$manifest n'hérite pas la version"
         grep -qx 'workspace = true' "$manifest" || fail "$manifest n'hérite pas les lints"
     done
+    grep -qx "version = \"$version\"" services/Cargo.toml || fail "services/Cargo.toml n'est pas en $version"
     # Chaque page du manuel porte la version.
     local page
     for page in docs/manual/*.html; do
@@ -91,6 +92,26 @@ nothing_personal() {
     [[ -z "$found" ]] || fail "chemin de machine ou adresse dans un fichier suivi :
 $found"
     echo "ni chemin de machine ni adresse dans les fichiers du dépôt"
+}
+
+# Services (espace de travail à part, lié au Basalte de `basalte.rev`) :
+# format et lints, si le clone est là (`scripts/basalte.sh`).
+services() {
+    step "services (format, clippy)"
+    if [[ ! -d target/basalte/.git ]]; then
+        echo "clone de Basalte absent : étape sautée (scripts/basalte.sh d'abord)"
+        return
+    fi
+    [[ "$(git -C target/basalte rev-parse HEAD)" == "$(tr -d '[:space:]' <basalte.rev)" ]] ||
+        fail "target/basalte n'est pas à la révision de basalte.rev"
+    cargo fmt --manifest-path services/Cargo.toml --all --check
+    CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
+        --locked -p quartz-image -- -D warnings
+    local features
+    for features in "" trace; do
+        CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
+            --locked -p quartz-ps2d --target x86_64-unknown-none --features "$features" -- -D warnings
+    done
 }
 
 miri() {
@@ -132,6 +153,8 @@ if [[ "$mode" != --miri-only ]]; then
 
     step "tests"
     cargo test --workspace --locked
+
+    services
 
     step "documentation (-D warnings)"
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked

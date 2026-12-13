@@ -15,7 +15,7 @@
     <p class="brand">
       <a href="index.html">Quartz</a>
       <span class="sub">Manuel</span>
-      <span class="version">0.9.0</span>
+      <span class="version">0.10.0</span>
     </p>
     <nav class="site-nav" aria-label="Pages du manuel">
       <ul>
@@ -67,7 +67,7 @@
         </div>
         <aside class="callout planned" aria-label="Prévu">
           <p class="callout-title">Prévu</p>
-          <p>Ces processus attendent de Basalte ce que liste <code>docs/design/exigences-basalte.md</code> (QB-1 à QB-13). Ports bornés, interruptions héritées, attente courte et géométrie de l'écran sont offerts depuis Basalte 0.7.1 ; restent l'ABI publiée, l'IOMMU, la révocation, l'affinité par fil.</p>
+          <p>Ces processus attendent de Basalte ce que liste <code>docs/design/exigences-basalte.md</code> (QB-1 à QB-13). Ports bornés, interruptions héritées, attente courte et géométrie de l'écran sont offerts depuis Basalte 0.7.1 ; restent l'ABI publiée, l'IOMMU, la révocation, l'affinité par fil. Le pilote PS/2 tourne déjà (0.10.0) : <code>scripts/services.sh ps2 trace</code> construit sa partition de démarrage contre le Basalte de <code>basalte.rev</code>, <code>scripts/essai-ps2.py</code> le prouve sous QEMU. La fonctionnalité <code>trace</code> écrit chaque frappe dans le journal du noyau : pour les scénarios seulement.</p>
         </aside>
       </section>
 

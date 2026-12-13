@@ -139,6 +139,13 @@ impl Decoder {
         self.anomalies
     }
 
+    /// Un paquet est-il commencé et pas fini ? Le pilote s'en sert pour
+    /// appeler [`Decoder::reset`] après un silence.
+    #[must_use]
+    pub const fn in_packet(&self) -> bool {
+        self.filled != 0
+    }
+
     /// Donne un octet reçu de la souris ; rend le paquet qu'il termine.
     pub fn feed(&mut self, byte: u8) -> Option<Motion> {
         if self.filled == 0 && byte & 0x08 == 0 {

@@ -5,9 +5,9 @@ un système d'exploitation écrit en Rust autour du micro-noyau à capacités
 Basalte (x86_64, UEFI). Chaque pilote vit **hors du noyau**, dans son propre
 processus confiné, avec les seuls droits de son périphérique.
 
-**État : 0.9.0 — jalons Q.1, Q.2 et Q.5 à Q.7 faits sur l'hôte (logique pure), contrôleur i8042 du jalon Q.3 aussi.** Aucun
-pilote ne tourne encore : ce dépôt contient de la logique
-testée sur l'hôte, pas encore de processus pour Basalte.
+**État : 0.10.0 — un premier pilote tourne : le service PS/2 (clavier et souris) sur Basalte, sous QEMU.** Les
+autres jalons (Q.1, Q.2, Q.5 à Q.7) sont de la logique testée sur l'hôte,
+sans processus encore.
 
 ## À lire avant tout : ce qui existe, ce qui n'existe pas
 
@@ -26,11 +26,22 @@ mutants, Miri) :
 | `quartz-essai` | Banc d'essai : générateur déterministe, campagnes de fuzzing aléatoires et campagnes guidées par des marques déclarées (dépendance de développement seulement) |
 | `quartz-banc` | Ce que les tests de plusieurs crates partagent : fonction PCI simulée, file virtio simulée (honnête ou adversaire), constantes et dispositions tirées des en-têtes publiés de Linux (dépendance de développement seulement) |
 
+Ce qui tourne sur Basalte, prouvé par un scénario QEMU :
+
+| Service | Contenu | Preuve |
+|---|---|---|
+| `quartz-ps2d` (`services/ps2`) | Pilote du contrôleur i8042 : reçoit du manifeste les ports `0x60` et `0x64` et les lignes 1 et 12, met le contrôleur en service (`quartz_ps2::controller`), attend les deux interruptions, décode clavier et souris (`quartz_ps2::driver`) | `scripts/essai-ps2.py` : quatre touches (dont une tenue et une à préfixe `E0`), un mouvement, un bouton et la molette injectés par le moniteur de QEMU sont rendus tels quels |
+
+Ses limites : les événements n'ont **pas encore de consommateur** —
+l'interface avec le compositeur n'est pas arrêtée ; hors de la
+fonctionnalité `trace` des scénarios, ils sont décodés puis jetés. Rien
+n'est prouvé sur un contrôleur réel. Voir « Services » plus bas.
+
 Ce qui **n'existe pas** :
 
-- aucun processus pilote, aucun appel à Basalte, aucune entrée-sortie réelle :
-  rien ici n'a touché un contrôleur i8042, un bus PCI ni un périphérique
-  virtio, même sous QEMU ;
+- aucun autre processus pilote : rien ici n'a touché un bus PCI ni un
+  périphérique virtio, même sous QEMU, et l'écran n'a pas encore son
+  service ;
 - les descripteurs indirects et la file compacte de virtio (refusés à la
   négociation, par décision) ; les capacités PCI étendues et le parcours des bus ; le processus pilote du tampon
   d'écran, le pilote du contrôleur i8042, l'énumération PCI, les pilotes
@@ -140,6 +151,25 @@ bibliothèque standard et la chaîne Rust elles-mêmes (sur l'hôte, `std` se
 lie à la libc du système ; les bibliothèques de Quartz, `no_std`, ne s'y
 lient pas), l'éditeur de liens, `RUSTFLAGS` et la configuration de Cargo
 hors du dépôt, une source lue par un moyen que son analyse ne connaît pas.
+
+## Services
+
+`services/` est un espace de travail à part : ses binaires dépendent de
+Basalte, pris à la révision écrite dans `basalte.rev`. Les bibliothèques de
+`crates/` n'en dépendent pas.
+
+```sh
+scripts/basalte.sh               # clone épinglé dans target/basalte, chargeur, noyau, init
+scripts/services.sh ps2 trace    # service, image de démarrage, partition dans target/essai/ps2/esp
+python3 -I scripts/essai-ps2.py target/essai/ps2/esp target/essai/ps2
+```
+
+`scripts/basalte.sh` clone le dépôt frère `../basalte` (ou
+`QUARTZ_BASALTE_SOURCE`, ou le dépôt public) sans jamais le modifier.
+`quartz-image` (`services/image`) assemble l'image : l'`init` de Basalte,
+les services, et le manifeste de `services/manifests/` validé puis relu.
+La fonctionnalité `trace` fait écrire chaque événement dans le journal du
+noyau : pour les scénarios seulement, jamais dans un service livré.
 
 ## Documents
 

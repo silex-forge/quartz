@@ -15,7 +15,10 @@ use quartz_essai::{XorShift, campaign};
 use quartz_ps2::controller::{
     Byte, DRAIN_MAX, Devices, Error, Fault, Port, SENDS, Source, initialize, poll, send,
 };
+use quartz_ps2::driver::{Driver, Event, PUMP_MAX};
+use quartz_ps2::keyboard::Transition;
 use quartz_ps2::mouse::Protocol;
+use quartz_ps2::{Key, mouse};
 
 /// Appels aux ports (attentes comprises) au plus pour une mise en service,
 /// quoi que réponde le contrôleur : la borne que tient la logique.
@@ -880,4 +883,212 @@ impl Port for WriteGuard {
     fn pause(&mut self) {
         self.sim.pause();
     }
+}
+
+// --- Boucle du pilote -------------------------------------------------------
+
+fn started() -> (Sim, Driver) {
+    let mut sim = Sim::new();
+    let (driver, devices) = Driver::start(&mut sim).unwrap();
+    assert_eq!(devices, both(Protocol::Wheel));
+    (sim, driver)
+}
+
+fn pump(sim: &mut Sim, driver: &mut Driver) -> Vec<Event> {
+    let mut events = Vec::new();
+    let more = driver.pump(sim, &mut |event| events.push(event)).unwrap();
+    assert!(!more);
+    events
+}
+
+fn keys(events: &[Event]) -> Vec<(Key, Transition)> {
+    events
+        .iter()
+        .map(|event| match event {
+            Event::Key(key) => (key.key, key.transition),
+            other => panic!("pas une touche : {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn bytes_of_both_ports_are_decoded_each_by_its_own_decoder() {
+    let (mut sim, mut driver) = started();
+    assert_eq!(pump(&mut sim, &mut driver), []);
+    // A enfoncée (1C), un paquet de souris entrelacé, A relâchée (F0 1C).
+    for (byte, auxiliary) in [
+        (0x1C, false),
+        (0x29, true),
+        (0xF0, false),
+        (0x05, true),
+        (0xFD, true),
+        (0x1C, false),
+        (0x01, true),
+    ] {
+        sim.output.push_back((byte, auxiliary));
+    }
+    let events = pump(&mut sim, &mut driver);
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert_eq!(
+        // Le paquet de la souris finit après le relâchement.
+        keys(&events[..2]),
+        [
+            (Key::A, Transition::Pressed),
+            (Key::A, Transition::Released)
+        ]
+    );
+    let Event::Mouse(motion) = events[2] else {
+        panic!("{events:?}");
+    };
+    assert_eq!((motion.dx, motion.dy, motion.wheel), (5, -3, 1));
+    assert!(motion.buttons.left());
+    assert!(!driver.mouse_in_packet());
+}
+
+#[test]
+fn a_silence_in_the_middle_of_a_packet_starts_a_new_one() {
+    let (mut sim, mut driver) = started();
+    sim.output.push_back((0x08, true));
+    sim.output.push_back((0x7F, true));
+    assert_eq!(pump(&mut sim, &mut driver), []);
+    assert!(driver.mouse_in_packet());
+    driver.silence();
+    assert!(!driver.mouse_in_packet());
+    for byte in [0x0A, 0x02, 0x00, 0x00] {
+        sim.output.push_back((byte, true));
+    }
+    let events = pump(&mut sim, &mut driver);
+    let [Event::Mouse(motion)] = events[..] else {
+        panic!("{events:?}");
+    };
+    assert_eq!((motion.dx, motion.dy), (2, 0));
+    assert!(motion.buttons.right() && !motion.buttons.left());
+}
+
+#[test]
+fn a_damaged_byte_restarts_the_decoder_of_its_port() {
+    let (mut sim, mut driver) = started();
+    // Souris : deux octets, puis un octet abîmé ; le paquet est abandonné.
+    sim.output.push_back((0x08, true));
+    sim.output.push_back((0x10, true));
+    assert_eq!(pump(&mut sim, &mut driver), []);
+    sim.output.push_back((0x55, true));
+    sim.damage = 0x80;
+    assert_eq!(pump(&mut sim, &mut driver), []);
+    assert!(!driver.mouse_in_packet());
+    // Clavier : un préfixe de relâchement, puis un octet abîmé : l'état
+    // est perdu, et le code suivant est un appui, pas un relâchement.
+    sim.output.push_back((0x1C, false));
+    assert_eq!(
+        keys(&pump(&mut sim, &mut driver)),
+        [(Key::A, Transition::Pressed)]
+    );
+    sim.output.push_back((0xF0, false));
+    assert_eq!(pump(&mut sim, &mut driver), []);
+    sim.output.push_back((0x1C, false));
+    sim.damage = 0x40;
+    assert_eq!(pump(&mut sim, &mut driver), [Event::KeyboardLost]);
+    sim.output.push_back((0x1B, false));
+    assert_eq!(
+        keys(&pump(&mut sim, &mut driver)),
+        [(Key::S, Transition::Pressed)]
+    );
+}
+
+#[test]
+fn a_keyboard_that_restarts_loses_its_held_keys() {
+    let (mut sim, mut driver) = started();
+    sim.output.push_back((0x1C, false));
+    assert_eq!(
+        keys(&pump(&mut sim, &mut driver)),
+        [(Key::A, Transition::Pressed)]
+    );
+    // AA : le clavier annonce la réussite de son autotest, il a redémarré.
+    sim.output.push_back((0xAA, false));
+    assert_eq!(pump(&mut sim, &mut driver), [Event::KeyboardLost]);
+    sim.output.push_back((0x1C, false));
+    assert_eq!(
+        keys(&pump(&mut sim, &mut driver)),
+        [(Key::A, Transition::Pressed)]
+    );
+}
+
+#[test]
+fn bytes_of_an_absent_device_are_dropped() {
+    let mut sim = Sim::new();
+    sim.mouse = None;
+    sim.keyboard = None;
+    let (mut driver, devices) = Driver::start(&mut sim).unwrap();
+    assert_eq!(
+        devices,
+        Devices {
+            keyboard: false,
+            mouse: None
+        }
+    );
+    for byte in [0x1C, 0xF0, 0x1C] {
+        sim.output.push_back((byte, false));
+        sim.output.push_back((0x08, true));
+    }
+    assert_eq!(pump(&mut sim, &mut driver), []);
+    assert!(sim.output.is_empty());
+    assert!(!driver.mouse_in_packet());
+}
+
+#[test]
+fn a_pump_is_bounded_and_says_when_more_may_wait() {
+    let (mut sim, mut driver) = started();
+    sim.chatty = true;
+    let before = sim.operations;
+    let mut count = 0_u32;
+    assert_eq!(driver.pump(&mut sim, &mut |_| count += 1), Ok(true));
+    assert_eq!(sim.operations - before, 2 * PUMP_MAX as usize);
+    sim.fault_after = Some(sim.operations);
+    assert_eq!(driver.pump(&mut sim, &mut |_| count += 1), Err(Error::Port));
+}
+
+/// Campagne : octets, ports et erreurs quelconques après une mise en
+/// service honnête. Rien ne panique ; l'état que disent les événements du
+/// clavier reste cohérent (jamais deux appuis sans relâchement), et un
+/// paquet de souris reste dans les bornes du protocole.
+#[test]
+fn fuzz_driver_events_stay_consistent_under_hostile_bytes() {
+    campaign("i8042-pilote", |rng| {
+        let mut sim = Sim::new();
+        let best = [0, 3, 4][rng.index(3)];
+        sim.mouse.as_mut().unwrap().best = best;
+        let (mut driver, _) = Driver::start(&mut sim).unwrap();
+        let mut held = std::collections::BTreeSet::new();
+        for _ in 0..rng.below(64) {
+            for _ in 0..rng.below(6) {
+                sim.output.push_back((rng.byte(), rng.chance(1, 2)));
+            }
+            if rng.chance(1, 8) {
+                sim.damage = [0x40, 0x80][rng.index(2)];
+            }
+            if rng.chance(1, 8) {
+                driver.silence();
+                assert!(!driver.mouse_in_packet());
+            }
+            let mut events = Vec::new();
+            driver
+                .pump(&mut sim, &mut |event| events.push(event))
+                .unwrap();
+            for event in events {
+                match event {
+                    Event::Key(key) => match key.transition {
+                        Transition::Pressed => assert!(held.insert(key.key.usage())),
+                        Transition::Repeated => assert!(held.contains(&key.key.usage())),
+                        Transition::Released => assert!(held.remove(&key.key.usage())),
+                    },
+                    Event::KeyboardLost => held.clear(),
+                    Event::Mouse(motion) => {
+                        assert!((-256..=255).contains(&motion.dx));
+                        assert!((-256..=255).contains(&motion.dy));
+                        let _: mouse::Buttons = motion.buttons;
+                    }
+                }
+            }
+        }
+    });
 }
