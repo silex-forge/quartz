@@ -3,8 +3,10 @@
 # une partition de démarrage par manifeste de `services/manifests/`.
 #
 # Usage : scripts/services.sh <manifeste sans extension> [fonctionnalité…]
-#   scripts/services.sh ps2 trace
-# Résultat : target/essai/<manifeste>/esp (chargeur, noyau, image).
+#   scripts/services.sh pilotes
+#   scripts/services.sh pilotes quartz-ps2d/essai-mort
+# Une fonctionnalité se nomme avec son paquet. Résultat :
+# target/essai/<manifeste>/esp (chargeur, noyau, image).
 #
 # Commande lourde : sur une machine partagée, à lancer sous un plafond de
 # mémoire.
@@ -28,7 +30,8 @@ export CARGO_TARGET_DIR="$PWD/target/services"
 sep=$'\x1f'
 CARGO_ENCODED_RUSTFLAGS="-C${sep}relocation-model=pie${sep}-C${sep}link-arg=-zseparate-loadable-segments" \
     cargo build --manifest-path services/Cargo.toml --locked --release \
-    --target x86_64-unknown-none -p quartz-ps2d ${features:+--features "$features"}
+    --target x86_64-unknown-none -p quartz-ps2d -p quartz-fbd -p quartz-witness \
+    ${features:+--features "$features"}
 
 work="target/essai/$name"
 rm -rf "$work/esp"
@@ -36,4 +39,6 @@ mkdir -p "$work"
 cp -r target/basalte/target/run/esp "$work/esp"
 cargo run --manifest-path services/Cargo.toml --locked --release -q -p quartz-image -- \
     target/basalte/target/quartz-out/boot.img "$manifest" "$work/esp/silex/boot.img" \
-    "quartz-ps2d=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-ps2d"
+    "quartz-ps2d=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-ps2d" \
+    "quartz-fbd=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-fbd" \
+    "quartz-witness=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-witness"

@@ -15,7 +15,7 @@
     <p class="brand">
       <a href="index.html">Quartz</a>
       <span class="sub">Manuel</span>
-      <span class="version">0.10.0</span>
+      <span class="version">0.11.0</span>
     </p>
     <nav class="site-nav" aria-label="Pages du manuel">
       <ul>
@@ -36,6 +36,7 @@
         <li><a href="dev.html#regles">Règles</a></li>
         <li><a href="dev.html#traits">Les traits d'entrée-sortie</a></li>
         <li><a href="dev.html#sortie">La surface de sortie</a></li>
+        <li><a href="dev.html#protocoles">Parler à un pilote</a></li>
         <li><a href="dev.html#porte">La porte de qualité</a></li>
         <li><a href="dev.html#fuzzing">Fuzzing</a></li>
         <li><a href="dev.html#mutants">Mutants</a></li>
@@ -90,6 +91,17 @@ let mut damage = Damage::new(&amp;geometry);
 damage.add(RawRect { x0, y0, x1, y1 });       // rogné, borné
 presenter.present(&amp;frame, &amp;mut screen, &amp;damage)?;
 presenter.move_cursor(&amp;frame, &amp;mut screen, x, y)?;</code></pre>
+      </section>
+
+      <section id="protocoles" aria-labelledby="protocoles-titre">
+        <h2 id="protocoles-titre">Parler à un pilote</h2>
+        <p>Un client parle à un pilote par les messages de Basalte : il appelle, le pilote répond aussitôt, quatre mots dans chaque sens et au plus une poignée. Les deux protocoles (entrées, écran) sont décrits mot par mot dans <code>docs/design/protocoles.md</code> ; la crate <code>quartz-wire</code> en tient les deux côtés, sans appel au noyau.</p>
+        <ul>
+          <li><strong>Entrées</strong> : <code>quartz_wire::input::Client::next(&amp;mut link)</code> rend <code>Key</code>, <code>Pointer</code> ou <code>Lost</code>, s'abonne seul et se réabonne après la relance du pilote. Le client attend la notification <em>à échéance</em> : un pilote relancé ne peut pas le réveiller.</li>
+          <li><strong>Écran</strong> : <code>quartz_wire::screen::acquire(&amp;mut link)</code> rend une géométrie vérifiée contre la mémoire reçue, et sa poignée à projeter.</li>
+          <li><strong>Le lien</strong> : le client réalise <code>input::Link</code> et <code>screen::Link</code> au-dessus de son <code>basalte-sys</code> ; <code>services/rt/src/lib.rs</code> (<code>InputLink</code>, <code>ScreenLink</code>, <code>Buffer</code>) est le modèle à recopier, <code>services/witness</code> l'exemple complet.</li>
+        </ul>
+        <p>Côté pilote, <code>input::Outbox</code> et <code>screen::Offer</code> décident de chaque réponse ; le service ne fait que les appels. Scénarios : <code>scripts/essai-pilotes.py</code> (variantes <code>entrees</code>, <code>mort</code>, <code>ecran</code>) ; <code>scripts/mutants-services.py</code> abîme le pilote PS/2 sur une copie et attend que le scénario devienne rouge.</p>
       </section>
 
       <section id="porte" aria-labelledby="porte-titre">

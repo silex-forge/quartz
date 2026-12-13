@@ -1,37 +1,42 @@
 //! Pilote PS/2 de Quartz, service de Basalte.
 //!
-//! Le manifeste lui donne, dans cet ordre, les deux ports du contrôleur
-//! i8042 et les deux lignes d'interruption :
+//! Le manifeste lui donne, dans cet ordre, son point de réception, les
+//! deux ports du contrôleur i8042 et les deux lignes d'interruption :
 //!
 //! ```text
-//! caps = [ports:0x60+1, ports:0x64+1, irq:1, irq:12]
+//! caps = [receive, ports:0x60+1, ports:0x64+1, irq:1, irq:12]
 //! ```
 //!
-//! Toute la logique est dans `quartz-ps2` (mise en service bornée,
-//! décodeurs, tri des octets) ; ce fichier ne fait que les appels au
+//! Toute la logique est ailleurs : `quartz-ps2` (mise en service bornée,
+//! décodeurs, tri des octets) et `quartz-wire` (file bornée des
+//! événements, abonné, demandes). Ce fichier ne fait que les appels au
 //! noyau. Une erreur du contrôleur ou d'un appel finit le processus avec
 //! un code non nul : son superviseur le relance.
 //!
-//! Les événements n'ont pas encore de consommateur (l'interface avec le
-//! compositeur n'est pas arrêtée). Avec la fonctionnalité `trace`, chaque
-//! événement est écrit dans le journal du noyau, pour les scénarios ; sans
-//! elle rien n'est écrit : une frappe ne va jamais dans un journal.
+//! Le pilote n'attend jamais son client : il répond aussitôt à chaque
+//! appel, lève une notification quand il range un événement, et sert le
+//! contrôleur avant tout appel. Rien n'est écrit au journal d'une frappe.
 #![no_std]
 #![no_main]
 
 use basalte_sys::{
-    Error as SysError, clock_now, debug_write, interrupt_ack, interrupt_bind, ioports_read,
-    ioports_write, notification_create, process_exit, spin_delay, wait,
+    Error as SysError, INFO_NOTIFICATION, clock_now, handle_close, interrupt_ack, interrupt_bind,
+    ioports_read, ioports_write, message_info, notification_bind, notification_create, notify,
+    process_exit, receive, reply, spin_delay,
 };
 use quartz_ps2::controller::{Devices, Error, Fault, Port};
 use quartz_ps2::driver::{Driver, Event};
 use quartz_ps2::mouse::Protocol;
+use quartz_rt::{Buffer, say};
+use quartz_wire::Call;
+use quartz_wire::input::{self, Outbox, Served};
 
 /// Poignées de départ, dans l'ordre du manifeste.
-const DATA: u64 = 2;
-const COMMAND: u64 = 3;
-const KEYBOARD_LINE: u64 = 4;
-const MOUSE_LINE: u64 = 5;
+const ENDPOINT: u64 = 2;
+const DATA: u64 = 3;
+const COMMAND: u64 = 4;
+const KEYBOARD_LINE: u64 = 5;
+const MOUSE_LINE: u64 = 6;
 
 const DATA_PORT: u64 = 0x60;
 const COMMAND_PORT: u64 = 0x64;
@@ -47,8 +52,9 @@ const PAUSE_NS: u64 = 1_000_000;
 
 /// Code de sortie : contrôleur refusé.
 const EXIT_CONTROLLER: u64 = 2;
-/// Code de sortie : appel au noyau refusé.
-const EXIT_KERNEL: u64 = 3;
+/// Code de sortie : appel au noyau refusé. Ce n'est pas le code définitif
+/// de Basalte (3) : le superviseur relance.
+const EXIT_KERNEL: u64 = 4;
 
 /// Les deux ports, par les poignées reçues.
 struct Ports;
@@ -75,11 +81,6 @@ impl Port for Ports {
         // reste borné.
         let _ = spin_delay(PAUSE_NS);
     }
-}
-
-fn say(text: &[u8]) {
-    // Sans journal, le service continue : il ne dépend pas d'être lu.
-    let _ = debug_write(text);
 }
 
 fn fail(why: &[u8], code: u64) -> ! {
@@ -121,100 +122,105 @@ fn announce(devices: Devices) {
     });
 }
 
-#[cfg(feature = "trace")]
-mod trace {
-    //! Une ligne par événement, pour les scénarios.
+/// L'événement du pilote, dans le vocabulaire du protocole.
+fn wire(event: Event) -> input::Event {
+    match event {
+        Event::Key(key) => input::Event::Key {
+            usage: key.key.usage(),
+            transition: key.transition,
+        },
+        Event::KeyboardLost => input::Event::Lost,
+        Event::Mouse(motion) => input::Event::Pointer {
+            dx: motion.dx,
+            dy: motion.dy,
+            wheel: motion.wheel,
+            buttons: motion.buttons.bits(),
+        },
+    }
+}
+
+#[cfg(feature = "essai-mort")]
+mod death {
+    //! Pour le scénario de relance : le pilote meurt une fois, à la
+    //! première touche F12 enfoncée.
     use quartz_ps2::driver::Event;
     use quartz_ps2::keyboard::Transition;
 
-    /// Marque lue par les contrôles d'une archive : ce binaire journalise
-    /// les frappes, il n'est pas à livrer.
+    /// Marque lue par les contrôles d'une archive : ce binaire meurt sur
+    /// commande, il n'est pas à livrer.
     #[used]
-    static TEST_BUILD: [u8; 29] = *b"QUARTZ-TEST-BUILD: ps2 trace\n";
+    static TEST_BUILD: [u8; 34] = *b"QUARTZ-TEST-BUILD: ps2 essai-mort\n";
 
-    struct Line {
-        bytes: [u8; 80],
-        len: usize,
-    }
+    /// Usage HID de F12.
+    const F12: u8 = 0x45;
 
-    impl Line {
-        fn text(&mut self, text: &[u8]) {
-            let end = self.len.saturating_add(text.len());
-            if let Some(slot) = self.bytes.get_mut(self.len..end) {
-                slot.copy_from_slice(text);
-                self.len = end;
-            }
+    pub fn check(event: Event, restarts: u64) {
+        if let Event::Key(key) = event
+            && restarts == 0
+            && key.key.usage() == F12
+            && key.transition == Transition::Pressed
+        {
+            super::fail(b"killed by the scenario", 7);
         }
-
-        fn hex(&mut self, value: u8) {
-            const DIGITS: &[u8; 16] = b"0123456789abcdef";
-            for nibble in [value >> 4, value & 15] {
-                if let Some(digit) = DIGITS.get(usize::from(nibble)) {
-                    self.text(&[*digit]);
-                }
-            }
-        }
-
-        fn signed(&mut self, value: i16) {
-            self.text(if value < 0 { b"-" } else { b"+" });
-            let mut rest = value.unsigned_abs();
-            let mut digits = [b'0'; 5];
-            for digit in digits.iter_mut().rev() {
-                *digit = b'0'.saturating_add(u8::try_from(rest % 10).unwrap_or(0));
-                rest /= 10;
-            }
-            let first = digits.iter().position(|&digit| digit != b'0').unwrap_or(4);
-            self.text(digits.get(first..).unwrap_or(b"0"));
-        }
-    }
-
-    pub fn event(event: Event) {
-        let mut line = Line {
-            bytes: [0; 80],
-            len: 0,
-        };
-        match event {
-            Event::Key(key) => {
-                line.text(b"ps2: key ");
-                line.hex(key.key.usage());
-                line.text(match key.transition {
-                    Transition::Pressed => b" pressed",
-                    Transition::Repeated => b" repeated",
-                    Transition::Released => b" released",
-                });
-            }
-            Event::KeyboardLost => line.text(b"ps2: keyboard state lost"),
-            Event::Mouse(motion) => {
-                line.text(b"ps2: mouse dx ");
-                line.signed(motion.dx);
-                line.text(b" dy ");
-                line.signed(motion.dy);
-                line.text(b" wheel ");
-                line.signed(i16::from(motion.wheel));
-                line.text(b" buttons ");
-                line.hex(motion.buttons.bits());
-            }
-        }
-        line.text(b"\n");
-        super::say(line.bytes.get(..line.len).unwrap_or(b"ps2: ?\n"));
     }
 }
 
-fn publish(event: Event) {
-    #[cfg(feature = "trace")]
-    trace::event(event);
-    #[cfg(not(feature = "trace"))]
-    let _ = event;
+/// L'abonné : sa notification et les bits à y lever.
+struct Subscriber {
+    notification: u64,
+    bits: u64,
 }
 
-// Le point d'entrée que `basalte-sys` appelle doit garder son nom : c'est
-// le seul attribut `unsafe` du service.
+/// Sert un appel : répond toujours, aussitôt.
+fn serve(outbox: &mut Outbox, subscriber: &mut Option<Subscriber>, buffer: &Buffer, call: &Call) {
+    // Une poignée au plus est acceptée par message.
+    let received = (call.handles > 0).then(|| buffer.received());
+    let answer = |words| {
+        // Un appelant mort entre-temps n'attend plus de réponse.
+        let _ = reply(message_info(0, 0, input::LABEL, false), words);
+    };
+    match outbox.serve(call) {
+        Served::Reply(words) => {
+            if let Some(handle) = received {
+                let _ = handle_close(handle);
+            }
+            answer(words);
+        }
+        Served::Subscribed { reply: words, bits } => {
+            if let Some(old) = subscriber.take() {
+                let _ = handle_close(old.notification);
+            }
+            answer(words);
+            if let Some(notification) = received {
+                // Une poignée qui n'est pas une notification ne réveille
+                // personne : l'abonné ne nuit qu'à lui-même.
+                let _ = notify(notification, bits);
+                *subscriber = Some(Subscriber { notification, bits });
+            }
+        }
+    }
+}
+
+// Le point d'entrée que `basalte-sys` appelle doit garder son nom, et le
+// tampon de messages se prend au mot de départ : ce sont les deux seuls
+// `unsafe` du service.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
-extern "C" fn basalte_main(_: u64, _: u64) -> ! {
+extern "C" fn basalte_main(word: u64, _: u64) -> ! {
+    // SAFETY: `word` est le mot de départ donné par `init` à ce fil, le
+    // fil initial ; aucun autre `Buffer` n'est construit.
+    let Some(mut buffer) = (unsafe { Buffer::new(word) }) else {
+        fail(b"no message buffer", EXIT_KERNEL)
+    };
+    #[cfg(feature = "essai-mort")]
+    let restarts = basalte_manifest::StartWord::decode(word).restarts;
+
     let mut ports = Ports;
     let (mut driver, devices) = controller(Driver::start(&mut ports));
     let notification = kernel(notification_create(), b"notification");
+    // Les interruptions arrivent par le point de réception, avant tout
+    // appel en file.
+    kernel(notification_bind(notification, ENDPOINT), b"binding");
     if devices.keyboard {
         kernel(
             interrupt_bind(KEYBOARD_LINE, notification, KEYBOARD_BIT),
@@ -229,8 +235,12 @@ extern "C" fn basalte_main(_: u64, _: u64) -> ! {
     }
     announce(devices);
 
+    let mut outbox = Outbox::new();
+    let mut subscriber: Option<Subscriber> = None;
     // Vrai quand le dernier passage a pu laisser des octets : pas d'attente.
-    let mut more = false;
+    // Vrai d'abord : un octet arrivé avant la liaison des lignes n'a levé
+    // aucune interruption, le contrôleur est vidé une fois sans attendre.
+    let mut more = true;
     loop {
         let deadline = if more {
             0
@@ -239,22 +249,40 @@ extern "C" fn basalte_main(_: u64, _: u64) -> ! {
         } else {
             u64::MAX
         };
-        let bits = match wait(notification, deadline) {
-            Ok(bits) => bits,
+        buffer.accept(1);
+        let lines = match receive(ENDPOINT, deadline) {
+            Ok(message) if message.info & INFO_NOTIFICATION != 0 => message.label,
+            Ok(message) => {
+                let call = Call::from_info(message.label, message.info, message.words);
+                serve(&mut outbox, &mut subscriber, &buffer, &call);
+                0
+            }
             Err(SysError::WouldBlock) if more => 0,
             Err(SysError::TimedOut) => {
                 driver.silence();
                 continue;
             }
-            Err(_) => fail(b"wait", EXIT_KERNEL),
+            Err(_) => fail(b"receive", EXIT_KERNEL),
         };
-        more = controller(driver.pump(&mut ports, &mut publish));
+        // Un appel ne retarde jamais le contrôleur : un passage par tour
+        // tant qu'il reste des octets, quel que soit ce qui a été reçu.
+        if lines != 0 || more {
+            let mut queued = false;
+            more = controller(driver.pump(&mut ports, &mut |event| {
+                #[cfg(feature = "essai-mort")]
+                death::check(event, restarts);
+                queued |= outbox.push(wire(event));
+            }));
+            if queued && let Some(subscriber) = &subscriber {
+                let _ = notify(subscriber.notification, subscriber.bits);
+            }
+        }
         // Les lignes sont acquittées après la lecture : un octet arrivé
         // entre-temps relève la notification.
-        if bits & KEYBOARD_BIT != 0 {
+        if lines & KEYBOARD_BIT != 0 {
             kernel(interrupt_ack(KEYBOARD_LINE), b"keyboard acknowledgement");
         }
-        if bits & MOUSE_BIT != 0 {
+        if lines & MOUSE_BIT != 0 {
             kernel(interrupt_ack(MOUSE_LINE), b"mouse acknowledgement");
         }
     }

@@ -1,0 +1,25 @@
+[package]
+name = "quartz-witness"
+description = "Programme d'essai : client des pilotes de Quartz, il écrit au journal les événements reçus et peint l'écran confié"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "quartz-witness"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+basalte-sys = { path = "../../target/basalte/user/sys" }
+quartz-fb = { path = "../../crates/quartz-fb" }
+quartz-hid = { path = "../../crates/quartz-hid" }
+quartz-rt = { path = "../rt" }
+quartz-wire = { path = "../../crates/quartz-wire" }
+
+[lints]
+workspace = true

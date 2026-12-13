@@ -1,0 +1,64 @@
+//! Protocoles de messages entre les pilotes de Quartz et leurs clients.
+//!
+//! Un pilote est un processus isolé ; son client aussi. Ils se parlent par
+//! les messages de Basalte : le client appelle (`call`), le pilote répond
+//! aussitôt (`reply`), quatre mots dans chaque sens, au plus une poignée.
+//! Cette crate tient les deux côtés de chaque protocole, sans aucun appel
+//! au noyau :
+//!
+//! - [`input`] : les événements du clavier et du pointeur
+//!   ([`input::Outbox`] chez le pilote, [`input::Client`] chez le client) ;
+//! - [`screen`] : le tampon d'écran confié à un seul client
+//!   ([`screen::Offer`] chez le pilote, [`screen::acquire`] chez le client).
+//!
+//! Chaque côté tient l'autre pour **hostile**. Le pilote n'accepte qu'une
+//! demande exacte et ne retient rien d'une demande refusée ; ses files
+//! sont bornées et il n'attend jamais son client. Le client vérifie chaque
+//! mot d'une réponse avant d'en rendre quoi que ce soit.
+//!
+//! Les appels au noyau sont laissés au processus : il réalise un trait
+//! `Link` de quelques lignes au-dessus de `basalte-sys`. La crate ne dépend
+//! donc pas de Basalte et se teste sur l'hôte.
+#![no_std]
+#![forbid(unsafe_code)]
+
+pub mod input;
+pub mod screen;
+
+/// Les quatre mots d'un message de Basalte.
+pub type Words = [u64; 4];
+
+/// Un appel reçu par un pilote, tel que le noyau le décrit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Call {
+    /// Étiquette de la poignée de l'appelant. `init` la pose (le rang du
+    /// service appelant dans le manifeste) ; l'appelant ne peut pas la
+    /// changer.
+    pub caller: u64,
+    /// Étiquette du protocole, choisie par l'appelant.
+    pub label: u32,
+    /// Octets de données joints au message.
+    pub bytes: u16,
+    /// Poignées jointes au message.
+    pub handles: u8,
+    /// Les quatre mots.
+    pub words: Words,
+}
+
+impl Call {
+    /// L'appel décrit par l'étiquette de l'appelant, le mot `info` de
+    /// Basalte (longueur aux bits 0 à 8, poignées aux bits 9 à 11,
+    /// étiquette du protocole aux bits 16 à 47) et les mots reçus.
+    #[must_use]
+    pub fn from_info(caller: u64, info: u64, words: Words) -> Self {
+        let [low, high, label @ ..] = info.to_le_bytes();
+        let [l0, l1, l2, l3, ..] = label;
+        Self {
+            caller,
+            label: u32::from_le_bytes([l0, l1, l2, l3]),
+            bytes: u16::from_le_bytes([low, high & 1]),
+            handles: high >> 1 & 7,
+            words,
+        }
+    }
+}

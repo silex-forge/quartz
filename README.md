@@ -5,9 +5,10 @@ un système d'exploitation écrit en Rust autour du micro-noyau à capacités
 Basalte (x86_64, UEFI). Chaque pilote vit **hors du noyau**, dans son propre
 processus confiné, avec les seuls droits de son périphérique.
 
-**État : 0.10.0 — un premier pilote tourne : le service PS/2 (clavier et souris) sur Basalte, sous QEMU.** Les
-autres jalons (Q.1, Q.2, Q.5 à Q.7) sont de la logique testée sur l'hôte,
-sans processus encore.
+**État : 0.11.0 — le service PS/2 (clavier et souris) sert un autre processus par messages, sur Basalte, sous QEMU.** Le
+service de l'écran est écrit mais attend un droit que Basalte ne donne pas
+encore. Les autres jalons (Q.1, Q.2, Q.5 à Q.7) sont de la logique testée
+sur l'hôte, sans processus encore.
 
 ## À lire avant tout : ce qui existe, ce qui n'existe pas
 
@@ -23,6 +24,7 @@ mutants, Miri) :
 | `quartz-virtio-blk` | Disque virtio : configuration vérifiée (capacité, taille de bloc), requêtes de lecture, d'écriture et de vidage refusées ici si elles sortent de la capacité, regroupées (une seule notification par lot), résultat accepté seulement avec la longueur exacte et un octet d'état connu, effacé avant la soumission ; disque cassé au premier mensonge ; aucune allocation |
 | `quartz-virtio-input` | Entrée virtio : file des événements (tampons de 8 octets offerts, repris avec la longueur exacte, rendus), décodage des codes de Linux en touches (usages USB HID, les mêmes que `quartz-ps2`), boutons, mouvements relatifs cumulés par paquet, position absolue ramenée à 0..65 535 ; débordement annoncé = tout est relâché ; aucune allocation |
 | `quartz-hid` | Vocabulaire commun des pilotes d'entrée : `Key` (usage USB HID) et `Transition` |
+| `quartz-wire` | Protocoles de messages entre un pilote et son client, des deux côtés et sans appel au noyau : entrées (abonné unique, file bornée à 256 événements, « perdu » au débordement, client qui se réabonne seul) et écran (tampon confié à un seul détenteur, mode vérifié contre la mémoire reçue) ; chaque côté tient l'autre pour hostile ; aucune allocation |
 | `quartz-essai` | Banc d'essai : générateur déterministe, campagnes de fuzzing aléatoires et campagnes guidées par des marques déclarées (dépendance de développement seulement) |
 | `quartz-banc` | Ce que les tests de plusieurs crates partagent : fonction PCI simulée, file virtio simulée (honnête ou adversaire), constantes et dispositions tirées des en-têtes publiés de Linux (dépendance de développement seulement) |
 
@@ -30,18 +32,20 @@ Ce qui tourne sur Basalte, prouvé par un scénario QEMU :
 
 | Service | Contenu | Preuve |
 |---|---|---|
-| `quartz-ps2d` (`services/ps2`) | Pilote du contrôleur i8042 : reçoit du manifeste les ports `0x60` et `0x64` et les lignes 1 et 12, met le contrôleur en service (`quartz_ps2::controller`), attend les deux interruptions, décode clavier et souris (`quartz_ps2::driver`) | `scripts/essai-ps2.py` : quatre touches (dont une tenue et une à préfixe `E0`), un mouvement, un bouton et la molette injectés par le moniteur de QEMU sont rendus tels quels |
+| `quartz-ps2d` (`services/ps2`) | Pilote du contrôleur i8042 : reçoit du manifeste son point de réception, les ports `0x60` et `0x64` et les lignes 1 et 12, met le contrôleur en service (`quartz_ps2::controller`), décode clavier et souris (`quartz_ps2::driver`) et sert son abonné par messages (`quartz_wire::input`) sans jamais l'attendre | `scripts/essai-pilotes.py` : quatre touches (dont une tenue et une à préfixe `E0`), un mouvement, un bouton et la molette injectés par le moniteur de QEMU sont reçus par un autre processus ; variante `mort` : le pilote tué est relancé et son client se réabonne seul ; `scripts/mutants-services.py` : le scénario devient rouge quand le pilote est abîmé |
+| `quartz-fbd` (`services/fb`) | Pilote du tampon d'écran : reçoit le tampon cédé par le noyau et le confie au premier client qui le demande, à lui seul (`quartz_wire::screen`) | **rien de bout en bout** : Basalte 0.7.6 donne le tampon sans le droit `TRANSFER`, aucun message ne peut l'emporter (exigence QB-15). Le pilote le dit au journal et répond qu'il n'a rien à offrir ; la variante `ecran` du scénario est rouge |
+| `quartz-witness` (`services/witness`) | Programme d'essai, jamais livré : il tient la place du compositeur dans les scénarios | — |
 
-Ses limites : les événements n'ont **pas encore de consommateur** —
-l'interface avec le compositeur n'est pas arrêtée ; hors de la
-fonctionnalité `trace` des scénarios, ils sont décodés puis jetés. Rien
-n'est prouvé sur un contrôleur réel. Voir « Services » plus bas.
+Les limites : le seul client est le témoin des scénarios, pas encore un
+compositeur. Rien n'est prouvé sur un contrôleur réel. Le protocole de
+l'écran n'est prouvé que sur l'hôte. Voir « Services » plus bas et
+[les protocoles](docs/design/protocoles.md).
 
 Ce qui **n'existe pas** :
 
 - aucun autre processus pilote : rien ici n'a touché un bus PCI ni un
-  périphérique virtio, même sous QEMU, et l'écran n'a pas encore son
-  service ;
+  périphérique virtio, même sous QEMU, et aucun client n'a encore reçu
+  l'écran de son service ;
 - les descripteurs indirects et la file compacte de virtio (refusés à la
   négociation, par décision) ; les capacités PCI étendues et le parcours des bus ; le processus pilote du tampon
   d'écran, le pilote du contrôleur i8042, l'énumération PCI, les pilotes
@@ -160,16 +164,29 @@ Basalte, pris à la révision écrite dans `basalte.rev`. Les bibliothèques de
 
 ```sh
 scripts/basalte.sh               # clone épinglé dans target/basalte, chargeur, noyau, init
-scripts/services.sh ps2 trace    # service, image de démarrage, partition dans target/essai/ps2/esp
-python3 -I scripts/essai-ps2.py target/essai/ps2/esp target/essai/ps2
+scripts/services.sh pilotes      # services, image de démarrage, partition dans target/essai/pilotes/esp
+python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilotes/travail
+
+# Relance : le pilote PS/2 meurt sur F12, son client se réabonne seul.
+scripts/services.sh pilotes quartz-ps2d/essai-mort
+python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilotes/travail mort
+
+# Le scénario devient-il rouge quand le pilote est abîmé ? (sur une copie)
+python3 -I scripts/mutants-services.py
 ```
 
 `scripts/basalte.sh` clone le dépôt frère `../basalte` (ou
 `QUARTZ_BASALTE_SOURCE`, ou le dépôt public) sans jamais le modifier.
 `quartz-image` (`services/image`) assemble l'image : l'`init` de Basalte,
 les services, et le manifeste de `services/manifests/` validé puis relu.
-La fonctionnalité `trace` fait écrire chaque événement dans le journal du
-noyau : pour les scénarios seulement, jamais dans un service livré.
+Le manifeste `pilotes.silex` lance les deux pilotes et le témoin
+(`quartz-witness`), seul à pouvoir les appeler. Le témoin écrit chaque
+événement reçu dans le journal du noyau : c'est un programme d'essai, les
+pilotes eux-mêmes n'écrivent jamais une frappe. `quartz-rt` (`services/rt`)
+tient ce que les services partagent : le tampon de messages du fil et les
+appels au noyau des deux protocoles, modèle pour tout autre client. La
+fonctionnalité `essai-mort` de `quartz-ps2d` le fait mourir une fois sur
+F12 : pour le scénario de relance seulement.
 
 ## Documents
 
@@ -179,6 +196,8 @@ noyau : pour les scénarios seulement, jamais dans un service livré.
   pilote hors du noyau exige et que le noyau n'offre pas encore.
 - [Surface de sortie](docs/design/surface-de-sortie.md) : l'interface
   d'affichage que le compositeur de Jaspe consomme, exigence partagée.
+- [Protocoles](docs/design/protocoles.md) : les messages entre un pilote
+  et son client (entrées, écran), et ce que le client doit réaliser.
 - [Plans par jalon](docs/plans/README.md).
 - [Manuel](docs/manual/index.html) : utilisateur, administrateur,
   développeur (HTML, sans ressource externe).

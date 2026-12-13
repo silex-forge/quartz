@@ -1,0 +1,281 @@
+//! Ce que les services de Quartz partagent au-dessus de `basalte-sys`.
+//!
+//! - [`Buffer`] : le tampon de messages du fil initial (poignées jointes
+//!   à un message, poignées acceptées) et le bloc de départ écrit par
+//!   `init`. C'est le seul code `unsafe` des services, avec leur point
+//!   d'entrée.
+//! - [`InputLink`] et [`ScreenLink`] : les appels au noyau des clients des
+//!   protocoles de `quartz-wire`. Un programme d'un autre dépôt (le
+//!   bureau) recopie ces deux réalisations au-dessus de son propre
+//!   `basalte-sys`.
+#![no_std]
+
+use basalte_abi::{BUFFER_HANDLES, BUFFER_RIGHTS};
+use basalte_manifest::StartWord;
+use basalte_manifest::start::{START_BYTES, StartBlock, start_block_address};
+use basalte_sys::{
+    BUFFER_ACCEPT, Error, ObjectType, Rights, call, debug_write, handle_close, handle_duplicate,
+    handle_info, message_info,
+};
+use quartz_wire::screen::Granted;
+use quartz_wire::{Call, Words, input, screen};
+
+/// Taille d'une page.
+const PAGE: u64 = 4096;
+
+/// Écrit dans le journal du noyau. Sans journal, le service continue : il
+/// ne dépend pas d'être lu.
+pub fn say(text: &[u8]) {
+    let _ = debug_write(text);
+}
+
+/// Droits `rights`, comme le noyau les attend dans un registre.
+#[must_use]
+pub fn rights(rights: Rights) -> u64 {
+    u64::from(rights.bits())
+}
+
+/// Le tampon de messages du fil initial d'un service.
+#[derive(Debug)]
+pub struct Buffer {
+    /// Adresse de la page du tampon.
+    messages: u64,
+}
+
+impl Buffer {
+    /// Le tampon désigné par le mot de départ ; `None` si `init` n'en a
+    /// pas donné.
+    ///
+    /// # Safety
+    ///
+    /// `word` est le mot de départ reçu d'`init` par le fil initial, qui
+    /// ne construit qu'un `Buffer` : `init` a projeté à cette adresse une
+    /// page en lecture et écriture pour la vie du processus, et, à
+    /// `start_block_address`, la page du bloc de départ en lecture seule.
+    #[allow(unsafe_code)]
+    #[must_use]
+    pub unsafe fn new(word: u64) -> Option<Self> {
+        let messages = StartWord::decode(word).messages;
+        if messages == 0 {
+            None
+        } else {
+            Some(Self { messages })
+        }
+    }
+
+    /// Octet `offset` de la page à `page`, s'il est dans la page.
+    fn address(page: u64, offset: u64) -> Option<*mut u8> {
+        if offset >= PAGE {
+            return None;
+        }
+        let address = usize::try_from(page.checked_add(offset)?).ok()?;
+        Some(core::ptr::with_exposed_provenance_mut(address))
+    }
+
+    #[allow(unsafe_code)]
+    fn write(&mut self, at: u64, bytes: &[u8]) {
+        for (offset, byte) in (at..).zip(bytes) {
+            if let Some(address) = Self::address(self.messages, offset) {
+                // SAFETY: l'octet est dans la page du tampon, projetée en
+                // écriture pour la vie du processus (contrat de `new`) ;
+                // le noyau n'y touche que pendant un appel de ce fil.
+                unsafe { address.write_volatile(*byte) };
+            }
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn read<const N: usize>(page: u64, at: u64) -> [u8; N] {
+        let mut bytes = [0; N];
+        for (offset, byte) in (at..).zip(bytes.iter_mut()) {
+            if let Some(address) = Self::address(page, offset) {
+                // SAFETY: l'octet est dans une page projetée en lecture
+                // pour la vie du processus (contrat de `new`).
+                *byte = unsafe { address.read_volatile() };
+            }
+        }
+        bytes
+    }
+
+    /// Nombre de poignées acceptées dans le prochain message reçu (appel
+    /// ou réponse). Le noyau le remet à zéro à chaque message livré.
+    pub fn accept(&mut self, handles: u64) {
+        self.write(BUFFER_ACCEPT, &handles.to_le_bytes());
+    }
+
+    /// Joint `handle` au prochain message envoyé, réduit à `rights`.
+    /// L'appel ou la réponse doit annoncer une poignée.
+    pub fn attach(&mut self, handle: u64, rights: Rights) {
+        // Une poignée qui ne tient pas dans 32 bits n'existe pas : 0 est
+        // refusé par le noyau.
+        let handle = u32::try_from(handle).unwrap_or(0);
+        self.write(BUFFER_HANDLES, &handle.to_le_bytes());
+        self.write(BUFFER_RIGHTS, &rights.bits().to_le_bytes());
+    }
+
+    /// Première poignée installée par le dernier message reçu.
+    #[must_use]
+    pub fn received(&self) -> u64 {
+        u64::from(u32::from_le_bytes(Self::read(
+            self.messages,
+            BUFFER_HANDLES,
+        )))
+    }
+
+    /// Le bloc de départ écrit par `init` ; `None` s'il est faux.
+    #[must_use]
+    pub fn start_block(&self) -> Option<StartBlock> {
+        let bytes: [u8; START_BYTES] = Self::read(start_block_address(self.messages), 0);
+        StartBlock::read(&bytes).ok()
+    }
+}
+
+/// Client du protocole des entrées (`quartz_wire::input`).
+#[derive(Debug)]
+pub struct InputLink<'a> {
+    /// Poignée d'appel vers le pilote (`endpoint:<pilote>` du manifeste).
+    pub endpoint: u64,
+    /// Notification du client, que le pilote lèvera.
+    pub notification: u64,
+    /// Tampon de messages du fil.
+    pub buffer: &'a mut Buffer,
+}
+
+impl input::Link for InputLink<'_> {
+    type Error = Error;
+
+    fn call(&mut self, label: u32, words: Words) -> Result<Words, Error> {
+        call(self.endpoint, message_info(0, 0, label, false), words).map(|reply| reply.words)
+    }
+
+    fn call_with_notification(&mut self, label: u32, words: Words) -> Result<Words, Error> {
+        // Un double à part : le message l'emporte, le client garde sa
+        // notification.
+        let double = handle_duplicate(
+            self.notification,
+            rights(Rights::SEND.union(Rights::TRANSFER)),
+            0,
+            0,
+        )?;
+        self.buffer.attach(double, Rights::SEND);
+        let reply = call(self.endpoint, message_info(0, 1, label, false), words);
+        if reply.is_err() {
+            // Tout ou rien : le double n'est pas parti.
+            let _ = handle_close(double);
+        }
+        reply.map(|reply| reply.words)
+    }
+}
+
+/// Client du protocole de l'écran (`quartz_wire::screen`).
+#[derive(Debug)]
+pub struct ScreenLink<'a> {
+    /// Poignée d'appel vers le pilote (`endpoint:<pilote>` du manifeste).
+    pub endpoint: u64,
+    /// Tampon de messages du fil.
+    pub buffer: &'a mut Buffer,
+}
+
+impl screen::Link for ScreenLink<'_> {
+    type Error = Error;
+
+    fn call_for_handle(
+        &mut self,
+        label: u32,
+        words: Words,
+    ) -> Result<(Words, Option<Granted>), Error> {
+        self.buffer.accept(1);
+        let reply = call(self.endpoint, message_info(0, 0, label, false), words);
+        // Un appel refusé laisse le mot posé.
+        self.buffer.accept(0);
+        let reply = reply?;
+        let granted = (Call::from_info(0, reply.info, reply.words).handles == 1).then(|| {
+            let handle = self.buffer.received();
+            let bytes = match handle_info(handle, 0) {
+                Ok(info) if info.word & 0xFF == ObjectType::Memory as u64 => info.bytes,
+                _ => 0,
+            };
+            Granted { handle, bytes }
+        });
+        Ok((reply.words, granted))
+    }
+
+    fn discard(&mut self, handle: u64) {
+        let _ = handle_close(handle);
+    }
+}
+
+/// Une ligne du journal, composée sans allocation ; ce qui dépasse est
+/// coupé.
+#[derive(Debug)]
+pub struct Line {
+    bytes: [u8; 96],
+    len: usize,
+}
+
+impl Default for Line {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Line {
+    /// Ligne vide.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            bytes: [0; 96],
+            len: 0,
+        }
+    }
+
+    /// Ajoute `text`.
+    #[must_use]
+    pub fn text(mut self, text: &[u8]) -> Self {
+        let end = self.len.saturating_add(text.len());
+        if let Some(slot) = self.bytes.get_mut(self.len..end) {
+            slot.copy_from_slice(text);
+            self.len = end;
+        }
+        self
+    }
+
+    /// Ajoute `value` en deux chiffres hexadécimaux.
+    #[must_use]
+    pub fn hex(self, value: u8) -> Self {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let digit = |nibble: u8| DIGITS.get(usize::from(nibble)).copied().unwrap_or(b'?');
+        self.text(&[digit(value >> 4), digit(value & 15)])
+    }
+
+    /// Ajoute `value` en décimal.
+    #[must_use]
+    pub fn decimal(self, value: u64) -> Self {
+        let mut digits = [b'0'; 20];
+        let mut rest = value;
+        let mut first = digits.len();
+        for digit in digits.iter_mut().rev() {
+            *digit = b'0'.saturating_add(u8::try_from(rest % 10).unwrap_or(0));
+            rest /= 10;
+            first = first.saturating_sub(1);
+            if rest == 0 {
+                break;
+            }
+        }
+        let digits = digits.get(first..).unwrap_or(b"?");
+        self.text(digits)
+    }
+
+    /// Ajoute `value` en décimal, avec son signe.
+    #[must_use]
+    pub fn signed(self, value: i64) -> Self {
+        self.text(if value < 0 { b"-" } else { b"+" })
+            .decimal(value.unsigned_abs())
+    }
+
+    /// Écrit la ligne au journal, suivie d'un saut.
+    pub fn say(self) {
+        let line = self.text(b"\n");
+        say(line.bytes.get(..line.len).unwrap_or(b"?\n"));
+    }
+}

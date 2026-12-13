@@ -1,0 +1,202 @@
+# Protocoles des pilotes : entrées et écran
+
+Comment un client (le compositeur) parle aux pilotes de Quartz. Version 1
+des deux protocoles, écrite avec Quartz 0.11.0 sur l'ABI de Basalte 0.7.6
+(`cb48495`).
+
+- Crate des deux côtés : [`quartz-wire`](../../crates/quartz-wire/src/lib.rs)
+  (`no_std`, sans `unsafe`, sans allocation, aucun appel au noyau ;
+  dépend de `quartz-hid` et de `quartz-fb`).
+- Pilotes : [`quartz-ps2d`](../../services/ps2/src/main.rs),
+  [`quartz-fbd`](../../services/fb/src/main.rs).
+- Client de référence : [`quartz-witness`](../../services/witness/src/main.rs),
+  et les deux réalisations de `Link` dans
+  [`quartz-rt`](../../services/rt/src/lib.rs), à recopier.
+
+## 1. Ce qui est commun
+
+Un pilote est un service de Basalte qui déclare `receive` ; son client
+déclare `endpoint:<pilote>`. Le client appelle (`call`), le pilote répond
+aussitôt (`reply`). Basalte n'a pas de réponse différée : un pilote ne
+garde jamais un appel en attente, tout ce qui est asynchrone passe par une
+notification.
+
+Un message porte quatre mots de 64 bits et au plus une poignée ; **aucun
+octet** dans le tampon de messages. L'étiquette de protocole du mot `info`
+(bits 16 à 47) nomme le protocole et sa version ; la réponse la répète.
+
+| Mot | Demande | Réponse |
+|---|---|---|
+| 0 | opération | état (0 : servi) |
+| 1 à 3 | selon l'opération, 0 sinon | selon l'opération, 0 sinon |
+
+Chaque côté tient l'autre pour hostile :
+
+- le pilote ne sert qu'une demande **exacte** (étiquette, opération, mots
+  inutilisés à 0, nombre de poignées) ; toute autre reçoit l'état 1
+  (`BAD_REQUEST`) et ne change rien ; une poignée reçue hors de propos est
+  fermée ;
+- le pilote reconnaît son client par l'**étiquette de sa poignée d'appel**,
+  posée par `init` (le rang du service dans le manifeste) et que le client
+  ne peut pas changer ;
+- le client vérifie chaque mot d'une réponse avant d'en rendre quoi que ce
+  soit (`Malformed` sinon, rien n'est gardé).
+
+Qui peut appeler un pilote est écrit dans le manifeste : `endpoint:<pilote>`
+n'est donné qu'au compositeur.
+
+Limite connue : `call` n'a pas d'échéance. Un pilote qui ne répond plus
+bloque son client jusqu'à ce que le superviseur le relance ou l'abandonne
+(`PeerClosed`).
+
+## 2. Entrées (`quartz_wire::input`, étiquette `0x5149_0001`)
+
+| Opération | Mots de la demande | Poignée jointe | Réponse |
+|---|---|---|---|
+| 1, s'abonner | 1, bits, 0, 0 | une notification, droit `SEND` | état, 0, 0, 0 |
+| 2, lire | 2, 0, 0, 0 | aucune | état et nombre, puis trois événements au plus |
+
+États : 0 servi, 1 demande refusée, 2 l'appelant n'est pas l'abonné.
+
+**S'abonner.** Le client joint un double de sa notification et dit quels
+`bits` (non nuls) y lever : il peut partager une notification entre
+plusieurs pilotes. Le pilote garde **un** abonné ; un nouvel abonnement
+remplace l'ancien, dont la notification est fermée. La file repart avec un
+seul événement, « perdu ».
+
+**Lire.** Mot 0 de la réponse : état dans l'octet 0, nombre d'événements
+(0 à 3) dans l'octet 1, le reste à 0. Les mots 1 à 3 portent les
+événements, dans l'ordre ; les mots au-delà du nombre sont nuls. Une
+réponse à zéro événement dit que la file est vide.
+
+**Réveil.** Quand il range un événement, le pilote lève les bits de
+l'abonné (`notify`, qui n'attend jamais). Le client lit alors jusqu'à une
+réponse vide.
+
+**Un événement** tient dans un mot, octets petit-boutistes :
+
+| Octet | Touche | Pointeur | Perdu |
+|---|---|---|---|
+| 0 | 1 | 2 | 3 |
+| 1 | usage HID (page 0x07) | boutons tenus, bits 0 à 4 (gauche, droit, milieu, 4, 5) | 0 |
+| 2 | 0 relâchée, 1 enfoncée, 2 répétée | `dx`, octet bas | 0 |
+| 3 | 0 | `dx`, octet haut (`i16`, positif vers la droite) | 0 |
+| 4 | 0 | `dy`, octet bas | 0 |
+| 5 | 0 | `dy`, octet haut (`i16`, positif **vers le haut**) | 0 |
+| 6 | 0 | molette (`i8`, en crans) | 0 |
+| 7 | 0 | 0 | 0 |
+
+Tout autre mot n'est pas un événement.
+
+**« Perdu »** (`Event::Lost`) : l'état est perdu, touches et boutons sont à
+tenir pour relâchés. C'est le premier événement de tout abonnement, ce que
+devient une file qui déborde, et ce que le pilote envoie quand le clavier
+perd son propre état (octet abîmé).
+
+**Bornes.** La file du pilote tient 256 événements. Pleine, elle est vidée
+et repart de « perdu » suivi du nouvel événement : un client lent perd des
+événements et le sait, le pilote ne l'attend jamais. Sans abonné, rien
+n'est gardé. Le pilote sert ses interruptions avant tout appel en file, et
+vide le contrôleur à chaque tour quel que soit ce qu'il a reçu : un client
+qui appelle en boucle ne retarde pas le clavier.
+
+**Pilote relancé.** Le nouveau pilote ne connaît plus son abonné et ne
+peut pas le réveiller. Le client doit donc lire aussi sans réveil : une
+attente à échéance (le témoin attend 200 ms au plus). Sa lecture reçoit
+l'état 2 et `Client::next` se réabonne seul ; le premier événement est
+« perdu ».
+
+### Côté client
+
+```rust
+let mut client = quartz_wire::input::Client::new(BITS);
+// À chaque tour, jusqu'à `None` :
+match client.next(&mut link) {
+    Ok(Some(event)) => { /* Key, Pointer ou Lost */ }
+    Ok(None) => { /* plus rien : attendre la notification, à échéance */ }
+    Err(error) => { /* Link, Refused ou Malformed */ }
+}
+```
+
+`link` réalise `quartz_wire::input::Link` : deux appels au noyau,
+`quartz_rt::InputLink` en est le modèle.
+
+- `call(label, words)` : `call(ep, message_info(0, 0, label, false), words)`,
+  rendre les mots de la réponse.
+- `call_with_notification(label, words)` : faire un double de la
+  notification (`handle_duplicate(notif, SEND | TRANSFER, 0, 0)`), écrire
+  son numéro (`u32`) à l'octet 256 du tampon de messages et le masque
+  `SEND` (`u16`) à l'octet 272, puis
+  `call(ep, message_info(0, 1, label, false), words)` ; si l'appel échoue,
+  fermer le double (il n'est pas parti).
+
+Vers le bureau de Jaspe (`DeviceEvent`) : `Key` donne
+`Key { usage, pressed: transition != Released }` ; `Pointer` donne
+`Motion { dx, dy: -dy }` s'il n'est pas nul, un `Button` par bouton qui a
+changé depuis le paquet précédent (bits 0, 1, 2), puis `Wheel` ; `Lost`
+donne `KeyboardLost`, et les boutons tenus sont à relâcher.
+
+## 3. Écran (`quartz_wire::screen`, étiquette `0x5153_0001`)
+
+Le pilote reçoit le tampon d'écran cédé par le noyau
+(`caps = [receive, framebuffer]`). Il ne dessine pas et ne projette rien :
+il confie le tampon au compositeur, et à lui seul.
+
+| Opération | Mots de la demande | Réponse | Poignée de la réponse |
+|---|---|---|---|
+| 1, prendre l'écran | 1, 0, 0, 0 | état ; largeur, hauteur ; pas, format ; 0 | la mémoire du tampon |
+
+États : 0 confié, 1 demande refusée, 2 pas d'écran à offrir, 3 confié à un
+autre.
+
+Réponse qui confie l'écran : mot 1, largeur (32 bits bas) et hauteur
+(32 bits hauts), en pixels ; mot 2, pas en **octets** (32 bits bas) et
+format (32 bits hauts : 0 octets rouge, vert, bleu, réservé ; 1 octets
+bleu, vert, rouge, réservé). La poignée jointe est un double de la mémoire
+du tampon réduit à `READ`, `WRITE` et `MAP` : le client ne peut ni le
+dupliquer ni le redonner.
+
+**À lui seul.** Le premier appelant qui demande exactement l'écran en
+devient le détenteur, reconnu par l'étiquette de sa poignée d'appel. Tout
+autre appelant reçoit l'état 3. Le détenteur, relancé, le reçoit de
+nouveau. Le pilote ne peut pas reprendre un tampon confié (Basalte ne
+retire pas une projection déjà faite, exigence QB-8) : la sûreté tient au
+manifeste, qui ne donne `endpoint:screen` qu'au compositeur, et à ce
+détenteur unique.
+
+**Le client ne croit rien.** `screen::acquire` vérifie le mode annoncé
+contre la taille réelle de la mémoire reçue (`handle_info`) par
+`quartz_fb::Geometry::new`, et ferme la poignée d'une réponse refusée. Il
+rend `Screen { geometry, handle }` ; le client projette `geometry.bytes()`
+octets (`memory_map`, 512 pages au plus par appel) et y écrit par
+`geometry.format().encode(argb)`.
+
+`link` réalise `quartz_wire::screen::Link`, modèle `quartz_rt::ScreenLink` :
+écrire 1 (`u64`) à l'octet 288 du tampon de messages (`BUFFER_ACCEPT`),
+appeler, remettre 0 ; si le mot `info` de la réponse annonce une poignée,
+la lire (`u32`) à l'octet 256 et demander sa taille à `handle_info`.
+
+### État : en attente de Basalte (QB-15)
+
+Basalte 0.7.6 donne le tampon d'écran avec `READ`, `WRITE`, `MAP` et
+`DUPLICATE`, **sans `TRANSFER`** : aucun message ne peut l'emporter. Le
+pilote le constate au démarrage, l'écrit au journal
+(`fb: screen 1280x800 held but not transferable`) et répond l'état 2. Le
+protocole est prouvé sur l'hôte, des deux côtés ; de bout en bout, sous
+QEMU, seul ce refus est prouvé. Il fonctionnera sans changement de Quartz
+dès que le noyau posera le droit (voir
+[exigences-basalte.md](exigences-basalte.md), QB-15).
+
+## 4. Preuves
+
+| Quoi | Où |
+|---|---|
+| format des événements, file bornée, abonné unique, demandes refusées, client sous un pilote hostile, modèle de la file sous appelants hostiles | `crates/quartz-wire/tests/entrees.rs` (21 essais, 3 campagnes) |
+| détenteur unique, mode vérifié contre la mémoire reçue, poignée toujours rendue | `crates/quartz-wire/tests/ecran.rs` (13 essais, 2 campagnes) |
+| touches, mouvement, bouton et molette reçus par un autre processus | `scripts/essai-pilotes.py … entrees` |
+| pilote tué, relancé, client réabonné seul | `scripts/essai-pilotes.py … mort` |
+| écran confié et peint | `scripts/essai-pilotes.py … ecran` : **rouge** sur Basalte 0.7.6 (QB-15) |
+
+Non prouvé : le refus d'un second client de l'écran de bout en bout (hôte
+seulement) ; un client qui inonde le pilote d'appels pendant une rafale
+d'interruptions (raisonné, pas mesuré) ; le matériel réel.

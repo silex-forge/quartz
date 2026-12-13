@@ -1,0 +1,19 @@
+[package]
+name = "quartz-wire"
+description = "Protocoles de messages entre les pilotes de Quartz et leurs clients : événements d'entrée, tampon d'écran ; côté pilote et côté client, sans appel au noyau"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+quartz-fb.workspace = true
+quartz-hid.workspace = true
+
+[dev-dependencies]
+quartz-essai.workspace = true
+
+[lints]
+workspace = true

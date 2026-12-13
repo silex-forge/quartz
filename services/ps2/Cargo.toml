@@ -15,13 +15,16 @@ test = false
 bench = false
 
 [features]
-# Écrit chaque événement dans le journal du noyau : pour les scénarios
-# seulement. Un service livré ne journalise jamais une frappe.
-trace = []
+# Pour le scénario de relance seulement : le pilote meurt une fois, à la
+# première touche F12. Un service livré ne meurt pas sur commande.
+essai-mort = ["dep:basalte-manifest"]
 
 [dependencies]
+basalte-manifest = { path = "../../target/basalte/lib/manifest", optional = true }
 basalte-sys = { path = "../../target/basalte/user/sys" }
 quartz-ps2 = { path = "../../crates/quartz-ps2" }
+quartz-rt = { path = "../rt" }
+quartz-wire = { path = "../../crates/quartz-wire" }
 
 [lints]
 workspace = true

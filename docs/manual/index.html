@@ -15,7 +15,7 @@
     <p class="brand">
       <a href="index.html">Quartz</a>
       <span class="sub">Manuel</span>
-      <span class="version">0.10.0</span>
+      <span class="version">0.11.0</span>
     </p>
     <nav class="site-nav" aria-label="Pages du manuel">
       <ul>
@@ -73,6 +73,7 @@
             <tr><td><code>quartz-virtio-blk</code></td><td>Disque virtio : configuration, requêtes regroupées, résultats vérifiés</td><td><span class="state done">testé sur l'hôte</span></td></tr>
             <tr><td><code>quartz-virtio-input</code></td><td>Entrée virtio : file des événements, touches, boutons, mouvements</td><td><span class="state done">testé sur l'hôte</span></td></tr>
             <tr><td><code>quartz-hid</code></td><td>Vocabulaire des pilotes d'entrée : touches (usage USB HID), transitions</td><td><span class="state done">testé sur l'hôte</span></td></tr>
+            <tr><td><code>quartz-wire</code></td><td>Protocoles de messages entre un pilote et son client : entrées, écran</td><td><span class="state done">testé sur l'hôte</span></td></tr>
             <tr><td><code>quartz-banc</code></td><td>Périphériques simulés et tables de référence partagés par les tests (développement seulement)</td><td><span class="state done">testé sur l'hôte</span></td></tr>
             <tr><td><code>quartz-essai</code></td><td>Banc d'essai : campagnes de fuzzing aléatoires et guidées (développement seulement)</td><td><span class="state done">testé sur l'hôte</span></td></tr>
             </tbody>
@@ -83,8 +84,8 @@
             <thead><tr><th scope="col">Jalon</th><th scope="col">Contenu</th><th scope="col">État</th></tr></thead>
             <tbody>
             <tr><td>Q.1</td><td>Logique pure : PS/2, espace de configuration PCI, file virtio</td><td><span class="state done">testé sur l'hôte</span></td></tr>
-            <tr><td>Q.2</td><td>Tampon d'écran : présentation, zones abîmées, curseur</td><td><span class="state wip">logique testée sur l'hôte ; processus à faire</span></td></tr>
-            <tr><td>Q.3</td><td>Contrôleur i8042 : service <code>quartz-ps2d</code> en marche sur Basalte sous QEMU (0.10.0) ; consommateur des événements et matériel réel à faire</td><td><span class="state wip">service en marche sous QEMU</span></td></tr>
+            <tr><td>Q.2</td><td>Tampon d'écran : présentation, zones abîmées, curseur ; service <code>quartz-fbd</code> écrit (0.11.0), qui confie le tampon à un seul client</td><td><span class="state wip">logique testée sur l'hôte ; service en attente du droit <code>TRANSFER</code> de Basalte (QB-15)</span></td></tr>
+            <tr><td>Q.3</td><td>Contrôleur i8042 : service <code>quartz-ps2d</code> en marche sur Basalte sous QEMU (0.10.0), qui sert un autre processus par messages et survit à sa relance (0.11.0) ; compositeur et matériel réel à faire</td><td><span class="state wip">service et client d'essai en marche sous QEMU</span></td></tr>
             <tr><td>Q.4</td><td>PCI/ECAM : énumération</td><td><span class="state todo">à faire</span></td></tr>
             <tr><td>Q.5</td><td>Transport virtio 1.x sur PCI</td><td><span class="state wip">logique testée sur l'hôte ; négociation sous QEMU à faire</span></td></tr>
             <tr><td>Q.6</td><td>virtio-blk</td><td><span class="state wip">logique testée sur l'hôte ; processus et mesures à faire</span></td></tr>

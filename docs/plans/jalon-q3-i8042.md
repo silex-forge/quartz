@@ -1,10 +1,14 @@
 # Jalon Q.3 — contrôleur i8042, clavier et souris PS/2
 
-État : **service en marche sous QEMU (0.10.0)** : `quartz_ps2::controller` et
-`quartz_ps2::driver` sur l'hôte, `quartz-ps2d` sur Basalte, scénario
-`scripts/essai-ps2.py` vert. Restent : le consommateur des événements
-(interface avec le compositeur), un contrôleur réel, la relance après une
-mort, les voyants, et la clôture (mutants, Miri, fuzzing long).
+État : **service en marche sous QEMU (0.10.0), client servi par messages
+(0.11.0)** : `quartz_ps2::controller` et `quartz_ps2::driver` sur l'hôte,
+`quartz-ps2d` sur Basalte, qui sert un abonné par le protocole de
+[`quartz-wire`](../design/protocoles.md) ; scénario
+`scripts/essai-pilotes.py` vert (événements reçus par un autre processus,
+pilote tué puis relancé et client réabonné), rouge sous dix mutations du
+service (`scripts/mutants-services.py`). Restent : le compositeur comme
+client, un contrôleur réel, les voyants, et la clôture (mutants du
+contrôleur, Miri, fuzzing long).
 
 ## Livré
 

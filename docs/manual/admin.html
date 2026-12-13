@@ -15,7 +15,7 @@
     <p class="brand">
       <a href="index.html">Quartz</a>
       <span class="sub">Manuel</span>
-      <span class="version">0.10.0</span>
+      <span class="version">0.11.0</span>
     </p>
     <nav class="site-nav" aria-label="Pages du manuel">
       <ul>
@@ -67,8 +67,22 @@
         </div>
         <aside class="callout planned" aria-label="Prévu">
           <p class="callout-title">Prévu</p>
-          <p>Ces processus attendent de Basalte ce que liste <code>docs/design/exigences-basalte.md</code> (QB-1 à QB-13). Ports bornés, interruptions héritées, attente courte et géométrie de l'écran sont offerts depuis Basalte 0.7.1 ; restent l'ABI publiée, l'IOMMU, la révocation, l'affinité par fil. Le pilote PS/2 tourne déjà (0.10.0) : <code>scripts/services.sh ps2 trace</code> construit sa partition de démarrage contre le Basalte de <code>basalte.rev</code>, <code>scripts/essai-ps2.py</code> le prouve sous QEMU. La fonctionnalité <code>trace</code> écrit chaque frappe dans le journal du noyau : pour les scénarios seulement.</p>
+          <p>Ces processus attendent de Basalte ce que liste <code>docs/design/exigences-basalte.md</code> (QB-1 à QB-15). Ports bornés, interruptions héritées, attente courte, géométrie de l'écran et ABI épinglable sont offerts depuis Basalte 0.7.6 ; restent le droit <code>TRANSFER</code> sur le tampon d'écran (QB-15), l'IOMMU, la révocation, l'affinité par fil.</p>
         </aside>
+        <h3>Services en marche et leur manifeste</h3>
+        <p>Depuis 0.11.0, <code>services/manifests/pilotes.silex</code> lance deux pilotes et un programme d'essai, le témoin, qui tient la place du compositeur. Les poignées d'un service suivent l'ordre de ses <code>caps</code>, à partir de 2.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th scope="col">Service</th><th scope="col"><code>caps</code></th><th scope="col">Ce qu'il fait</th></tr></thead>
+            <tbody>
+              <tr><td><code>quartz-ps2d</code></td><td><code>[receive, ports:0x60+1, ports:0x64+1, irq:1, irq:12]</code></td><td>Clavier et souris PS/2 ; sert un abonné par messages, ne l'attend jamais, garde 256 événements au plus</td></tr>
+              <tr><td><code>quartz-fbd</code></td><td><code>[receive, framebuffer]</code></td><td>Confie le tampon d'écran au premier client qui le demande, à lui seul. Sur Basalte 0.7.6 il écrit <samp>fb: screen 1280x800 held but not transferable (no TRANSFER right from the kernel)</samp> et ne confie rien</td></tr>
+              <tr><td>le client (compositeur, ou <code>quartz-witness</code>)</td><td><code>[endpoint:ps2, endpoint:screen]</code></td><td>Seul à pouvoir appeler les pilotes : ne donner ces deux capacités à aucun autre service</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Un pilote qui meurt est relancé par <code>init</code> (<code>restart = 5/30s</code>) ; son client se réabonne seul, au plus tard à sa prochaine lecture à échéance, et reçoit d'abord « état perdu ». Codes de sortie des pilotes : 2, contrôleur refusé ; 4, appel au noyau refusé (jusqu'à 0.10.0 ce code valait 3, que Basalte ne relance jamais). Lignes du journal : <samp>ps2: keyboard ready (set 2)</samp>, <samp>ps2: mouse ready (…)</samp>, <samp>ps2: FAILED …</samp>, <samp>fb: screen &lt;l&gt;x&lt;h&gt; ready</samp>, <samp>fb: no screen to offer</samp>. Aucun pilote n'écrit une frappe au journal ; le témoin le fait, c'est un programme d'essai marqué <code>QUARTZ-TEST-BUILD</code>.</p>
+        <p>Construire et prouver : <code>scripts/services.sh pilotes</code> puis <code>scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilotes/travail</code> (variantes <code>mort</code>, avec <code>scripts/services.sh pilotes quartz-ps2d/essai-mort</code>, et <code>ecran</code>, rouge tant que QB-15 n'est pas servie).</p>
       </section>
 
       <section id="mensonge" aria-labelledby="mensonge-titre">

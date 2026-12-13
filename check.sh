@@ -28,7 +28,7 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 export CARGO_INCREMENTAL=0
 FUZZ_CASES="${FUZZ_CASES:-200000}"
 # Bibliothèques de logique : `no_std`, construites pour la cible nue.
-LIBRARIES=(quartz-ps2 quartz-pci quartz-virtio quartz-fb quartz-virtio-blk quartz-hid quartz-virtio-input)
+LIBRARIES=(quartz-ps2 quartz-pci quartz-virtio quartz-fb quartz-virtio-blk quartz-hid quartz-virtio-input quartz-wire)
 
 mode="${1:-all}"
 case "$mode" in
@@ -108,9 +108,10 @@ services() {
     CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
         --locked -p quartz-image -- -D warnings
     local features
-    for features in "" trace; do
+    for features in "" quartz-ps2d/essai-mort; do
         CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
-            --locked -p quartz-ps2d --target x86_64-unknown-none --features "$features" -- -D warnings
+            --locked -p quartz-rt -p quartz-ps2d -p quartz-fbd -p quartz-witness \
+            --target x86_64-unknown-none --features "$features" -- -D warnings
     done
 }
 

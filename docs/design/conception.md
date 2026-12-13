@@ -43,6 +43,7 @@ hors du noyau**, chacun dans son processus confiné.
 | `quartz-hid` | vocabulaire des pilotes d'entrée : `Key`, `Transition` | — | Q.7 |
 | `quartz-virtio-input` | entrée virtio : file des événements, décodage en touches, boutons, mouvements | `RingMemory` deux fois : la file, et la zone des événements | Q.7 |
 | `quartz-virtio-gpu` | logique de l'affichage virtio | celles de `quartz-virtio` | Q.8 |
+| `quartz-wire` | [protocoles de messages](protocoles.md) entre un pilote et son client, des deux côtés : entrées (`Outbox`, `Client`), écran (`Offer`, `acquire`) | `input::Link` et `screen::Link` (les appels au noyau du client) | Q.2, Q.3 |
 
 Les processus pilotes (`quartz-…-driver`, binaires pour Basalte) viendront
 avec leur jalon ; ils sont la seule place où `unsafe` sera admis (accès
@@ -64,6 +65,18 @@ deviennent `quartz-pci` et `quartz-virtio`. `silex-rt`, `silex-spawn` et
 Chaque processus a un quota de pages, un budget de processeur et un masque
 de cœurs. Un client n'obtient jamais d'adresse physique ni de mémoire de
 périphérique.
+
+**Écart daté (2026-12-13, décision du coordinateur pour le premier
+bureau).** Le protocole de l'écran en version 1 (`quartz_wire::screen`)
+confie au compositeur la mémoire du tampon d'écran elle-même, réduite à
+lire, écrire et projeter : c'est le plus simple, et le compositeur est
+alors le seul client à tenir une mémoire de périphérique. Ce que le
+pilote garde : le tampon ne va qu'à un détenteur, nommé par le manifeste.
+Ce qu'il perd : il ne peut ni rogner ce que le compositeur écrit, ni
+reprendre le tampon. La cible reste la présentation par copie de
+[la surface de sortie](surface-de-sortie.md) (`quartz_fb::Presenter`,
+image partagée en lecture seule), où le compositeur ne tient aucune
+mémoire de périphérique.
 
 ## 5. Jalons vers le bureau
 

@@ -4,41 +4,55 @@ version = 4
 
 [[package]]
 name = "basalte-abi"
-version = "0.7.4"
+version = "0.7.6"
 
 [[package]]
 name = "basalte-arch"
-version = "0.7.4"
+version = "0.7.6"
 
 [[package]]
 name = "basalte-bootimg"
-version = "0.7.4"
+version = "0.7.6"
 
 [[package]]
 name = "basalte-elf"
-version = "0.7.4"
+version = "0.7.6"
 dependencies = [
  "basalte-arch",
 ]
 
 [[package]]
 name = "basalte-manifest"
-version = "0.7.4"
+version = "0.7.6"
 
 [[package]]
 name = "basalte-sys"
-version = "0.7.4"
+version = "0.7.6"
 dependencies = [
  "basalte-abi",
 ]
 
 [[package]]
+name = "quartz-fb"
+version = "0.11.0"
+
+[[package]]
+name = "quartz-fbd"
+version = "0.11.0"
+dependencies = [
+ "basalte-sys",
+ "quartz-fb",
+ "quartz-rt",
+ "quartz-wire",
+]
+
+[[package]]
 name = "quartz-hid"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "quartz-image"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "basalte-bootimg",
  "basalte-elf",
@@ -47,15 +61,47 @@ dependencies = [
 
 [[package]]
 name = "quartz-ps2"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "quartz-hid",
 ]
 
 [[package]]
 name = "quartz-ps2d"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
+ "basalte-manifest",
  "basalte-sys",
  "quartz-ps2",
+ "quartz-rt",
+ "quartz-wire",
+]
+
+[[package]]
+name = "quartz-rt"
+version = "0.11.0"
+dependencies = [
+ "basalte-abi",
+ "basalte-manifest",
+ "basalte-sys",
+ "quartz-wire",
+]
+
+[[package]]
+name = "quartz-wire"
+version = "0.11.0"
+dependencies = [
+ "quartz-fb",
+ "quartz-hid",
+]
+
+[[package]]
+name = "quartz-witness"
+version = "0.11.0"
+dependencies = [
+ "basalte-sys",
+ "quartz-fb",
+ "quartz-hid",
+ "quartz-rt",
+ "quartz-wire",
 ]

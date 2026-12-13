@@ -3,6 +3,71 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.11.0 — 2026-12-13 · « Un pilote sert un autre processus »
+
+Les événements du pilote PS/2 ont un consommateur : un autre processus,
+par messages. Le service de l'écran est écrit, et attend Basalte.
+
+- `basalte.rev` passe à `cb48495` (Basalte 0.7.6, ABI publiée).
+- Nouvelle crate `quartz-wire` : les deux côtés de deux protocoles de
+  messages, sans appel au noyau, `no_std`, sans `unsafe`, sans allocation.
+  Quatre mots par message, au plus une poignée, aucun octet. Chaque côté
+  tient l'autre pour hostile : une demande qui n'est pas exacte est refusée
+  et ne change rien, une réponse est vérifiée en entier avant d'en rendre
+  quoi que ce soit.
+  - `quartz_wire::input` : `Outbox` (pilote : un abonné reconnu par
+    l'étiquette de sa poignée d'appel, file bornée à 256 événements, vidée
+    et repartie de « perdu » quand elle déborde, rien de gardé sans
+    abonné) et `Client` (client : s'abonne seul, se réabonne quand le
+    pilote ne le connaît plus, trois appels au plus par événement
+    demandé). Événements : `Key`, `Pointer`, `Lost`, un mot chacun.
+  - `quartz_wire::screen` : `Offer` (pilote : le tampon va au premier
+    appelant et à lui seul, relancé il le reçoit de nouveau) et `acquire`
+    (client : mode vérifié contre la taille réelle de la mémoire reçue par
+    `quartz_fb::Geometry`, poignée d'une réponse refusée toujours rendue).
+  - 34 essais dont 5 campagnes (file comparée à un modèle sous appelants
+    hostiles, client sous un pilote qui répond n'importe quoi), 33 mutants
+    écrits à la main dans `scripts/mutants.py`.
+- `quartz-ps2d` sert un abonné : il déclare `receive`, lie ses
+  interruptions à son point de réception (elles passent avant tout appel),
+  répond aussitôt à chaque appel, lève la notification de l'abonné quand
+  il range des événements, et vide le contrôleur à chaque tour quel que
+  soit ce qu'il a reçu : un client lent ou bavard ne le retient pas. Il
+  vide aussi le contrôleur une fois au démarrage, sans attendre
+  d'interruption. La fonctionnalité `trace` disparaît : le pilote n'écrit
+  plus aucun événement au journal, dans aucune construction.
+- Corrigé : le code de sortie « appel au noyau refusé » du pilote valait
+  3, le code que Basalte ne relance jamais. Il vaut 4.
+- Nouveau service `quartz-fbd` : il reçoit le tampon d'écran et le confie
+  par message, réduit à lire, écrire et projeter. **Il ne confie rien sur
+  Basalte 0.7.6** : le noyau donne le tampon sans le droit `TRANSFER`, le
+  pilote le constate, l'écrit au journal et répond qu'il n'a rien à
+  offrir. Exigence QB-15 écrite pour Basalte.
+- Nouveau programme d'essai `quartz-witness`, à la place du compositeur :
+  il prend l'écran, le peint, s'abonne aux entrées et écrit chaque
+  événement au journal. Il lit aussi sans réveil, toutes les 200 ms : c'est
+  ainsi qu'un client remarque un pilote relancé. Il échoue s'il trouve
+  ainsi des événements que le pilote n'a pas annoncés.
+- `quartz-rt` (`services/rt`) : le tampon de messages du fil, le bloc de
+  départ, et les appels au noyau des deux protocoles (`InputLink`,
+  `ScreenLink`), modèle pour le client d'un autre dépôt.
+- Scénarios : `scripts/essai-ps2.py` devient `scripts/essai-pilotes.py`,
+  manifeste `pilotes.silex`. Variante `entrees` (verte) : touches,
+  mouvement, bouton et molette reçus par le témoin. Variante `mort`
+  (verte, avec `quartz-ps2d/essai-mort`) : le pilote meurt sur F12, `init`
+  le relance, le témoin se réabonne seul et reçoit de nouveau. Variante
+  `ecran` : **rouge** tant que QB-15 n'est pas servie.
+- `scripts/mutants-services.py` : dix défauts injectés dans le pilote PS/2
+  sur une copie du dépôt ; chacun fait échouer le scénario.
+- Documents : `docs/design/protocoles.md` (les deux protocoles, mot par
+  mot, et ce que le client doit réaliser), écart daté dans la conception
+  (le compositeur tient la mémoire du tampon d'écran, pour le premier
+  bureau), manuel administrateur (manifeste des services, lignes du
+  journal, codes de sortie) et développeur (parler à un pilote).
+- Non prouvé : le protocole de l'écran de bout en bout ; le refus d'un
+  second client de l'écran ailleurs que sur l'hôte ; le matériel réel. Non
+  joué pour cette version (clôture du jalon) : Miri, fuzzing long.
+
 ## 0.10.0 — 2026-12-13 · « Le premier pilote qui tourne »
 
 Jalon Q.3, seconde moitié : le service PS/2 sur Basalte, sous QEMU.
