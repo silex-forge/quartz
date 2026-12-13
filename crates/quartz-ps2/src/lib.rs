@@ -11,9 +11,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-mod key;
 pub mod keyboard;
 pub mod mouse;
 mod set2;
 
-pub use key::Key;
+pub use quartz_hid::Key;

@@ -13,10 +13,12 @@ members = [
     "crates/quartz-virtio",
     "crates/quartz-fb",
     "crates/quartz-virtio-blk",
+    "crates/quartz-hid",
+    "crates/quartz-virtio-input",
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/silex-forge/quartz"
@@ -25,6 +27,8 @@ publish = false
 
 [workspace.dependencies]
 quartz-essai = { path = "crates/quartz-essai" }
+quartz-virtio-input = { path = "crates/quartz-virtio-input" }
+quartz-hid = { path = "crates/quartz-hid" }
 quartz-virtio-blk = { path = "crates/quartz-virtio-blk" }
 quartz-banc = { path = "crates/quartz-banc" }
 quartz-virtio = { path = "crates/quartz-virtio" }

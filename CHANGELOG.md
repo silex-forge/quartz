@@ -3,6 +3,52 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.8.0 — 2026-12-13 · « Le clavier et la souris virtio »
+
+Jalon Q.7, logique pure.
+
+- `quartz-hid`, crate nouvelle : `Key` (touche nommée par son usage USB
+  HID) et `Transition` sortent de `quartz-ps2`, qui les réexporte ; les
+  pilotes d'entrée rendent tous le même vocabulaire. `Key::from_usage`
+  devient publique.
+- `quartz-virtio-input`, deux étages, sans allocation :
+  - `EventQueue` : offre au périphérique des tampons de 8 octets, reprend
+    ceux qu'il a remplis (**longueur exacte exigée**), copie l'événement une
+    fois, rend le tampon ; file cassée au premier mensonge ;
+  - `Decoder` : codes de Linux traduits en touches, boutons (cinq),
+    mouvements relatifs cumulés sans déborder et rendus à la fin du paquet
+    (`SYN_REPORT`), position absolue ramenée à 0..65 535 d'après les bornes
+    du périphérique (refusées si `min >= max`). Type, code ou valeur
+    inconnus : comptés, ignorés. `SYN_DROPPED` relâche tout
+    (`Output::Lost`).
+- **Tables vérifiées contre une source indépendante** :
+  `scripts/table-evdev.py` extrait de `linux/input-event-codes.h` les codes
+  d'événements ; un test rejoue chaque `KEY_*` et compare la touche rendue à
+  celle que son nom désigne.
+- Preuves : périphérique simulé honnête puis adversaire, campagne contre un
+  modèle des touches tenues, campagne guidée, 19 mutants de plus dans la
+  porte (132 en tout).
+- Trouvé en posant le jalon, dans les essais préparés et jamais compilés :
+  le banc ne tenait pas `avail_event` comme un périphérique réel (l'essai
+  du lot annoncé une seule fois échouait avec `EVENT_IDX`) ; la campagne
+  guidée ne dépassait jamais l'entrée vide (événements de 8 octets
+  quelconques, aucune marque avant le premier événement valide) : entrée
+  compacte de 4 octets par événement et longueur marquée ; la table de
+  Linux était relue à chaque question (10 s pour 65 536 codes) : lue une
+  fois, et bornée à `KEY_MAX` sous Miri. Deux mutants équivalents écartés
+  (tête hors vol : inatteignable derrière la file ; borne haute de
+  l'échelle : la conversion sature déjà), le second remplacé par la borne
+  basse.
+- Exigences pour Basalte relues à Basalte 0.7.3 : QB-1 (ports), QB-2
+  (IRQ héritées), QB-9 (mort du superviseur) et QB-10 (attente courte)
+  offertes depuis 0.7.1, QB-5 close pour le jalon 1.7, QB-12 en cours ;
+  rien n'en est encore essayé depuis Quartz.
+- Non prouvé : aucune frappe injectée sous QEMU ; la lecture de la
+  configuration du périphérique (nom, bits pris en charge, bornes des axes)
+  par sélecteur n'est pas écrite ici : `AbsRange::parse` prend les 8
+  premiers octets d'une réponse que le processus pilote devra lire ; file
+  d'état (voyants) absente ; seuil K-A4 non mesuré.
+
 ## 0.7.0 — 2026-12-13 · « Le disque »
 
 Jalon Q.6, logique pure.

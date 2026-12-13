@@ -19,16 +19,7 @@
 use crate::Key;
 use crate::set2;
 
-/// Ce qui arrive à une touche.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Transition {
-    /// La touche vient d'être enfoncée.
-    Pressed,
-    /// La touche, tenue, est répétée par le clavier.
-    Repeated,
-    /// La touche vient d'être relâchée.
-    Released,
-}
+pub use quartz_hid::Transition;
 
 /// Modificateurs tenus, dans la disposition de l'octet de l'USB HID :
 /// bits 0 à 3 pour Contrôle, Maj, Alt et Silex de gauche, 4 à 7 pour ceux

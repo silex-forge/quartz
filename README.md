@@ -5,7 +5,7 @@ un système d'exploitation écrit en Rust autour du micro-noyau à capacités
 Basalte (x86_64, UEFI). Chaque pilote vit **hors du noyau**, dans son propre
 processus confiné, avec les seuls droits de son périphérique.
 
-**État : 0.7.0 — jalons Q.1, Q.2, Q.5 et Q.6 faits sur l'hôte (logique pure).** Aucun
+**État : 0.8.0 — jalons Q.1, Q.2 et Q.5 à Q.7 faits sur l'hôte (logique pure).** Aucun
 pilote ne tourne encore : ce dépôt contient de la logique
 testée sur l'hôte, pas encore de processus pour Basalte.
 
@@ -21,6 +21,8 @@ mutants, Miri) :
 | `quartz-virtio` | File virtio partagée (split virtqueue), côté pilote : descripteurs, chaînes, index, événements (`EVENT_IDX`), sans aucune allocation ; liste libre et chaînes tenues en privé ; au premier mensonge du périphérique (index, identifiant, longueur) la file est cassée et refuse tout ; négociation des fonctionnalités : `VERSION_1` exigée, descripteurs indirects et file compacte jamais acceptés ; transport sur PCI (interface moderne) : structures du périphérique trouvées et vérifiées dans les BAR, initialisation dans l'ordre de la norme, remise à zéro bornée, files posées et relues, vecteurs MSI-X, génération de la configuration |
 | `quartz-fb` | Tampon d'écran : géométrie reçue traitée comme hostile (dimensions, pas, taille, formats BGRX, RGBX et masques), zones abîmées rognées à l'écran et bornées à 16 rectangles, présentation de l'image du compositeur sans jamais sortir de la partie visible, curseur logiciel avec sauvegarde du fond ; aucune allocation |
 | `quartz-virtio-blk` | Disque virtio : configuration vérifiée (capacité, taille de bloc), requêtes de lecture, d'écriture et de vidage refusées ici si elles sortent de la capacité, regroupées (une seule notification par lot), résultat accepté seulement avec la longueur exacte et un octet d'état connu, effacé avant la soumission ; disque cassé au premier mensonge ; aucune allocation |
+| `quartz-virtio-input` | Entrée virtio : file des événements (tampons de 8 octets offerts, repris avec la longueur exacte, rendus), décodage des codes de Linux en touches (usages USB HID, les mêmes que `quartz-ps2`), boutons, mouvements relatifs cumulés par paquet, position absolue ramenée à 0..65 535 ; débordement annoncé = tout est relâché ; aucune allocation |
+| `quartz-hid` | Vocabulaire commun des pilotes d'entrée : `Key` (usage USB HID) et `Transition` |
 | `quartz-essai` | Banc d'essai : générateur déterministe, campagnes de fuzzing aléatoires et campagnes guidées par des marques déclarées (dépendance de développement seulement) |
 | `quartz-banc` | Ce que les tests de plusieurs crates partagent : fonction PCI simulée, file virtio simulée (honnête ou adversaire), constantes et dispositions tirées des en-têtes publiés de Linux (dépendance de développement seulement) |
 
@@ -91,7 +93,7 @@ du code `unsafe` (rappels de `sancov`) : refusé ici.
 ### Mutants
 
 `scripts/mutants.py` tient une liste de défauts écrits à la main (une borne
-retirée, un refus neutralisé, une ligne de table faussée : 113 à cette
+retirée, un refus neutralisé, une ligne de table faussée : 132 à cette
 version). Chacun est joué sur une copie des sources dans `target/mutants/`,
 avec un plafond d'espace d'adressage et un délai ; les tests de sa crate
 doivent échouer. La porte échoue si un mutant survit, si son motif a disparu
@@ -108,6 +110,15 @@ est rejoué par les tests : chaque touche capturée doit donner son usage, et
 chaque entrée des tables doit avoir été vue dans la capture. La capture a
 fait trouver un code absent (`84`, Alt + Impr. écran). Elle vaut pour QEMU
 11.1.3, pas pour tout clavier réel.
+
+### Codes d'événements d'entrée
+
+`scripts/table-evdev.py` extrait de `linux/input-event-codes.h` les codes
+`EV_*`, `SYN_*`, `KEY_*`, `BTN_*`, `REL_*` et `ABS_*`, dans
+`crates/quartz-virtio-input/tests/donnees/linux-input.tsv`. Un test rejoue
+chaque code de touche dans le décodeur et compare la touche rendue à celle
+que son nom désigne ; à l'inverse, tout code des tables doit être une
+constante de l'en-tête, du nom attendu.
 
 ### Constantes et structures de virtio
 

@@ -161,6 +161,26 @@ MUTANTS = [
     ("quartz-virtio-blk", "src/lib.rs", 'if self.broken {', 'if false {'),
     ("quartz-virtio-blk", "src/lib.rs", 'self.broken = true;', 'self.broken = false;'),
     ("quartz-virtio-blk", "src/lib.rs", 'Operation::Read => TYPE_IN,', 'Operation::Read => TYPE_OUT,'),
+    # --- quartz-virtio-input
+    ("quartz-virtio-input", "src/lib.rs", 'if completion.written != EVENT_BYTES {', 'if false {'),
+    ("quartz-virtio-input", "src/lib.rs", '        self.offer(ring, slot)?;\n        Ok(Some(RawEvent::from_bytes(bytes)))', '        Ok(Some(RawEvent::from_bytes(bytes)))'),
+    ("quartz-virtio-input", "src/lib.rs", 'if min < max {', 'if min <= max {'),
+    ("quartz-virtio-input", "src/lib.rs", '            .clamp(0, span);', '            .min(span);'),
+    ("quartz-virtio-input", "src/lib.rs", '                if !self.moved {\n                    return Output::None;\n                }\n', ''),
+    ("quartz-virtio-input", "src/lib.rs", '                self.reset();\n                Output::Lost', '                Output::Lost'),
+    ("quartz-virtio-input", "src/lib.rs", '                (1 | 2, true) => Output::None,\n                _ => self.anomaly(),', '                _ => Output::None,'),
+    ("quartz-virtio-input", "src/lib.rs", '            (1 | 2, true) => Transition::Repeated,', '            (1 | 2, true) => Transition::Pressed,'),
+    ("quartz-virtio-input", "src/lib.rs", '                *held &= !bit;\n', ''),
+    ("quartz-virtio-input", "src/lib.rs", 'evdev::REL_WHEEL => &mut self.pending.wheel,', 'evdev::REL_WHEEL => &mut self.pending.horizontal_wheel,'),
+    ("quartz-virtio-input", "src/lib.rs", '*axis = axis.saturating_add(delta);', '*axis = delta;'),
+    ("quartz-virtio-input", "src/lib.rs", 'evdev::ABS_Y => self.absolute.1 = y_range.scale(value),', 'evdev::ABS_Y => self.absolute.1 = x_range.scale(value),'),
+    ("quartz-virtio-input", "src/lib.rs", '        self.pending.position = Some(self.absolute);\n', ''),
+    ("quartz-virtio-input", "src/lib.rs", 'if self.broken {', 'if false {'),
+    ("quartz-virtio-input", "src/evdev.rs", 'pub(crate) const SYN_DROPPED: u16 = 3;', 'pub(crate) const SYN_DROPPED: u16 = 2;'),
+    ("quartz-virtio-input", "src/evdev.rs", 'pub(crate) const REL_WHEEL: u16 = 0x08;', 'pub(crate) const REL_WHEEL: u16 = 0x07;'),
+    ("quartz-virtio-input", "src/evdev.rs", '        0x111 => Button::Right,', '        0x111 => Button::Middle,'),
+    ("quartz-virtio-input", "src/evdev.rs", '        16 => Key::Q,', '        16 => Key::A,'),
+    ("quartz-virtio-input", "src/evdev.rs", '        15 => Key::TAB,\n', ''),
 ]
 
 

@@ -2,6 +2,10 @@
 
 Correspond au jalon 2.7 de Silex.
 
+État : **logique faite sur l'hôte (0.8.0)** ; le processus pilote, le
+protocole d'entrée, la lecture de la configuration par sélecteur et la
+mesure attendent Basalte.
+
 ## Livré
 
 Logique des événements d'entrée (touches rendues en usages USB HID, comme

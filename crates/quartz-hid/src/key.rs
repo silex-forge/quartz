@@ -237,7 +237,8 @@ impl Key {
     }
 
     /// Touche d'usage `usage`, sans vérifier qu'un clavier la porte.
-    pub(crate) const fn from_usage(usage: u8) -> Self {
+    #[must_use]
+    pub const fn from_usage(usage: u8) -> Self {
         Self(usage)
     }
 }
