@@ -5,7 +5,7 @@ un système d'exploitation écrit en Rust autour du micro-noyau à capacités
 Basalte (x86_64, UEFI). Chaque pilote vit **hors du noyau**, dans son propre
 processus confiné, avec les seuls droits de son périphérique.
 
-**État : 0.12.0 — le service PS/2 (clavier et souris) sert un autre processus par messages, sur Basalte, sous QEMU, et lui dit ce qu'il a trouvé (clavier, pointeur, ou rien).** Le
+**État : 0.13.0 — le service PS/2 (clavier et souris) sert un autre processus par messages, sur Basalte, sous QEMU, et lui dit ce qu'il a trouvé (clavier, pointeur, ou rien) ; un service d'inventaire liste le processeur, les tables ACPI et les fonctions PCI.** Le
 service de l'écran est écrit mais attend un droit que Basalte ne donne pas
 encore. Les autres jalons (Q.1, Q.2, Q.5 à Q.7) sont de la logique testée
 sur l'hôte, sans processus encore.
@@ -182,7 +182,9 @@ python3 -I scripts/mutants-services.py
 `QUARTZ_BASALTE_SOURCE`, ou le dépôt public) sans jamais le modifier.
 `quartz-image` (`services/image`) assemble l'image : l'`init` de Basalte,
 les services, et le manifeste de `services/manifests/` validé puis relu.
-Le manifeste `pilotes.silex` lance les deux pilotes et le témoin
+Le manifeste `pilotes.silex` lance les deux pilotes, l'inventaire
+(`quartz-inventory` : processeur, tables ACPI, fonctions PCI, en lecture
+seule) et le témoin
 (`quartz-witness`), seul à pouvoir les appeler. Le témoin écrit chaque
 événement reçu dans le journal du noyau : c'est un programme d'essai, les
 pilotes eux-mêmes n'écrivent jamais une frappe. `quartz-rt` (`services/rt`)

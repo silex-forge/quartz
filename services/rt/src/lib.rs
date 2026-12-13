@@ -4,11 +4,16 @@
 //!   à un message, poignées acceptées) et le bloc de départ écrit par
 //!   `init`. C'est le seul code `unsafe` des services, avec leur point
 //!   d'entrée.
-//! - [`InputLink`] et [`ScreenLink`] : les appels au noyau des clients des
+//! - [`device`] : ce qu'un pilote PCI prend à Basalte (tables ACPI,
+//!   fenêtre ECAM, pages de périphérique projetées).
+//! - [`InputLink`], [`ScreenLink`] et [`InventoryLink`] : les appels au
+//!   noyau des clients des
 //!   protocoles de `quartz-wire`. Un programme d'un autre dépôt (le
 //!   bureau) recopie ces deux réalisations au-dessus de son propre
 //!   `basalte-sys`.
 #![no_std]
+
+pub mod device;
 
 use basalte_abi::{BUFFER_HANDLES, BUFFER_RIGHTS};
 use basalte_manifest::StartWord;
@@ -18,7 +23,7 @@ use basalte_sys::{
     handle_info, message_info,
 };
 use quartz_wire::screen::Granted;
-use quartz_wire::{Call, Words, input, screen};
+use quartz_wire::{Call, Words, input, inventory, screen};
 
 /// Taille d'une page.
 const PAGE: u64 = 4096;
@@ -205,6 +210,21 @@ impl screen::Link for ScreenLink<'_> {
     }
 }
 
+/// Client du protocole de l'inventaire (`quartz_wire::inventory`).
+#[derive(Debug)]
+pub struct InventoryLink {
+    /// Poignée d'appel vers le pilote (`endpoint:<pilote>` du manifeste).
+    pub endpoint: u64,
+}
+
+impl inventory::Link for InventoryLink {
+    type Error = Error;
+
+    fn call(&mut self, label: u32, words: Words) -> Result<Words, Error> {
+        call(self.endpoint, message_info(0, 0, label, false), words).map(|reply| reply.words)
+    }
+}
+
 /// Une ligne du journal, composée sans allocation ; ce qui dépasse est
 /// coupé.
 #[derive(Debug)]
@@ -271,6 +291,12 @@ impl Line {
     pub fn signed(self, value: i64) -> Self {
         self.text(if value < 0 { b"-" } else { b"+" })
             .decimal(value.unsigned_abs())
+    }
+
+    /// Les octets de la ligne.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        self.bytes.get(..self.len).unwrap_or(&[])
     }
 
     /// Écrit la ligne au journal, suivie d'un saut.

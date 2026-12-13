@@ -280,6 +280,11 @@ def main() -> int:
         if variant == "ecran":
             machine.refused.append("not transferable")
             screen = check_screen(machine, work) + " confié au témoin et peint"
+        # L'inventaire : le pont hôte de la machine q35 y est, à son adresse.
+        machine.expect(r"^witness: inventory 4 00:00\.0 = 8086:29c0 class 06\.00\.00$")
+        machine.expect(r"^witness: inventory 1 threads = 1$")
+        machine.expect(r"^witness: inventory 5 tables = .*\bMCFG\b")
+        machine.expect(r"^witness: inventory read, \d+ lines$")
         # Un abonné part toujours d'un état perdu, puis apprend ce que le
         # pilote a trouvé.
         machine.expect(r"^witness: state lost$")
@@ -289,7 +294,7 @@ def main() -> int:
             check_death(machine)
 
         log = machine.log()
-        refused = ["witness: FAILED", "fb: FAILED", "panic"]
+        refused = ["witness: FAILED", "fb: FAILED", "inventory: FAILED", "panic"]
         if variant != "mort":
             refused += ["FAILED", "restarting"]
         for line in refused:
@@ -300,7 +305,7 @@ def main() -> int:
               "par le témoin"
               + (" ; pilote PS/2 tué, relancé, témoin réabonné" if variant == "mort" else ""))
         for line in log.splitlines():
-            if line.startswith(("ps2: ", "fb: ", "witness: ", "init: ")):
+            if line.startswith(("ps2: ", "fb: ", "inventory: ", "witness: ", "init: ")):
                 print("  " + line)
         return 0
     finally:

@@ -8,10 +8,10 @@
 # pas et gardent leur règle : aucune dépendance.
 [workspace]
 resolver = "3"
-members = ["rt", "ps2", "fb", "witness", "image"]
+members = ["rt", "ps2", "fb", "inventory", "witness", "image"]
 
 [workspace.package]
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/silex-forge/quartz"

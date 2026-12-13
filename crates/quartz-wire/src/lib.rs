@@ -9,7 +9,10 @@
 //! - [`input`] : les événements du clavier et du pointeur
 //!   ([`input::Outbox`] chez le pilote, [`input::Client`] chez le client) ;
 //! - [`screen`] : le tampon d'écran confié à un seul client
-//!   ([`screen::Offer`] chez le pilote, [`screen::acquire`] chez le client).
+//!   ([`screen::Offer`] chez le pilote, [`screen::acquire`] chez le client) ;
+//! - [`inventory`] : ce que la machine contient, en lecture seule
+//!   ([`inventory::Catalog`] chez le pilote, [`inventory::count`] et
+//!   [`inventory::line`] chez le client).
 //!
 //! Chaque côté tient l'autre pour **hostile**. Le pilote n'accepte qu'une
 //! demande exacte et ne retient rien d'une demande refusée ; ses files
@@ -23,6 +26,7 @@
 #![forbid(unsafe_code)]
 
 pub mod input;
+pub mod inventory;
 pub mod screen;
 
 /// Les quatre mots d'un message de Basalte.

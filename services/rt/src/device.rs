@@ -1,0 +1,275 @@
+//! Ce qu'un pilote PCI prend à Basalte : la copie des tables ACPI, la
+//! fenêtre ECAM de la MCFG, des pages de périphérique projetées, et le
+//! parcours des fonctions (`quartz_pci::scan`) par-dessus.
+//!
+//! Tout accès à une page projetée passe par [`Region`], qui vérifie
+//! chaque décalage : c'est le seul `unsafe` de ce module, avec la lecture
+//! de la copie des tables.
+
+use basalte_acpi::PhysicalMemory;
+use basalte_acpi::enumerate::CopyView;
+use basalte_sys::{
+    ACCESS_READ, ACCESS_WRITE, CACHE_UNCACHED, Error, INIT_SELF, Rights, handle_close, handle_info,
+    memory_derive, memory_map, memory_unmap,
+};
+use quartz_pci::{Address, Ecam, Segment};
+
+/// Taille d'une page.
+pub const PAGE: u64 = 4096;
+/// Pages projetées par appel au noyau, au plus.
+const MAP_PAGES: u64 = 512;
+
+/// Des pages projetées en lecture et en écriture, sans cache.
+#[derive(Debug, Clone, Copy)]
+pub struct Region {
+    va: u64,
+    bytes: u64,
+}
+
+impl Region {
+    /// Projette les `pages` premières pages de la mémoire `handle` à `va`.
+    ///
+    /// L'appelant choisit `va` dans une plage qu'il ne donne qu'à une
+    /// `Region` à la fois : le noyau refuse une adresse déjà prise.
+    ///
+    /// # Errors
+    ///
+    /// Le noyau refuse la projection.
+    pub fn map(handle: u64, va: u64, pages: u64, access: u64) -> Result<Self, Error> {
+        let bytes = pages.checked_mul(PAGE).ok_or(Error::InvalidArgument)?;
+        let mut done = 0;
+        while done < pages {
+            let count = pages.saturating_sub(done).min(MAP_PAGES);
+            let at = va.saturating_add(done.saturating_mul(PAGE));
+            memory_map(u64::from(INIT_SELF), handle, at, done, count, access)?;
+            done = done.saturating_add(count);
+        }
+        Ok(Self { va, bytes })
+    }
+
+    /// Octets projetés.
+    #[must_use]
+    pub const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Adresse de `len` octets à `offset`, alignés sur `len`, s'ils sont
+    /// dans la région.
+    fn address(&self, offset: u64, len: u64) -> Option<usize> {
+        let end = offset.checked_add(len)?;
+        if end > self.bytes || !offset.is_multiple_of(len) {
+            return None;
+        }
+        usize::try_from(self.va.checked_add(offset)?).ok()
+    }
+
+    /// Lit 32 bits à `offset` ; tout à un hors de la région.
+    #[allow(unsafe_code)]
+    #[must_use]
+    pub fn read32(&self, offset: u64) -> u32 {
+        match self.address(offset, 4) {
+            // SAFETY: `address` a vérifié que les quatre octets, alignés,
+            // sont dans les pages projetées par `map` pour la vie de la
+            // région ; une lecture volatile de mémoire de périphérique ou
+            // de DMA rend des octets quelconques, jamais un état invalide.
+            Some(address) => unsafe {
+                core::ptr::with_exposed_provenance::<u32>(address).read_volatile()
+            },
+            None => u32::MAX,
+        }
+    }
+
+    /// Écrit 32 bits à `offset` ; rien hors de la région.
+    #[allow(unsafe_code)]
+    pub fn write32(&self, offset: u64, value: u32) {
+        if let Some(address) = self.address(offset, 4) {
+            // SAFETY: comme `read32` ; la région est projetée en écriture
+            // par ceux qui écrivent, et aucune référence Rust ne vise ces
+            // pages.
+            unsafe { core::ptr::with_exposed_provenance_mut::<u32>(address).write_volatile(value) }
+        }
+    }
+
+    /// Lit un octet à `offset` ; `0xFF` hors de la région.
+    #[must_use]
+    pub fn read8(&self, offset: u64) -> u8 {
+        let [b0, b1, b2, b3] = self.read32(offset & !3).to_le_bytes();
+        match offset & 3 {
+            0 => b0,
+            1 => b1,
+            2 => b2,
+            _ => b3,
+        }
+    }
+
+    /// Retire la projection.
+    pub fn unmap(self) {
+        let pages = self.bytes / PAGE;
+        let mut done = 0;
+        while done < pages {
+            let at = self.va.saturating_add(done.saturating_mul(PAGE));
+            match memory_unmap(u64::from(INIT_SELF), at, pages.saturating_sub(done)) {
+                Ok(count) if count >= 1 => done = done.saturating_add(count),
+                _ => return,
+            }
+        }
+    }
+}
+
+/// Droits `READ | WRITE | MAP`, comme le noyau les attend.
+fn device_rights() -> u64 {
+    crate::rights(Rights::READ.union(Rights::WRITE).union(Rights::MAP))
+}
+
+/// Dérive de la racine des périphériques les pages qui couvrent
+/// `[address, address + len)` et les projette à `va`. Rend la région, le
+/// décalage du premier octet demandé, et la poignée dérivée.
+///
+/// # Errors
+///
+/// La plage n'est pas dérivable, ou la projection est refusée.
+pub fn device(root: u64, address: u64, len: u64, va: u64) -> Result<(Region, u64, u64), Error> {
+    let first = address / PAGE;
+    let end = address.checked_add(len).ok_or(Error::InvalidArgument)?;
+    let pages = end.div_ceil(PAGE).saturating_sub(first);
+    let handle = memory_derive(root, first, pages, device_rights(), CACHE_UNCACHED)?;
+    match Region::map(handle, va, pages, ACCESS_READ | ACCESS_WRITE) {
+        Ok(region) => Ok((region, address % PAGE, handle)),
+        Err(error) => {
+            let _ = handle_close(handle);
+            Err(error)
+        }
+    }
+}
+
+/// La copie des tables ACPI (`caps = [acpi]`), projetée en lecture.
+#[derive(Debug)]
+pub struct Tables {
+    va: u64,
+    bytes: usize,
+}
+
+impl Tables {
+    /// Projette la copie de la poignée `handle` à `va` ; `None` si le
+    /// noyau refuse.
+    #[must_use]
+    pub fn map(handle: u64, va: u64) -> Option<Self> {
+        let info = handle_info(handle, 0).ok()?;
+        let bytes = usize::try_from(info.bytes).ok()?;
+        Region::map(handle, va, info.bytes / PAGE, ACCESS_READ).ok()?;
+        Some(Self { va, bytes })
+    }
+
+    /// La copie, relue et validée.
+    #[allow(unsafe_code)]
+    #[must_use]
+    pub fn view(&self) -> Option<CopyView<'_>> {
+        let address = usize::try_from(self.va).ok()?;
+        // SAFETY: `map` a projeté `bytes` octets en lecture à `va`, jamais
+        // retirés ; la copie est scellée par le noyau, personne n'y écrit.
+        let copy = unsafe {
+            core::slice::from_raw_parts(
+                core::ptr::with_exposed_provenance::<u8>(address),
+                self.bytes,
+            )
+        };
+        CopyView::parse(copy).ok()
+    }
+}
+
+/// Fenêtre ECAM du segment 0 lue dans la MCFG de la copie (PCI Firmware
+/// 3.3, 4.1.2 : en-tête de 36 octets, 8 réservés, puis des entrées de 16
+/// octets) : la première entrée du segment 0. Rend la fenêtre, son premier
+/// et son dernier bus.
+#[must_use]
+pub fn ecam(view: &mut CopyView<'_>) -> Option<(Ecam, u8, u8)> {
+    let mcfg = view.find(b"MCFG")?;
+    let mut at: u64 = 44;
+    // Borné par la longueur de la table, et par 16 entrées.
+    for _ in 0..16 {
+        let end = at.checked_add(16)?;
+        if end > mcfg.len {
+            return None;
+        }
+        let mut entry = [0u8; 16];
+        if !view.read(mcfg.addr.checked_add(at)?, &mut entry) {
+            return None;
+        }
+        let [b0, b1, b2, b3, b4, b5, b6, b7, s0, s1, first, last, ..] = entry;
+        let base = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+        if u16::from_le_bytes([s0, s1]) == 0 && base != 0 {
+            return Ecam::new(base, 0, first, last)
+                .ok()
+                .map(|ecam| (ecam, first, last));
+        }
+        at = end;
+    }
+    None
+}
+
+/// Les fonctions d'un segment, par les pages ECAM dérivées de la racine
+/// des périphériques : une page projetée à la fois, à `va`.
+#[derive(Debug)]
+pub struct Functions {
+    root: u64,
+    ecam: Ecam,
+    va: u64,
+    current: Option<(Address, Region, u64)>,
+}
+
+impl Functions {
+    /// Accès par la racine `root`, une page à la fois projetée à `va`.
+    #[must_use]
+    pub const fn new(root: u64, ecam: Ecam, va: u64) -> Self {
+        Self {
+            root,
+            ecam,
+            va,
+            current: None,
+        }
+    }
+
+    /// Rend la page projetée.
+    pub fn release(&mut self) {
+        if let Some((_, region, handle)) = self.current.take() {
+            region.unmap();
+            let _ = handle_close(handle);
+        }
+    }
+
+    /// La page de configuration de `address`, projetée ; `None` si elle
+    /// n'est pas dérivable.
+    pub fn page(&mut self, address: Address) -> Option<Region> {
+        if let Some((current, region, _)) = self.current
+            && current == address
+        {
+            return Some(region);
+        }
+        self.release();
+        let base = self.ecam.function_base(address)?;
+        let (region, _, handle) = device(self.root, base, PAGE, self.va).ok()?;
+        self.current = Some((address, region, handle));
+        Some(region)
+    }
+}
+
+impl Segment for Functions {
+    fn read(&mut self, address: Address, offset: u16) -> u32 {
+        self.page(address)
+            .map_or(u32::MAX, |page| page.read32(u64::from(offset)))
+    }
+}
+
+/// L'espace de configuration d'une fonction, en lecture et en écriture.
+#[derive(Debug, Clone, Copy)]
+pub struct Config(pub Region);
+
+impl quartz_pci::ConfigAccess for Config {
+    fn read(&mut self, offset: u16) -> u32 {
+        self.0.read32(u64::from(offset))
+    }
+
+    fn write(&mut self, offset: u16, value: u32) {
+        self.0.write32(u64::from(offset), value);
+    }
+}

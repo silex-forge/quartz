@@ -2,7 +2,7 @@
 #
 # L'ordre de `caps` fixe les poignées de chaque service (à partir de 2).
 [system]
-reserve = 4M
+reserve = 6M
 
 # Le pilote PS/2 : son point de réception, les deux ports du contrôleur
 # i8042 et les deux lignes du clavier et de la souris, rien d'autre.
@@ -22,12 +22,22 @@ quota = 1M
 priority = service
 restart = 5/30s
 
-# Le témoin tient la place du compositeur : lui seul peut appeler les deux
+# L'inventaire : son point de réception, la copie des tables ACPI et la
+# racine des périphériques, dont il ne lit que les espaces de configuration
+# PCI.
+[inventory]
+source = boot:quartz-inventory
+caps = [receive, acpi, device-root]
+quota = 1M
+priority = service
+restart = 5/30s
+
+# Le témoin tient la place du compositeur : lui seul peut appeler les
 # pilotes.
 [witness]
 source = boot:quartz-witness
-after = [ps2, screen]
-caps = [endpoint:ps2, endpoint:screen]
+after = [ps2, screen, inventory]
+caps = [endpoint:ps2, endpoint:screen, endpoint:inventory]
 quota = 2M
 priority = session
 restart = never

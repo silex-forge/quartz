@@ -3,6 +3,38 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.13.0 — 2026-12-13 · « L'inventaire du matériel »
+
+Pour l'application « Matériel » du bureau : un service isolé qui dit, en
+lecture seule, ce que la machine contient.
+
+- **`quartz_pci::scan`** : parcours des bus d'un segment (trait
+  `Segment`), ponts suivis, aucun bus visité deux fois, fonctions 1 à 7
+  lues seulement derrière une fonction 0 multifonction, rien d'écrit.
+  Six essais dont une campagne sous un segment hostile. C'est le parcours
+  que le pilote xHCI prendra aussi.
+- **Protocole de l'inventaire** (`quartz_wire::inventory`, étiquette
+  `0x5156_0001`) : `Catalog` chez le pilote (96 lignes de 96 octets,
+  « libellé, tabulation, valeur » en ASCII imprimable, rangées par
+  `Section`), `count` et `line` chez le client, qui vérifie tout. Huit
+  essais dont une campagne.
+- **Service `quartz-inventory`** (`caps = [receive, acpi, device-root]`) :
+  processeur (CPUID, processeurs logiques de la MADT), tables ACPI,
+  fonctions PCI de la fenêtre ECAM (adresse, fabricant, identifiant,
+  classe, pilote de Quartz qui sait servir la classe). Pas encore : la
+  mémoire (aucune source hors du noyau), l'écran (géométrie absente du
+  bloc de départ d'un service sans `framebuffer`).
+- **`quartz_rt::device`** : copie des tables ACPI projetée, fenêtre ECAM
+  de la MCFG, pages de périphérique dérivées et projetées (`Region`,
+  accès vérifiés), `Functions` (les fonctions d'un segment pour `scan`).
+  `quartz_rt::InventoryLink`, `Line::bytes`.
+- Le témoin lit l'inventaire et l'écrit ; le scénario `entrees` y attend
+  le pont hôte de la machine, la MADT et la MCFG.
+- 15 mutants de plus (`scan`, inventaire), tous tués ; deux survivants
+  fermés par des essais ajoutés, deux autres étaient des gardes
+  redondantes, retirées du code. `docs/design/protocoles.md`
+  (§4), README, manuel.
+
 ## 0.12.0 — 2026-12-13 · « Le client sait ce que le pilote a trouvé »
 
 Demande Q-5 de l'assemblage : sur un portable réel le pilote PS/2 trouve

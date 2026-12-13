@@ -19,8 +19,11 @@
 //! - la mesure des BAR coupe le décodage, puis rend à la commande et aux
 //!   BAR leur valeur ; elle n'écrit jamais dans le registre de statut.
 //!
+//! [`scan`] parcourt les bus d'un segment en suivant les ponts, sans jamais
+//! visiter un bus deux fois.
+//!
 //! Hors de cette crate pour l'instant : les capacités étendues (au-delà de
-//! 256 octets), le parcours des bus et les fenêtres des ponts.
+//! 256 octets) et les fenêtres des ponts.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -734,4 +737,115 @@ pub fn inspect(config: &mut impl ConfigAccess) -> Result<Function, Error> {
         msi,
         msix,
     })
+}
+
+// --- Parcours des bus ------------------------------------------------------
+
+/// Accès aux espaces de configuration des fonctions d'un segment.
+pub trait Segment {
+    /// Registre de 32 bits à `offset` (multiple de 4 inférieur à 256) de la
+    /// fonction `address` ; tout à un si rien ne répond.
+    fn read(&mut self, address: Address, offset: u16) -> u32;
+}
+
+/// Une fonction trouvée par [`scan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Found {
+    /// Où elle est.
+    pub address: Address,
+    /// Son en-tête, lu une fois.
+    pub header: Header,
+}
+
+/// L'espace de configuration d'une fonction d'un segment, en lecture : le
+/// parcours n'écrit rien.
+struct ReadOnly<'a, S> {
+    segment: &'a mut S,
+    address: Address,
+}
+
+impl<S: Segment> ConfigAccess for ReadOnly<'_, S> {
+    fn read(&mut self, offset: u16) -> u32 {
+        self.segment.read(self.address, offset)
+    }
+
+    fn write(&mut self, _: u16, _: u32) {}
+}
+
+/// Ensemble de bus : un bit par numéro.
+#[derive(Clone, Copy)]
+struct Buses([u64; 4]);
+
+impl Buses {
+    fn slot(&mut self, bus: u8) -> Option<(&mut u64, u64)> {
+        let word = self.0.get_mut(usize::from(bus >> 6))?;
+        Some((word, 1 << (bus & 63)))
+    }
+
+    fn contains(&mut self, bus: u8) -> bool {
+        self.slot(bus).is_some_and(|(word, bit)| *word & bit != 0)
+    }
+
+    fn insert(&mut self, bus: u8) {
+        if let Some((word, bit)) = self.slot(bus) {
+            *word |= bit;
+        }
+    }
+}
+
+/// Parcourt les bus `first_bus..=last_bus` d'un segment depuis `first_bus`
+/// et donne à `sink` chaque fonction présente, une fois, dans l'ordre des
+/// adresses de chaque bus. Un pont mène à son bus secondaire s'il est dans
+/// la fenêtre et pas encore visité : au plus 256 bus sont lus, quoi que
+/// répondent les fonctions. Les fonctions 1 à 7 ne sont lues que si la
+/// fonction 0 se dit multifonction. Une fonction dont l'en-tête est
+/// inconnu est passée. Rien n'est écrit.
+///
+/// Limite : les bus que seul un second pont hôte atteint (aucun pont PCI
+/// n'y mène depuis `first_bus`) ne sont pas vus.
+pub fn scan(segment: &mut impl Segment, first_bus: u8, last_bus: u8, sink: &mut impl FnMut(Found)) {
+    if first_bus > last_bus {
+        return;
+    }
+    let mut pending = Buses([0; 4]);
+    let mut visited = Buses([0; 4]);
+    pending.insert(first_bus);
+    // Un tour par bus visité, donc au plus un par bus de la fenêtre.
+    for _ in first_bus..=last_bus {
+        let Some(next) =
+            (first_bus..=last_bus).find(|b| pending.contains(*b) && !visited.contains(*b))
+        else {
+            return;
+        };
+        visited.insert(next);
+        for device in 0..32 {
+            for function in 0..8 {
+                let Some(address) = Address::new(next, device, function) else {
+                    break;
+                };
+                let found = header(&mut ReadOnly {
+                    segment: &mut *segment,
+                    address,
+                });
+                let multifunction = match found {
+                    Ok(header) => {
+                        // Un bus hors de la fenêtre reste en attente sans
+                        // jamais être choisi.
+                        if let Kind::Bridge { secondary, .. } = header.kind {
+                            pending.insert(secondary);
+                        }
+                        sink(Found { address, header });
+                        header.multifunction
+                    }
+                    // Sans fonction 0, pas de périphérique ; une fonction
+                    // suivante absente ou inconnue n'arrête pas les autres
+                    // (seule la fonction 0 décide, ci-dessous).
+                    Err(_) => false,
+                };
+                if function == 0 && !multifunction {
+                    break;
+                }
+            }
+        }
+    }
 }

@@ -4,7 +4,7 @@
 //! donne le droit d'appeler le pilote des entrées, puis celui de l'écran :
 //!
 //! ```text
-//! caps = [endpoint:ps2, endpoint:screen]
+//! caps = [endpoint:ps2, endpoint:screen, endpoint:inventory]
 //! ```
 //!
 //! Il prend l'écran, le peint en quatre quarts (rouge, vert, bleu, blanc),
@@ -20,9 +20,9 @@ use basalte_sys::{
 };
 use quartz_fb::Geometry;
 use quartz_hid::Transition;
-use quartz_rt::{Buffer, InputLink, Line, ScreenLink, say};
+use quartz_rt::{Buffer, InputLink, InventoryLink, Line, ScreenLink, say};
 use quartz_wire::input::{Client, Error, Event};
-use quartz_wire::screen;
+use quartz_wire::{inventory, screen};
 
 /// Marque lue par les contrôles d'une archive : ce binaire journalise les
 /// frappes, il n'est pas à livrer.
@@ -32,6 +32,7 @@ static TEST_BUILD: [u8; 27] = *b"QUARTZ-TEST-BUILD: witness\n";
 /// Poignées de départ, dans l'ordre du manifeste.
 const INPUT: u64 = 2;
 const SCREEN: u64 = 3;
+const INVENTORY: u64 = 4;
 
 /// Bit levé par le pilote des entrées.
 const INPUT_BIT: u64 = 1;
@@ -177,6 +178,34 @@ fn trace(event: Event) {
     .say();
 }
 
+/// Écrit l'inventaire au journal, ligne par ligne.
+fn list_inventory() {
+    let mut link = InventoryLink {
+        endpoint: INVENTORY,
+    };
+    let Ok(count) = inventory::count(&mut link) else {
+        fail(b"inventory count")
+    };
+    for index in 0..count {
+        let Ok(line) = inventory::line(&mut link, index) else {
+            fail(b"inventory line")
+        };
+        Line::new()
+            .text(b"witness: inventory ")
+            .decimal(line.section as u64)
+            .text(b" ")
+            .text(line.label().as_bytes())
+            .text(b" = ")
+            .text(line.value().as_bytes())
+            .say();
+    }
+    Line::new()
+        .text(b"witness: inventory read, ")
+        .decimal(count as u64)
+        .text(b" lines")
+        .say();
+}
+
 // Le point d'entrée que `basalte-sys` appelle doit garder son nom, et le
 // tampon de messages se prend au mot de départ.
 #[allow(unsafe_code)]
@@ -188,6 +217,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         fail(b"no message buffer")
     };
     screen(&mut buffer);
+    list_inventory();
 
     let Ok(notification) = notification_create() else {
         fail(b"notification")

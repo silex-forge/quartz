@@ -2,7 +2,7 @@
 
 Comment un client (le compositeur) parle aux pilotes de Quartz. Version 2
 du protocole des entrées (Quartz 0.12.0 : la présence), version 1 de celui
-de l'écran (0.11.0) ; ABI de Basalte 0.7.12 (`1e051e9`).
+de l'écran (0.11.0) et de celui de l'inventaire (0.13.0) ; ABI de Basalte 0.7.12 (`1e051e9`).
 
 - Crate des deux côtés : [`quartz-wire`](../../crates/quartz-wire/src/lib.rs)
   (`no_std`, sans `unsafe`, sans allocation, aucun appel au noyau ;
@@ -198,12 +198,71 @@ QEMU, seul ce refus est prouvé. Il fonctionnera sans changement de Quartz
 dès que le noyau posera le droit (voir
 [exigences-basalte.md](exigences-basalte.md), QB-15).
 
-## 4. Preuves
+## 4. Inventaire (`quartz_wire::inventory`, étiquette `0x5156_0001`)
+
+Ce que la machine contient, en lecture seule, pour une application qui
+l'affiche. Le pilote [`quartz-inventory`](../../services/inventory/src/main.rs)
+(`caps = [receive, acpi, device-root]`) dresse son catalogue une fois, au
+démarrage ; le client déclare `endpoint:inventory`. Le pilote ne retient
+rien de ses appelants : plusieurs clients peuvent lire.
+
+| Opération | Mots de la demande | Réponse |
+|---|---|---|
+| 1, compter | 1, 0, 0, 0 | état, nombre de lignes (0 à 96), 0, 0 |
+| 2, lire | 2, rang, morceau (0 à 3), 0 | mot 0 : état (octet 0), longueur de la ligne (octet 1, 0 à 96), section (octet 2) ; mots 1 à 3 : 24 octets de la ligne à partir de `24 × morceau`, petit-boutistes, zéros au-delà de la longueur |
+
+États : 0 servi, 1 demande refusée, 2 pas de ligne à ce rang.
+
+**Une ligne** : un libellé, une tabulation (`0x09`), une valeur ; ASCII
+imprimable (`0x20` à `0x7E`) seulement, 96 octets au plus en tout. Le
+pilote remplace tout autre octet par `?` et coupe une valeur trop longue.
+Le client relit les morceaux nécessaires (quatre appels au plus), exige
+qu'ils portent le même mot 0, une section connue, une tabulation et une
+seule, et rien au-delà de la longueur : sinon `Malformed`, rien n'est
+rendu. `Line::label()` et `Line::value()` rendent les deux textes.
+
+**Sections et libellés** (le client traduit les titres ; les valeurs
+s'affichent telles quelles) :
+
+| Section | N° | Libellé | Valeur |
+|---|---|---|---|
+| `Processor` | 1 | `vendor` | fabricant selon CPUID, 12 caractères |
+| | | `brand` | marque selon CPUID |
+| | | `threads` | processeurs logiques en service d'après la MADT, en décimal |
+| `Memory` | 2 | — | aucune ligne encore (pas de source hors du noyau) |
+| `Screen` | 3 | `mode` | `<largeur>x<hauteur> rgbx` ou `bgrx` ; seulement si le bloc de départ du service porte une géométrie (pas le cas sans `framebuffer` : le compositeur connaît son écran) |
+| `Pci` | 4 | `bb:dd.f` (bus et périphérique en hexadécimal, fonction) | `vvvv:dddd class bb.ss.ii`, suivi de ` driver <nom>` quand un pilote de Quartz sait servir cette classe (cela ne dit pas qu'il tourne) |
+| `Acpi` | 5 | `tables` | signatures des tables, séparées par une espace, quinze par ligne |
+| `Usb` | 6 | — | réservé (pilote xHCI) |
+| `Storage` | 7 | — | réservé (pilotes de disque) |
+| `Input` | 8 | — | réservé ; la présence d'un clavier et d'un pointeur est dite par le protocole des entrées |
+
+Un client doit ignorer un libellé qu'il ne connaît pas et afficher une
+section vide comme telle : des lignes s'ajouteront.
+
+```rust
+let mut link = InventoryLink { endpoint };          // modèle : quartz_rt
+for index in 0..quartz_wire::inventory::count(&mut link)? {
+    let line = quartz_wire::inventory::line(&mut link, index)?;
+    show(line.section, line.label(), line.value());
+}
+```
+
+**Limites.** Le catalogue est celui du démarrage : un périphérique
+branché ensuite n'y entre pas. Le parcours PCI part du bus 0 du segment 0
+et suit les ponts : les bus d'un second pont hôte ne sont pas vus. Le
+pilote tient `device-root` entière faute d'un gestionnaire de
+périphériques ; il n'y lit que des pages ECAM et n'écrit rien.
+
+## 5. Preuves
 
 | Quoi | Où |
 |---|---|
 | format des événements, file bornée, abonné unique, présence annoncée, demandes refusées, client sous un pilote hostile, modèle de la file sous appelants hostiles | `crates/quartz-wire/tests/entrees.rs` (26 essais, 3 campagnes) |
 | pilote en vie sans contrôleur, « rien de présent » reçu | `scripts/essai-pilotes.py … sans-controleur` |
+| catalogue relu tel que rangé, demandes refusées, client sous un pilote hostile | `crates/quartz-wire/tests/inventaire.rs` (8 essais, 1 campagne) |
+| parcours des bus PCI borné sous un segment hostile | `crates/quartz-pci/tests/parcours.rs` (6 essais, 1 campagne) |
+| inventaire lu par un autre processus (pont hôte, MADT, MCFG) | `scripts/essai-pilotes.py … entrees` |
 | détenteur unique, mode vérifié contre la mémoire reçue, poignée toujours rendue | `crates/quartz-wire/tests/ecran.rs` (13 essais, 2 campagnes) |
 | touches, mouvement, bouton et molette reçus par un autre processus | `scripts/essai-pilotes.py … entrees` |
 | pilote tué, relancé, client réabonné seul | `scripts/essai-pilotes.py … mort` |
