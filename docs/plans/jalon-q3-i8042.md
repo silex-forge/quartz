@@ -1,5 +1,8 @@
 # Jalon Q.3 — contrôleur i8042, clavier et souris PS/2
 
+État : **logique du contrôleur faite sur l'hôte (0.9.0)** (`quartz_ps2::controller`) ;
+le processus pilote suit.
+
 ## Livré
 
 1. `quartz-ps2`, logique pure du contrôleur derrière le trait `Port` :

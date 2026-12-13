@@ -3,6 +3,44 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.9.0 — 2026-12-13 · « Le contrôleur i8042 »
+
+Jalon Q.3, première moitié : la logique du contrôleur, sur l'hôte.
+
+- `quartz_ps2::controller`, derrière le trait `Port` (statut, donnée,
+  écriture, commande, attente courte) que le processus pilote réalisera
+  avec ses deux ports :
+  - `initialize` : ports fermés, tampon vidé, interruptions et traduction
+    coupées, autotest (configuration réécrite ensuite), second port
+    détecté, ports testés, puis un port ouvert à la fois : clavier remis à
+    zéro, balayage coupé, jeu 2, balayage rendu ; souris remise à zéro,
+    mode molette (200, 100, 80) puis cinq boutons (200, 200, 80),
+    identifiant exigé parmi 0, 3 et 4 ; enfin une interruption et une
+    horloge par périphérique qui répond, rien pour les autres ;
+  - `poll` : un statut, une donnée ; l'octet est rendu avec son port
+    (bit auxiliaire) et son erreur de parité ou de délai ;
+  - `send` : un octet à un périphérique (préfixe `D4` pour la souris).
+- **Aucune attente sans borne** : 100 essais pour écrire, 100 pour une
+  réponse, 1 000 pour l'autotest d'un périphérique, 512 octets jetés au
+  plus, 3 envois au plus d'une commande ; un octet du mauvais port ou
+  abîmé n'est jamais pris pour une réponse ; contrôleur muet, bloqué,
+  bavard ou à l'autotest faux : refusé ; périphérique muet ou qui échoue :
+  absent.
+- Preuves : contrôleur simulé honnête, muet, bloqué, bavard, à accès
+  refusé à chaque rang, clavier qui redemande, octets parasites, octet de
+  l'autre port, octet abîmé ; deux campagnes (équipement tiré au sort,
+  statuts et données quelconques : fin en moins de 40 000 appels, jamais
+  d'écriture sans statut libre juste avant). 22 essais.
+- Non prouvé : rien sous QEMU ni sur matériel (le processus pilote vient
+  ensuite) ; les mutants de ce module ne sont pas encore dans la porte, et
+  Miri n'a pas rejoué ces essais : l'un et l'autre à la clôture du jalon.
+- Règle de travail depuis ce jour : plus de publication avant un bureau
+  qui fonctionne (ni push, ni tag, ni release) ; porte rapide (format,
+  lints, essais de l'hôte) avant chaque commit, porte complète à la
+  clôture d'un jalon. La porte complète de 0.8.0 a passé tout sauf la fin
+  de Miri : ses 31 binaires d'essais verts, puis la phase des essais de
+  documentation coupée par l'écriture de cette version dans l'arbre.
+
 ## 0.8.0 — 2026-12-13 · « Le clavier et la souris virtio »
 
 Jalon Q.7, logique pure.

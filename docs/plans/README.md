@@ -9,7 +9,7 @@ prouver ailleurs, et ce qu'il exige de Basalte
 |---|---|---|
 | Q.1 | [logique pure sur l'hôte](jalon-q1-logique-hote.md) | fait sur l'hôte (0.1.0 PS/2, 0.2.0 PCI, 0.3.0 virtio) ; écarts fermés en 0.4.0 |
 | Q.2 | [tampon d'écran](jalon-q2-tampon-ecran.md) | logique faite sur l'hôte (0.5.0) ; processus pilote à faire |
-| Q.3 | [contrôleur i8042, clavier et souris](jalon-q3-i8042.md) | à faire ; QB-1 et QB-2 offertes par Basalte 0.7.1, branchement à l'annonce de l'ABI publiée |
+| Q.3 | [contrôleur i8042, clavier et souris](jalon-q3-i8042.md) | logique du contrôleur faite sur l'hôte (0.9.0) ; processus pilote sur Basalte en cours |
 | Q.4 | [PCI/ECAM : énumération](jalon-q4-pci.md) | à faire |
 | Q.5 | [transport virtio](jalon-q5-virtio-transport.md) | logique faite sur l'hôte (0.6.0) ; négociation sous QEMU à faire |
 | Q.6 | [virtio-blk](jalon-q6-virtio-blk.md) | logique faite sur l'hôte (0.7.0) ; processus, protocole de bloc et mesures à faire |

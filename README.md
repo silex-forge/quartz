@@ -5,7 +5,7 @@ un système d'exploitation écrit en Rust autour du micro-noyau à capacités
 Basalte (x86_64, UEFI). Chaque pilote vit **hors du noyau**, dans son propre
 processus confiné, avec les seuls droits de son périphérique.
 
-**État : 0.8.0 — jalons Q.1, Q.2 et Q.5 à Q.7 faits sur l'hôte (logique pure).** Aucun
+**État : 0.9.0 — jalons Q.1, Q.2 et Q.5 à Q.7 faits sur l'hôte (logique pure), contrôleur i8042 du jalon Q.3 aussi.** Aucun
 pilote ne tourne encore : ce dépôt contient de la logique
 testée sur l'hôte, pas encore de processus pour Basalte.
 
