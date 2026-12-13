@@ -139,6 +139,28 @@ MUTANTS = [
     ("quartz-virtio", "src/transport.rs", "if status & STATUS_NEEDS_RESET != 0 {", "if false {"),
     ("quartz-virtio", "src/transport.rs", "if status != self.status {", "if false {"),
     ("quartz-virtio", "src/transport.rs", "        if self.stage != Stage::Failed {\n            self.set_status(common, STATUS_FAILED);", "        if self.stage != Stage::Failed {"),
+    # --- quartz-virtio-blk
+    ("quartz-virtio-blk", "src/lib.rs", 'if capacity.checked_mul(u64::from(SECTOR_BYTES)).is_none() {', 'if false {'),
+    ("quartz-virtio-blk", "src/lib.rs", 'if !block_size.is_power_of_two() || !(SECTOR_BYTES..=65_536).contains(&block_size) {', 'if !(SECTOR_BYTES..=65_536).contains(&block_size) {'),
+    ("quartz-virtio-blk", "src/lib.rs", 'if !block_size.is_power_of_two() || !(SECTOR_BYTES..=65_536).contains(&block_size) {', 'if !block_size.is_power_of_two() {'),
+    ("quartz-virtio-blk", "src/lib.rs", 'if usize::from(self.queue.free()) < needed {', 'if false {'),
+    ("quartz-virtio-blk", "src/lib.rs", '        self.store(area, status_at, &[STATUS_UNWRITTEN])?;\n', ''),
+    ("quartz-virtio-blk", "src/lib.rs", 'writable: reading,', 'writable: false,'),
+    ("quartz-virtio-blk", "src/lib.rs", 'let expected = if reading { bytes.saturating_add(1) } else { 1 };', 'let expected = 1;'),
+    ("quartz-virtio-blk", "src/lib.rs", 'if completion.written != flight.expected {', 'if false {'),
+    ("quartz-virtio-blk", "src/lib.rs", '            [STATUS_UNSUPPORTED] => Status::Unsupported,\n            _ => return Err(self.fail(Error::Device)),', '            _ => Status::Unsupported,'),
+    ("quartz-virtio-blk", "src/lib.rs", '            flight.busy = false;\n', ''),
+    ("quartz-virtio-blk", "src/lib.rs", 'if segment.len == 0 {', 'if false {'),
+    ("quartz-virtio-blk", "src/lib.rs", 'if request.data.len() > MAX_SEGMENTS || bytes > MAX_REQUEST_BYTES {', 'if request.data.len() > MAX_SEGMENTS {'),
+    ("quartz-virtio-blk", "src/lib.rs", 'if request.data.len() > MAX_SEGMENTS || bytes > MAX_REQUEST_BYTES {', 'if bytes > MAX_REQUEST_BYTES {'),
+    ("quartz-virtio-blk", "src/lib.rs", 'if bytes != 0 {', 'if false {'),
+    ("quartz-virtio-blk", "src/lib.rs", 'if !self.config.flush {', 'if false {'),
+    ("quartz-virtio-blk", "src/lib.rs", 'Operation::Write if self.config.read_only => return Err(Error::ReadOnly),', 'Operation::Write if false => return Err(Error::ReadOnly),'),
+    ("quartz-virtio-blk", "src/lib.rs", 'if !bytes.is_multiple_of(SECTOR_BYTES) {', 'if false {'),
+    ("quartz-virtio-blk", "src/lib.rs", 'Some(end) if end <= self.config.capacity => Ok(bytes),', 'Some(_) => Ok(bytes),'),
+    ("quartz-virtio-blk", "src/lib.rs", 'if self.broken {', 'if false {'),
+    ("quartz-virtio-blk", "src/lib.rs", 'self.broken = true;', 'self.broken = false;'),
+    ("quartz-virtio-blk", "src/lib.rs", 'Operation::Read => TYPE_IN,', 'Operation::Read => TYPE_OUT,'),
 ]
 
 

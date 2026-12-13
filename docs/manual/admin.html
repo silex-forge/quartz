@@ -15,7 +15,7 @@
     <p class="brand">
       <a href="index.html">Quartz</a>
       <span class="sub">Manuel</span>
-      <span class="version">0.6.0</span>
+      <span class="version">0.7.0</span>
     </p>
     <nav class="site-nav" aria-label="Pages du manuel">
       <ul>
@@ -36,6 +36,7 @@
         <li><a href="admin.html#droits">Un processus par pilote, et ses droits</a></li>
         <li><a href="admin.html#mensonge">Quand un périphérique ment</a></li>
         <li><a href="admin.html#virtio">Fonctionnalités virtio</a></li>
+        <li><a href="admin.html#disque">Disque virtio : ce qui est refusé</a></li>
         <li><a href="admin.html#transport">virtio sur PCI : ce qui est refusé</a></li>
         <li><a href="admin.html#ecran">Écran : ce qui est accepté</a></li>
         <li><a href="admin.html#reglages">Réglages</a></li>
@@ -79,6 +80,12 @@
       <section id="virtio" aria-labelledby="virtio-titre">
         <h2 id="virtio-titre">Fonctionnalités virtio</h2>
         <p>Le pilote n'accepte que ce qu'il sait faire : <code>VERSION_1</code> (exigée), <code>EVENT_IDX</code> et <code>ACCESS_PLATFORM</code>. Les descripteurs indirects et la file compacte ne sont <strong>jamais acceptés</strong>, quoi qu'offre le périphérique. Un périphérique d'avant la norme 1.0 est refusé.</p>
+      </section>
+
+      <section id="disque" aria-labelledby="disque-titre">
+        <h2 id="disque-titre">Disque virtio : ce qui est refusé</h2>
+        <p>Le pilote refuse lui-même, sans rien envoyer au disque, une requête qui sort de la capacité annoncée, une écriture sur un disque en lecture seule, une longueur qui n'est pas un multiple de 512 octets, plus de 16 segments ou plus de 4 Mio.</p>
+        <p>Du disque, il n'accepte un résultat que pour une requête en vol, avec exactement la longueur attendue et un octet d'état connu. Un disque qui rend une lecture courte, un état jamais écrit ou une valeur inconnue est tenu pour menteur : le pilote sort en échec et son superviseur le relance. Aucune donnée douteuse n'est rendue au client.</p>
       </section>
 
       <section id="transport" aria-labelledby="transport-titre">

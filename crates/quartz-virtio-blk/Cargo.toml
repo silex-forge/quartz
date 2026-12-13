@@ -1,0 +1,19 @@
+[package]
+name = "quartz-virtio-blk"
+description = "Logique pure de virtio-blk : requêtes de lecture, d'écriture et de vidage regroupées, face à un périphérique hostile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+quartz-virtio.workspace = true
+
+[dev-dependencies]
+quartz-banc.workspace = true
+quartz-essai.workspace = true
+
+[lints]
+workspace = true

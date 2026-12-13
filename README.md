@@ -5,7 +5,7 @@ un système d'exploitation écrit en Rust autour du micro-noyau à capacités
 Basalte (x86_64, UEFI). Chaque pilote vit **hors du noyau**, dans son propre
 processus confiné, avec les seuls droits de son périphérique.
 
-**État : 0.6.0 — jalons Q.1, Q.2 et Q.5 faits sur l'hôte (logique pure).** Aucun
+**État : 0.7.0 — jalons Q.1, Q.2, Q.5 et Q.6 faits sur l'hôte (logique pure).** Aucun
 pilote ne tourne encore : ce dépôt contient de la logique
 testée sur l'hôte, pas encore de processus pour Basalte.
 
@@ -20,6 +20,7 @@ mutants, Miri) :
 | `quartz-pci` | Analyse de l'espace de configuration d'une fonction PCI : en-tête (point final, pont), BAR et leur taille (ports, mémoire 32 et 64 bits), chaîne des capacités, MSI, MSI-X vérifiée contre les BAR, adresses ECAM ; tout est borné, une fonction qui ment est refusée |
 | `quartz-virtio` | File virtio partagée (split virtqueue), côté pilote : descripteurs, chaînes, index, événements (`EVENT_IDX`), sans aucune allocation ; liste libre et chaînes tenues en privé ; au premier mensonge du périphérique (index, identifiant, longueur) la file est cassée et refuse tout ; négociation des fonctionnalités : `VERSION_1` exigée, descripteurs indirects et file compacte jamais acceptés ; transport sur PCI (interface moderne) : structures du périphérique trouvées et vérifiées dans les BAR, initialisation dans l'ordre de la norme, remise à zéro bornée, files posées et relues, vecteurs MSI-X, génération de la configuration |
 | `quartz-fb` | Tampon d'écran : géométrie reçue traitée comme hostile (dimensions, pas, taille, formats BGRX, RGBX et masques), zones abîmées rognées à l'écran et bornées à 16 rectangles, présentation de l'image du compositeur sans jamais sortir de la partie visible, curseur logiciel avec sauvegarde du fond ; aucune allocation |
+| `quartz-virtio-blk` | Disque virtio : configuration vérifiée (capacité, taille de bloc), requêtes de lecture, d'écriture et de vidage refusées ici si elles sortent de la capacité, regroupées (une seule notification par lot), résultat accepté seulement avec la longueur exacte et un octet d'état connu, effacé avant la soumission ; disque cassé au premier mensonge ; aucune allocation |
 | `quartz-essai` | Banc d'essai : générateur déterministe, campagnes de fuzzing aléatoires et campagnes guidées par des marques déclarées (dépendance de développement seulement) |
 | `quartz-banc` | Ce que les tests de plusieurs crates partagent : fonction PCI simulée, file virtio simulée (honnête ou adversaire), constantes et dispositions tirées des en-têtes publiés de Linux (dépendance de développement seulement) |
 
@@ -90,7 +91,7 @@ du code `unsafe` (rappels de `sancov`) : refusé ici.
 ### Mutants
 
 `scripts/mutants.py` tient une liste de défauts écrits à la main (une borne
-retirée, un refus neutralisé, une ligne de table faussée : 92 à cette
+retirée, un refus neutralisé, une ligne de table faussée : 113 à cette
 version). Chacun est joué sur une copie des sources dans `target/mutants/`,
 avec un plafond d'espace d'adressage et un délai ; les tests de sa crate
 doivent échouer. La porte échoue si un mutant survit, si son motif a disparu

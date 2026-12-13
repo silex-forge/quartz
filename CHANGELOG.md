@@ -3,6 +3,40 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.7.0 — 2026-12-13 · « Le disque »
+
+Jalon Q.6, logique pure.
+
+- `quartz-virtio-blk` : logique de virtio-blk au-dessus de la file de
+  `quartz-virtio`, sans allocation, `N` requêtes au plus en vol.
+- `Config::parse` : capacité (qui doit tenir en octets dans 64 bits) et
+  taille de bloc (puissance de deux de 512 à 65 536) vérifiées ; lecture
+  seule et vidage d'après les fonctionnalités négociées.
+- `Disk::submit` : lecture, écriture, vidage. Refusé ici, sans rien envoyer :
+  segment vide, plus de 16 segments, plus de 4 Mio, longueur qui n'est pas
+  un multiple de 512, plage hors de la capacité, écriture sur un disque en
+  lecture seule, vidage non pris en charge. En-tête et octet d'état dans
+  une zone partagée à part, un emplacement par requête en vol.
+- **Requêtes regroupées** : soumettre ne prévient pas le périphérique ;
+  `needs_notification` se demande une fois par lot, `complete` se boucle
+  après une interruption.
+- `Disk::complete` : la requête rendue doit être en vol, avec **exactement**
+  la longueur attendue (données et état pour une lecture, état seul
+  sinon) ; l'octet d'état est effacé avant la soumission, lu une fois, et
+  doit être une valeur de la norme. Au premier mensonge le disque est
+  cassé.
+- Constantes (types de requête, états, bits de fonctionnalité) et
+  disposition de la configuration et de l'en-tête comparées aux en-têtes
+  publiés de Linux.
+- Preuves : disque simulé honnête (image relue), puis adversaire ; campagne
+  de lots au hasard contre un modèle ; campagne de réponses quelconques ;
+  21 mutants de plus dans la porte (113 en tout) ; l'un a survécu au
+  premier essai (état non effacé avant la soumission) et a fait écrire le
+  test de l'emplacement qui ressert.
+- Non prouvé : rien n'a parlé à un disque virtio, même sous QEMU ; aucun
+  débit mesuré (seuils K-A1 et K-A2) ; pas de `discard`, pas de plusieurs
+  files.
+
 ## 0.6.0 — 2026-12-12 · « Le transport »
 
 Jalon Q.5, logique pure.

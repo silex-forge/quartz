@@ -12,7 +12,7 @@ prouver ailleurs, et ce qu'il exige de Basalte
 | Q.3 | [contrôleur i8042, clavier et souris](jalon-q3-i8042.md) | à faire ; bloqué sous QEMU par QB-1 et QB-2 |
 | Q.4 | [PCI/ECAM : énumération](jalon-q4-pci.md) | à faire |
 | Q.5 | [transport virtio](jalon-q5-virtio-transport.md) | logique faite sur l'hôte (0.6.0) ; négociation sous QEMU à faire |
-| Q.6 | [virtio-blk](jalon-q6-virtio-blk.md) | à faire |
+| Q.6 | [virtio-blk](jalon-q6-virtio-blk.md) | logique faite sur l'hôte (0.7.0) ; processus, protocole de bloc et mesures à faire |
 | Q.7 | [virtio-input](jalon-q7-virtio-input.md) | à faire |
 | Q.8 | [virtio-gpu 2D](jalon-q8-virtio-gpu.md) | à faire |
 

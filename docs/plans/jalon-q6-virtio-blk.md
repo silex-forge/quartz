@@ -2,6 +2,9 @@
 
 Correspond aux jalons 2.3 et 2.4 de Silex.
 
+État : **logique faite sur l'hôte (0.7.0)** ; le processus pilote, le
+protocole de bloc et les mesures attendent Basalte (QB-5 à QB-8, QB-11).
+
 ## Livré
 
 Logique du périphérique de bloc (requêtes, `flush`, capacité, statut de
