@@ -61,7 +61,7 @@ def firmware() -> tuple[str, str]:
 
 
 class Machine:
-    def __init__(self, esp: pathlib.Path, work: pathlib.Path):
+    def __init__(self, esp: pathlib.Path, work: pathlib.Path, machine: str = "q35"):
         code, variables = firmware()
         work.mkdir(parents=True, exist_ok=True)
         self.serial = work / "serie.log"
@@ -74,7 +74,7 @@ class Machine:
         kvm = os.access("/dev/kvm", os.R_OK | os.W_OK) and not os.environ.get("QUARTZ_NO_KVM")
         cpu = ["-cpu", "host,la57=off", "-accel", "kvm"] if kvm else ["-cpu", "max,la57=off"]
         self.qemu = subprocess.Popen([
-            "qemu-system-x86_64", "-machine", "q35", *cpu, "-m", "256M",
+            "qemu-system-x86_64", "-machine", machine, *cpu, "-m", "256M",
             "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
             "-drive", f"if=pflash,format=raw,file={own_variables}",
             "-drive", f"format=raw,file=fat:rw:{esp}",
@@ -241,11 +241,36 @@ def check_death(machine: Machine) -> None:
         raise SystemExit("la touche qui tue le pilote a été livrée")
 
 
+def check_absent(esp: pathlib.Path, work: pathlib.Path) -> int:
+    """Machine sans contrôleur i8042 : le pilote reste en vie et le dit par
+    le protocole."""
+    machine = Machine(esp, work, "q35,i8042=off")
+    try:
+        machine.expect(r"^ps2: no controller \(.*\), serving no device$")
+        machine.expect(r"^witness: state lost$")
+        machine.expect(r"^witness: present nothing$")
+        time.sleep(1.0)
+        log = machine.log()
+        for line in ("FAILED", "restarting", "panic"):
+            if line in log:
+                raise SystemExit(f"« {line} » dans le journal\n{log[-3000:]}")
+        print("essai-pilotes (sans-controleur) : pilote PS/2 en vie sans contrôleur, "
+              "« rien de présent » reçu par le témoin")
+        for line in log.splitlines():
+            if line.startswith(("ps2: ", "witness: ", "init: ")):
+                print("  " + line)
+        return 0
+    finally:
+        machine.close()
+
+
 def main() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "entrees"
-    if variant not in ("entrees", "mort", "ecran"):
+    if variant not in ("entrees", "mort", "ecran", "sans-controleur"):
         raise SystemExit(f"variante inconnue : {variant}")
+    if variant == "sans-controleur":
+        return check_absent(pathlib.Path(sys.argv[1]), work)
     machine = Machine(pathlib.Path(sys.argv[1]), work)
     try:
         machine.expect(r"^ps2: keyboard ready \(set 2\)$")
@@ -255,8 +280,10 @@ def main() -> int:
         if variant == "ecran":
             machine.refused.append("not transferable")
             screen = check_screen(machine, work) + " confié au témoin et peint"
-        # Un abonné part toujours d'un état perdu.
+        # Un abonné part toujours d'un état perdu, puis apprend ce que le
+        # pilote a trouvé.
         machine.expect(r"^witness: state lost$")
+        machine.expect(r"^witness: present keyboard pointer$")
         check_input(machine)
         if variant == "mort":
             check_death(machine)

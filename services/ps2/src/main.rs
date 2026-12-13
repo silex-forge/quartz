@@ -29,7 +29,7 @@ use quartz_ps2::driver::{Driver, Event};
 use quartz_ps2::mouse::Protocol;
 use quartz_rt::{Buffer, say};
 use quartz_wire::Call;
-use quartz_wire::input::{self, Outbox, Served};
+use quartz_wire::input::{self, Outbox, Presence, Served};
 
 /// Poignées de départ, dans l'ordre du manifeste.
 const ENDPOINT: u64 = 2;
@@ -97,14 +97,45 @@ fn kernel<T>(result: Result<T, SysError>, why: &[u8]) -> T {
     }
 }
 
+/// Pourquoi le contrôleur est refusé, pour le journal.
+fn reason(error: Error) -> &'static [u8] {
+    match error {
+        Error::Port => b"port access refused",
+        Error::Stuck => b"input buffer stuck",
+        Error::Silent => b"controller silent",
+        Error::Chatty => b"output buffer never empties",
+        Error::SelfTest(_) => b"controller self-test",
+    }
+}
+
 fn controller<T>(result: Result<T, Error>) -> T {
     match result {
         Ok(value) => value,
-        Err(Error::Port) => fail(b"port access refused", EXIT_CONTROLLER),
-        Err(Error::Stuck) => fail(b"input buffer stuck", EXIT_CONTROLLER),
-        Err(Error::Silent) => fail(b"controller silent", EXIT_CONTROLLER),
-        Err(Error::Chatty) => fail(b"output buffer never empties", EXIT_CONTROLLER),
-        Err(Error::SelfTest(_)) => fail(b"controller self-test", EXIT_CONTROLLER),
+        Err(error) => fail(reason(error), EXIT_CONTROLLER),
+    }
+}
+
+/// Machine sans contrôleur i8042 qui réponde : le pilote reste en vie et
+/// dit « rien de présent » à son abonné, qui l'apprend par le protocole et
+/// non par un appel qui échoue. Mourir ne servirait à rien : le
+/// superviseur relancerait cinq fois le même constat.
+fn serve_nothing(error: Error, mut buffer: Buffer) -> ! {
+    say(b"ps2: no controller (");
+    say(reason(error));
+    say(b"), serving no device\n");
+    let mut outbox = Outbox::new();
+    outbox.set_presence(Presence::NONE);
+    let mut subscriber: Option<Subscriber> = None;
+    loop {
+        buffer.accept(1);
+        match receive(ENDPOINT, u64::MAX) {
+            Ok(message) if message.info & INFO_NOTIFICATION != 0 => {}
+            Ok(message) => {
+                let call = Call::from_info(message.label, message.info, message.words);
+                serve(&mut outbox, &mut subscriber, &buffer, &call);
+            }
+            Err(_) => fail(b"receive", EXIT_KERNEL),
+        }
     }
 }
 
@@ -216,7 +247,12 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let restarts = basalte_manifest::StartWord::decode(word).restarts;
 
     let mut ports = Ports;
-    let (mut driver, devices) = controller(Driver::start(&mut ports));
+    let (mut driver, devices) = match Driver::start(&mut ports) {
+        Ok(started) => started,
+        // Un port refusé par le noyau est une erreur du manifeste.
+        Err(Error::Port) => fail(reason(Error::Port), EXIT_KERNEL),
+        Err(error) => serve_nothing(error, buffer),
+    };
     let notification = kernel(notification_create(), b"notification");
     // Les interruptions arrivent par le point de réception, avant tout
     // appel en file.
@@ -236,6 +272,10 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     announce(devices);
 
     let mut outbox = Outbox::new();
+    outbox.set_presence(Presence {
+        keyboard: devices.keyboard,
+        pointer: devices.mouse.is_some(),
+    });
     let mut subscriber: Option<Subscriber> = None;
     // Vrai quand le dernier passage a pu laisser des octets : pas d'attente.
     // Vrai d'abord : un octet arrivé avant la liaison des lignes n'a levé

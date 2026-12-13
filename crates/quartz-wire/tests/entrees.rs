@@ -16,8 +16,8 @@ use std::collections::VecDeque;
 use quartz_essai::{XorShift, campaign};
 use quartz_hid::Transition;
 use quartz_wire::input::{
-    Client, Error, Event, LABEL, Link, OP_READ, OP_SUBSCRIBE, Outbox, QUEUE_EVENTS, REPLY_EVENTS,
-    STATUS_BAD_REQUEST, STATUS_NOT_SUBSCRIBED, STATUS_OK, Served,
+    Client, Error, Event, LABEL, Link, OP_READ, OP_SUBSCRIBE, Outbox, Presence, QUEUE_EVENTS,
+    REPLY_EVENTS, STATUS_BAD_REQUEST, STATUS_NOT_SUBSCRIBED, STATUS_OK, Served,
 };
 use quartz_wire::{Call, Words};
 
@@ -35,6 +35,10 @@ fn pointer(dx: i16, dy: i16, wheel: i8, buttons: u8) -> Event {
         wheel,
         buttons,
     }
+}
+
+fn present(keyboard: bool, pointer: bool) -> Event {
+    Event::Present(Presence { keyboard, pointer })
 }
 
 fn call(caller: u64, words: Words, handles: u8) -> Call {
@@ -85,6 +89,10 @@ fn the_wire_format_of_each_event_is_fixed() {
             0x0080_7FFF_8000_1F02,
         ),
         (Event::Lost, 0x03),
+        (present(false, false), 0x04),
+        (present(true, false), 0x0104),
+        (present(false, true), 0x0204),
+        (present(true, true), 0x0304),
     ];
     for (event, word) in table {
         assert_eq!(event.encode(), word, "{event:?}");
@@ -96,7 +104,9 @@ fn the_wire_format_of_each_event_is_fixed() {
 fn a_word_that_is_not_exactly_an_event_is_refused() {
     for word in [
         0,                     // aucun genre
-        0x04,                  // genre inconnu
+        0x05,                  // genre inconnu
+        0x0404,                // présence d'un troisième genre de périphérique
+        0x0001_0104,           // bits au-delà d'une présence
         0x0003_0401,           // transition inconnue
         0x0100_0401,           // bits au-delà d'une touche
         0x2002,                // bouton au-delà du cinquième
@@ -217,6 +227,88 @@ fn a_slow_reader_loses_everything_and_is_told() {
         events(read(&mut outbox, BUREAU)),
         [Event::Lost, key(5, Transition::Released)]
     );
+}
+
+#[test]
+fn a_subscriber_learns_what_the_driver_found_right_after_lost() {
+    let mut outbox = Outbox::new();
+    // Annoncée avant tout abonné : gardée, rien en file.
+    assert!(!outbox.set_presence(Presence {
+        keyboard: true,
+        pointer: false,
+    }));
+    assert!(outbox.is_empty());
+    subscribe(&mut outbox, BUREAU, 1);
+    assert_eq!(
+        events(read(&mut outbox, BUREAU)),
+        [Event::Lost, present(true, false)]
+    );
+}
+
+#[test]
+fn a_change_of_presence_is_an_event_and_a_repeat_is_not() {
+    let mut outbox = Outbox::new();
+    subscribe(&mut outbox, BUREAU, 1);
+    // Pilote qui n'a encore rien annoncé : « perdu » seul.
+    assert_eq!(events(read(&mut outbox, BUREAU)), [Event::Lost]);
+    let found = Presence {
+        keyboard: true,
+        pointer: true,
+    };
+    assert!(outbox.set_presence(found));
+    assert!(!outbox.set_presence(found));
+    assert!(outbox.set_presence(Presence::NONE));
+    assert_eq!(
+        events(read(&mut outbox, BUREAU)),
+        [present(true, true), present(false, false)]
+    );
+    assert_eq!(outbox.presence(), Some(Presence::NONE));
+}
+
+#[test]
+fn an_overflowing_queue_restarts_from_lost_and_the_presence() {
+    let mut outbox = Outbox::new();
+    outbox.set_presence(Presence {
+        keyboard: false,
+        pointer: true,
+    });
+    subscribe(&mut outbox, BUREAU, 1);
+    for _ in 0..QUEUE_EVENTS - 1 {
+        outbox.push(key(4, Transition::Pressed));
+    }
+    assert_eq!(
+        events(read(&mut outbox, BUREAU)),
+        [
+            Event::Lost,
+            present(false, true),
+            key(4, Transition::Pressed)
+        ]
+    );
+    assert!(outbox.is_empty());
+}
+
+#[test]
+fn a_presence_that_overflows_the_queue_is_told_once() {
+    let mut outbox = Outbox::new();
+    subscribe(&mut outbox, BUREAU, 1);
+    for _ in 0..QUEUE_EVENTS - 1 {
+        outbox.push(key(4, Transition::Pressed));
+    }
+    assert_eq!(outbox.len(), QUEUE_EVENTS);
+    assert!(outbox.set_presence(Presence {
+        keyboard: true,
+        pointer: true,
+    }));
+    assert_eq!(outbox.len(), 2);
+    assert_eq!(
+        events(read(&mut outbox, BUREAU)),
+        [Event::Lost, present(true, true)]
+    );
+}
+
+#[test]
+fn the_label_names_version_two() {
+    assert_eq!(LABEL, 0x5149_0002);
 }
 
 #[test]
@@ -433,8 +525,9 @@ fn a_driver_that_never_accepts_the_subscription_does_not_loop() {
 }
 
 fn any_event(rng: &mut XorShift) -> Event {
-    match rng.below(8) {
+    match rng.below(9) {
         0 => Event::Lost,
+        8 => present(rng.chance(1, 2), rng.chance(1, 2)),
         1..=4 => key(
             rng.byte(),
             [
@@ -473,10 +566,10 @@ fn fuzz_every_event_survives_the_wire() {
 fn hostile_word(rng: &mut XorShift) -> u64 {
     match rng.below(6) {
         0 => 0,
-        1 => rng.below(4),
+        1 => rng.below(6),
         2 => rng.next_u64(),
         3 => any_event(rng).encode(),
-        _ => rng.below(4) | rng.below(5) << 8,
+        _ => rng.below(6) | rng.below(5) << 8,
     }
 }
 
@@ -486,8 +579,28 @@ fn fuzz_the_queue_matches_its_model_under_hostile_callers() {
         let mut outbox = Outbox::new();
         let mut model: VecDeque<Event> = VecDeque::new();
         let mut subscriber = None;
+        let mut presence: Option<Presence> = None;
         for _ in 0..rng.below(600) {
-            match rng.below(10) {
+            match rng.below(11) {
+                10 => {
+                    let new = Presence {
+                        keyboard: rng.chance(1, 2),
+                        pointer: rng.chance(1, 2),
+                    };
+                    let changed = presence != Some(new);
+                    presence = Some(new);
+                    let queued = outbox.set_presence(new);
+                    assert_eq!(queued, changed && subscriber.is_some());
+                    if queued {
+                        if model.len() == QUEUE_EVENTS {
+                            model.clear();
+                            model.push_back(Event::Lost);
+                            // Le « perdu » d'un débordement porte déjà la
+                            // présence nouvelle.
+                        }
+                        model.push_back(Event::Present(new));
+                    }
+                }
                 0..=5 => {
                     let event = any_event(rng);
                     let kept = outbox.push(event);
@@ -496,6 +609,7 @@ fn fuzz_the_queue_matches_its_model_under_hostile_callers() {
                         if model.len() == QUEUE_EVENTS {
                             model.clear();
                             model.push_back(Event::Lost);
+                            model.extend(presence.map(Event::Present));
                         }
                         model.push_back(event);
                     }
@@ -528,6 +642,7 @@ fn fuzz_the_queue_matches_its_model_under_hostile_callers() {
                     subscriber = Some(caller);
                     model.clear();
                     model.push_back(Event::Lost);
+                    model.extend(presence.map(Event::Present));
                 }
                 _ => {
                     // N'importe quoi : la file ne change que par une
@@ -570,6 +685,7 @@ fn fuzz_the_queue_matches_its_model_under_hostile_callers() {
             }
             assert_eq!(outbox.len(), model.len());
             assert_eq!(outbox.subscriber(), subscriber);
+            assert_eq!(outbox.presence(), presence);
         }
     });
 }

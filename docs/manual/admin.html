@@ -15,7 +15,7 @@
     <p class="brand">
       <a href="index.html">Quartz</a>
       <span class="sub">Manuel</span>
-      <span class="version">0.11.0</span>
+      <span class="version">0.12.0</span>
     </p>
     <nav class="site-nav" aria-label="Pages du manuel">
       <ul>
@@ -81,8 +81,8 @@
             </tbody>
           </table>
         </div>
-        <p>Un pilote qui meurt est relancé par <code>init</code> (<code>restart = 5/30s</code>) ; son client se réabonne seul, au plus tard à sa prochaine lecture à échéance, et reçoit d'abord « état perdu ». Codes de sortie des pilotes : 2, contrôleur refusé ; 4, appel au noyau refusé (jusqu'à 0.10.0 ce code valait 3, que Basalte ne relance jamais). Lignes du journal : <samp>ps2: keyboard ready (set 2)</samp>, <samp>ps2: mouse ready (…)</samp>, <samp>ps2: FAILED …</samp>, <samp>fb: screen &lt;l&gt;x&lt;h&gt; ready</samp>, <samp>fb: no screen to offer</samp>. Aucun pilote n'écrit une frappe au journal ; le témoin le fait, c'est un programme d'essai marqué <code>QUARTZ-TEST-BUILD</code>.</p>
-        <p>Construire et prouver : <code>scripts/services.sh pilotes</code> puis <code>scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilotes/travail</code> (variantes <code>mort</code>, avec <code>scripts/services.sh pilotes quartz-ps2d/essai-mort</code>, et <code>ecran</code>, rouge tant que QB-15 n'est pas servie).</p>
+        <p>Un pilote qui meurt est relancé par <code>init</code> (<code>restart = 5/30s</code>) ; son client se réabonne seul, au plus tard à sa prochaine lecture à échéance, et reçoit d'abord « état perdu ». Sur une machine sans contrôleur i8042 qui réponde, <code>quartz-ps2d</code> ne meurt plus (0.12.0) : il écrit <samp>ps2: no controller (…), serving no device</samp>, reste en vie et dit « rien de présent » à son client. Codes de sortie des pilotes : 2, contrôleur refusé en cours de service ; 4, appel au noyau refusé (jusqu'à 0.10.0 ce code valait 3, que Basalte ne relance jamais). Lignes du journal : <samp>ps2: keyboard ready (set 2)</samp>, <samp>ps2: mouse ready (…)</samp>, <samp>ps2: FAILED …</samp>, <samp>fb: screen &lt;l&gt;x&lt;h&gt; ready</samp>, <samp>fb: no screen to offer</samp>. Aucun pilote n'écrit une frappe au journal ; le témoin le fait, c'est un programme d'essai marqué <code>QUARTZ-TEST-BUILD</code>.</p>
+        <p>Construire et prouver : <code>scripts/services.sh pilotes</code> puis <code>scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilotes/travail</code> (variantes <code>mort</code>, avec <code>scripts/services.sh pilotes quartz-ps2d/essai-mort</code>, <code>ecran</code>, rouge tant que QB-15 n'est pas servie, et <code>sans-controleur</code>, sur une machine sans i8042).</p>
       </section>
 
       <section id="mensonge" aria-labelledby="mensonge-titre">

@@ -1,8 +1,8 @@
 # Protocoles des pilotes : entrées et écran
 
-Comment un client (le compositeur) parle aux pilotes de Quartz. Version 1
-des deux protocoles, écrite avec Quartz 0.11.0 sur l'ABI de Basalte 0.7.6
-(`cb48495`).
+Comment un client (le compositeur) parle aux pilotes de Quartz. Version 2
+du protocole des entrées (Quartz 0.12.0 : la présence), version 1 de celui
+de l'écran (0.11.0) ; ABI de Basalte 0.7.12 (`1e051e9`).
 
 - Crate des deux côtés : [`quartz-wire`](../../crates/quartz-wire/src/lib.rs)
   (`no_std`, sans `unsafe`, sans allocation, aucun appel au noyau ;
@@ -49,7 +49,7 @@ Limite connue : `call` n'a pas d'échéance. Un pilote qui ne répond plus
 bloque son client jusqu'à ce que le superviseur le relance ou l'abandonne
 (`PeerClosed`).
 
-## 2. Entrées (`quartz_wire::input`, étiquette `0x5149_0001`)
+## 2. Entrées (`quartz_wire::input`, étiquette `0x5149_0002`)
 
 | Opération | Mots de la demande | Poignée jointe | Réponse |
 |---|---|---|---|
@@ -75,16 +75,16 @@ réponse vide.
 
 **Un événement** tient dans un mot, octets petit-boutistes :
 
-| Octet | Touche | Pointeur | Perdu |
-|---|---|---|---|
-| 0 | 1 | 2 | 3 |
-| 1 | usage HID (page 0x07) | boutons tenus, bits 0 à 4 (gauche, droit, milieu, 4, 5) | 0 |
-| 2 | 0 relâchée, 1 enfoncée, 2 répétée | `dx`, octet bas | 0 |
-| 3 | 0 | `dx`, octet haut (`i16`, positif vers la droite) | 0 |
-| 4 | 0 | `dy`, octet bas | 0 |
-| 5 | 0 | `dy`, octet haut (`i16`, positif **vers le haut**) | 0 |
-| 6 | 0 | molette (`i8`, en crans) | 0 |
-| 7 | 0 | 0 | 0 |
+| Octet | Touche | Pointeur | Perdu | Présence |
+|---|---|---|---|---|
+| 0 | 1 | 2 | 3 | 4 |
+| 1 | usage HID (page 0x07) | boutons tenus, bits 0 à 4 (gauche, droit, milieu, 4, 5) | 0 | bit 0 clavier, bit 1 pointeur |
+| 2 | 0 relâchée, 1 enfoncée, 2 répétée | `dx`, octet bas | 0 | 0 |
+| 3 | 0 | `dx`, octet haut (`i16`, positif vers la droite) | 0 | 0 |
+| 4 | 0 | `dy`, octet bas | 0 | 0 |
+| 5 | 0 | `dy`, octet haut (`i16`, positif **vers le haut**) | 0 | 0 |
+| 6 | 0 | molette (`i8`, en crans) | 0 | 0 |
+| 7 | 0 | 0 | 0 | 0 |
 
 Tout autre mot n'est pas un événement.
 
@@ -92,6 +92,16 @@ Tout autre mot n'est pas un événement.
 tenir pour relâchés. C'est le premier événement de tout abonnement, ce que
 devient une file qui déborde, et ce que le pilote envoie quand le clavier
 perd son propre état (octet abîmé).
+
+**Présence** (`Event::Present`, version 2) : ce que le pilote a trouvé et
+sert, un clavier, un pointeur, les deux ou rien. Elle suit le « perdu » de
+tout abonnement et de tout débordement, et revient seule à chaque
+changement (un périphérique branché ou retiré). Un client qui écoute
+plusieurs pilotes (PS/2, USB) fait le « ou » de leurs présences ; « sans
+souris » se dit quand aucun n'annonce de pointeur. Un pilote dont le
+contrôleur manque reste en vie et annonce « rien » : le client l'apprend
+par le protocole, pas par un appel qui échoue. Un client de la version 1
+est refusé (état 1) : pilote et client se prennent à la même révision.
 
 **Bornes.** La file du pilote tient 256 événements. Pleine, elle est vidée
 et repart de « perdu » suivi du nouvel événement : un client lent perd des
@@ -112,7 +122,7 @@ l'état 2 et `Client::next` se réabonne seul ; le premier événement est
 let mut client = quartz_wire::input::Client::new(BITS);
 // À chaque tour, jusqu'à `None` :
 match client.next(&mut link) {
-    Ok(Some(event)) => { /* Key, Pointer ou Lost */ }
+    Ok(Some(event)) => { /* Key, Pointer, Lost ou Present */ }
     Ok(None) => { /* plus rien : attendre la notification, à échéance */ }
     Err(error) => { /* Link, Refused ou Malformed */ }
 }
@@ -134,7 +144,8 @@ Vers le bureau de Jaspe (`DeviceEvent`) : `Key` donne
 `Key { usage, pressed: transition != Released }` ; `Pointer` donne
 `Motion { dx, dy: -dy }` s'il n'est pas nul, un `Button` par bouton qui a
 changé depuis le paquet précédent (bits 0, 1, 2), puis `Wheel` ; `Lost`
-donne `KeyboardLost`, et les boutons tenus sont à relâcher.
+donne `KeyboardLost`, et les boutons tenus sont à relâcher ; `Present`
+donne `Presence`.
 
 ## 3. Écran (`quartz_wire::screen`, étiquette `0x5153_0001`)
 
@@ -191,7 +202,8 @@ dès que le noyau posera le droit (voir
 
 | Quoi | Où |
 |---|---|
-| format des événements, file bornée, abonné unique, demandes refusées, client sous un pilote hostile, modèle de la file sous appelants hostiles | `crates/quartz-wire/tests/entrees.rs` (21 essais, 3 campagnes) |
+| format des événements, file bornée, abonné unique, présence annoncée, demandes refusées, client sous un pilote hostile, modèle de la file sous appelants hostiles | `crates/quartz-wire/tests/entrees.rs` (26 essais, 3 campagnes) |
+| pilote en vie sans contrôleur, « rien de présent » reçu | `scripts/essai-pilotes.py … sans-controleur` |
 | détenteur unique, mode vérifié contre la mémoire reçue, poignée toujours rendue | `crates/quartz-wire/tests/ecran.rs` (13 essais, 2 campagnes) |
 | touches, mouvement, bouton et molette reçus par un autre processus | `scripts/essai-pilotes.py … entrees` |
 | pilote tué, relancé, client réabonné seul | `scripts/essai-pilotes.py … mort` |

@@ -18,6 +18,11 @@
 //! que devient une file qui déborde, et ce que le pilote envoie quand le
 //! clavier lui-même perd son état.
 //!
+//! [`Event::Present`] dit ce que le pilote a trouvé (un clavier, un
+//! pointeur) : il suit le « perdu » de tout abonnement et de tout
+//! débordement, et revient à chaque changement. Un client sait ainsi dire
+//! « sans souris » sans deviner.
+//!
 //! Un pilote relancé ne connaît plus son abonné et ne peut pas le
 //! réveiller : l'abonné doit lire de temps en temps même sans réveil (une
 //! attente à échéance). Sa lecture reçoit [`STATUS_NOT_SUBSCRIBED`] et
@@ -27,8 +32,9 @@ use quartz_hid::Transition;
 
 use crate::{Call, Words};
 
-/// Étiquette du protocole : « QI », version 1.
-pub const LABEL: u32 = 0x5149_0001;
+/// Étiquette du protocole : « QI », version 2 (la version 1 n'annonçait
+/// pas la présence).
+pub const LABEL: u32 = 0x5149_0002;
 /// Demande : s'abonner.
 pub const OP_SUBSCRIBE: u64 = 1;
 /// Demande : lire les événements en file.
@@ -49,6 +55,31 @@ pub const BUTTONS: u8 = 0x1F;
 const KIND_KEY: u8 = 1;
 const KIND_POINTER: u8 = 2;
 const KIND_LOST: u8 = 3;
+const KIND_PRESENT: u8 = 4;
+const PRESENT_KEYBOARD: u8 = 1;
+const PRESENT_POINTER: u8 = 2;
+
+/// Ce qu'un pilote a trouvé et sert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Presence {
+    /// Un clavier répond.
+    pub keyboard: bool,
+    /// Un pointeur répond.
+    pub pointer: bool,
+}
+
+impl Presence {
+    /// Rien : pas de contrôleur, ou aucun périphérique.
+    pub const NONE: Self = Self {
+        keyboard: false,
+        pointer: false,
+    };
+
+    const fn bits(self) -> u8 {
+        (if self.keyboard { PRESENT_KEYBOARD } else { 0 })
+            | (if self.pointer { PRESENT_POINTER } else { 0 })
+    }
+}
 
 /// Un événement d'entrée.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,12 +105,15 @@ pub enum Event {
     },
     /// L'état est perdu : touches et boutons à tenir pour relâchés.
     Lost,
+    /// Ce que le pilote sert désormais.
+    Present(Presence),
 }
 
 impl Event {
     /// Le mot de l'événement : genre dans l'octet 0, puis, pour une touche,
     /// l'usage et la transition (0 relâchée, 1 enfoncée, 2 répétée) ; pour
-    /// le pointeur, les boutons, `dx` et `dy` petit-boutistes, la molette.
+    /// le pointeur, les boutons, `dx` et `dy` petit-boutistes, la molette ;
+    /// pour la présence, bit 0 clavier et bit 1 pointeur dans l'octet 1.
     /// Les octets restants sont nuls.
     #[must_use]
     pub const fn encode(self) -> u64 {
@@ -104,6 +138,7 @@ impl Event {
                 [KIND_POINTER, buttons & BUTTONS, x0, x1, y0, y1, wheel, 0]
             }
             Self::Lost => [KIND_LOST, 0, 0, 0, 0, 0, 0, 0],
+            Self::Present(presence) => [KIND_PRESENT, presence.bits(), 0, 0, 0, 0, 0, 0],
         })
     }
 
@@ -130,6 +165,14 @@ impl Event {
                 })
             }
             [KIND_LOST, 0, 0, 0, 0, 0, 0, 0] => Some(Self::Lost),
+            [KIND_PRESENT, bits, 0, 0, 0, 0, 0, 0]
+                if bits & !(PRESENT_KEYBOARD | PRESENT_POINTER) == 0 =>
+            {
+                Some(Self::Present(Presence {
+                    keyboard: bits & PRESENT_KEYBOARD != 0,
+                    pointer: bits & PRESENT_POINTER != 0,
+                }))
+            }
             _ => None,
         }
     }
@@ -159,6 +202,8 @@ pub struct Outbox {
     head: usize,
     len: usize,
     subscriber: Option<u64>,
+    /// Dernière présence annoncée par le pilote.
+    presence: Option<Presence>,
 }
 
 impl Default for Outbox {
@@ -178,6 +223,7 @@ impl Outbox {
             head: 0,
             len: 0,
             subscriber: None,
+            presence: None,
         }
     }
 
@@ -199,11 +245,38 @@ impl Outbox {
         self.subscriber
     }
 
+    /// Dernière présence annoncée par [`Outbox::set_presence`].
+    #[must_use]
+    pub const fn presence(&self) -> Option<Presence> {
+        self.presence
+    }
+
+    /// Annonce ce que le pilote sert. Un pilote l'appelle avant de servir
+    /// son premier appel, puis à chaque changement. Rend vrai si un
+    /// événement a été rangé pour l'abonné (le pilote lève alors ses
+    /// bits) : la présence a changé et quelqu'un écoute.
+    pub fn set_presence(&mut self, presence: Presence) -> bool {
+        if self.presence == Some(presence) {
+            return false;
+        }
+        self.presence = Some(presence);
+        if self.subscriber.is_none() {
+            return false;
+        }
+        if self.len >= QUEUE_EVENTS {
+            // Le « perdu » d'un débordement porte déjà la présence.
+            self.reset();
+        } else {
+            self.put(Event::Present(presence));
+        }
+        true
+    }
+
     /// Range un événement pour l'abonné. Rend vrai s'il a été rangé : le
     /// pilote lève alors les bits de l'abonné. Sans abonné, rien n'est
     /// gardé. Une file pleine est vidée : l'abonné apprend par
-    /// [`Event::Lost`] qu'il a manqué des événements, puis reçoit
-    /// celui-ci.
+    /// [`Event::Lost`] qu'il a manqué des événements, puis reçoit la
+    /// présence et celui-ci.
     pub fn push(&mut self, event: Event) -> bool {
         if self.subscriber.is_none() {
             return false;
@@ -255,11 +328,15 @@ impl Outbox {
         reply
     }
 
-    /// Vide la file et y range [`Event::Lost`].
+    /// Vide la file et y range [`Event::Lost`], suivi de la présence
+    /// annoncée.
     fn reset(&mut self) {
         self.head = 0;
         self.len = 0;
         self.put(Event::Lost);
+        if let Some(presence) = self.presence {
+            self.put(Event::Present(presence));
+        }
     }
 
     /// Range à la fin ; l'appelant a vérifié qu'il reste une place.

@@ -5,7 +5,7 @@ un système d'exploitation écrit en Rust autour du micro-noyau à capacités
 Basalte (x86_64, UEFI). Chaque pilote vit **hors du noyau**, dans son propre
 processus confiné, avec les seuls droits de son périphérique.
 
-**État : 0.11.0 — le service PS/2 (clavier et souris) sert un autre processus par messages, sur Basalte, sous QEMU.** Le
+**État : 0.12.0 — le service PS/2 (clavier et souris) sert un autre processus par messages, sur Basalte, sous QEMU, et lui dit ce qu'il a trouvé (clavier, pointeur, ou rien).** Le
 service de l'écran est écrit mais attend un droit que Basalte ne donne pas
 encore. Les autres jalons (Q.1, Q.2, Q.5 à Q.7) sont de la logique testée
 sur l'hôte, sans processus encore.
@@ -170,6 +170,9 @@ python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilote
 # Relance : le pilote PS/2 meurt sur F12, son client se réabonne seul.
 scripts/services.sh pilotes quartz-ps2d/essai-mort
 python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilotes/travail mort
+
+# Machine sans contrôleur i8042 : le pilote reste en vie et répond « rien de présent ».
+python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilotes/travail sans-controleur
 
 # Le scénario devient-il rouge quand le pilote est abîmé ? (sur une copie)
 python3 -I scripts/mutants-services.py

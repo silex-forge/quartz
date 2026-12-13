@@ -3,6 +3,31 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.12.0 — 2026-12-13 · « Le client sait ce que le pilote a trouvé »
+
+Demande Q-5 de l'assemblage : sur un portable réel le pilote PS/2 trouve
+le clavier et pas de souris, et le bureau ne pouvait plus le dire.
+
+- **Protocole des entrées, version 2** (étiquette `0x5149_0002`) :
+  quatrième événement `Present(Presence { keyboard, pointer })`, genre 4,
+  bits dans l'octet 1. Il suit le « perdu » de tout abonnement et de tout
+  débordement, et revient à chaque changement. `Outbox::set_presence`
+  (pilote), `Outbox::presence`. **Rupture** : un client de la version 1 est
+  refusé (état 1) ; pilote et client se prennent à la même révision.
+- **`quartz-ps2d` ne meurt plus sans contrôleur** : `ps2: no controller
+  (…), serving no device`, il reste en vie et annonce « rien de présent ».
+  Un port refusé par le noyau reste une fin (code 4).
+- `basalte.rev` passe à `1e051e9` (Basalte 0.7.12, bloc de départ en
+  version 2) ; scénarios `entrees` et `sans-controleur` verts. L'écran
+  reste rouge : QB-15 n'est pas servie à cette révision.
+- Scénario `sans-controleur` (`-machine q35,i8042=off`) ; le témoin écrit
+  `witness: present …`.
+- 5 essais de plus pour `quartz-wire` (26), la présence entre dans le
+  modèle de la campagne de la file ; 6 mutants de plus (39 pour la crate,
+  tous tués ; un survivant fermé par un essai ajouté : présence annoncée
+  deux fois après un débordement).
+- `docs/design/protocoles.md`, README, manuel.
+
 ## 0.11.0 — 2026-12-13 · « Un pilote sert un autre processus »
 
 Les événements du pilote PS/2 ont un consommateur : un autre processus,

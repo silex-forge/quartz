@@ -164,6 +164,15 @@ fn trace(event: Event) {
             .text(b" buttons ")
             .hex(buttons),
         Event::Lost => Line::new().text(b"witness: state lost"),
+        Event::Present(presence) => Line::new()
+            .text(b"witness: present")
+            .text(if presence.keyboard { b" keyboard" } else { b"" })
+            .text(if presence.pointer { b" pointer" } else { b"" })
+            .text(if presence.keyboard || presence.pointer {
+                b""
+            } else {
+                b" nothing"
+            }),
     }
     .say();
 }
