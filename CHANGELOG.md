@@ -3,6 +3,74 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.14.0 — 2026-12-14 · « Une souris USB »
+
+Sur un portable réel le bureau n'avait pas de pointeur : le pavé tactile
+n'est pas une souris PS/2. Voie choisie, la plus courte (raisons dans la
+conception, § 6 ter) : xHCI et HID du protocole de démarrage. **Prouvé
+sous QEMU seulement ; aucun contrôleur réel, aucun périphérique USB réel.**
+
+- **`quartz-usb`** (nouvelle crate) : requêtes de contrôle, descripteur
+  de configuration lu comme une donnée hostile (512 octets au plus, deux
+  interfaces du protocole de démarrage), rapports du clavier (appuis et
+  relâchements par différence) et de la souris. Douze essais, deux
+  campagnes.
+- **`quartz-xhci`** (nouvelle crate) : le contrôleur hôte derrière un
+  trait `Host`. Reprise au micrologiciel, arrêt, remise à zéro, tampons
+  de travail, anneaux de commandes, d'événements et de transferts, ports
+  racine, mise en service (emplacement, adresse, taille du paquet de
+  contrôle, descripteurs, configuration, protocole de démarrage),
+  rapports, débranchement (touches et boutons relâchés, emplacement
+  rendu). Huit périphériques d'entrée, 309 pages DMA par contrôleur,
+  toute attente bornée, pas de concentrateur. Un périphérique qui échoue
+  est abandonné jusqu'à son rebranchement.
+- **`quartz_banc::xhci`** : contrôleur simulé (registres, anneaux lus dans
+  les pages du pilote, périphériques USB, pannes commandées) qui panique
+  à toute adresse hors des pages du pilote et compte les ports coupés par
+  une écriture maladroite de `PORTSC`. Dix-huit essais dont une campagne
+  de branchements et de rapports au hasard, et une sous un contrôleur qui
+  répond n'importe quoi (travail borné, jamais de panique). Défaut trouvé
+  par ces essais avant tout matériel : seul le premier périphérique
+  recevait ses rapports.
+- **Service `quartz-xhcid`** (`caps = [receive, acpi, device-root, dma,
+  irq-root]`) : contrôleurs trouvés par la fenêtre ECAM (`quartz_pci::scan`),
+  quatre au plus ; MSI-X, sinon MSI, sinon relecture toutes les 8 ms ; une
+  interruption qui se tait trois fois de suite alors que des événements
+  attendent — trouvés à l'échéance ou à l'occasion d'un appel du client —
+  est abandonnée pour la relecture (`xhci: interrupt silent, polling
+  instead`) ; les appels du client sont servis pendant la mise en service
+  d'un port ; sans contrôleur, le pilote reste en vie et annonce « rien ».
+  Mêmes événements que `quartz-ps2d`, par `quartz_wire::input` ; la
+  molette est retournée (un rapport HID compte vers l'avant, le protocole
+  vers l'utilisateur, comme le pilote PS/2 : c'est désormais écrit dans
+  le protocole).
+- **Deux sources d'entrées** : le témoin s'abonne au pilote PS/2 et au
+  pilote xHCI avec une notification et un bit par source (lignes
+  `witness: usb …`) ; c'est le modèle pour le bureau.
+- **Scénarios** : `usb` (MSI-X), `usb-msi`, `usb-scrute` (sans
+  interruption) — `qemu-xhci`, `usb-kbd`, `usb-mouse` : quatre touches,
+  mouvement, bouton, molette, souris débranchée puis rebranchée par le
+  moniteur, interruptions vues au journal ; `usb-mort` : pilote tué sur
+  F12, relancé, contrôleur remis à zéro, témoin réabonné. Le scénario
+  `entrees` voit maintenant le pilote xHCI sans contrôleur. Mutants des
+  services : neuf pour le pilote xHCI, joués contre `usb`, tous tués. Deux
+  avaient d'abord survécu : « interruption jamais acquittée » (le témoin,
+  qui relit toutes les 200 ms, cachait l'interruption perdue : le pilote
+  ne comptait les silences qu'à sa propre échéance — corrigé) et
+  « maîtrise du bus jamais validée » (le micrologiciel de la machine
+  virtuelle la laisse validée : le mutant la retire désormais).
+- **Banc** : sous KVM, `scripts/essai-pilotes.py` lance la machine avec
+  `kernel-irqchip=split` ; sans cela l'hôte ne réveille parfois pas un
+  processeur virtuel endormi et le scénario reste figé.
+- **Écarts datés** (conception, § 4) : pas d'IOMMU (un contrôleur fautif
+  lit et écrit toute la mémoire ; la garde est logicielle), racines
+  entières données au pilote, arène DMA partagée par convention.
+  Exigences QB-16 (parts par pilote), QB-17 (mémoire pour l'inventaire),
+  QB-18 (géométrie de l'écran pour l'inventaire).
+- Non fait : concentrateurs, pavé tactile I2C, tablettes, répétition des
+  touches USB, section USB de l'inventaire. Les essais ont été écrits
+  après le code de `quartz-xhci`, contre le contrôleur simulé, pas avant.
+
 ## 0.13.0 — 2026-12-13 · « L'inventaire du matériel »
 
 Pour l'application « Matériel » du bureau : un service isolé qui dit, en

@@ -43,6 +43,8 @@ hors du noyau**, chacun dans son processus confiné.
 | `quartz-hid` | vocabulaire des pilotes d'entrée : `Key`, `Transition` | — | Q.7 |
 | `quartz-virtio-input` | entrée virtio : file des événements, décodage en touches, boutons, mouvements | `RingMemory` deux fois : la file, et la zone des événements | Q.7 |
 | `quartz-virtio-gpu` | logique de l'affichage virtio | celles de `quartz-virtio` | Q.8 |
+| `quartz-usb` | USB côté hôte : requêtes de contrôle, descripteur de configuration, rapports HID du protocole de démarrage | aucun (octets → valeurs) | 0.14.0 |
+| `quartz-xhci` | contrôleur hôte xHCI : anneaux, ports racine, mise en service des périphériques d'entrée | `Host` (lire et écrire un registre de 32 bits, lire et écrire un mot d'une de ses pages DMA, adresse physique d'une page, attente d'une milliseconde) | 0.14.0 |
 | `quartz-wire` | [protocoles de messages](protocoles.md) entre un pilote et son client, des deux côtés : entrées (`Outbox`, `Client`), écran (`Offer`, `acquire`) | `input::Link` et `screen::Link` (les appels au noyau du client) | Q.2, Q.3 |
 
 Les processus pilotes (`quartz-…-driver`, binaires pour Basalte) viendront
@@ -60,6 +62,7 @@ deviennent `quartz-pci` et `quartz-virtio`. `silex-rt`, `silex-spawn` et
 | pilote du tampon d'écran | la `Memory` du tampon GOP (`WRITE`, `MAP`, écriture combinée), sa géométrie, `RECEIVE` sur son `Endpoint` | interruption, DMA, toute autre mémoire de périphérique |
 | pilote PS/2 | les ports `0x60` et `0x64` (objet à créer, QB-1), les interruptions du clavier et de la souris (QB-2), `RECEIVE` sur son `Endpoint` | tout autre port, DMA, mémoire de périphérique |
 | gestionnaire de périphériques (`devmgr`) | racine mémoire des périphériques, racine des interruptions, arène DMA, tables ACPI, l'ECAM | le tampon d'écran, toute capacité de service |
+| pilote xHCI (`quartz-xhcid`, 0.14.0) | cible : la `Memory` du BAR de son contrôleur, sa part de l'arène DMA, son `Interrupt`, `RECEIVE` sur son `Endpoint`. **Aujourd'hui** (écart daté plus bas) : la racine des périphériques, toute l'arène DMA, la racine des interruptions, la copie des tables ACPI | le tampon d'écran, les ports d'entrée-sortie, toute capacité de service |
 | pilote virtio | la `Memory` de ses BAR (sans les pages de la table MSI-X), sa part de l'arène DMA, ses `Interrupt`, `RECEIVE` sur son `Endpoint`, `SEND` étiqueté vers `devmgr` | l'ECAM, les autres fonctions, toute racine |
 
 Chaque processus a un quota de pages, un budget de processeur et un masque
@@ -78,6 +81,41 @@ reprendre le tampon. La cible reste la présentation par copie de
 image partagée en lecture seule), où le compositeur ne tient aucune
 mémoire de périphérique.
 
+**Écarts datés (2026-12-13, pilote xHCI, premier pilote DMA de Quartz).**
+Ce que `quartz-xhcid` prend à Basalte 0.7.12, exactement :
+`memory_derive(device-root, …, CACHE_UNCACHED)` pour une page de la fenêtre
+ECAM à la fois (lue dans la MCFG de la copie ACPI), pour le BAR 0 du
+contrôleur (1 Mio au plus) et pour la page de sa table MSI-X ;
+`memory_derive(dma, 309 × rang, 309, READ | WRITE | MAP | DMA)` puis
+`memory_physical` pour ses pages DMA ; `interrupt_create(irq-root, 0)`,
+`interrupt_bind`, `interrupt_msi_message`, `interrupt_ack` ; `receive` à
+échéance et `clock_now`. Trois écarts avec la cible du tableau :
+
+1. **Pas d'IOMMU (QB-7).** Le contrôleur fait de la DMA vers les adresses
+   physiques qu'on lui écrit ; rien dans la machine ne l'empêche d'en
+   viser d'autres. La seule garde est logicielle : `quartz-xhci` n'écrit
+   dans les registres et les anneaux que des adresses de ses 309 pages
+   (prouvé sur l'hôte contre un contrôleur simulé qui panique à toute
+   autre adresse, y compris sous campagne), et ne suit jamais une adresse
+   que le contrôleur lui rend (il n'en tire qu'un rang, vérifié). Un
+   contrôleur malveillant ou un périphérique USB qui corromprait le
+   contrôleur lit et écrit donc toute la mémoire : l'isolement du
+   processus ne vaut que contre les défauts du pilote, pas contre le
+   matériel. À fermer avec l'IOMMU (jalon 2.5 de Silex).
+2. **Toute la racine des périphériques, toute l'arène, toute la racine
+   des interruptions.** Faute de gestionnaire de périphériques (`devmgr`,
+   Q.4), le pilote reçoit `device-root`, `dma` et `irq-root` entiers et se
+   sert lui-même : il pourrait dériver la mémoire d'un autre périphérique.
+   Il ne dérive que la fenêtre ECAM (en lecture, sauf le registre de
+   commande et la capacité MSI de son contrôleur), son BAR 0 et sa table
+   MSI-X. À fermer quand `devmgr` distribuera des parts (exigence QB-16).
+3. **Pas de partage de l'arène DMA entre pilotes.** L'arène (16 Mio) est
+   un seul objet ; deux pilotes qui la reçoivent doivent convenir de leurs
+   pages. `quartz-xhcid` prend les pages 0 à 1 235 (quatre contrôleurs de
+   309 pages) : le prochain pilote DMA (disque) devra en prendre d'autres,
+   par convention écrite, tant que le noyau ou `devmgr` n'alloue pas
+   (QB-16).
+
 ## 5. Jalons vers le bureau
 
 | Jalon | Contenu | Preuve |
@@ -90,7 +128,8 @@ mémoire de périphérique.
 | **Q.6** | virtio-blk | lectures et écritures vérifiées, seuils K-A1 et K-A2 |
 | **Q.7** | virtio-input | seuil K-A4 |
 | **Q.8** | virtio-gpu 2D | mire, présentation plein écran |
-| plus tard | NVMe, AHCI, USB HID | matériel réel |
+| **0.14.0** | xHCI et HID du protocole de démarrage (souris et clavier USB), en processus | hôte (contrôleur simulé), puis frappe et mouvement sous QEMU ; matériel réel : rien encore |
+| plus tard | NVMe, AHCI ; concentrateurs USB, I2C-HID | matériel réel |
 
 Q.2 et Q.3 donnent au bureau un écran et un clavier sans attendre PCI ni
 virtio : c'est le chemin le plus court. Les plans sont dans
@@ -110,6 +149,31 @@ l'USB HID est lointain. L'anti-objectif est levé pour l'i8042 seul :
 - le processus pilote PS/2 attend ces deux objets ; tant qu'ils manquent,
   Q.3 s'arrête à l'hôte et le clavier du bureau sous QEMU passe par
   virtio-input (Q.7).
+
+## 6 ter. Un pointeur sur matériel réel : xHCI d'abord (2026-12-13)
+
+Sur le premier portable où Silex a atteint le bureau, le pilote PS/2 a
+trouvé le clavier et pas de souris : le pavé tactile n'est pas une souris
+PS/2. Deux voies :
+
+- **(a) xHCI et HID du protocole de démarrage** : souris et claviers USB.
+  Tout PC a un contrôleur xHCI ; la description est entièrement sur le
+  bus PCI (pas d'ACPI à interpréter) ; QEMU offre `qemu-xhci`,
+  `usb-kbd` et `usb-mouse` pour des scénarios ; le protocole de démarrage
+  évite l'analyse des descripteurs de rapport.
+- **(b) I2C-HID du pavé tactile** : le contrôleur I2C du jeu de puces et
+  l'adresse du pavé ne sont décrits que par l'espace de noms ACPI (AML à
+  interpréter : `_CRS`, `_DSM`), il faut une ligne GPIO pour
+  l'interruption, puis l'analyse complète des descripteurs de rapport
+  (un pavé de précision n'a pas de protocole de démarrage), et rien de
+  cela ne s'émule simplement sous QEMU.
+
+**Choix : (a).** C'est la voie la plus courte vers un pointeur qui marche
+(une souris USB branchée), elle sert tous les PC et se prouve sous QEMU.
+Elle ne rend pas le pavé tactile : (b) reste à faire, après un
+interpréteur AML. Limite connue de (a) telle que livrée : pas de
+concentrateur, donc seuls les ports racine (les prises de la machine, en
+général) sont servis.
 
 ## 6 bis. Ce que la file virtio refuse
 

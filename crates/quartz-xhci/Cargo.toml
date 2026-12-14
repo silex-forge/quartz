@@ -1,0 +1,19 @@
+[package]
+name = "quartz-xhci"
+description = "Contrôleur hôte xHCI sur l'hôte : mise en service, anneaux, énumération des ports racine, périphériques HID de démarrage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+quartz-usb.workspace = true
+
+[dev-dependencies]
+quartz-banc.workspace = true
+quartz-essai.workspace = true
+
+[lints]
+workspace = true

@@ -15,7 +15,7 @@
     <p class="brand">
       <a href="index.html">Quartz</a>
       <span class="sub">Manuel</span>
-      <span class="version">0.13.0</span>
+      <span class="version">0.14.0</span>
     </p>
     <nav class="site-nav" aria-label="Pages du manuel">
       <ul>
@@ -47,12 +47,12 @@
       <header>
         <p class="eyebrow">Guide de l'utilisateur</p>
         <h1>Ce que Quartz change pour vous</h1>
-        <p class="lede">Quartz est ce qui relie le bureau à la machine : l'écran, le clavier, la souris, le disque. Aujourd'hui, rien de tout cela ne tourne ; cette page dit ce qui est déjà reconnu et ce qui est prévu.</p>
+        <p class="lede">Quartz est ce qui relie le bureau à la machine : l'écran, le clavier, la souris, le disque. Aujourd'hui le clavier et la souris PS/2, et les claviers et souris USB, sont servis au bureau ; cette page dit ce qui est reconnu, ce qui ne l'est pas, et ce qui est prévu.</p>
       </header>
 
       <section id="aujourdhui" aria-labelledby="aujourdhui-titre">
         <h2 id="aujourdhui-titre">Aujourd'hui</h2>
-        <p>Quartz n'a encore aucun effet visible : aucun pilote ne tourne dans Silex. Ce qui existe est la logique des pilotes, vérifiée sur une autre machine.</p>
+        <p>Le clavier interne d'un portable (PS/2) et une souris ou un clavier USB branchés sur une prise de la machine arrivent au bureau. Le clavier PS/2 a été vu sur un portable réel ; l'USB n'a tourné que dans une machine virtuelle. Le pavé tactile des portables récents n'est <strong>pas</strong> reconnu : branchez une souris USB.</p>
         <aside class="callout planned" aria-label="Prévu">
           <p class="callout-title">Prévu</p>
           <p>Un écran par le tampon que le chargeur remet au système, puis par virtio-gpu ; un clavier et une souris par le contrôleur i8042 des portables et par virtio-input ; un disque par virtio-blk. Les pilotes de matériel réel (NVMe, AHCI, USB) viendront après.</p>
@@ -70,6 +70,8 @@
       <section id="souris" aria-labelledby="souris-titre">
         <h2 id="souris-titre">Souris</h2>
         <p>Souris PS/2 à deux ou trois boutons, molette, et souris à cinq boutons. Un paquet incohérent est écarté : le pointeur ne saute pas.</p>
+        <p>Souris USB (0.14.0) : boutons, mouvement, molette. Elle doit être branchée <strong>directement sur une prise de la machine</strong> : derrière un concentrateur (un « hub », une station d'accueil, certains écrans), elle n'est pas vue. Elle peut être branchée et débranchée en marche ; un bouton tenu au débranchement est relâché. Le récepteur d'un ensemble clavier et souris sans fil est reconnu pour les deux. Les tablettes et les pavés tactiles ne le sont pas.</p>
+        <p>Clavier USB : les mêmes touches que le clavier PS/2, six touches tenues à la fois au plus. Une touche tenue n'est pas encore répétée.</p>
       </section>
 
       <section id="ecran" aria-labelledby="ecran-titre">
@@ -83,10 +85,11 @@
         <h2 id="limites-titre">Limites connues</h2>
         <ul>
           <li>Le temps d'une présentation plein écran n'est pas mesuré.</li>
-          <li>Rien n'a tourné sur Basalte : aucun processus pilote, aucune mesure.</li>
+          <li>Aucune mesure de latence. L'USB n'a été essayé sur aucune machine réelle.</li>
+          <li>Pas de pavé tactile, pas de concentrateur USB, pas de répétition d'une touche USB tenue.</li>
           <li>Le fuzzing guidé suit des marques déclarées à la main, pas la couverture du code mesurée par le compilateur.</li>
           <li>La capture du jeu 2 vaut pour QEMU ; un clavier réel peut différer (touches multimédias, claviers japonais).</li>
-          <li>Ni USB, ni NVMe, ni AHCI, ni son, ni réseau.</li>
+          <li>Ni disque (NVMe, AHCI), ni clé USB, ni son, ni réseau.</li>
         </ul>
       </section>
     </article>

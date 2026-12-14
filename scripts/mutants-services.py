@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Mutants des services : le scénario QEMU doit devenir rouge quand le
-pilote PS/2 est abîmé.
+pilote PS/2 ou le pilote xHCI est abîmé.
 
-Usage : mutants-services.py
+Usage : mutants-services.py   (QUARTZ_MUTANT_PREMIER=n pour reprendre au mutant n)
 
 Travaille sur une copie du dépôt dans `target/mutants-services/` (le dépôt
 n'est jamais modifié) : la copie intacte doit passer le scénario
-`entrees`, puis chaque mutant, appliqué seul, doit le faire échouer sans
-passer. Un mutant qui passe est un survivant : le scénario ne voit pas ce
+`entrees` et le scénario `usb`, puis chaque mutant, appliqué seul, doit
+faire échouer le sien (`entrees` pour le pilote PS/2, `usb` pour le pilote
+xHCI). Un mutant qui passe est un survivant : le scénario ne voit pas ce
 défaut. Un mutant qui ne se construit pas est une erreur de cette liste.
 
 Commande lourde (compilations, QEMU) : sur une machine partagée, à lancer
@@ -22,6 +23,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 COPY = ROOT / "target" / "mutants-services"
 PS2 = "services/ps2/src/main.rs"
+XHCI = "services/xhci/src/main.rs"
 # Borne d'un scénario qui échoue par silence, en secondes.
 DEADLINE_S = "40"
 
@@ -52,8 +54,8 @@ MUTANTS = [
             }
             let _ = (words, &answer);"""),
     ("aucune poignée acceptée", PS2,
-     "buffer.accept(1);",
-     "buffer.accept(0);"),
+     "buffer.accept(1);\n        let lines = match receive(ENDPOINT, deadline) {",
+     "buffer.accept(0);\n        let lines = match receive(ENDPOINT, deadline) {"),
     ("dy pris pour dx", PS2,
      "dy: motion.dy,",
      "dy: motion.dx,"),
@@ -63,6 +65,35 @@ MUTANTS = [
     ("relâchement pris pour un appui", PS2,
      "transition: key.transition,",
      "transition: quartz_ps2::keyboard::Transition::Pressed,"),
+    ("xHCI : interruption jamais acquittée", XHCI,
+     'kernel(interrupt_ack(irq), b"interrupt acknowledgement");',
+     "let _ = irq;"),
+    ("xHCI : MSI-X jamais validée", XHCI,
+     "config.write(offset, (control | 1 << 31) & !(1 << 30));",
+     "let _ = control;"),
+    # Le micrologiciel de la machine virtuelle laisse la maîtrise du bus
+    # validée : ne pas la poser ne se voit pas, la retirer si.
+    ("xHCI : maîtrise du bus coupée", XHCI,
+     "config.write(0x04, command | 0x406);",
+     "config.write(0x04, (command | 0x402) & !0x4);"),
+    ("xHCI : molette non retournée", XHCI,
+     "wheel: packet.wheel.saturating_neg(),",
+     "wheel: packet.wheel,"),
+    ("xHCI : événements jamais rangés", XHCI,
+     "queued |= shared.borrow_mut().outbox.push(event);",
+     "let _ = event;"),
+    ("xHCI : abonné jamais réveillé", XHCI,
+     "        if queued {\n            state.wake();",
+     "        if false {\n            state.wake();"),
+    ("xHCI : présence jamais annoncée", XHCI,
+     "queued |= state.outbox.set_presence(presence);",
+     "let _ = (presence, &mut state);"),
+    ("xHCI : relâchement pris pour un appui", XHCI,
+     "transition: if key.pressed {",
+     "transition: if key.pressed || key.usage != 0 {"),
+    ("xHCI : pages DMA d'un autre contrôleur", XHCI,
+     "let page = if page < PAGES { page as u64 } else { 0 };",
+     "let page = if page < PAGES { (page as u64) ^ 1 } else { 0 };"),
 ]
 
 
@@ -79,7 +110,7 @@ def copy() -> None:
         link.symlink_to(ROOT / "target" / "basalte")
 
 
-def scenario(log: pathlib.Path) -> bool | None:
+def scenario(log: pathlib.Path, variant: str) -> bool | None:
     """Construit la copie et joue le scénario ; vrai s'il passe, `None` si
     la copie ne se construit pas."""
     environment = dict(os.environ, QUARTZ_ESSAI_DELAI=DEADLINE_S)
@@ -90,32 +121,40 @@ def scenario(log: pathlib.Path) -> bool | None:
             return None
         played = subprocess.run(
             [sys.executable, "-I", "scripts/essai-pilotes.py",
-             "target/essai/pilotes/esp", "target/essai/pilotes/travail"],
+             "target/essai/pilotes/esp", "target/essai/pilotes/travail", variant],
             cwd=COPY, stdout=out, stderr=subprocess.STDOUT, env=environment, check=False)
     return played.returncode == 0
 
 
 def main() -> int:
+    # Toute la liste est vérifiée avant la première construction.
+    for rank, (name, path, original, _) in enumerate(MUTANTS, 1):
+        found = (ROOT / path).read_text().count(original)
+        if found != 1:
+            print(f"mutant {rank} ({name}) : texte d'origine trouvé {found} fois")
+            return 1
+    first = int(os.environ.get("QUARTZ_MUTANT_PREMIER", "1"))
     COPY.mkdir(parents=True, exist_ok=True)
     copy()
-    if not scenario(COPY / "intact.log"):
-        print(f"la copie intacte ne passe pas : {COPY / 'intact.log'}")
-        return 1
-    print("copie intacte : scénario vert", flush=True)
+    for variant in ("entrees", "usb"):
+        if not scenario(COPY / f"intact-{variant}.log", variant):
+            print(f"la copie intacte ne passe pas : {COPY / f'intact-{variant}.log'}")
+            return 1
+    print("copie intacte : scénarios verts", flush=True)
     survivors = 0
     for rank, (name, path, original, mutated) in enumerate(MUTANTS, 1):
+        if rank < first:
+            continue
         source = (ROOT / path).read_text()
-        if source.count(original) != 1:
-            print(f"mutant {rank} ({name}) : texte d'origine trouvé {source.count(original)} fois")
-            return 1
         (COPY / path).write_text(source.replace(original, mutated))
-        passed = scenario(COPY / f"mutant-{rank}.log")
+        passed = scenario(COPY / f"mutant-{rank}.log", "usb" if path == XHCI else "entrees")
         (COPY / path).write_text(source)
         # Un mutant qui ne se construit pas n'en est pas un : compté en défaut.
         survivors += passed is not False
         verdict = {False: "tué", True: "SURVIVANT", None: "NE SE CONSTRUIT PAS"}[passed]
         print(f"mutant {rank:2} {verdict:9} {name}", flush=True)
-    print(f"{len(MUTANTS) - survivors} mutants tués sur {len(MUTANTS)}")
+    played = len(MUTANTS) - first + 1
+    print(f"{played - survivors} mutants tués sur {played} joués ({len(MUTANTS)} dans la liste)")
     return 1 if survivors else 0
 
 

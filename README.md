@@ -5,7 +5,7 @@ un système d'exploitation écrit en Rust autour du micro-noyau à capacités
 Basalte (x86_64, UEFI). Chaque pilote vit **hors du noyau**, dans son propre
 processus confiné, avec les seuls droits de son périphérique.
 
-**État : 0.13.0 — le service PS/2 (clavier et souris) sert un autre processus par messages, sur Basalte, sous QEMU, et lui dit ce qu'il a trouvé (clavier, pointeur, ou rien) ; un service d'inventaire liste le processeur, les tables ACPI et les fonctions PCI.** Le
+**État : 0.14.0 — le service PS/2 et le service xHCI (claviers et souris USB du protocole de démarrage, sur les ports racine) servent un autre processus par messages, sur Basalte, sous QEMU, et lui disent ce qu'ils ont trouvé (clavier, pointeur, ou rien) ; un service d'inventaire liste le processeur, les tables ACPI et les fonctions PCI. Rien de l'USB n'est prouvé sur un contrôleur réel.** Le
 service de l'écran est écrit mais attend un droit que Basalte ne donne pas
 encore. Les autres jalons (Q.1, Q.2, Q.5 à Q.7) sont de la logique testée
 sur l'hôte, sans processus encore.
@@ -25,8 +25,10 @@ mutants, Miri) :
 | `quartz-virtio-input` | Entrée virtio : file des événements (tampons de 8 octets offerts, repris avec la longueur exacte, rendus), décodage des codes de Linux en touches (usages USB HID, les mêmes que `quartz-ps2`), boutons, mouvements relatifs cumulés par paquet, position absolue ramenée à 0..65 535 ; débordement annoncé = tout est relâché ; aucune allocation |
 | `quartz-hid` | Vocabulaire commun des pilotes d'entrée : `Key` (usage USB HID) et `Transition` |
 | `quartz-wire` | Protocoles de messages entre un pilote et son client, des deux côtés et sans appel au noyau : entrées (abonné unique, file bornée à 256 événements, « perdu » au débordement, client qui se réabonne seul) et écran (tampon confié à un seul détenteur, mode vérifié contre la mémoire reçue) ; chaque côté tient l'autre pour hostile ; aucune allocation |
+| `quartz-usb` | USB, côté hôte, sans matériel : requêtes de contrôle standard, descripteur de configuration lu comme une donnée hostile (512 octets au plus, deux interfaces HID du protocole de démarrage retenues, avec leur point de terminaison d'interruption entrant), rapports de démarrage du clavier (touches enfoncées et relâchées par différence, dépassement `ErrorRollOver` ignoré) et de la souris (boutons, mouvement, molette) ; aucune allocation |
+| `quartz-xhci` | Contrôleur hôte xHCI, derrière un trait `Host` (registres, pages DMA, attente) : reprise au micrologiciel, arrêt, remise à zéro, anneaux de commandes, d'événements et de transferts, ports racine, mise en service d'un périphérique (adresse, descripteurs, configuration, protocole de démarrage), rapports rendus en touches et en mouvements, débranchement qui relâche tout ; huit périphériques d'entrée au plus, pas de concentrateur ; toute attente est bornée, tout ce que le contrôleur écrit est tenu pour hostile, et il ne reçoit que des adresses des pages du pilote ; aucune allocation |
 | `quartz-essai` | Banc d'essai : générateur déterministe, campagnes de fuzzing aléatoires et campagnes guidées par des marques déclarées (dépendance de développement seulement) |
-| `quartz-banc` | Ce que les tests de plusieurs crates partagent : fonction PCI simulée, file virtio simulée (honnête ou adversaire), constantes et dispositions tirées des en-têtes publiés de Linux (dépendance de développement seulement) |
+| `quartz-banc` | Ce que les tests de plusieurs crates partagent : fonction PCI simulée, file virtio simulée (honnête ou adversaire), contrôleur xHCI simulé avec ses périphériques USB (il refuse toute adresse hors des pages du pilote), constantes et dispositions tirées des en-têtes publiés de Linux (dépendance de développement seulement) |
 
 Ce qui tourne sur Basalte, prouvé par un scénario QEMU :
 
@@ -34,22 +36,32 @@ Ce qui tourne sur Basalte, prouvé par un scénario QEMU :
 |---|---|---|
 | `quartz-ps2d` (`services/ps2`) | Pilote du contrôleur i8042 : reçoit du manifeste son point de réception, les ports `0x60` et `0x64` et les lignes 1 et 12, met le contrôleur en service (`quartz_ps2::controller`), décode clavier et souris (`quartz_ps2::driver`) et sert son abonné par messages (`quartz_wire::input`) sans jamais l'attendre | `scripts/essai-pilotes.py` : quatre touches (dont une tenue et une à préfixe `E0`), un mouvement, un bouton et la molette injectés par le moniteur de QEMU sont reçus par un autre processus ; variante `mort` : le pilote tué est relancé et son client se réabonne seul ; `scripts/mutants-services.py` : le scénario devient rouge quand le pilote est abîmé |
 | `quartz-fbd` (`services/fb`) | Pilote du tampon d'écran : reçoit le tampon cédé par le noyau et le confie au premier client qui le demande, à lui seul (`quartz_wire::screen`) | **rien de bout en bout** : Basalte 0.7.6 donne le tampon sans le droit `TRANSFER`, aucun message ne peut l'emporter (exigence QB-15). Le pilote le dit au journal et répond qu'il n'a rien à offrir ; la variante `ecran` du scénario est rouge |
+| `quartz-xhcid` (`services/xhci`) | Pilote xHCI : trouve les contrôleurs (classe `0c.03.30`, quatre au plus) par la fenêtre ECAM de la MCFG, projette leurs registres, leur donne 309 pages de l'arène DMA et une interruption (MSI-X, sinon MSI, sinon relecture toutes les 8 ms ; une interruption qui se tait est abandonnée pour la relecture), et sert son abonné comme le pilote PS/2 (`quartz_wire::input`) ; pendant la mise en service d'un port il continue de répondre | `scripts/essai-pilotes.py … usb`, `usb-msi`, `usb-scrute` : sous QEMU (`qemu-xhci`, `usb-kbd`, `usb-mouse`), quatre touches, un mouvement, un bouton et la molette reçus par un autre processus, souris débranchée puis rebranchée ; `usb-mort` : pilote tué, relancé, client réabonné ; **rien sur un contrôleur réel** |
 | `quartz-witness` (`services/witness`) | Programme d'essai, jamais livré : il tient la place du compositeur dans les scénarios | — |
 
 Les limites : le seul client est le témoin des scénarios, pas encore un
-compositeur. Rien n'est prouvé sur un contrôleur réel. Le protocole de
+compositeur. Rien n'est prouvé sur un contrôleur réel (le pilote PS/2 a
+trouvé le clavier d'un portable, vu par son journal ; le pilote xHCI n'a
+tourné que sous QEMU). Sans IOMMU, un contrôleur xHCI peut lire et écrire
+toute la mémoire : voir « écarts datés » dans
+[la conception](docs/design/conception.md). Le protocole de
 l'écran n'est prouvé que sur l'hôte. Voir « Services » plus bas et
 [les protocoles](docs/design/protocoles.md).
 
 Ce qui **n'existe pas** :
 
-- aucun autre processus pilote : rien ici n'a touché un bus PCI ni un
-  périphérique virtio, même sous QEMU, et aucun client n'a encore reçu
-  l'écran de son service ;
+- aucun processus pilote virtio, aucun pilote de disque (NVMe, AHCI,
+  virtio-blk : à venir, avec un protocole de blocs), et aucun client n'a
+  encore reçu l'écran de son service ;
+- côté USB : les concentrateurs (un périphérique derrière un
+  concentrateur, interne ou non, n'est pas vu), les pavés tactiles I2C,
+  les tablettes à position absolue, tout ce qui n'est pas un clavier ou
+  une souris du protocole de démarrage ; la répétition d'une touche USB
+  tenue (au bureau de la faire) ;
 - les descripteurs indirects et la file compacte de virtio (refusés à la
-  négociation, par décision) ; les capacités PCI étendues et le parcours des bus ; le processus pilote du tampon
-  d'écran, le pilote du contrôleur i8042, l'énumération PCI, les pilotes
-  de bloc, d'entrée et d'affichage (jalons Q.2 à Q.8) ; NVMe, AHCI, USB HID (plus tard) ;
+  négociation, par décision) ; les capacités PCI étendues ; les pilotes
+  virtio de bloc, d'entrée et d'affichage en processus (jalons Q.6 à
+  Q.8) ; NVMe, AHCI ;
 - ce que Basalte doit encore offrir pour qu'un pilote vive hors du noyau :
   voir [les exigences pour Basalte](docs/design/exigences-basalte.md) ;
 - aucune mesure : les seuils du placement des pilotes (K-A1 à K-A6) ne se
@@ -174,6 +186,15 @@ python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilote
 # Machine sans contrôleur i8042 : le pilote reste en vie et répond « rien de présent ».
 python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilotes/travail sans-controleur
 
+# Clavier et souris USB derrière un contrôleur xHCI : MSI-X, MSI, puis sans interruption.
+python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilotes/travail usb
+python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilotes/travail usb-msi
+python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilotes/travail usb-scrute
+
+# Relance : le pilote xHCI meurt sur F12, son client se réabonne seul.
+scripts/services.sh pilotes quartz-xhcid/essai-mort
+python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilotes/travail usb-mort
+
 # Le scénario devient-il rouge quand le pilote est abîmé ? (sur une copie)
 python3 -I scripts/mutants-services.py
 ```
@@ -182,7 +203,7 @@ python3 -I scripts/mutants-services.py
 `QUARTZ_BASALTE_SOURCE`, ou le dépôt public) sans jamais le modifier.
 `quartz-image` (`services/image`) assemble l'image : l'`init` de Basalte,
 les services, et le manifeste de `services/manifests/` validé puis relu.
-Le manifeste `pilotes.silex` lance les deux pilotes, l'inventaire
+Le manifeste `pilotes.silex` lance les pilotes (PS/2, écran, xHCI), l'inventaire
 (`quartz-inventory` : processeur, tables ACPI, fonctions PCI, en lecture
 seule) et le témoin
 (`quartz-witness`), seul à pouvoir les appeler. Le témoin écrit chaque
@@ -190,8 +211,8 @@ seule) et le témoin
 pilotes eux-mêmes n'écrivent jamais une frappe. `quartz-rt` (`services/rt`)
 tient ce que les services partagent : le tampon de messages du fil et les
 appels au noyau des deux protocoles, modèle pour tout autre client. La
-fonctionnalité `essai-mort` de `quartz-ps2d` le fait mourir une fois sur
-F12 : pour le scénario de relance seulement.
+fonctionnalité `essai-mort` de `quartz-ps2d` et de `quartz-xhcid` les fait
+mourir une fois sur F12 : pour les scénarios de relance seulement.
 
 ## Documents
 
@@ -202,7 +223,8 @@ F12 : pour le scénario de relance seulement.
 - [Surface de sortie](docs/design/surface-de-sortie.md) : l'interface
   d'affichage que le compositeur de Jaspe consomme, exigence partagée.
 - [Protocoles](docs/design/protocoles.md) : les messages entre un pilote
-  et son client (entrées, écran), et ce que le client doit réaliser.
+  et son client (entrées, écran, inventaire), et ce que le client doit
+  réaliser.
 - [Plans par jalon](docs/plans/README.md).
 - [Manuel](docs/manual/index.html) : utilisateur, administrateur,
   développeur (HTML, sans ressource externe).

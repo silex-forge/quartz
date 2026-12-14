@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 quartz-pci.workspace = true
 quartz-virtio.workspace = true
+quartz-xhci.workspace = true
 
 [lints]
 workspace = true

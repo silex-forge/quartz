@@ -5,6 +5,7 @@
 # Usage : scripts/services.sh <manifeste sans extension> [fonctionnalité…]
 #   scripts/services.sh pilotes
 #   scripts/services.sh pilotes quartz-ps2d/essai-mort
+#   scripts/services.sh pilotes quartz-xhcid/essai-mort
 # Une fonctionnalité se nomme avec son paquet. Résultat :
 # target/essai/<manifeste>/esp (chargeur, noyau, image).
 #
@@ -30,7 +31,7 @@ export CARGO_TARGET_DIR="$PWD/target/services"
 sep=$'\x1f'
 CARGO_ENCODED_RUSTFLAGS="-C${sep}relocation-model=pie${sep}-C${sep}link-arg=-zseparate-loadable-segments" \
     cargo build --manifest-path services/Cargo.toml --locked --release \
-    --target x86_64-unknown-none -p quartz-ps2d -p quartz-fbd -p quartz-inventory -p quartz-witness \
+    --target x86_64-unknown-none -p quartz-ps2d -p quartz-fbd -p quartz-inventory -p quartz-xhcid -p quartz-witness \
     ${features:+--features "$features"}
 
 work="target/essai/$name"
@@ -42,4 +43,5 @@ cargo run --manifest-path services/Cargo.toml --locked --release -q -p quartz-im
     "quartz-ps2d=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-ps2d" \
     "quartz-fbd=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-fbd" \
     "quartz-inventory=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-inventory" \
+    "quartz-xhcid=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-xhcid" \
     "quartz-witness=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-witness"

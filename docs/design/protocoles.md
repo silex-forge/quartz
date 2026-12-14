@@ -2,12 +2,14 @@
 
 Comment un client (le compositeur) parle aux pilotes de Quartz. Version 2
 du protocole des entrées (Quartz 0.12.0 : la présence), version 1 de celui
-de l'écran (0.11.0) et de celui de l'inventaire (0.13.0) ; ABI de Basalte 0.7.12 (`1e051e9`).
+de l'écran (0.11.0) et de celui de l'inventaire (0.13.0) ; deux sources
+d'entrées depuis 0.14.0 (PS/2 et USB) ; ABI de Basalte 0.7.12 (`1e051e9`).
 
 - Crate des deux côtés : [`quartz-wire`](../../crates/quartz-wire/src/lib.rs)
   (`no_std`, sans `unsafe`, sans allocation, aucun appel au noyau ;
   dépend de `quartz-hid` et de `quartz-fb`).
 - Pilotes : [`quartz-ps2d`](../../services/ps2/src/main.rs),
+  [`quartz-xhcid`](../../services/xhci/src/main.rs),
   [`quartz-fbd`](../../services/fb/src/main.rs).
 - Client de référence : [`quartz-witness`](../../services/witness/src/main.rs),
   et les deux réalisations de `Link` dans
@@ -83,7 +85,7 @@ réponse vide.
 | 3 | 0 | `dx`, octet haut (`i16`, positif vers la droite) | 0 | 0 |
 | 4 | 0 | `dy`, octet bas | 0 | 0 |
 | 5 | 0 | `dy`, octet haut (`i16`, positif **vers le haut**) | 0 | 0 |
-| 6 | 0 | molette (`i8`, en crans) | 0 | 0 |
+| 6 | 0 | molette (`i8`, en crans, positif quand elle tourne **vers l'utilisateur**) | 0 | 0 |
 | 7 | 0 | 0 | 0 | 0 |
 
 Tout autre mot n'est pas un événement.
@@ -139,6 +141,19 @@ match client.next(&mut link) {
   `SEND` (`u16`) à l'octet 272, puis
   `call(ep, message_info(0, 1, label, false), words)` ; si l'appel échoue,
   fermer le double (il n'est pas parti).
+
+**Deux sources** (0.14.0). `quartz-ps2d` et `quartz-xhcid` parlent le même
+protocole, chacun à son point d'appel (`endpoint:ps2`, `endpoint:usb` dans
+le manifeste). Le client tient un `Client` par source et **une seule
+notification**, avec un bit par source (`Client::new(1)`, `Client::new(2)`) :
+il attend la notification, puis lit chaque source jusqu'à `None`. Chaque
+source a son « perdu » et sa présence ; ce que le bureau montre (« sans
+souris ») est le « ou » des présences. Une source « perdue » ne relâche
+que ses touches à elle. La présence de la source USB change en cours de
+route (branchement, débranchement) : un `Present` suit. Une touche USB
+tenue n'est **pas répétée** par le pilote (`Transition::Repeated` ne vient
+que du clavier PS/2, qui répète lui-même) : la répétition est au client.
+Le témoin (`services/witness`) est le modèle.
 
 Vers le bureau de Jaspe (`DeviceEvent`) : `Key` donne
 `Key { usage, pressed: transition != Released }` ; `Pointer` donne
@@ -266,8 +281,13 @@ périphériques ; il n'y lit que des pages ECAM et n'écrit rien.
 | détenteur unique, mode vérifié contre la mémoire reçue, poignée toujours rendue | `crates/quartz-wire/tests/ecran.rs` (13 essais, 2 campagnes) |
 | touches, mouvement, bouton et molette reçus par un autre processus | `scripts/essai-pilotes.py … entrees` |
 | pilote tué, relancé, client réabonné seul | `scripts/essai-pilotes.py … mort` |
+| descripteurs USB et rapports de démarrage sous des octets hostiles | `crates/quartz-usb/tests/usb.rs` (12 essais, 2 campagnes) |
+| contrôleur xHCI simulé : mise en service, rapports, débranchement, pannes de chaque étape, attentes bornées, contrôleur hostile | `crates/quartz-xhci/tests/xhci.rs` (18 essais, 2 campagnes) |
+| clavier et souris USB reçus par un autre processus, deux sources à la fois, souris débranchée et rebranchée, avec MSI-X, MSI, ou sans interruption | `scripts/essai-pilotes.py … usb`, `usb-msi`, `usb-scrute` |
+| pilote xHCI tué, relancé, contrôleur remis à zéro, client réabonné seul | `scripts/essai-pilotes.py … usb-mort` |
 | écran confié et peint | `scripts/essai-pilotes.py … ecran` : **rouge** sur Basalte 0.7.6 (QB-15) |
 
 Non prouvé : le refus d'un second client de l'écran de bout en bout (hôte
 seulement) ; un client qui inonde le pilote d'appels pendant une rafale
-d'interruptions (raisonné, pas mesuré) ; le matériel réel.
+d'interruptions (raisonné, pas mesuré) ; le matériel réel (aucun contrôleur
+xHCI réel, aucun périphérique USB réel).

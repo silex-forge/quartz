@@ -3,7 +3,8 @@
 pilote de l'écran servent un client, le témoin, qui tient la place du
 compositeur.
 
-Usage : essai-pilotes.py <partition de démarrage> <dossier de travail> [mort|ecran]
+Usage : essai-pilotes.py <partition de démarrage> <dossier de travail>
+        [mort|ecran|sans-controleur|usb|usb-msi|usb-scrute|usb-mort]
 
 La partition vient de `scripts/services.sh pilotes` (avec
 `quartz-ps2d/essai-mort` pour la variante `mort`). Le témoin écrit dans le
@@ -16,14 +17,21 @@ reçoit la touche, le mouvement, le bouton et la molette envoyés. Variante
 relance, et le témoin, qui lit aussi sans réveil, se réabonne seul et
 reçoit de nouveau. Variante `ecran` : le pilote de l'écran confie le tampon
 cédé par le noyau au témoin, qui y peint quatre quarts retrouvés sur une
-capture de l'écran.
+capture de l'écran. Variantes `usb`, `usb-msi`, `usb-scrute` : un contrôleur
+xHCI (`qemu-xhci`), un clavier et une souris USB ; le pilote xHCI trouve le
+contrôleur par l'ECAM, prend son interruption (MSI-X, MSI, ou aucune : il
+le relit alors à échéance), et le témoin reçoit par sa seconde source les
+mêmes événements ; la souris est débranchée puis rebranchée. Variante
+`usb-mort` (partition construite avec `quartz-xhcid/essai-mort`) : le
+pilote xHCI meurt sur F12, il est relancé, le témoin se réabonne.
 
 La variante `ecran` échoue sur Basalte 0.7.6 : le noyau donne le tampon
 d'écran sans le droit `TRANSFER`, aucun message ne peut l'emporter
 (exigence QB-15). Le pilote le dit au journal.
 
 Ce que cela ne prouve pas : un contrôleur réel, un clavier qui répond
-autrement que celui de QEMU, ni le refus d'un second client de l'écran
+autrement que celui de QEMU, un contrôleur xHCI réel, un concentrateur
+USB, ni le refus d'un second client de l'écran
 (prouvé sur l'hôte seulement).
 
 Commande lourde (QEMU) : sur une machine partagée, à lancer sous un plafond
@@ -61,7 +69,8 @@ def firmware() -> tuple[str, str]:
 
 
 class Machine:
-    def __init__(self, esp: pathlib.Path, work: pathlib.Path, machine: str = "q35"):
+    def __init__(self, esp: pathlib.Path, work: pathlib.Path, machine: str = "q35",
+                 devices: tuple[str, ...] = ()):
         code, variables = firmware()
         work.mkdir(parents=True, exist_ok=True)
         self.serial = work / "serie.log"
@@ -73,6 +82,11 @@ class Machine:
             self.sock_path.unlink()
         kvm = os.access("/dev/kvm", os.R_OK | os.W_OK) and not os.environ.get("QUARTZ_NO_KVM")
         cpu = ["-cpu", "host,la57=off", "-accel", "kvm"] if kvm else ["-cpu", "max,la57=off"]
+        if kvm:
+            # Sous KVM, la puce d'interruptions du noyau hôte ne réveille
+            # parfois pas un processeur virtuel endormi à l'échéance de sa
+            # minuterie : la machine reste figée. Mesuré, corrigé ainsi.
+            machine += ",kernel-irqchip=split"
         self.qemu = subprocess.Popen([
             "qemu-system-x86_64", "-machine", machine, *cpu, "-m", "256M",
             "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
@@ -83,6 +97,7 @@ class Machine:
             "-no-reboot", "-display", "none",
             "-netdev", "user,id=net0,restrict=on", "-device", "e1000e,netdev=net0,romfile=",
             "-qmp", f"unix:{self.sock_path},server=on,wait=off",
+            *(part for device in devices for part in ("-device", device)),
         ])
         for _ in range(100):
             if self.sock_path.exists():
@@ -184,44 +199,48 @@ def check_screen(machine: Machine, work: pathlib.Path) -> str:
     return f"{width}x{height}"
 
 
-def press(machine: Machine, code: str, usage: str, release: bool = True) -> None:
+def press(machine: Machine, code: str, usage: str, release: bool = True,
+          source: str = "") -> None:
     start = machine.mark()
     machine.events(key(code, True))
-    machine.expect(rf"^witness: key {usage} pressed$", start)
+    machine.expect(rf"^witness: {source}key {usage} pressed$", start)
     if release:
         start = machine.mark()
         machine.events(key(code, False))
-        machine.expect(rf"^witness: key {usage} released$", start)
+        machine.expect(rf"^witness: {source}key {usage} released$", start)
 
 
-def check_input(machine: Machine) -> None:
-    """Le témoin reçoit ce que le moniteur de QEMU envoie."""
+def check_input(machine: Machine, source: str = "") -> None:
+    """Le témoin reçoit ce que le moniteur de QEMU envoie, par la source
+    nommée (« usb » ou, sans nom, le pilote PS/2)."""
     # Clavier : A (usage 04), puis Maj gauche tenue (e1) pendant Z (1d),
     # puis une touche à préfixe E0, flèche droite (4f).
-    press(machine, "a", "04")
-    press(machine, "shift", "e1", release=False)
-    press(machine, "z", "1d")
-    press(machine, "right", "4f")
+    press(machine, "a", "04", source=source)
+    press(machine, "shift", "e1", release=False, source=source)
+    press(machine, "z", "1d", source=source)
+    press(machine, "right", "4f", source=source)
     start = machine.mark()
     machine.events(key("shift", False))
-    machine.expect(r"^witness: key e1 released$", start)
+    machine.expect(rf"^witness: {source}key e1 released$", start)
 
     # Souris : vers la droite et vers le bas (le protocole compte vers
-    # le haut : dy négatif), bouton gauche, molette.
+    # le haut : dy négatif), bouton gauche, molette d'un cran vers l'avant
+    # (le protocole compte vers l'utilisateur : -1).
     start = machine.mark()
     machine.events(move("x", 7), move("y", 5))
-    found = machine.expect(r"^witness: pointer dx \+(\d+) dy -(\d+) wheel \+0 buttons 00$", start)
+    found = machine.expect(
+        rf"^witness: {source}pointer dx \+(\d+) dy -(\d+) wheel \+0 buttons 00$", start)
     if (int(found[1]), int(found[2])) != (7, 5):
         raise SystemExit(f"mouvement rendu : {found[0]}")
     start = machine.mark()
     machine.events(button("left", True))
-    machine.expect(r"^witness: pointer dx \+0 dy \+0 wheel \+0 buttons 01$", start)
+    machine.expect(rf"^witness: {source}pointer dx \+0 dy \+0 wheel \+0 buttons 01$", start)
     start = machine.mark()
     machine.events(button("left", False))
-    machine.expect(r"^witness: pointer dx \+0 dy \+0 wheel \+0 buttons 00$", start)
+    machine.expect(rf"^witness: {source}pointer dx \+0 dy \+0 wheel \+0 buttons 00$", start)
     start = machine.mark()
     machine.events(button("wheel-up", True), button("wheel-up", False))
-    machine.expect(r"^witness: pointer dx \+0 dy \+0 wheel [+-]1 buttons 00$", start)
+    machine.expect(rf"^witness: {source}pointer dx \+0 dy \+0 wheel -1 buttons 00$", start)
 
 
 def check_death(machine: Machine) -> None:
@@ -264,11 +283,100 @@ def check_absent(esp: pathlib.Path, work: pathlib.Path) -> int:
         machine.close()
 
 
+USB_VARIANTS = {
+    # Variante : propriétés du contrôleur, interruption attendue.
+    "usb": ("", "msi-x"),
+    "usb-msi": (",msi=on,msix=off", "msi"),
+    "usb-scrute": (",msi=off,msix=off", "polled"),
+    "usb-mort": ("", "msi-x"),
+}
+
+
+def check_usb(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
+    """Clavier et souris USB derrière un contrôleur xHCI : mêmes événements
+    que par le pilote PS/2, par la seconde source du témoin ; souris
+    débranchée puis rebranchée ; dans la variante `usb-mort`, pilote tué
+    puis relancé."""
+    properties, interrupt = USB_VARIANTS[variant]
+    machine = Machine(esp, work, devices=(
+        "qemu-xhci,id=xhci" + properties,
+        "usb-kbd,bus=xhci.0,id=clavier",
+        "usb-mouse,bus=xhci.0,id=souris",
+    ))
+    try:
+        machine.refused = ["witness: FAILED", "panic"]
+        machine.expect(rf"^xhci: controller at [0-9a-f]{{2}}:[0-9a-f]{{2}}\.\d, \d+ ports, {interrupt}$")
+        machine.expect(r"^xhci: port \d+: keyboard$")
+        machine.expect(r"^xhci: port \d+: mouse$")
+        # Le pilote PS/2 sert toujours son clavier et sa souris : deux
+        # sources à la fois.
+        machine.expect(r"^witness: present keyboard pointer$")
+        machine.expect(r"^witness: usb state lost$")
+        machine.expect(r"^witness: usb present keyboard pointer$")
+        machine.expect(r"^witness: inventory read, \d+ lines$")
+        check_input(machine, "usb ")
+        if interrupt != "polled":
+            machine.expect(r"^xhci: interrupts delivered$")
+        elif "xhci: interrupts delivered" in machine.log():
+            raise SystemExit("interruption reçue d'un contrôleur sans MSI ni MSI-X")
+
+        # Souris débranchée : le pilote le dit, la présence suit.
+        start = machine.mark()
+        machine.command("device_del", id="souris")
+        machine.expect(r"^xhci: port \d+: detached$", start)
+        machine.expect(r"^witness: usb present keyboard$", start)
+        press(machine, "b", "05", source="usb ")
+        # Rebranchée : servie de nouveau.
+        start = machine.mark()
+        machine.command("device_add", driver="usb-mouse", bus="xhci.0", id="souris2")
+        machine.expect(r"^xhci: port \d+: mouse$", start)
+        machine.expect(r"^witness: usb present keyboard pointer$", start)
+        start = machine.mark()
+        machine.events(move("x", -3))
+        machine.expect(r"^witness: usb pointer dx -3 dy \+0 wheel \+0 buttons 00$", start)
+
+        if variant == "usb-mort":
+            start = machine.mark()
+            machine.events(key("f12", True))
+            machine.expect(r"^xhci: FAILED killed by the scenario$", start)
+            machine.events(key("f12", False))
+            # Relancé : contrôleur remis à zéro, périphériques retrouvés ;
+            # le témoin n'a reçu aucun réveil du nouveau pilote, c'est sa
+            # lecture à échéance qui le réabonne.
+            machine.expect(r"^xhci: controller at .* ports, msi-x$", start)
+            machine.expect(r"^witness: usb state lost$", start)
+            machine.expect(r"^witness: usb present keyboard pointer$", start)
+            press(machine, "a", "04", source="usb ")
+            start = machine.mark()
+            machine.events(move("y", 4))
+            machine.expect(r"^witness: usb pointer dx \+0 dy -4 wheel \+0 buttons 00$", start)
+
+        log = machine.log()
+        refused = ["witness: FAILED", "fb: FAILED", "inventory: FAILED", "ps2: FAILED", "panic",
+                   "given up", "interrupt silent"]
+        if variant != "usb-mort":
+            refused += ["FAILED", "restarting"]
+        for line in refused:
+            if line in log:
+                raise SystemExit(f"« {line} » dans le journal\n{log[-3000:]}")
+        print(f"essai-pilotes ({variant}) : contrôleur xHCI ({interrupt}), clavier et souris USB "
+              "reçus par le témoin, souris débranchée et rebranchée"
+              + (" ; pilote xHCI tué, relancé, témoin réabonné" if variant == "usb-mort" else ""))
+        for line in log.splitlines():
+            if line.startswith(("xhci: ", "witness: usb", "init: ")):
+                print("  " + line)
+        return 0
+    finally:
+        machine.close()
+
+
 def main() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "entrees"
-    if variant not in ("entrees", "mort", "ecran", "sans-controleur"):
+    if variant not in ("entrees", "mort", "ecran", "sans-controleur", *USB_VARIANTS):
         raise SystemExit(f"variante inconnue : {variant}")
+    if variant in USB_VARIANTS:
+        return check_usb(pathlib.Path(sys.argv[1]), work, variant)
     if variant == "sans-controleur":
         return check_absent(pathlib.Path(sys.argv[1]), work)
     machine = Machine(pathlib.Path(sys.argv[1]), work)
@@ -289,6 +397,10 @@ def main() -> int:
         # pilote a trouvé.
         machine.expect(r"^witness: state lost$")
         machine.expect(r"^witness: present keyboard pointer$")
+        # Pas de contrôleur xHCI sur cette machine : le pilote USB reste en
+        # vie et le dit par le protocole.
+        machine.expect(r"^xhci: no controller, serving no device$")
+        machine.expect(r"^witness: usb present nothing$")
         check_input(machine)
         if variant == "mort":
             check_death(machine)

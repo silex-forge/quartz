@@ -16,10 +16,12 @@ members = [
     "crates/quartz-hid",
     "crates/quartz-virtio-input",
     "crates/quartz-wire",
+    "crates/quartz-usb",
+    "crates/quartz-xhci",
 ]
 
 [workspace.package]
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/silex-forge/quartz"
@@ -36,6 +38,8 @@ quartz-virtio = { path = "crates/quartz-virtio" }
 quartz-pci = { path = "crates/quartz-pci" }
 quartz-fb = { path = "crates/quartz-fb" }
 quartz-wire = { path = "crates/quartz-wire" }
+quartz-usb = { path = "crates/quartz-usb" }
+quartz-xhci = { path = "crates/quartz-xhci" }
 
 # `unsafe_code` est refusé partout ; chaque bibliothèque le verrouille en
 # plus par `#![forbid(unsafe_code)]`.

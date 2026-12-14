@@ -38,6 +38,31 @@ attend.
 | **QB-14** | **Assembler une image de démarrage avec des programmes d'un autre dépôt** : aujourd'hui Quartz clone Basalte, en tire l'`init` d'une image de scénario (`cargo xtask kernel`) et écrit l'image avec `basalte-bootimg`, `basalte-manifest` et `basalte-elf` pris par chemin dans le clone. Il faut : ces trois crates dans la règle de compatibilité de l'ABI, et l'`init` de l'archive (noyau sans appels de développement) livré comme artefact, ou une commande `xtask` qui prend des programmes extérieurs et un manifeste | tout service de Quartz | contourné par le clone épinglé (`basalte.rev`) ; rien d'officiel |
 | **QB-15** | **Droit `TRANSFER` sur le tampon d'écran** : le noyau pose la capacité du tampon GOP avec `READ`, `WRITE`, `MAP` et `DUPLICATE` (`install_framebuffer`), et `init` la donne telle quelle au service qui déclare `framebuffer`. Sans `TRANSFER`, ce service ne peut pas en joindre un double à une réponse (le transfert par message l'exige) : un pilote d'écran isolé ne peut pas confier le tampon au compositeur. Il faut `TRANSFER` sur cette poignée (le pilote le retire du double qu'il confie) | Q.2, service `quartz-fbd` | **manque** à Basalte 0.7.6 (`cb48495`) : vu sous QEMU, `handle_duplicate` avec `TRANSFER` refusé ; le protocole de l'écran reste prouvé sur l'hôte seulement. Contournement d'ici là : le compositeur déclare lui-même `framebuffer` |
 
+## Pilote xHCI (0.14.0) : ce qui a servi, ce qui manque
+
+Essayé depuis Quartz à Basalte 0.7.12 (`1e051e9`), sous QEMU : la MCFG lue
+dans la copie des tables ACPI (`acpi`), une page de la fenêtre ECAM et un
+BAR dérivés de `device-root`, 309 pages de l'arène `dma` avec leur adresse
+physique, une interruption MSI-X ou MSI créée depuis `irq-root`, liée à une
+notification, acquittée. Tout cela marche. Ce qui manque :
+
+| N° | Exigence | État |
+|---|---|---|
+| **QB-7** | IOMMU (déjà demandée) | **devient pressante** : `quartz-xhcid` est le premier pilote DMA ; un contrôleur fautif lit et écrit toute la mémoire. Écart daté dans [la conception](conception.md) |
+| **QB-16** | **Parts de `device-root`, de l'arène DMA et d'`irq-root` par pilote** : aujourd'hui un pilote PCI reçoit les trois racines entières. Il faut soit un `devmgr` (Q.4) qui dérive et distribue, soit, dans le manifeste, une capacité bornée à une fonction PCI (`pci:classe` ou `pci:bus:dev.fn` → page ECAM de la fonction, ses BAR, n interruptions) et une part nommée de l'arène (`dma:pages`) | manque ; contourné par convention (pages 0 à 1 235 de l'arène pour `quartz-xhcid`) |
+| **QB-17** | **Mémoire totale et libre lisibles par un service** (pour l'inventaire) | manque : aucune source hors du noyau |
+| **QB-18** | **Géométrie de l'écran lisible sans tenir le tampon** (pour l'inventaire : le bloc de départ ne la donne qu'au service qui déclare `framebuffer`) | manque |
+
+**Fenêtre ECAM en mémoire réservée par le micrologiciel.** Sur le premier
+portable, Basalte 0.7.11 a dit `devices: no ECAM derivable, 4 reserved
+firmware ranges refused`. Basalte 0.7.12 accepte une fenêtre de la MCFG en
+mémoire réservée quand son premier bus est 0, et écrit une ligne par
+fenêtre (`devices: MCFG ECAM … derivable|refused`). **Non revu sur la
+machine** : si la ligne dit `refused`, ni `quartz-inventory` ni
+`quartz-xhcid` ne trouvent rien (`xhci: no PCI configuration window`), et
+c'est une demande à écrire ici avec la ligne exacte. Pas de demande tant
+que la ligne n'a pas été lue.
+
 ## Jalons Q.5 à Q.7 : rien de nouveau
 
 Le transport virtio sur PCI (0.6.0) ne demande rien de plus : l'espace de

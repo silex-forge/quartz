@@ -4,30 +4,31 @@ version = 4
 
 [[package]]
 name = "quartz-banc"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "quartz-pci",
  "quartz-virtio",
+ "quartz-xhci",
 ]
 
 [[package]]
 name = "quartz-essai"
-version = "0.13.0"
+version = "0.14.0"
 
 [[package]]
 name = "quartz-fb"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "quartz-essai",
 ]
 
 [[package]]
 name = "quartz-hid"
-version = "0.13.0"
+version = "0.14.0"
 
 [[package]]
 name = "quartz-pci"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "quartz-banc",
  "quartz-essai",
@@ -35,15 +36,22 @@ dependencies = [
 
 [[package]]
 name = "quartz-ps2"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "quartz-essai",
  "quartz-hid",
 ]
 
 [[package]]
+name = "quartz-usb"
+version = "0.14.0"
+dependencies = [
+ "quartz-essai",
+]
+
+[[package]]
 name = "quartz-virtio"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "quartz-banc",
  "quartz-essai",
@@ -52,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "quartz-virtio-blk"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "quartz-banc",
  "quartz-essai",
@@ -61,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "quartz-virtio-input"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "quartz-banc",
  "quartz-essai",
@@ -71,9 +79,18 @@ dependencies = [
 
 [[package]]
 name = "quartz-wire"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "quartz-essai",
  "quartz-fb",
  "quartz-hid",
+]
+
+[[package]]
+name = "quartz-xhci"
+version = "0.14.0"
+dependencies = [
+ "quartz-banc",
+ "quartz-essai",
+ "quartz-usb",
 ]

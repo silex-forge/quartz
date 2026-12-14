@@ -30,3 +30,4 @@
 pub mod norme;
 pub mod pci;
 pub mod virtio;
+pub mod xhci;

@@ -1,11 +1,14 @@
 //! Témoin des pilotes de Quartz : un programme d'essai, jamais livré.
 //!
 //! Il tient la place du compositeur dans les scénarios. Le manifeste lui
-//! donne le droit d'appeler le pilote des entrées, puis celui de l'écran :
+//! donne le droit d'appeler les pilotes, dans cet ordre :
 //!
 //! ```text
-//! caps = [endpoint:ps2, endpoint:screen, endpoint:inventory]
+//! caps = [endpoint:ps2, endpoint:screen, endpoint:inventory, endpoint:usb]
 //! ```
+//!
+//! Il s'abonne aux deux sources d'entrées, PS/2 et USB, avec la même
+//! notification et un bit par source, comme le fera le bureau.
 //!
 //! Il prend l'écran, le peint en quatre quarts (rouge, vert, bleu, blanc),
 //! puis écrit au journal chaque événement d'entrée reçu. Il lit aussi sans
@@ -33,9 +36,11 @@ static TEST_BUILD: [u8; 27] = *b"QUARTZ-TEST-BUILD: witness\n";
 const INPUT: u64 = 2;
 const SCREEN: u64 = 3;
 const INVENTORY: u64 = 4;
+const USB: u64 = 5;
 
-/// Bit levé par le pilote des entrées.
-const INPUT_BIT: u64 = 1;
+/// Les sources d'entrées : poignée, bit levé par le pilote, nom au
+/// journal.
+const SOURCES: [(u64, u64, &[u8]); 2] = [(INPUT, 1, b""), (USB, 2, b"usb ")];
 /// Lecture sans réveil : délai après lequel un pilote relancé est vu.
 const HEARTBEAT_NS: u64 = 200_000_000;
 /// Où le tampon d'écran est projeté.
@@ -138,25 +143,21 @@ fn screen(buffer: &mut Buffer) {
     }
 }
 
-fn trace(event: Event) {
+fn trace(source: &[u8], event: Event) {
+    let line = Line::new().text(b"witness: ").text(source);
     match event {
-        Event::Key { usage, transition } => {
-            Line::new()
-                .text(b"witness: key ")
-                .hex(usage)
-                .text(match transition {
-                    Transition::Pressed => b" pressed",
-                    Transition::Repeated => b" repeated",
-                    Transition::Released => b" released",
-                })
-        }
+        Event::Key { usage, transition } => line.text(b"key ").hex(usage).text(match transition {
+            Transition::Pressed => b" pressed",
+            Transition::Repeated => b" repeated",
+            Transition::Released => b" released",
+        }),
         Event::Pointer {
             dx,
             dy,
             wheel,
             buttons,
-        } => Line::new()
-            .text(b"witness: pointer dx ")
+        } => line
+            .text(b"pointer dx ")
             .signed(i64::from(dx))
             .text(b" dy ")
             .signed(i64::from(dy))
@@ -164,9 +165,9 @@ fn trace(event: Event) {
             .signed(i64::from(wheel))
             .text(b" buttons ")
             .hex(buttons),
-        Event::Lost => Line::new().text(b"witness: state lost"),
-        Event::Present(presence) => Line::new()
-            .text(b"witness: present")
+        Event::Lost => line.text(b"state lost"),
+        Event::Present(presence) => line
+            .text(b"present")
             .text(if presence.keyboard { b" keyboard" } else { b"" })
             .text(if presence.pointer { b" pointer" } else { b"" })
             .text(if presence.keyboard || presence.pointer {
@@ -222,26 +223,28 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let Ok(notification) = notification_create() else {
         fail(b"notification")
     };
-    let mut link = InputLink {
-        endpoint: INPUT,
-        notification,
-        buffer: &mut buffer,
-    };
-    let mut client = Client::new(INPUT_BIT);
+    let mut clients = SOURCES.map(|(_, bit, _)| Client::new(bit));
     // Faux quand le témoin lit sans avoir été réveillé.
     let mut woken = true;
     loop {
         let mut events = false;
-        loop {
-            match client.next(&mut link) {
-                Ok(Some(event)) => {
-                    events = true;
-                    trace(event);
+        for ((endpoint, _, name), client) in SOURCES.iter().zip(&mut clients) {
+            let mut link = InputLink {
+                endpoint: *endpoint,
+                notification,
+                buffer: &mut buffer,
+            };
+            loop {
+                match client.next(&mut link) {
+                    Ok(Some(event)) => {
+                        events = true;
+                        trace(name, event);
+                    }
+                    Ok(None) => break,
+                    Err(Error::Link(_)) => fail(b"input link"),
+                    Err(Error::Refused(_)) => fail(b"input refused"),
+                    Err(Error::Malformed) => fail(b"input reply"),
                 }
-                Ok(None) => break,
-                Err(Error::Link(_)) => fail(b"input link"),
-                Err(Error::Refused(_)) => fail(b"input refused"),
-                Err(Error::Malformed) => fail(b"input reply"),
             }
         }
         // Un pilote lève la notification avant de servir la lecture qui
