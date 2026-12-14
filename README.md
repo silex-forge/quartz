@@ -5,7 +5,7 @@ un système d'exploitation écrit en Rust autour du micro-noyau à capacités
 Basalte (x86_64, UEFI). Chaque pilote vit **hors du noyau**, dans son propre
 processus confiné, avec les seuls droits de son périphérique.
 
-**État : 0.16.0 — le service PS/2 et le service xHCI (claviers et souris USB du protocole de démarrage, sur les ports racine) servent un autre processus par messages, sur Basalte, sous QEMU, et lui disent ce qu'ils ont trouvé (clavier, pointeur, ou rien) ; un service d'inventaire liste le processeur, les tables ACPI et les fonctions PCI ; le pilote de l'écran confie le tampon à son client ; sous un noyau livré, les pilotes écrivent leurs lignes par leur journal de service ; un gestionnaire de périphériques tient seul les racines du matériel et confie au pilote xHCI les registres, l'interruption et la part d'arène DMA de son contrôleur, rien d'autre. Rien de l'USB n'est prouvé sur un contrôleur réel.** Le
+**État : 0.16.1 — le service PS/2 et le service xHCI (claviers et souris USB du protocole de démarrage, sur les ports racine) servent un autre processus par messages, sur Basalte, sous QEMU, et lui disent ce qu'ils ont trouvé (clavier, pointeur, ou rien) ; un service d'inventaire liste le processeur, les tables ACPI et les fonctions PCI ; le pilote de l'écran confie le tampon à son client ; sous un noyau livré, les pilotes écrivent leurs lignes par leur journal de service ; un gestionnaire de périphériques tient seul les racines du matériel et confie au pilote xHCI les registres, l'interruption et la part d'arène DMA de son contrôleur, rien d'autre. Sur un portable réel (essai de l'assemblage, 0.16.0), le pilote xHCI a reçu deux contrôleurs et une souris USB a servi de pointeur ; clavier USB, débranchement et relance n'y sont pas essayés.** Le
 service de l'écran est écrit mais attend un droit que Basalte ne donne pas
 encore. Les autres jalons (Q.1, Q.2, Q.5 à Q.7) sont de la logique testée
 sur l'hôte, sans processus encore.
@@ -88,6 +88,7 @@ Ce qui **n'existe pas** :
 ./check.sh                # tout
 ./check.sh --no-miri      # sans Miri
 ./check.sh --miri-only    # Miri seul
+MIRI_SHARD=2/4 ./check.sh --miri-only    # une tranche de Miri (un crate sur quatre), comme la CI
 ./check.sh --mutants-only # mutants seuls
 MUTANTS=0 ./check.sh --no-miri   # pour itérer vite
 ```

@@ -1,6 +1,6 @@
 # Intégration continue de Quartz : les mêmes étapes que ./check.sh, en trois
 # travaux parallèles (vérifications sur la chaîne stable ; mutants ; Miri sur
-# la chaîne nocturne figée).
+# la chaîne nocturne figée, en quatre tranches de crates).
 name: ci
 
 # Pas de déclencheur sur les tags : un tag ne se pose que sur un SHA déjà
@@ -52,9 +52,16 @@ jobs:
         run: ./check.sh --mutants-only
 
   miri:
-    name: Miri
+    name: Miri (tranche ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
+    # Quatre tranches en parallèle, les crates distribués tour à tour par
+    # check.sh (MIRI_SHARD) : la plus longue prend ici moins de la moitié
+    # du plafond, sur un hôte plus rapide que l'exécuteur.
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
       - name: Chaîne nocturne et Miri
@@ -65,4 +72,5 @@ jobs:
       - name: ./check.sh --miri-only
         env:
           REQUIRE_MIRI: "1"
+          MIRI_SHARD: "${{ matrix.shard }}/4"
         run: ./check.sh --miri-only

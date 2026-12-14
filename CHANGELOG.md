@@ -3,6 +3,26 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.16.1 — 2026-12-14 · « Miri en quatre tranches »
+
+Aucun changement des pilotes ni des protocoles.
+
+- **Miri par tranches.** `MIRI_SHARD=k/n ./check.sh --miri-only` joue Miri
+  sur un crate sur *n*, dans l'ordre de leurs noms. La CI lance quatre
+  tranches en parallèle au lieu d'un seul travail : celui-ci prenait ici
+  environ 26 minutes sur un hôte chargé, pour un plafond de 30. Sans
+  `MIRI_SHARD`, la porte joue tout l'espace de travail comme avant, et
+  écrit la durée de l'étape.
+- **Scénarios joués sans KVM** sur la 0.16.0 (émulation pure,
+  `QUARTZ_NO_KVM=1`) : `entrees`, `usb`, `usb-msi`, `usb-scrute`,
+  `sans-controleur`, `ecran`, `livre`, `usb-mort`, `mort` verts. Un
+  passage de `usb-scrute` a été rouge sur une panique du noyau à son
+  démarrage (étalonnage de l'horloge), sans rapport avec les pilotes ;
+  rejoué deux fois, vert.
+- **Sur matériel réel** (rapporté par l'assemblage, version 0.16.0) : deux
+  contrôleurs xHCI confiés au pilote par le gestionnaire de périphériques,
+  une souris USB sert de pointeur au bureau.
+
 ## 0.16.0 — 2026-12-14 · « Un pilote ne tient plus les racines du matériel »
 
 Le pilote xHCI recevait `acpi`, `device-root`, `dma` et `irq-root` : de

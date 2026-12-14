@@ -12,6 +12,7 @@
 # les joue dans un travail à part).
 
 # REQUIRE_MIRI=1 : échec si la chaîne de Miri manque (au lieu de sauter).
+# MIRI_SHARD=k/n : Miri sur la tranche k de n seulement (un crate sur n).
 # FUZZ_CASES : cas par campagne du fuzzing court (200 000 par défaut, 0 pour
 # sauter) ; les tests ordinaires en jouent déjà 20 000, Miri 20.
 # CARGO_BUILD_JOBS : tâches de compilation (2 par défaut).
@@ -122,7 +123,25 @@ miri() {
         echo "Miri absent ($MIRI_TOOLCHAIN) : étape sautée (REQUIRE_MIRI=1 pour l'exiger)"
         return
     fi
-    cargo "+$MIRI_TOOLCHAIN" miri test --workspace --locked
+    # MIRI_SHARD=k/n : la tranche k de n, les crates distribués tour à tour
+    # dans l'ordre de leurs noms (la CI joue les tranches en parallèle).
+    # Sans tranche, tout l'espace de travail.
+    local packages=(--workspace)
+    if [[ -n "${MIRI_SHARD:-}" ]]; then
+        local shard="${MIRI_SHARD%/*}" shards="${MIRI_SHARD#*/}" rank=0 crate
+        [[ "$shard" =~ ^[0-9]+$ && "$shards" =~ ^[0-9]+$ ]] && ((shard >= 1 && shard <= shards)) ||
+            fail "MIRI_SHARD attendu sous la forme k/n, 1 <= k <= n : « $MIRI_SHARD »"
+        packages=()
+        for crate in crates/*/; do
+            ((rank % shards == shard - 1)) && packages+=(-p "$(basename "$crate")")
+            rank=$((rank + 1))
+        done
+        ((${#packages[@]} > 0)) || fail "tranche $MIRI_SHARD vide : plus de tranches que de crates"
+        echo "tranche $MIRI_SHARD : ${packages[*]}"
+    fi
+    local started=$SECONDS
+    cargo "+$MIRI_TOOLCHAIN" miri test "${packages[@]}" --locked
+    echo "Miri : $((SECONDS - started)) s"
 }
 
 # Mutants écrits à la main, joués sur une copie des sources : chacun doit
