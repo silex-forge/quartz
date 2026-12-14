@@ -4,6 +4,7 @@ Comment un client (le compositeur) parle aux pilotes de Quartz. Version 2
 du protocole des entrées (Quartz 0.12.0 : la présence), version 1 de celui
 de l'écran (0.11.0) et de celui de l'inventaire (0.13.0) ; deux sources
 d'entrées depuis 0.14.0 (PS/2 et USB) ; journal de service depuis 0.15.0 ;
+gestionnaire de périphériques, version 1, depuis 0.16.0 ;
 ABI de Basalte 0.7.15 (`8577566`).
 
 - Crate des deux côtés : [`quartz-wire`](../../crates/quartz-wire/src/lib.rs)
@@ -11,7 +12,8 @@ ABI de Basalte 0.7.15 (`8577566`).
   dépend de `quartz-hid` et de `quartz-fb`).
 - Pilotes : [`quartz-ps2d`](../../services/ps2/src/main.rs),
   [`quartz-xhcid`](../../services/xhci/src/main.rs),
-  [`quartz-fbd`](../../services/fb/src/main.rs).
+  [`quartz-fbd`](../../services/fb/src/main.rs),
+  [`quartz-devmgr`](../../services/devmgr/src/main.rs).
 - Client de référence : [`quartz-witness`](../../services/witness/src/main.rs),
   et les deux réalisations de `Link` dans
   [`quartz-rt`](../../services/rt/src/lib.rs), à recopier.
@@ -103,7 +105,22 @@ changement (un périphérique branché ou retiré). Un client qui écoute
 plusieurs pilotes (PS/2, USB) fait le « ou » de leurs présences ; « sans
 souris » se dit quand aucun n'annonce de pointeur. Un pilote dont le
 contrôleur manque reste en vie et annonce « rien » : le client l'apprend
-par le protocole, pas par un appel qui échoue. Un client de la version 1
+par le protocole, pas par un appel qui échoue.
+
+**Quand la présence est dite (0.16.0).** Un pilote n'annonce aucune
+présence avant d'avoir fini sa première passe : tant qu'un abonné n'a reçu
+aucun événement « présent » d'un pilote, il sait qu'il ne sait pas encore,
+et le premier qu'il reçoit est vrai. Le pilote PS/2 l'annonce dès que le
+contrôleur est en service. Le pilote xHCI l'annonce tout de suite quand le
+gestionnaire ne lui confie aucun contrôleur (« rien »), sinon quand les
+ports déjà branchés sont en service et qu'un tour passe sans événement,
+300 ms au moins après la mise en marche (un port met jusqu'à 100 ms à voir
+ce qui y est branché) : mesuré sous QEMU, clavier et souris annoncés
+0,4 à 0,5 s après la ligne `xhci: controller at …` (2,2 à 2,5 s en
+0.15.0, où chaque pause d'une milliseconde en durait près de dix). Un
+client n'a donc pas à attendre à l'aveugle : il attend un « présent » de
+chaque source, avec une échéance de sûreté pour un pilote mort. Un
+périphérique branché plus tard change la présence, comme avant. Un client de la version 1
 est refusé (état 1) : pilote et client se prennent à la même révision.
 
 **Bornes.** La file du pilote tient 256 événements. Pleine, elle est vidée
@@ -266,10 +283,80 @@ for index in 0..quartz_wire::inventory::count(&mut link)? {
 **Limites.** Le catalogue est celui du démarrage : un périphérique
 branché ensuite n'y entre pas. Le parcours PCI part du bus 0 du segment 0
 et suit les ponts : les bus d'un second pont hôte ne sont pas vus. Le
-pilote tient `device-root` entière faute d'un gestionnaire de
-périphériques ; il n'y lit que des pages ECAM et n'écrit rien.
+service tient encore `acpi` et `device-root` entières (écart restant, dit
+en §5) ; il n'y lit que des pages ECAM et n'écrit rien.
 
-## 5. Journal d'un service (`quartz_wire::journal`)
+## 5. Gestionnaire de périphériques (`quartz_wire::registry`, étiquette `0x5152_0001`)
+
+Depuis 0.16.0 un pilote PCI ne tient plus aucune racine du matériel.
+`quartz-devmgr`, section **`[devmgr]`** du manifeste (le nom est fixé par
+Basalte), est le seul à tenir `acpi`, `device-root`, `dma` et `irq-root`.
+Un pilote déclare `registry:<masque>` : Basalte lui donne un point d'appel
+vers `devmgr` dont le badge est ce masque, posé par `init` et
+infalsifiable. Le bit *n* du masque permet la classe de base PCI *n*
+(`0x1000` : bus série, donc USB ; `0x2` : stockage).
+
+| Appel | Mots | Réponse |
+|---|---|---|
+| réclamer (1) | `[1, classe sur 24 bits, rang, pages DMA]` | `[0, adresse \| interruption << 16, octets des registres, pages DMA]` ; `[2, 0, 0, 0]` : aucune fonction de cette classe à ce rang |
+| prendre (2) | `[2, adresse, quoi, 0]` | `[0, octets, 0, 0]` et **une** poignée |
+
+`adresse` est `bus << 8 | périphérique << 3 | fonction` ; `interruption`
+vaut 0 (aucune : le pilote relit à échéance), 1 (MSI) ou 2 (MSI-X) ;
+`quoi` vaut 1 (registres : le premier BAR de mémoire, 16 Mio au plus,
+droits lire, écrire, projeter), 2 (la part de l'arène DMA, 512 pages au
+plus, droits lire, écrire, projeter, DMA) ou 3 (l'interruption, droit
+recevoir seul : lier et acquitter). États de refus : 1 requête mal formée,
+3 refusé (classe hors du masque, fonction tenue par un autre masque,
+fonction que l'appelant n'a pas réclamée), 4 arène épuisée ou taille
+différente de celle de la première réclamation, 5 le matériel n'a pas pu
+être confié.
+
+En réclamant, le gestionnaire valide le décodage de la mémoire et la
+maîtrise du bus de la fonction, coupe sa ligne héritée, crée un vecteur et
+programme la table MSI-X ou la capacité MSI. Le pilote ne voit donc **ni
+un espace de configuration PCI, ni les registres d'une autre fonction, ni
+la mémoire DMA d'un autre pilote, ni le message MSI** ; il ne choisit pas
+son vecteur. Une fonction appartient au premier masque qui la réclame ;
+le même masque peut la réclamer de nouveau (pilote relancé) et retrouve la
+même part de l'arène, avec une interruption neuve.
+
+```rust
+let claim = registry::claim(&mut link, 0x0C_03_30, 0, PAGES)?;   // Ok(None) : aucun
+let registers = registry::take(&mut link, &claim, What::Registers)?;
+let dma = registry::take(&mut link, &claim, What::Dma)?;
+let irq = registry::take(&mut link, &claim, What::Interrupt)?;   // si claim.interrupt != Polled
+```
+
+**Écarts restants, dits.**
+
+- **Pas d'IOMMU (QB-7).** Un contrôleur qui fait de la DMA écrit où il
+  veut : la part de l'arène borne le pilote, pas le matériel.
+- **Masque par classe de base**, pas par fonction : un pilote dont le
+  masque dit « bus série » peut réclamer tout contrôleur de bus série
+  (USB, mais aussi FireWire, SMBus) qu'un autre n'a pas déjà. Un seul
+  pilote par classe de base aujourd'hui.
+- **Registres : le premier BAR entier.** Une table MSI-X logée dans ce
+  BAR reste donc inscriptible par le pilote (c'est le cas du contrôleur
+  des scénarios) : il peut perdre sa propre interruption ou faire lever à
+  tort le vecteur d'un autre (sans remappage des interruptions, tout
+  contrôleur qui fait de la DMA le peut aussi) ; il ne peut pas recevoir
+  l'interruption d'un autre, le noyau ne livrant un vecteur qu'à qui le
+  tient.
+- **Rien n'est repris à un pilote mort** : la fonction reste à son masque
+  et l'arène n'est jamais rendue (512 pages par fonction au plus, 64
+  fonctions connues au plus).
+- **Si `devmgr` meurt**, `init` le relance avec un registre vide : les
+  pilotes en vie gardent ce qu'ils tiennent, et un pilote relancé ensuite
+  reçoit la même part de l'arène seulement si les pilotes réclament dans
+  le même ordre qu'avant. Non joué en scénario.
+- **`quartz-inventory` tient encore `acpi` et `device-root`** (lecture de
+  l'ECAM seulement, aucune écriture) : il passera par le gestionnaire
+  quand celui-ci servira l'inventaire.
+- Parcours PCI du démarrage : pas de branchement à chaud, segment 0 et
+  bus du premier pont hôte.
+
+## 6. Journal d'un service (`quartz_wire::journal`)
 
 Ce n'est pas un protocole entre deux processus, mais c'est ce qu'un
 pilote dit à qui lit la machine. Un noyau livré refuse l'appel de
@@ -294,10 +381,13 @@ de coût par ligne ; une ligne refusée est perdue et comptée par le noyau :
 Les lignes sont celles d'avant, au nom près si la section s'appelle
 autrement que le pilote. Le témoin, programme d'essai, n'a pas `log`.
 
-## 6. Preuves
+## 7. Preuves
 
 | Quoi | Où |
 |---|---|
+| registre du gestionnaire : masque, propriété, parts de l'arène, requêtes hostiles | `crates/quartz-wire/tests/registre.rs` (10 essais, 1 campagne) |
+| contrôleur xHCI confié au seul pilote dont le masque le permet ; refusé à un masque « stockage » ; rien à prendre pour qui ne tient pas la fonction | `scripts/essai-pilotes.py … usb` (lignes `devmgr: … given to mask 00001000` et `witness: registry denies what the mask does not allow`) |
+| aucune présence USB annoncée avant la fin de la première passe | `scripts/essai-pilotes.py … usb` (refuse `witness: usb present nothing`) |
 | format des événements, file bornée, abonné unique, présence annoncée, demandes refusées, client sous un pilote hostile, modèle de la file sous appelants hostiles | `crates/quartz-wire/tests/entrees.rs` (26 essais, 3 campagnes) |
 | pilote en vie sans contrôleur, « rien de présent » reçu | `scripts/essai-pilotes.py … sans-controleur` |
 | catalogue relu tel que rangé, demandes refusées, client sous un pilote hostile | `crates/quartz-wire/tests/inventaire.rs` (8 essais, 1 campagne) |

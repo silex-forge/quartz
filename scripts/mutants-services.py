@@ -25,8 +25,10 @@ COPY = ROOT / "target" / "mutants-services"
 PS2 = "services/ps2/src/main.rs"
 XHCI = "services/xhci/src/main.rs"
 RT = "services/rt/src/lib.rs"
+DEVMGR = "services/devmgr/src/main.rs"
+REGISTRY = "crates/quartz-wire/src/registry.rs"
 # Le scénario qui doit voir le défaut d'un fichier.
-VARIANTS = {PS2: "entrees", XHCI: "usb", RT: "livre"}
+VARIANTS = {PS2: "entrees", XHCI: "usb", RT: "livre", DEVMGR: "usb", REGISTRY: "usb"}
 # Borne d'un scénario qui échoue par silence, en secondes.
 DEADLINE_S = "40"
 
@@ -71,12 +73,12 @@ MUTANTS = [
     ("xHCI : interruption jamais acquittée", XHCI,
      'kernel(interrupt_ack(irq), b"interrupt acknowledgement");',
      "let _ = irq;"),
-    ("xHCI : MSI-X jamais validée", XHCI,
+    ("gestionnaire : MSI-X jamais validée", DEVMGR,
      "config.write(offset, (control | 1 << 31) & !(1 << 30));",
      "let _ = control;"),
     # Le micrologiciel de la machine virtuelle laisse la maîtrise du bus
     # validée : ne pas la poser ne se voit pas, la retirer si.
-    ("xHCI : maîtrise du bus coupée", XHCI,
+    ("gestionnaire : maîtrise du bus coupée", DEVMGR,
      "config.write(0x04, command | 0x406);",
      "config.write(0x04, (command | 0x402) & !0x4);"),
     ("xHCI : molette non retournée", XHCI,
@@ -97,6 +99,21 @@ MUTANTS = [
     ("xHCI : pages DMA d'un autre contrôleur", XHCI,
      "let page = if page < PAGES { page as u64 } else { 0 };",
      "let page = if page < PAGES { (page as u64) ^ 1 } else { 0 };"),
+    ("xHCI : « rien » annoncé avant la première passe", XHCI,
+     "let outbox = Outbox::new();",
+     "let mut outbox = Outbox::new();\n    outbox.set_presence(Presence::NONE);"),
+    ("gestionnaire : fonction confiée à qui ne la tient pas", REGISTRY,
+     "let mine = entry.owner == Some(mask) && entry.ready;",
+     "let mine = entry.ready;"),
+    ("gestionnaire : registres d'une autre plage", DEVMGR,
+     "registers: (bar.address / PAGE, pages),",
+     "registers: (bar.address / PAGE + 16, pages),"),
+    ("gestionnaire : interruption jamais confiée", DEVMGR,
+     "device.interrupt.take().map(|irq| (irq, Rights::RECEIVE, 0))",
+     "device.interrupt.take().map(|irq| (irq, Rights::RECEIVE, 0)).filter(|_| false)"),
+    ("gestionnaire : classe hors du masque confiée", REGISTRY,
+     "if base >= 32 || mask & 1 << base == 0 {",
+     "if base >= 32 {"),
     ("journal de service jamais ouvert", RT,
      "LOG.store(u64::from(log), Ordering::Relaxed);",
      "let _ = log;"),

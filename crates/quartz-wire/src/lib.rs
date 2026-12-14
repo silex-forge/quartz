@@ -13,6 +13,9 @@
 //! - [`inventory`] : ce que la machine contient, en lecture seule
 //!   ([`inventory::Catalog`] chez le pilote, [`inventory::count`] et
 //!   [`inventory::line`] chez le client) ;
+//! - [`registry`] : ce qu'un pilote reçoit du gestionnaire de périphériques
+//!   pour son contrôleur, et rien de plus ([`registry::Registry`] chez le
+//!   gestionnaire, [`registry::claim`] et [`registry::take`] chez le pilote) ;
 //! - [`journal`] : les lignes qu'un service écrit au journal du noyau
 //!   ([`journal::Journal`]), le seul module qui ne parle pas à un autre
 //!   processus.
@@ -31,6 +34,7 @@
 pub mod input;
 pub mod inventory;
 pub mod journal;
+pub mod registry;
 pub mod screen;
 
 /// Les quatre mots d'un message de Basalte.

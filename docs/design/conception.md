@@ -102,14 +102,18 @@ contrôleur (1 Mio au plus) et pour la page de sa table MSI-X ;
    contrôleur lit et écrit donc toute la mémoire : l'isolement du
    processus ne vaut que contre les défauts du pilote, pas contre le
    matériel. À fermer avec l'IOMMU (jalon 2.5 de Silex).
-2. **Toute la racine des périphériques, toute l'arène, toute la racine
-   des interruptions.** Faute de gestionnaire de périphériques (`devmgr`,
+2. **(Fermé en 0.16.0 : `quartz-devmgr` tient seul les racines et confie
+   au pilote les registres, l'interruption et la part d'arène de son
+   contrôleur ; écarts restants dans [les protocoles](protocoles.md), §5.)
+   Avant : toute la racine des périphériques, toute l'arène, toute la
+   racine des interruptions.** Faute de gestionnaire de périphériques (`devmgr`,
    Q.4), le pilote reçoit `device-root`, `dma` et `irq-root` entiers et se
    sert lui-même : il pourrait dériver la mémoire d'un autre périphérique.
    Il ne dérive que la fenêtre ECAM (en lecture, sauf le registre de
    commande et la capacité MSI de son contrôleur), son BAR 0 et sa table
    MSI-X. À fermer quand `devmgr` distribuera des parts (exigence QB-16).
-3. **Pas de partage de l'arène DMA entre pilotes.** L'arène (16 Mio) est
+3. **(Fermé en 0.16.0 : `quartz-devmgr` alloue les parts.) Avant : pas
+   de partage de l'arène DMA entre pilotes.** L'arène (16 Mio) est
    un seul objet ; deux pilotes qui la reçoivent doivent convenir de leurs
    pages. `quartz-xhcid` prend les pages 0 à 1 235 (quatre contrôleurs de
    309 pages) : le prochain pilote DMA (disque) devra en prendre d'autres,

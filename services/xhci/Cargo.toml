@@ -20,10 +20,8 @@ bench = false
 essai-mort = []
 
 [dependencies]
-basalte-acpi = { path = "../../target/basalte/lib/acpi" }
 basalte-manifest = { path = "../../target/basalte/lib/manifest" }
 basalte-sys = { path = "../../target/basalte/user/sys" }
-quartz-pci = { path = "../../crates/quartz-pci" }
 quartz-hid = { path = "../../crates/quartz-hid" }
 quartz-rt = { path = "../rt" }
 quartz-wire = { path = "../../crates/quartz-wire" }

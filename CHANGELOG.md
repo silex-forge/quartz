@@ -3,6 +3,58 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.16.0 — 2026-12-14 · « Un pilote ne tient plus les racines du matériel »
+
+Le pilote xHCI recevait `acpi`, `device-root`, `dma` et `irq-root` : de
+quoi projeter la mémoire de n'importe quel périphérique (demande Q-9 de
+l'assemblage). Et le bureau attendait huit secondes à l'aveugle que
+l'énumération USB finisse (demandes Q-7 et Q-8). **Prouvé sous QEMU
+seulement.**
+
+- **`quartz-devmgr`, gestionnaire de périphériques** (`services/devmgr`,
+  section `[devmgr]` du manifeste) : le seul service à tenir les racines du
+  matériel. Il parcourt le PCI, et pour un pilote qui tient
+  `registry:<masque>` il valide le décodage et la maîtrise du bus de la
+  fonction, programme MSI-X ou MSI, puis confie par messages la mémoire des
+  registres, l'interruption (droit de recevoir seul) et une part de l'arène
+  DMA. Aucun changement du noyau : Basalte 0.7.15 le permet tel quel.
+- **Protocole `quartz_wire::registry`** (étiquette `0x5152_0001`,
+  version 1) : réclamer une fonction par sa classe, prendre ses trois
+  poignées. Le masque du manifeste (un bit par classe de base PCI) est le
+  badge du point d'appel, posé par `init`. Une fonction appartient au
+  premier masque qui la réclame ; un pilote relancé la retrouve avec la
+  même part de l'arène.
+- **`quartz-xhcid` : `caps = [receive, registry:0x1000, log]`.** Plus de
+  tables ACPI, plus de fenêtre ECAM, plus d'espace de configuration PCI,
+  plus de racines : le pilote ne voit que les registres et les pages DMA de
+  ses contrôleurs.
+- **La présence n'est dite qu'une fois la première passe finie.** Le
+  pilote xHCI annonçait « rien » à l'abonnement, puis le clavier, puis la
+  souris. Il n'annonce plus rien avant que les ports déjà branchés soient
+  en service (300 ms au moins après la mise en marche), « rien » tout de
+  suite s'il n'a aucun contrôleur. Le premier « présent » reçu d'une source
+  est vrai.
+- **Énumération cinq fois plus rapide.** Chaque pause d'une milliseconde
+  du pilote en durait près de dix (attente d'un message jusqu'à une
+  échéance) : le pilote sert maintenant les appels en file puis attend une
+  milliseconde juste. Sous QEMU, clavier et souris sont annoncés 0,4 à
+  0,5 s après la mise en marche du contrôleur, contre 2,2 à 2,5 s.
+- **Écarts restants, dits** ([protocoles](docs/design/protocoles.md), §5) :
+  pas d'IOMMU ; masque par classe de base, pas par fonction ; le premier
+  BAR entier, table MSI-X comprise quand elle y loge ; rien n'est repris à
+  un pilote mort ; `quartz-inventory` tient encore `acpi` et `device-root`
+  en lecture ; la mort du gestionnaire n'est pas jouée en scénario.
+- **Preuves.** `crates/quartz-wire/tests/registre.rs` (10 essais, une
+  campagne), 22 mutants du registre tués, les 27 mutants de services tués
+  (dont sept nouveaux : masque, propriété, plage des registres,
+  interruption, première passe) ; scénarios `usb`, `usb-msi`,
+  `usb-scrute`, `usb-mort`, `entrees`, `sans-controleur`, `ecran`, `livre`
+  verts ; le témoin, masque « stockage », se voit refuser le contrôleur
+  xHCI, le pont hôte et toute poignée d'une fonction qu'il ne tient pas.
+  Trois mutants survivants de `quartz-usb` (descripteur plus long que la
+  borne, descripteur d'un octet, dernier octet seul) fermés par deux
+  essais.
+
 ## 0.15.0 — 2026-12-14 · « Des pilotes qu'on lit sur un noyau livré »
 
 Sur la clé d'essai, le noyau est livré sans appel de développement : les

@@ -2,14 +2,18 @@
 //! protocole de démarrage, sur les ports racine.
 //!
 //! ```text
-//! caps = [receive, acpi, device-root, dma, irq-root]
+//! caps = [receive, registry:0x1000, log]
 //! ```
 //!
-//! Il cherche les contrôleurs xHCI (classe `0c.03.30`) dans la fenêtre
-//! ECAM de la MCFG, [`CONTROLLERS`] au plus, projette les registres de
-//! chacun, lui donne [`PAGES`] pages de l'arène DMA et une interruption
-//! (MSI-X, sinon MSI, sinon il le relit toutes les 8 ms ; une interruption
-//! qui se tait alors que des événements attendent est abandonnée de même).
+//! Il ne tient aucune racine du matériel. Il réclame au gestionnaire de
+//! périphériques (`quartz_wire::registry`, classe de base `0x0c` permise
+//! par le masque du manifeste) les contrôleurs xHCI (classe `0c.03.30`),
+//! [`CONTROLLERS`] au plus, et reçoit pour chacun la mémoire de ses
+//! registres, [`PAGES`] pages de l'arène DMA et une interruption déjà
+//! programmée (MSI-X, sinon MSI ; sans interruption il relit le contrôleur
+//! toutes les 8 ms ; une interruption qui se tait alors que des événements
+//! attendent est abandonnée de même). Il ne voit ni un espace de
+//! configuration PCI, ni un autre contrôleur.
 //! Toute la logique
 //! est ailleurs : `quartz-xhci` (contrôleur, énumération), `quartz-usb`
 //! (descripteurs, rapports) et `quartz-wire` (file des événements,
@@ -33,37 +37,38 @@ use core::cell::RefCell;
 
 use basalte_manifest::Cap;
 use basalte_sys::{
-    ACCESS_READ, ACCESS_WRITE, CACHE_UNCACHED, Error as SysError, INFO_NOTIFICATION, Rights,
-    clock_now, handle_close, interrupt_ack, interrupt_bind, interrupt_create,
-    interrupt_msi_message, memory_derive, memory_physical, message_info, notification_bind,
-    notification_create, notify, process_exit, receive, reply,
+    ACCESS_READ, ACCESS_WRITE, Error as SysError, INFO_NOTIFICATION, clock_now, handle_close,
+    interrupt_ack, interrupt_bind, memory_physical, message_info, notification_bind,
+    notification_create, notify, process_exit, receive, reply, spin_delay,
 };
 use quartz_hid::Transition;
-use quartz_pci::{Address, BarKind, ConfigAccess, Function, inspect, scan};
-use quartz_rt::device::{Config, Functions, PAGE, Region, Tables, device, ecam};
-use quartz_rt::{Buffer, Line, rights, say};
+use quartz_rt::device::{PAGE, Region};
+use quartz_rt::{Buffer, Line, ScreenLink, say};
 use quartz_wire::Call;
 use quartz_wire::input::{self, Outbox, Presence, Served};
+use quartz_wire::registry::{self, Claim, Interrupt, What};
 use quartz_xhci::{Controller, Error, Event, Host, Note, PAGES, Step};
 
 /// Contrôleurs servis par ce processus, au plus.
 const CONTROLLERS: usize = 4;
 
-/// Adresses virtuelles : tables ACPI, page ECAM courante, puis, par
-/// contrôleur, ses registres, sa table MSI-X et ses pages DMA.
-const TABLES_VA: u64 = 360 << 30;
-const CONFIG_VA: u64 = 361 << 30;
+/// Classe PCI d'un contrôleur xHCI : bus série, USB, interface xHCI.
+const CLASS_XHCI: u32 = 0x0C_03_30;
+
+/// Adresses virtuelles, par contrôleur : ses registres, puis ses pages
+/// DMA.
 const UNIT_VA: u64 = 362 << 30;
 const UNIT_STRIDE: u64 = 1 << 30;
-const MSIX_AT: u64 = 256 << 20;
 const DMA_AT: u64 = 512 << 20;
-/// Registres projetés, au plus : 1 Mio.
-const BAR_MAX: u64 = 1 << 20;
 
 /// Relecture d'un contrôleur sans interruption.
 const POLL_NS: u64 = 8_000_000;
 /// Relecture de sûreté d'un contrôleur avec interruption.
 const HEARTBEAT_NS: u64 = 500_000_000;
+/// Délai après la mise en marche avant de dire ce qui est branché : un
+/// port alimenté met jusqu'à 100 ms à voir un périphérique, et celui-ci
+/// autant à être prêt.
+const SETTLE_NS: u64 = 300_000_000;
 /// Relectures de suite qui trouvent des événements sans interruption
 /// avant de ne plus s'y fier.
 const SILENT_MAX: u8 = 3;
@@ -203,15 +208,13 @@ impl Host for Hardware<'_> {
     }
 
     fn pause(&mut self) {
-        // Une milliseconde à servir les appels plutôt qu'à tourner à
-        // vide : un client n'attend jamais la mise en service d'un port.
-        let end = kernel(clock_now(0), b"clock").saturating_add(MILLISECOND_NS);
-        loop {
-            let more = self.shared.borrow_mut().receive(end);
-            if !more || kernel(clock_now(0), b"clock") >= end {
-                return;
-            }
-        }
+        // Une milliseconde : d'abord les appels déjà en file, servis sans
+        // attendre (un client n'attend jamais la mise en service d'un
+        // port), puis une attente courte et juste. Attendre un message
+        // jusqu'à une échéance d'une milliseconde en prenait près de dix,
+        // et une souris mettait plus d'une seconde à paraître.
+        while self.shared.borrow_mut().receive(0) {}
+        kernel(spin_delay(MILLISECOND_NS), b"delay");
     }
 }
 
@@ -225,12 +228,13 @@ struct Unit<'a> {
     silent: u8,
 }
 
-fn place(line: Line, address: Address) -> Line {
-    line.hex(address.bus())
+fn place(line: Line, address: u16) -> Line {
+    let [bus, low] = address.to_be_bytes();
+    line.hex(bus)
         .text(b":")
-        .hex(address.device())
+        .hex(low >> 3)
         .text(b".")
-        .decimal(u64::from(address.function()))
+        .decimal(u64::from(low & 7))
 }
 
 fn reason(error: Error) -> &'static [u8] {
@@ -300,88 +304,67 @@ fn wire(event: Event) -> Option<input::Event> {
     }
 }
 
-/// Donne au contrôleur une interruption liée à la notification : MSI-X
-/// d'abord, MSI sinon. `None` : il sera relu à échéance.
-fn interrupt(
-    irq_root: u64,
-    device_root: u64,
-    config: &mut Config,
-    function: &Function,
-    notification: u64,
-    bit: u64,
-    msix_va: u64,
-) -> Option<(u64, &'static [u8])> {
-    if function.msix.is_none() && function.msi.is_none() {
-        return None;
-    }
-    let irq = interrupt_create(irq_root, 0).ok()?;
-    let message = interrupt_bind(irq, notification, bit)
-        .and_then(|()| interrupt_msi_message(irq))
-        .ok();
-    let Some((address, data)) = message else {
-        let _ = handle_close(irq);
-        return None;
-    };
-    let [a0, a1, a2, a3, a4, a5, a6, a7] = address.to_le_bytes();
-    let (low, high) = (
-        u32::from_le_bytes([a0, a1, a2, a3]),
-        u32::from_le_bytes([a4, a5, a6, a7]),
-    );
-    let data = u32::try_from(data & 0xFFFF_FFFF).unwrap_or(0);
-    if let Some(msix) = function.msix {
-        let bar = function
-            .bars
-            .get(usize::from(msix.table.bar))
-            .copied()
-            .flatten()?;
-        let table = bar.address.checked_add(u64::from(msix.table.offset))?;
-        let (entries, at, _) = device(device_root, table, 16, msix_va).ok()?;
-        entries.write32(at, low);
-        entries.write32(at.saturating_add(4), high);
-        entries.write32(at.saturating_add(8), data);
-        entries.write32(at.saturating_add(12), 0);
-        // Validation (bit 31 du mot de la capacité), masque de fonction
-        // (bit 30) levé.
-        let offset = u16::from(msix.offset);
-        let control = config.read(offset);
-        config.write(offset, (control | 1 << 31) & !(1 << 30));
-        return Some((irq, b"msi-x"));
-    }
-    let msi = function.msi?;
-    if high != 0 && !msi.address64 {
-        let _ = handle_close(irq);
-        return None;
-    }
-    let offset = u16::from(msi.offset);
-    config.write(offset.saturating_add(4), low);
-    let data_at = if msi.address64 {
-        config.write(offset.saturating_add(8), high);
-        offset.saturating_add(12)
-    } else {
-        offset.saturating_add(8)
-    };
-    // La donnée tient dans les 16 bits bas ; le reste du mot est gardé.
-    let kept = config.read(data_at) & 0xFFFF_0000;
-    config.write(data_at, kept | data & 0xFFFF);
-    // Un seul vecteur (bits 20 à 22 à zéro), validation (bit 16).
-    let control = config.read(offset);
-    config.write(offset, control & !(7 << 20) | 1 << 16);
-    Some((irq, b"msi"))
+/// Ce que le gestionnaire de périphériques a confié pour un contrôleur.
+struct Given {
+    claim: Claim,
+    registers: u64,
+    dma: u64,
+    interrupt: Option<u64>,
 }
 
-/// Met en service le contrôleur à `address` ; `None`, avec la raison au
+/// Réclame au gestionnaire le contrôleur xHCI de rang `index` : ses
+/// registres, sa part de l'arène DMA, son interruption. `Err(())` : il n'y
+/// en a pas à ce rang ; `Ok(None)`, avec la raison au journal : il y en a
+/// un, qui n'a pas été confié.
+fn obtain(link: &mut ScreenLink<'_>, index: u64) -> Result<Option<Given>, ()> {
+    let refuse = |why: &[u8]| {
+        Line::new()
+            .text(b"xhci: controller ")
+            .decimal(index)
+            .text(b" not given (")
+            .text(why)
+            .text(b")")
+            .say();
+    };
+    let claim = match registry::claim(link, CLASS_XHCI, index, PAGES as u64) {
+        Ok(Some(claim)) => claim,
+        Ok(None) => return Err(()),
+        Err(_) => {
+            refuse(b"claim");
+            return Ok(None);
+        }
+    };
+    let Ok(registers) = registry::take(link, &claim, What::Registers) else {
+        refuse(b"registers");
+        return Ok(None);
+    };
+    let Ok(dma) = registry::take(link, &claim, What::Dma) else {
+        refuse(b"DMA pages");
+        let _ = handle_close(registers);
+        return Ok(None);
+    };
+    // Sans interruption confiée, le contrôleur est relu à échéance.
+    let interrupt = match claim.interrupt {
+        Interrupt::Polled => None,
+        Interrupt::Msi | Interrupt::MsiX => registry::take(link, &claim, What::Interrupt).ok(),
+    };
+    Ok(Some(Given {
+        claim,
+        registers,
+        dma,
+        interrupt,
+    }))
+}
+
+/// Met en service le contrôleur confié ; `None`, avec la raison au
 /// journal, s'il est refusé.
-#[allow(clippy::too_many_arguments)]
 fn bring_up<'a>(
     rank: usize,
-    address: Address,
-    functions: &mut Functions,
-    device_root: u64,
-    arena: u64,
-    irq_root: u64,
+    given: &Given,
     notification: u64,
     shared: &'a RefCell<Shared>,
 ) -> Option<Unit<'a>> {
+    let address = given.claim.address;
     let refuse = |why: &[u8]| {
         place(Line::new().text(b"xhci: controller at "), address)
             .text(b" refused (")
@@ -390,45 +373,16 @@ fn bring_up<'a>(
             .say();
     };
     let base = UNIT_VA.saturating_add((rank as u64).saturating_mul(UNIT_STRIDE));
-    let mut config = Config(functions.page(address)?);
-    let Ok(function) = inspect(&mut config) else {
-        refuse(b"configuration space");
-        return None;
-    };
-    let Some(bar) = function
-        .bars
-        .first()
-        .copied()
-        .flatten()
-        .filter(|bar| bar.kind != BarKind::Io && bar.address != 0)
+    let access = ACCESS_READ | ACCESS_WRITE;
+    let Ok(registers) = Region::map(given.registers, base, given.claim.registers / PAGE, access)
     else {
-        refuse(b"no memory BAR");
+        refuse(b"registers not mapped");
         return None;
     };
-    // Décodage de la mémoire et maîtrise du bus (bits 1 et 2), ligne
-    // d'interruption héritée coupée (bit 10) ; le statut (16 bits hauts,
-    // effacés en y écrivant 1) est écrit à zéro.
-    let command = config.read(0x04) & 0xFFFF;
-    config.write(0x04, command | 0x406);
-    let Ok((registers, 0, _)) = device(device_root, bar.address, bar.size.min(BAR_MAX), base)
-    else {
-        refuse(b"registers not derivable");
-        return None;
-    };
-    let dma = rights(
-        Rights::READ
-            .union(Rights::WRITE)
-            .union(Rights::MAP)
-            .union(Rights::DMA),
-    );
-    let first = (rank as u64).saturating_mul(PAGES as u64);
-    let memory = memory_derive(arena, first, PAGES as u64, dma, CACHE_UNCACHED)
-        .and_then(|handle| Ok((memory_physical(handle)?, handle)))
-        .and_then(|(physical, handle)| {
-            let va = base.saturating_add(DMA_AT);
-            let region = Region::map(handle, va, PAGES as u64, ACCESS_READ | ACCESS_WRITE)?;
-            Ok((region, physical))
-        });
+    let memory = memory_physical(given.dma).and_then(|physical| {
+        let va = base.saturating_add(DMA_AT);
+        Ok((Region::map(given.dma, va, PAGES as u64, access)?, physical))
+    });
     let Ok((memory, physical)) = memory else {
         refuse(b"DMA pages");
         return None;
@@ -447,25 +401,26 @@ fn bring_up<'a>(
         }
     };
     let bit = 1 << rank;
-    let interrupt = interrupt(
-        irq_root,
-        device_root,
-        &mut config,
-        &function,
-        notification,
-        bit,
-        base.saturating_add(MSIX_AT),
-    );
+    // L'interruption est déjà programmée par le gestionnaire : il reste à
+    // la lier à la notification.
+    let interrupt = given
+        .interrupt
+        .filter(|irq| interrupt_bind(*irq, notification, bit).is_ok());
+    let kind: &[u8] = match (interrupt, given.claim.interrupt) {
+        (Some(_), Interrupt::MsiX) => b"msi-x",
+        (Some(_), Interrupt::Msi) => b"msi",
+        _ => b"polled",
+    };
     place(Line::new().text(b"xhci: controller at "), address)
         .text(b", ")
         .decimal(u64::from(controller.ports()))
         .text(b" ports, ")
-        .text(interrupt.map_or(b"polled" as &[u8], |(_, kind)| kind))
+        .text(kind)
         .say();
     Some(Unit {
         controller,
         hardware,
-        interrupt: interrupt.map(|(irq, _)| (irq, bit)),
+        interrupt: interrupt.map(|irq| (irq, bit)),
         silent: 0,
     })
 }
@@ -499,7 +454,7 @@ mod death {
 extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     // SAFETY: `word` est le mot de départ donné par `init` à ce fil, le
     // fil initial ; aucun autre `Buffer` n'est construit.
-    let Some(buffer) = (unsafe { Buffer::new(word) }) else {
+    let Some(mut buffer) = (unsafe { Buffer::new(word) }) else {
         fail(b"no message buffer", EXIT_KERNEL)
     };
     buffer.open_log();
@@ -508,22 +463,41 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let Some(block) = buffer.start_block() else {
         fail(b"start block", EXIT_KERNEL)
     };
-    let handle = |cap, why: &[u8]| match block.handle(cap) {
-        Some(handle) => u64::from(handle),
-        None => fail(why, EXIT_KERNEL),
+    let Some(endpoint) = block.handle(Cap::Receive).map(u64::from) else {
+        fail(b"no receive capability", EXIT_KERNEL)
     };
-    let endpoint = handle(Cap::Receive, b"no receive capability");
-    let device_root = handle(Cap::DeviceRoot, b"no device-root capability");
-    let arena = handle(Cap::Dma, b"no dma capability");
-    let irq_root = handle(Cap::IrqRoot, b"no irq-root capability");
-    let acpi = handle(Cap::Acpi, b"no acpi capability");
+    // Le point d'appel vers le gestionnaire de périphériques : la seule
+    // voie de ce pilote vers le matériel.
+    let manager = block
+        .find(|cap| matches!(cap, Cap::Registry(..)))
+        .and_then(|grant| grant.handle)
+        .map(u64::from);
+    let Some(manager) = manager else {
+        fail(b"no registry capability", EXIT_KERNEL)
+    };
+
+    // Les contrôleurs xHCI que le gestionnaire confie à ce pilote.
+    let mut given: [Option<Given>; CONTROLLERS] = [const { None }; CONTROLLERS];
+    {
+        let mut link = ScreenLink {
+            endpoint: manager,
+            buffer: &mut buffer,
+        };
+        for (index, slot) in (0u64..).zip(&mut given) {
+            match obtain(&mut link, index) {
+                Ok(found) => *slot = found,
+                Err(()) => break,
+            }
+        }
+    }
 
     let notification = kernel(notification_create(), b"notification");
     // Les interruptions arrivent par le point de réception, avant tout
     // appel en file.
     kernel(notification_bind(notification, endpoint), b"binding");
-    let mut outbox = Outbox::new();
-    outbox.set_presence(Presence::NONE);
+    // Aucune présence n'est annoncée avant la fin de la première passe :
+    // un abonné qui n'a rien reçu sait qu'il ne sait pas encore.
+    let outbox = Outbox::new();
     let shared = RefCell::new(Shared {
         endpoint,
         buffer,
@@ -532,47 +506,19 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         pending: 0,
     });
 
-    // Les contrôleurs xHCI de la fenêtre ECAM.
-    let mut found: [Option<Address>; CONTROLLERS] = [None; CONTROLLERS];
     let mut units: [Option<Unit>; CONTROLLERS] = [const { None }; CONTROLLERS];
-    let window = Tables::map(acpi, TABLES_VA)
-        .as_ref()
-        .and_then(Tables::view)
-        .and_then(|mut view| ecam(&mut view));
-    match window {
-        Some((ecam, first, last)) => {
-            let mut functions = Functions::new(device_root, ecam, CONFIG_VA);
-            let mut count = 0;
-            scan(&mut functions, first, last, &mut |function| {
-                let class = function.header.class;
-                if (class.base, class.sub, class.interface) == (0x0C, 0x03, 0x30)
-                    && let Some(slot) = found.get_mut(count)
-                {
-                    *slot = Some(function.address);
-                    count = count.saturating_add(1);
-                }
-            });
-            for (rank, (address, unit)) in found.iter().zip(&mut units).enumerate() {
-                if let Some(address) = address {
-                    *unit = bring_up(
-                        rank,
-                        *address,
-                        &mut functions,
-                        device_root,
-                        arena,
-                        irq_root,
-                        notification,
-                        &shared,
-                    );
-                }
-            }
-            functions.release();
+    for (rank, (given, unit)) in given.iter().zip(&mut units).enumerate() {
+        if let Some(given) = given {
+            *unit = bring_up(rank, given, notification, &shared);
         }
-        None => say(b"xhci: no PCI configuration window\n"),
     }
-    if units.iter().all(Option::is_none) {
+    // La première passe est finie quand les ports déjà branchés ont été
+    // mis en service : sans contrôleur, tout de suite.
+    let mut settled = units.iter().all(Option::is_none);
+    if settled {
         say(b"xhci: no controller, serving no device\n");
     }
+    let started = kernel(clock_now(0), b"clock");
     // Vrai d'abord : les ports déjà branchés n'ont levé aucune
     // interruption.
     let mut first = true;
@@ -583,7 +529,11 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         if !core::mem::take(&mut first) {
             let now = kernel(clock_now(0), b"clock");
             let polled = units.iter().flatten().any(|unit| unit.interrupt.is_none());
-            let wait = if polled { POLL_NS } else { HEARTBEAT_NS };
+            let wait = if polled || !settled {
+                POLL_NS
+            } else {
+                HEARTBEAT_NS
+            };
             let deadline = if units.iter().any(Option::is_some) {
                 now.saturating_add(wait)
             } else {
@@ -595,6 +545,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         let mut lines = core::mem::take(&mut shared.borrow_mut().pending);
         let mut queued = false;
         let mut presence = Presence::NONE;
+        let mut busy = false;
         for unit in units.iter_mut().flatten() {
             let mut events = 0u32;
             let served = unit.controller.poll(&mut unit.hardware, &mut |event| {
@@ -608,6 +559,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             if let Err(error) = served {
                 fail(reason(error), EXIT_CONTROLLER);
             }
+            busy |= events != 0;
             let found = unit.controller.presence();
             presence.keyboard |= found.keyboard;
             presence.pointer |= found.pointer;
@@ -638,8 +590,16 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         if lines != 0 && !core::mem::replace(&mut interrupted, true) {
             say(b"xhci: interrupts delivered\n");
         }
+        // Un tour sans événement, une fois passé le délai qu'un port met à
+        // voir ce qui y est branché : la première passe est finie.
+        if !settled && !busy && kernel(clock_now(0), b"clock") >= started.saturating_add(SETTLE_NS)
+        {
+            settled = true;
+        }
         let mut state = shared.borrow_mut();
-        queued |= state.outbox.set_presence(presence);
+        if settled {
+            queued |= state.outbox.set_presence(presence);
+        }
         if queued {
             state.wake();
         }

@@ -4,8 +4,12 @@
 //! donne le droit d'appeler les pilotes, dans cet ordre :
 //!
 //! ```text
-//! caps = [endpoint:ps2, endpoint:fb, endpoint:inventory, endpoint:xhci]
+//! caps = [endpoint:ps2, endpoint:fb, endpoint:inventory, endpoint:xhci, registry:0x2]
 //! ```
+//!
+//! Le dernier est un point d'appel vers le gestionnaire de périphériques
+//! dont le masque ne permet que le stockage : le témoin vérifie qu'il n'en
+//! obtient ni un contrôleur USB, ni rien d'une fonction qu'il ne tient pas.
 //!
 //! Il s'abonne aux deux sources d'entrées, PS/2 et USB, avec la même
 //! notification et un bit par source, comme le fera le bureau.
@@ -25,6 +29,7 @@ use quartz_fb::Geometry;
 use quartz_hid::Transition;
 use quartz_rt::{Buffer, InputLink, InventoryLink, Line, ScreenLink, say};
 use quartz_wire::input::{Client, Error, Event};
+use quartz_wire::registry::{self, Claim, Interrupt, What};
 use quartz_wire::{inventory, screen};
 
 /// Marque lue par les contrôles d'une archive : ce binaire journalise les
@@ -37,6 +42,7 @@ const INPUT: u64 = 2;
 const SCREEN: u64 = 3;
 const INVENTORY: u64 = 4;
 const USB: u64 = 5;
+const REGISTRY: u64 = 6;
 
 /// Les sources d'entrées : poignée, bit levé par le pilote, nom au
 /// journal.
@@ -207,6 +213,38 @@ fn list_inventory() {
         .say();
 }
 
+/// Le gestionnaire de périphériques ne confie rien hors du masque du
+/// manifeste : ici le stockage seul, et le témoin demande de l'USB.
+fn registry_bounds(buffer: &mut Buffer) {
+    let mut link = ScreenLink {
+        endpoint: REGISTRY,
+        buffer,
+    };
+    let denied = registry::Error::Refused(registry::STATUS_DENIED);
+    // Un contrôleur xHCI, que le pilote tient déjà quand il y en a un, et
+    // le pont hôte, que personne ne tient : ni l'un ni l'autre n'est du
+    // stockage.
+    for class in [0x0C_03_30, 0x06_00_00] {
+        if registry::claim(&mut link, class, 0, 1) != Err(denied) {
+            fail(b"registry gave a class outside the mask");
+        }
+    }
+    // Une fonction qu'il n'a pas réclamée, à l'adresse où les scénarios
+    // posent le contrôleur xHCI (00:03.0) : rien à prendre.
+    let forged = Claim {
+        address: 0x0018,
+        interrupt: Interrupt::MsiX,
+        registers: 0x4000,
+        dma_pages: 1,
+    };
+    for what in [What::Registers, What::Dma, What::Interrupt] {
+        if registry::take(&mut link, &forged, what) != Err(denied) {
+            fail(b"registry gave a function to one who does not hold it");
+        }
+    }
+    say(b"witness: registry denies what the mask does not allow\n");
+}
+
 // Le point d'entrée que `basalte-sys` appelle doit garder son nom, et le
 // tampon de messages se prend au mot de départ.
 #[allow(unsafe_code)]
@@ -219,6 +257,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     };
     screen(&mut buffer);
     list_inventory();
+    registry_bounds(&mut buffer);
 
     let Ok(notification) = notification_create() else {
         fail(b"notification")

@@ -1,0 +1,373 @@
+//! Gestionnaire de périphériques de Quartz, sur Basalte.
+//!
+//! Il est le **seul** processus à tenir la racine des périphériques, la
+//! racine des interruptions et l'arène DMA (`caps = [receive, acpi,
+//! device-root, dma, irq-root, log]`, section `[devmgr]` du manifeste).
+//! Il parcourt le PCI par la fenêtre ECAM de la MCFG, puis sert le
+//! protocole `quartz_wire::registry` : à un pilote qui tient
+//! `registry:<masque>`, et pour une fonction que ce masque permet, il
+//! valide le décodage de la mémoire et la maîtrise du bus, programme une
+//! interruption (MSI-X, sinon MSI, sinon aucune) et confie, par messages,
+//! la mémoire des registres, l'interruption et une part de l'arène DMA.
+//!
+//! Un pilote ne voit donc ni un espace de configuration PCI, ni les
+//! registres d'un autre contrôleur, ni la mémoire DMA d'un autre pilote,
+//! et ne choisit pas son vecteur d'interruption. Sans IOMMU, un
+//! contrôleur fautif peut toujours écrire toute la mémoire physique :
+//! cette limite est celle de la machine, pas du partage.
+//!
+//! Le gestionnaire ne sert qu'un appel à la fois et ne dépend d'aucun
+//! pilote. S'il meurt, `init` le relance : les pilotes en vie gardent ce
+//! qu'ils ont reçu, et un pilote relancé réclame de nouveau (le registre
+//! neuf lui redonne une part de l'arène, la même si les pilotes réclament
+//! dans le même ordre).
+#![no_std]
+#![no_main]
+
+use basalte_manifest::Cap;
+use basalte_sys::{
+    CACHE_UNCACHED, Rights, handle_close, handle_info, interrupt_create, interrupt_msi_message,
+    memory_derive, message_info, process_exit, receive, reply,
+};
+use quartz_pci::{Address, BarKind, ConfigAccess, Function, inspect, scan};
+use quartz_rt::device::{Config, Functions, PAGE, Tables, device, ecam};
+use quartz_rt::{Buffer, Line, rights, say};
+use quartz_wire::registry::{
+    Action, FUNCTIONS, Interrupt, LABEL, REGISTERS_MAX, Registry, STATUS_DEVICE, What, granted,
+    status,
+};
+use quartz_wire::{Call, Words};
+
+/// Où la copie des tables ACPI, la page ECAM courante et une table MSI-X
+/// sont projetées.
+const TABLES_VA: u64 = 344 << 30;
+const CONFIG_VA: u64 = 345 << 30;
+const MSIX_VA: u64 = 346 << 30;
+
+/// Code de sortie : appel au noyau refusé (le superviseur relance).
+const EXIT_KERNEL: u64 = 4;
+
+fn fail(why: &[u8]) -> ! {
+    say(b"devmgr: FAILED ");
+    say(why);
+    say(b"\n");
+    process_exit(EXIT_KERNEL)
+}
+
+/// Ce que le gestionnaire garde d'une fonction mise en service.
+#[derive(Clone, Copy)]
+struct Device {
+    /// Première page et pages de la mémoire des registres.
+    registers: (u64, u64),
+    /// L'interruption créée pour le pilote, pas encore prise.
+    interrupt: Option<u64>,
+}
+
+/// Les racines, que seul ce processus tient.
+struct Roots {
+    device: u64,
+    arena: u64,
+    irq: u64,
+}
+
+fn place(line: Line, address: u16) -> Line {
+    let [bus, low] = address.to_be_bytes();
+    line.hex(bus)
+        .text(b":")
+        .hex(low >> 3)
+        .text(b".")
+        .decimal(u64::from(low & 7))
+}
+
+/// Programme une interruption pour la fonction : MSI-X d'abord (première
+/// entrée de la table), MSI sinon. Rend la poignée du vecteur, gardée
+/// jusqu'à ce que le pilote la prenne.
+fn interrupt(roots: &Roots, config: &mut Config, function: &Function) -> Option<(u64, Interrupt)> {
+    if function.msix.is_none() && function.msi.is_none() {
+        return None;
+    }
+    let irq = interrupt_create(roots.irq, 0).ok()?;
+    let programmed = interrupt_msi_message(irq)
+        .ok()
+        .and_then(|message| program(roots, config, function, message));
+    if programmed.is_none() {
+        let _ = handle_close(irq);
+    }
+    programmed.map(|kind| (irq, kind))
+}
+
+fn program(
+    roots: &Roots,
+    config: &mut Config,
+    function: &Function,
+    (address, data): (u64, u64),
+) -> Option<Interrupt> {
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = address.to_le_bytes();
+    let (low, high) = (
+        u32::from_le_bytes([a0, a1, a2, a3]),
+        u32::from_le_bytes([a4, a5, a6, a7]),
+    );
+    let data = u32::try_from(data & 0xFFFF_FFFF).unwrap_or(0);
+    if let Some(msix) = function.msix {
+        let bar = function
+            .bars
+            .get(usize::from(msix.table.bar))
+            .copied()
+            .flatten()?;
+        let table = bar.address.checked_add(u64::from(msix.table.offset))?;
+        let (entries, at, handle) = device(roots.device, table, 16, MSIX_VA).ok()?;
+        entries.write32(at, low);
+        entries.write32(at.saturating_add(4), high);
+        entries.write32(at.saturating_add(8), data);
+        entries.write32(at.saturating_add(12), 0);
+        entries.unmap();
+        let _ = handle_close(handle);
+        // Validation (bit 31 du mot de la capacité), masque de fonction
+        // (bit 30) levé.
+        let offset = u16::from(msix.offset);
+        let control = config.read(offset);
+        config.write(offset, (control | 1 << 31) & !(1 << 30));
+        return Some(Interrupt::MsiX);
+    }
+    let msi = function.msi?;
+    if high != 0 && !msi.address64 {
+        return None;
+    }
+    let offset = u16::from(msi.offset);
+    config.write(offset.saturating_add(4), low);
+    let data_at = if msi.address64 {
+        config.write(offset.saturating_add(8), high);
+        offset.saturating_add(12)
+    } else {
+        offset.saturating_add(8)
+    };
+    // La donnée tient dans les 16 bits bas ; le reste du mot est gardé.
+    let kept = config.read(data_at) & 0xFFFF_0000;
+    config.write(data_at, kept | data & 0xFFFF);
+    // Un seul vecteur (bits 20 à 22 à zéro), validation (bit 16).
+    let control = config.read(offset);
+    config.write(offset, control & !(7 << 20) | 1 << 16);
+    Some(Interrupt::Msi)
+}
+
+/// Met en service la fonction à `address` pour un pilote : décodage,
+/// maîtrise du bus, interruption. `None`, avec la raison au journal, si
+/// elle ne peut pas être confiée.
+fn bring_up(
+    roots: &Roots,
+    functions: &mut Functions,
+    address: u16,
+    previous: Option<Device>,
+) -> Option<(Device, Interrupt)> {
+    let refuse = |why: &[u8]| {
+        place(Line::new().text(b"devmgr: "), address)
+            .text(b" refused (")
+            .text(why)
+            .text(b")")
+            .say();
+    };
+    // L'interruption d'une réclamation d'avant, jamais prise : rendue.
+    if let Some(stale) = previous.and_then(|device| device.interrupt) {
+        let _ = handle_close(stale);
+    }
+    let [bus, low] = address.to_be_bytes();
+    let place = Address::new(bus, low >> 3, low & 7)?;
+    let mut config = Config(functions.page(place)?);
+    let Ok(function) = inspect(&mut config) else {
+        refuse(b"configuration space");
+        return None;
+    };
+    // Les registres : le premier BAR, de mémoire, posé par le
+    // micrologiciel au début d'une page.
+    let Some(bar) = function.bars.first().copied().flatten().filter(|bar| {
+        bar.kind != BarKind::Io && bar.address != 0 && bar.address.is_multiple_of(PAGE)
+    }) else {
+        refuse(b"no memory BAR");
+        return None;
+    };
+    let pages = bar.size.min(REGISTERS_MAX).div_ceil(PAGE);
+    if pages == 0 {
+        refuse(b"empty BAR");
+        return None;
+    }
+    // Décodage de la mémoire et maîtrise du bus (bits 1 et 2), ligne
+    // d'interruption héritée coupée (bit 10) ; le statut (16 bits hauts,
+    // effacés en y écrivant 1) est écrit à zéro.
+    let command = config.read(0x04) & 0xFFFF;
+    config.write(0x04, command | 0x406);
+    let interrupt = interrupt(roots, &mut config, &function);
+    let device = Device {
+        registers: (bar.address / PAGE, pages),
+        interrupt: interrupt.map(|(irq, _)| irq),
+    };
+    Some((
+        device,
+        interrupt.map_or(Interrupt::Polled, |(_, kind)| kind),
+    ))
+}
+
+fn answer(handles: u64, words: Words) -> bool {
+    // Un appelant mort entre-temps n'attend plus de réponse.
+    reply(message_info(0, handles, LABEL, false), words).is_ok()
+}
+
+/// Répond `words` avec la poignée `handle`, que la réponse emporte avec
+/// les seuls droits `kept` ; si elle ne part pas, elle est fermée.
+fn give(buffer: &mut Buffer, handle: u64, kept: Rights, words: Words) -> bool {
+    buffer.attach(handle, kept);
+    if answer(1, words) {
+        return true;
+    }
+    let _ = handle_close(handle);
+    let _ = answer(0, status(STATUS_DEVICE));
+    false
+}
+
+// Le point d'entrée que `basalte-sys` appelle doit garder son nom, et le
+// tampon de messages se prend au mot de départ.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+extern "C" fn basalte_main(word: u64, _: u64) -> ! {
+    // SAFETY: `word` est le mot de départ donné par `init` à ce fil, le
+    // fil initial ; aucun autre `Buffer` n'est construit.
+    let Some(mut buffer) = (unsafe { Buffer::new(word) }) else {
+        fail(b"no message buffer")
+    };
+    buffer.open_log();
+    let Some(block) = buffer.start_block() else {
+        fail(b"start block")
+    };
+    let handle = |cap, why: &[u8]| match block.handle(cap) {
+        Some(handle) => u64::from(handle),
+        None => fail(why),
+    };
+    let endpoint = handle(Cap::Receive, b"no receive capability");
+    let roots = Roots {
+        device: handle(Cap::DeviceRoot, b"no device-root capability"),
+        arena: handle(Cap::Dma, b"no dma capability"),
+        irq: handle(Cap::IrqRoot, b"no irq-root capability"),
+    };
+    let acpi = handle(Cap::Acpi, b"no acpi capability");
+    let arena_pages = handle_info(roots.arena, 0).map_or(0, |info| info.bytes / PAGE);
+
+    let mut registry = Registry::new(u32::try_from(arena_pages).unwrap_or(u32::MAX));
+    let mut devices: [Option<Device>; FUNCTIONS] = [None; FUNCTIONS];
+    let window = Tables::map(acpi, TABLES_VA)
+        .as_ref()
+        .and_then(Tables::view)
+        .and_then(|mut view| ecam(&mut view));
+    let mut functions = window.map(|(ecam, first, last)| {
+        let mut functions = Functions::new(roots.device, ecam, CONFIG_VA);
+        let mut count = 0u64;
+        scan(&mut functions, first, last, &mut |found| {
+            let class = found.header.class;
+            let class = u32::from(class.base) << 16
+                | u32::from(class.sub) << 8
+                | u32::from(class.interface);
+            let address = u16::from(found.address.bus()) << 8
+                | u16::from(found.address.device()) << 3
+                | u16::from(found.address.function());
+            if registry.push(address, class) {
+                count = count.saturating_add(1);
+            }
+        });
+        functions.release();
+        Line::new()
+            .text(b"devmgr: ")
+            .decimal(count)
+            .text(b" PCI functions, ")
+            .decimal(arena_pages)
+            .text(b" DMA pages")
+            .say();
+        functions
+    });
+    if functions.is_none() {
+        say(b"devmgr: no PCI configuration window, nothing to give\n");
+    }
+
+    loop {
+        let Ok(message) = receive(endpoint, u64::MAX) else {
+            fail(b"receive")
+        };
+        let call = Call::from_info(message.label, message.info, message.words);
+        if call.handles > 0 {
+            let _ = handle_close(buffer.received());
+        }
+        match registry.decide(&call) {
+            Action::Reply(words) => {
+                let _ = answer(0, words);
+            }
+            Action::Claim { slot, address } => {
+                let previous = devices.get(slot).copied().flatten();
+                let brought = functions
+                    .as_mut()
+                    .and_then(|functions| bring_up(&roots, functions, address, previous));
+                if let Some(functions) = functions.as_mut() {
+                    functions.release();
+                }
+                let words = match (brought, devices.get_mut(slot)) {
+                    (Some((device, kind)), Some(kept)) => {
+                        *kept = Some(device);
+                        let bytes = device.registers.1.saturating_mul(PAGE);
+                        place(Line::new().text(b"devmgr: "), address)
+                            .text(b" given to mask ")
+                            .hex((call.caller >> 24) as u8)
+                            .hex((call.caller >> 16) as u8)
+                            .hex((call.caller >> 8) as u8)
+                            .hex(call.caller as u8)
+                            .text(match kind {
+                                Interrupt::MsiX => b", msi-x" as &[u8],
+                                Interrupt::Msi => b", msi",
+                                Interrupt::Polled => b", no interrupt",
+                            })
+                            .say();
+                        registry.claimed(slot, kind, bytes)
+                    }
+                    _ => registry.failed(slot),
+                };
+                let _ = answer(0, words);
+            }
+            Action::Take {
+                slot,
+                what,
+                first,
+                pages,
+                ..
+            } => {
+                let memory = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
+                let device = devices.get_mut(slot).and_then(Option::as_mut);
+                let derived = match (what, device) {
+                    (What::Registers, Some(device)) => {
+                        let (first, pages) = device.registers;
+                        let wanted = rights(memory.union(Rights::TRANSFER));
+                        memory_derive(roots.device, first, pages, wanted, CACHE_UNCACHED)
+                            .ok()
+                            .map(|handle| (handle, memory, pages.saturating_mul(PAGE)))
+                    }
+                    (What::Dma, Some(_)) => {
+                        let kept = memory.union(Rights::DMA);
+                        let wanted = rights(kept.union(Rights::TRANSFER));
+                        let (first, pages) = (u64::from(first), u64::from(pages));
+                        memory_derive(roots.arena, first, pages, wanted, CACHE_UNCACHED)
+                            .ok()
+                            .map(|handle| (handle, kept, pages.saturating_mul(PAGE)))
+                    }
+                    // Lier et acquitter, rien d'autre : le message MSI
+                    // reste au gestionnaire.
+                    (What::Interrupt, Some(device)) => {
+                        device.interrupt.take().map(|irq| (irq, Rights::RECEIVE, 0))
+                    }
+                    (_, None) => None,
+                };
+                match derived {
+                    Some((handle, kept, bytes)) => {
+                        let _ = give(&mut buffer, handle, kept, granted(bytes));
+                    }
+                    None => {
+                        let _ = answer(0, status(STATUS_DEVICE));
+                    }
+                }
+            }
+        }
+    }
+}

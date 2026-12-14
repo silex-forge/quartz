@@ -129,6 +129,37 @@ fn a_configuration_that_lies_about_its_shape_is_refused() {
     assert_eq!(configuration(&vec![9; CONFIG_MAX + 1]), Err(Error::Header));
 }
 
+/// Un en-tête de configuration juste, suivi de `tail`.
+fn headed(tail: &[u8]) -> Vec<u8> {
+    let mut bytes = mouse_config();
+    bytes.truncate(9);
+    bytes.extend_from_slice(tail);
+    bytes
+}
+
+#[test]
+fn a_well_formed_configuration_longer_than_the_bound_is_refused() {
+    // Des descripteurs inconnus de deux octets, bien formés : à la borne
+    // la configuration est lue, un descripteur de plus et elle est refusée
+    // pour sa seule taille.
+    let padding = [2, 0xFF].repeat((CONFIG_MAX - 9) / 2 + 1);
+    let over = headed(&padding);
+    assert_eq!(over.len(), CONFIG_MAX + 1);
+    assert_eq!(configuration(&over), Err(Error::Header));
+    let bounded = headed(&padding[..padding.len() - 2]);
+    assert!(configuration(&bounded).is_ok());
+}
+
+#[test]
+fn a_descriptor_of_one_byte_or_a_stray_last_byte_is_refused() {
+    // Un descripteur ne peut pas être plus court que sa longueur et son
+    // type : une longueur de 1 ferait lire le type comme une longueur.
+    assert_eq!(configuration(&headed(&[1, 2, 0])), Err(Error::Descriptor));
+    // Un dernier octet seul n'est pas un descripteur.
+    assert_eq!(configuration(&headed(&[7])), Err(Error::Descriptor));
+    assert!(configuration(&headed(&[2, 0xFF])).is_ok());
+}
+
 #[test]
 fn the_control_packet_size_is_read_from_the_device_descriptor() {
     let device = [18, 1, 0, 2, 0, 0, 0, 64];

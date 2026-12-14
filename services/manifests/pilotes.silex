@@ -35,22 +35,35 @@ quota = 1M
 priority = service
 restart = 5/30s
 
-# Le pilote xHCI : son point de réception, la copie des tables ACPI (pour
-# la fenêtre ECAM), la racine des périphériques (registres du contrôleur),
-# l'arène DMA (anneaux et contextes) et la racine des interruptions (MSI).
+# Le gestionnaire de périphériques : le seul à tenir la racine des
+# périphériques, l'arène DMA et la racine des interruptions. Son nom est
+# fixé par Basalte : `registry:<masque>` désigne le service `devmgr`.
+[devmgr]
+source = boot:quartz-devmgr
+caps = [receive, acpi, device-root, dma, irq-root, log]
+quota = 1M
+priority = service
+restart = 5/30s
+
+# Le pilote xHCI : son point de réception et un point d'appel vers le
+# gestionnaire, dont le masque ne permet que la classe de base 0x0c (bus
+# série). Il en reçoit les registres, l'interruption et la part de l'arène
+# DMA de chaque contrôleur xHCI, rien d'autre.
 [xhci]
 source = boot:quartz-xhcid
-caps = [receive, acpi, device-root, dma, irq-root, log]
+after = [devmgr]
+caps = [receive, registry:0x1000, log]
 quota = 2M
 priority = service
 restart = 5/30s
 
 # Le témoin tient la place du compositeur : lui seul peut appeler les
-# pilotes.
+# pilotes. Son point d'appel vers le gestionnaire ne permet que le
+# stockage : il vérifie qu'il n'en obtient pas un contrôleur USB.
 [witness]
 source = boot:quartz-witness
-after = [ps2, fb, inventory, xhci]
-caps = [endpoint:ps2, endpoint:fb, endpoint:inventory, endpoint:xhci]
+after = [ps2, fb, inventory, devmgr, xhci]
+caps = [endpoint:ps2, endpoint:fb, endpoint:inventory, endpoint:xhci, registry:0x2]
 quota = 2M
 priority = session
 restart = never

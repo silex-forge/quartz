@@ -348,6 +348,10 @@ def check_usb(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         machine.expect(r"^witness: usb state lost$")
         machine.expect(r"^witness: usb present keyboard pointer$")
         machine.expect(r"^witness: inventory read, \d+ lines$")
+        # Le gestionnaire a confié le contrôleur au pilote dont le masque
+        # le permet, et l'a refusé au témoin, dont le masque dit stockage.
+        machine.expect(r"^devmgr: [0-9a-f]{2}:[0-9a-f]{2}\.\d given to mask 00001000, ")
+        machine.expect(r"^witness: registry denies what the mask does not allow$")
         check_input(machine, "usb ")
         if interrupt != "polled":
             machine.expect(r"^xhci: interrupts delivered$")
@@ -386,8 +390,11 @@ def check_usb(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
             machine.expect(r"^witness: usb pointer dx \+0 dy -4 wheel \+0 buttons 00$", start)
 
         log = machine.log()
+        # « Rien » avant la fin de la première passe du pilote xHCI serait un
+        # mensonge : le témoin ne doit apprendre que clavier et pointeur.
         refused = ["witness: FAILED", "fb: FAILED", "inventory: FAILED", "ps2: FAILED", "panic",
-                   "given up", "interrupt silent"]
+                   "given up", "interrupt silent", "witness: usb present nothing",
+                   "devmgr: FAILED", "not given (", " refused ("]
         if variant != "usb-mort":
             refused += ["FAILED", "restarting"]
         for line in refused:

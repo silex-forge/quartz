@@ -15,7 +15,7 @@
     <p class="brand">
       <a href="index.html">Quartz</a>
       <span class="sub">Manuel</span>
-      <span class="version">0.15.0</span>
+      <span class="version">0.16.0</span>
     </p>
     <nav class="site-nav" aria-label="Pages du manuel">
       <ul>
@@ -99,6 +99,8 @@ presenter.move_cursor(&amp;frame, &amp;mut screen, x, y)?;</code></pre>
         <ul>
           <li><strong>Entrées</strong> : <code>quartz_wire::input::Client::next(&amp;mut link)</code> rend <code>Key</code>, <code>Pointer</code>, <code>Lost</code> ou, depuis la version 2 du protocole (0.12.0), <code>Present</code> (ce que le pilote a trouvé : clavier, pointeur — il suit le « perdu » de tout abonnement et revient à chaque changement), s'abonne seul et se réabonne après la relance du pilote. Le client attend la notification <em>à échéance</em> : un pilote relancé ne peut pas le réveiller.</li>
           <li><strong>Deux sources d'entrées</strong> (0.14.0) : le pilote PS/2 et le pilote xHCI parlent le même protocole, chacun à son point d'appel. Le client tient un <code>Client</code> par source et une seule notification, un bit par source ; il fait le « ou » des présences. Une touche USB tenue n'est pas répétée par le pilote. La molette compte vers l'utilisateur, pour les deux sources.</li>
+          <li><strong>Quand la présence arrive</strong> (0.16.0) : un pilote n'annonce rien avant la fin de sa première passe. Tant qu'une source n'a donné aucun événement « présent », le client ne sait pas encore ; le premier qu'il reçoit est vrai (« rien » compris). Le pilote xHCI l'annonce 0,4 à 0,5 s après la mise en marche du contrôleur sous QEMU, tout de suite s'il n'a aucun contrôleur : attendez un « présent » de chaque source plutôt qu'un délai fixe, avec une échéance de sûreté pour un pilote mort.</li>
+          <li><strong>Écrire un pilote PCI</strong> (0.16.0) : pas de racine du matériel. Déclarez <code>registry:&lt;masque&gt;</code> (bit <em>n</em> : classe de base PCI <em>n</em>) et <code>after = [devmgr]</code>, puis <code>quartz_wire::registry::claim(&amp;mut link, classe, rang, pages_dma)</code> et <code>take(&amp;mut link, &amp;claim, What::Registers | What::Dma | What::Interrupt)</code> : trois poignées, à projeter et à lier. L'interruption arrive déjà programmée ; le pilote la lie et l'acquitte. Modèle : <code>services/xhci/src/main.rs</code>, fonctions <code>obtain</code> et <code>bring_up</code>.</li>
           <li><strong>Écran</strong> : <code>quartz_wire::screen::acquire(&amp;mut link)</code> rend une géométrie vérifiée contre la mémoire reçue, et sa poignée à projeter.</li>
           <li><strong>Inventaire</strong> (0.13.0) : <code>quartz_wire::inventory::count(&amp;mut link)</code> puis <code>line(&amp;mut link, rang)</code> rendent des lignes « libellé, valeur » rangées par <code>Section</code> (processeur, écran, PCI, ACPI…), en ASCII imprimable, vérifiées en entier. Le parcours des bus PCI est <code>quartz_pci::scan</code>, partagé par l'inventaire et les pilotes ; <code>quartz_rt::device</code> donne la fenêtre ECAM de la MCFG et les pages de périphérique projetées.</li>
           <li><strong>Le lien</strong> : le client réalise <code>input::Link</code> et <code>screen::Link</code> au-dessus de son <code>basalte-sys</code> ; <code>services/rt/src/lib.rs</code> (<code>InputLink</code>, <code>ScreenLink</code>, <code>Buffer</code>) est le modèle à recopier, <code>services/witness</code> l'exemple complet.</li>
