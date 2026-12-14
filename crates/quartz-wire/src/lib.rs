@@ -12,7 +12,10 @@
 //!   ([`screen::Offer`] chez le pilote, [`screen::acquire`] chez le client) ;
 //! - [`inventory`] : ce que la machine contient, en lecture seule
 //!   ([`inventory::Catalog`] chez le pilote, [`inventory::count`] et
-//!   [`inventory::line`] chez le client).
+//!   [`inventory::line`] chez le client) ;
+//! - [`journal`] : les lignes qu'un service écrit au journal du noyau
+//!   ([`journal::Journal`]), le seul module qui ne parle pas à un autre
+//!   processus.
 //!
 //! Chaque côté tient l'autre pour **hostile**. Le pilote n'accepte qu'une
 //! demande exacte et ne retient rien d'une demande refusée ; ses files
@@ -27,6 +30,7 @@
 
 pub mod input;
 pub mod inventory;
+pub mod journal;
 pub mod screen;
 
 /// Les quatre mots d'un message de Basalte.

@@ -243,6 +243,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let Some(mut buffer) = (unsafe { Buffer::new(word) }) else {
         fail(b"no message buffer", EXIT_KERNEL)
     };
+    buffer.open_log();
     #[cfg(feature = "essai-mort")]
     let restarts = basalte_manifest::StartWord::decode(word).restarts;
 

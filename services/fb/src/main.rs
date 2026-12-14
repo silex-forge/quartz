@@ -112,6 +112,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let Some(mut buffer) = (unsafe { Buffer::new(word) }) else {
         fail(b"no message buffer")
     };
+    buffer.open_log();
     let mode = mode(&buffer).filter(|mode| {
         let size = Line::new()
             .text(b"fb: screen ")

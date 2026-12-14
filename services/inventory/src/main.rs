@@ -168,6 +168,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let Some(buffer) = (unsafe { Buffer::new(word) }) else {
         fail(b"no message buffer")
     };
+    buffer.open_log();
     let Some(block) = buffer.start_block() else {
         fail(b"start block")
     };

@@ -4,7 +4,7 @@ pilote de l'écran servent un client, le témoin, qui tient la place du
 compositeur.
 
 Usage : essai-pilotes.py <partition de démarrage> <dossier de travail>
-        [mort|ecran|sans-controleur|usb|usb-msi|usb-scrute|usb-mort]
+        [mort|ecran|sans-controleur|usb|usb-msi|usb-scrute|usb-mort|livre]
 
 La partition vient de `scripts/services.sh pilotes` (avec
 `quartz-ps2d/essai-mort` pour la variante `mort`). Le témoin écrit dans le
@@ -283,6 +283,40 @@ def check_absent(esp: pathlib.Path, work: pathlib.Path) -> int:
         machine.close()
 
 
+def check_delivered(esp: pathlib.Path, work: pathlib.Path) -> int:
+    """Noyau livré, sans appel de développement (partition `esp-livre` de
+    `scripts/services.sh`) : les pilotes écrivent par leur capacité `log`,
+    le noyau signe chaque ligne du nom de la section du manifeste. Le
+    témoin, qui n'a que l'appel de développement, doit rester muet : c'est
+    la preuve que ce noyau le refuse et que les lignes lues viennent du
+    journal de service. La machine n'a pas de contrôleur i8042 : la ligne
+    du pilote PS/2 est alors écrite en trois morceaux, que le journal doit
+    assembler."""
+    machine = Machine(esp, work, "q35,i8042=off",
+                      devices=("qemu-xhci,id=xhci", "usb-kbd,bus=xhci.0,id=clavier"))
+    try:
+        machine.expect(r"^ps2: no controller \(.*\), serving no device$")
+        machine.expect(r"^fb: screen \d+x\d+ ready$")
+        machine.expect(r"^inventory: \d+ lines, \d+ PCI functions$")
+        machine.expect(r"^xhci: controller at [0-9a-f]{2}:[0-9a-f]{2}\.\d, \d+ ports, msi-x$")
+        machine.expect(r"^xhci: port \d+: keyboard$")
+        time.sleep(1.0)
+        log = machine.log()
+        if "witness: " in log:
+            raise SystemExit("le témoin écrit : ce noyau n'est pas un noyau livré\n" + log[-3000:])
+        for line in ("FAILED", "restarting", "panic", "lines dropped", "ps2: ps2: "):
+            if line in log:
+                raise SystemExit(f"« {line} » dans le journal\n{log[-3000:]}")
+        print("essai-pilotes (livre) : noyau livré, lignes des quatre pilotes écrites par "
+              "leur journal de service, témoin muet")
+        for line in log.splitlines():
+            if line.startswith(("ps2: ", "fb: ", "inventory: ", "xhci: ", "init: ")):
+                print("  " + line)
+        return 0
+    finally:
+        machine.close()
+
+
 USB_VARIANTS = {
     # Variante : propriétés du contrôleur, interruption attendue.
     "usb": ("", "msi-x"),
@@ -373,12 +407,14 @@ def check_usb(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
 def main() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "entrees"
-    if variant not in ("entrees", "mort", "ecran", "sans-controleur", *USB_VARIANTS):
+    if variant not in ("entrees", "mort", "ecran", "sans-controleur", "livre", *USB_VARIANTS):
         raise SystemExit(f"variante inconnue : {variant}")
     if variant in USB_VARIANTS:
         return check_usb(pathlib.Path(sys.argv[1]), work, variant)
     if variant == "sans-controleur":
         return check_absent(pathlib.Path(sys.argv[1]), work)
+    if variant == "livre":
+        return check_delivered(pathlib.Path(sys.argv[1]), work)
     machine = Machine(pathlib.Path(sys.argv[1]), work)
     try:
         machine.expect(r"^ps2: keyboard ready \(set 2\)$")

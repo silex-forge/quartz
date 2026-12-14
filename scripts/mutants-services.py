@@ -6,9 +6,9 @@ Usage : mutants-services.py   (QUARTZ_MUTANT_PREMIER=n pour reprendre au mutant 
 
 Travaille sur une copie du dépôt dans `target/mutants-services/` (le dépôt
 n'est jamais modifié) : la copie intacte doit passer le scénario
-`entrees` et le scénario `usb`, puis chaque mutant, appliqué seul, doit
-faire échouer le sien (`entrees` pour le pilote PS/2, `usb` pour le pilote
-xHCI). Un mutant qui passe est un survivant : le scénario ne voit pas ce
+`entrees`, le scénario `usb` et le scénario `livre`, puis chaque mutant,
+appliqué seul, doit faire échouer le sien (`entrees` pour le pilote PS/2,
+`usb` pour le pilote xHCI, `livre` pour le journal de service). Un mutant qui passe est un survivant : le scénario ne voit pas ce
 défaut. Un mutant qui ne se construit pas est une erreur de cette liste.
 
 Commande lourde (compilations, QEMU) : sur une machine partagée, à lancer
@@ -24,6 +24,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 COPY = ROOT / "target" / "mutants-services"
 PS2 = "services/ps2/src/main.rs"
 XHCI = "services/xhci/src/main.rs"
+RT = "services/rt/src/lib.rs"
+# Le scénario qui doit voir le défaut d'un fichier.
+VARIANTS = {PS2: "entrees", XHCI: "usb", RT: "livre"}
 # Borne d'un scénario qui échoue par silence, en secondes.
 DEADLINE_S = "40"
 
@@ -94,6 +97,15 @@ MUTANTS = [
     ("xHCI : pages DMA d'un autre contrôleur", XHCI,
      "let page = if page < PAGES { page as u64 } else { 0 };",
      "let page = if page < PAGES { (page as u64) ^ 1 } else { 0 };"),
+    ("journal de service jamais ouvert", RT,
+     "LOG.store(u64::from(log), Ordering::Relaxed);",
+     "let _ = log;"),
+    ("journal de service : ligne jamais écrite", RT,
+     "let _ = log_write(log, line);",
+     "let _ = (log, line);"),
+    ("journal de service : ligne en cours oubliée entre deux morceaux", RT,
+     "PENDING_LEN.store(rest.len(), Ordering::Relaxed);",
+     "PENDING_LEN.store(0, Ordering::Relaxed);"),
 ]
 
 
@@ -121,7 +133,8 @@ def scenario(log: pathlib.Path, variant: str) -> bool | None:
             return None
         played = subprocess.run(
             [sys.executable, "-I", "scripts/essai-pilotes.py",
-             "target/essai/pilotes/esp", "target/essai/pilotes/travail", variant],
+             "target/essai/pilotes/esp-livre" if variant == "livre" else "target/essai/pilotes/esp",
+             "target/essai/pilotes/travail", variant],
             cwd=COPY, stdout=out, stderr=subprocess.STDOUT, env=environment, check=False)
     return played.returncode == 0
 
@@ -136,7 +149,7 @@ def main() -> int:
     first = int(os.environ.get("QUARTZ_MUTANT_PREMIER", "1"))
     COPY.mkdir(parents=True, exist_ok=True)
     copy()
-    for variant in ("entrees", "usb"):
+    for variant in ("entrees", "usb", "livre"):
         if not scenario(COPY / f"intact-{variant}.log", variant):
             print(f"la copie intacte ne passe pas : {COPY / f'intact-{variant}.log'}")
             return 1
@@ -147,7 +160,7 @@ def main() -> int:
             continue
         source = (ROOT / path).read_text()
         (COPY / path).write_text(source.replace(original, mutated))
-        passed = scenario(COPY / f"mutant-{rank}.log", "usb" if path == XHCI else "entrees")
+        passed = scenario(COPY / f"mutant-{rank}.log", VARIANTS[path])
         (COPY / path).write_text(source)
         # Un mutant qui ne se construit pas n'en est pas un : compté en défaut.
         survivors += passed is not False

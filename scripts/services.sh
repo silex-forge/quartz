@@ -7,7 +7,8 @@
 #   scripts/services.sh pilotes quartz-ps2d/essai-mort
 #   scripts/services.sh pilotes quartz-xhcid/essai-mort
 # Une fonctionnalité se nomme avec son paquet. Résultat :
-# target/essai/<manifeste>/esp (chargeur, noyau, image).
+# target/essai/<manifeste>/esp (chargeur, noyau d'essai, image) et
+# target/essai/<manifeste>/esp-livre (chargeur et noyau livrés, image).
 #
 # Commande lourde : sur une machine partagée, à lancer sous un plafond de
 # mémoire.
@@ -35,13 +36,21 @@ CARGO_ENCODED_RUSTFLAGS="-C${sep}relocation-model=pie${sep}-C${sep}link-arg=-zse
     ${features:+--features "$features"}
 
 work="target/essai/$name"
-rm -rf "$work/esp"
 mkdir -p "$work"
-cp -r target/basalte/target/run/esp "$work/esp"
-cargo run --manifest-path services/Cargo.toml --locked --release -q -p quartz-image -- \
-    target/basalte/target/quartz-out/boot.img "$manifest" "$work/esp/silex/boot.img" \
-    "quartz-ps2d=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-ps2d" \
-    "quartz-fbd=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-fbd" \
-    "quartz-inventory=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-inventory" \
-    "quartz-xhcid=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-xhcid" \
-    "quartz-witness=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-witness"
+# Deux partitions : `esp`, noyau d'essai (appel de développement permis),
+# et `esp-livre`, noyau livré de `cargo xtask dist`, où un service n'écrit
+# que par sa capacité `log`. Mêmes services, même manifeste ; `init` vient
+# de l'image de chaque noyau.
+assemble() {
+    rm -rf "$work/$1"
+    cp -r "$2" "$work/$1"
+    cargo run --manifest-path services/Cargo.toml --locked --release -q -p quartz-image -- \
+        "$3" "$manifest" "$work/$1/silex/boot.img" \
+        "quartz-ps2d=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-ps2d" \
+        "quartz-fbd=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-fbd" \
+        "quartz-inventory=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-inventory" \
+        "quartz-xhcid=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-xhcid" \
+        "quartz-witness=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-witness"
+}
+assemble esp target/basalte/target/run/esp target/basalte/target/quartz-out/boot.img
+assemble esp-livre target/basalte/target/dist/esp target/basalte/target/dist/esp/silex/boot.img

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Pose dans target/basalte le dépôt de Basalte à la révision de
 # `basalte.rev`, et y construit ce que les services de Quartz en prennent :
-# le chargeur, le noyau et l'image de démarrage d'où vient `init`.
+# le chargeur, le noyau et l'image de démarrage d'où vient `init`, puis la
+# partition du noyau livré (`cargo xtask dist`).
 #
 # Source du clone : QUARTZ_BASALTE_SOURCE, sinon le dépôt frère
 # `../basalte`, sinon le dépôt public. Le dépôt source n'est jamais
@@ -49,6 +50,9 @@ fi
     cd "$clone"
     cargo xtask build
     cargo xtask kernel target/quartz-out
+    # Le noyau livré (sans appel de développement), pour le scénario
+    # `livre` : target/dist/esp.
+    cargo xtask dist
 )
 echo "$rev" >"$out/rev"
 echo "Basalte $rev : chargeur, noyau et image construits"

@@ -15,7 +15,7 @@
     <p class="brand">
       <a href="index.html">Quartz</a>
       <span class="sub">Manuel</span>
-      <span class="version">0.14.0</span>
+      <span class="version">0.15.0</span>
     </p>
     <nav class="site-nav" aria-label="Pages du manuel">
       <ul>
@@ -103,7 +103,7 @@ presenter.move_cursor(&amp;frame, &amp;mut screen, x, y)?;</code></pre>
           <li><strong>Inventaire</strong> (0.13.0) : <code>quartz_wire::inventory::count(&amp;mut link)</code> puis <code>line(&amp;mut link, rang)</code> rendent des lignes « libellé, valeur » rangées par <code>Section</code> (processeur, écran, PCI, ACPI…), en ASCII imprimable, vérifiées en entier. Le parcours des bus PCI est <code>quartz_pci::scan</code>, partagé par l'inventaire et les pilotes ; <code>quartz_rt::device</code> donne la fenêtre ECAM de la MCFG et les pages de périphérique projetées.</li>
           <li><strong>Le lien</strong> : le client réalise <code>input::Link</code> et <code>screen::Link</code> au-dessus de son <code>basalte-sys</code> ; <code>services/rt/src/lib.rs</code> (<code>InputLink</code>, <code>ScreenLink</code>, <code>Buffer</code>) est le modèle à recopier, <code>services/witness</code> l'exemple complet.</li>
         </ul>
-        <p>Côté pilote, <code>input::Outbox</code> et <code>screen::Offer</code> décident de chaque réponse ; le service ne fait que les appels. Scénarios : <code>scripts/essai-pilotes.py</code> (variantes <code>entrees</code>, <code>mort</code>, <code>ecran</code>, <code>sans-controleur</code>, <code>usb</code>, <code>usb-msi</code>, <code>usb-scrute</code>, <code>usb-mort</code>) ; <code>scripts/mutants-services.py</code> abîme le pilote PS/2 et le pilote xHCI sur une copie et attend que le scénario devienne rouge. Sous KVM la machine est lancée avec <code>kernel-irqchip=split</code> : sans cela l'hôte ne réveille parfois pas un processeur virtuel endormi.</p>
+        <p>Côté pilote, <code>input::Outbox</code> et <code>screen::Offer</code> décident de chaque réponse ; le service ne fait que les appels. Scénarios : <code>scripts/essai-pilotes.py</code> (variantes <code>entrees</code>, <code>mort</code>, <code>ecran</code>, <code>sans-controleur</code>, <code>usb</code>, <code>usb-msi</code>, <code>usb-scrute</code>, <code>usb-mort</code>, <code>livre</code> sur le noyau livré) ; <code>scripts/mutants-services.py</code> abîme le pilote PS/2, le pilote xHCI et le journal de service sur une copie et attend que le scénario devienne rouge. Sous KVM la machine est lancée avec <code>kernel-irqchip=split</code> : sans cela l'hôte ne réveille parfois pas un processeur virtuel endormi.</p>
       </section>
 
       <section id="porte" aria-labelledby="porte-titre">

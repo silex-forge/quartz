@@ -16,22 +16,62 @@
 pub mod device;
 
 use basalte_abi::{BUFFER_HANDLES, BUFFER_RIGHTS};
-use basalte_manifest::StartWord;
 use basalte_manifest::start::{START_BYTES, StartBlock, start_block_address};
+use basalte_manifest::{Cap, StartWord};
 use basalte_sys::{
     BUFFER_ACCEPT, Error, ObjectType, Rights, call, debug_write, handle_close, handle_duplicate,
-    handle_info, message_info,
+    handle_info, log_write, message_info,
 };
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use quartz_wire::journal::{Journal, LINE_MAX};
 use quartz_wire::screen::Granted;
 use quartz_wire::{Call, Words, input, inventory, screen};
 
 /// Taille d'une page.
 const PAGE: u64 = 4096;
 
+/// La capacité `log` du service ; 0 tant qu'il n'en a pas (les poignées
+/// d'un service commencent à 2).
+static LOG: AtomicU64 = AtomicU64::new(0);
+/// La ligne en cours du journal de service, rangée entre deux [`say`].
+static PENDING: [AtomicU8; LINE_MAX] = [const { AtomicU8::new(0) }; LINE_MAX];
+static PENDING_LEN: AtomicUsize = AtomicUsize::new(0);
+static CONTINUED: AtomicBool = AtomicBool::new(false);
+
 /// Écrit dans le journal du noyau. Sans journal, le service continue : il
 /// ne dépend pas d'être lu.
+///
+/// Avec la capacité `log` ([`Buffer::open_log`]), par le journal de
+/// service, présent dans tout noyau : les morceaux sont assemblés en
+/// lignes et le noyau les signe du nom du service dans le manifeste, à la
+/// place de celui qui commence la ligne (`quartz_wire::journal`). Une
+/// ligne refusée (débit épuisé) est perdue ; le noyau en tient le compte.
+/// Sans cette capacité, par l'appel de développement, qu'un noyau livré
+/// refuse.
 pub fn say(text: &[u8]) {
-    let _ = debug_write(text);
+    let log = LOG.load(Ordering::Relaxed);
+    if log == 0 {
+        let _ = debug_write(text);
+        return;
+    }
+    let mut pending = [0u8; LINE_MAX];
+    let len = PENDING_LEN.load(Ordering::Relaxed).min(LINE_MAX);
+    for (byte, kept) in pending.iter_mut().zip(&PENDING).take(len) {
+        *byte = kept.load(Ordering::Relaxed);
+    }
+    let mut journal = Journal::resume(
+        pending.get(..len).unwrap_or(&[]),
+        CONTINUED.load(Ordering::Relaxed),
+    );
+    journal.feed(text, &mut |line| {
+        let _ = log_write(log, line);
+    });
+    let rest = journal.pending();
+    for (kept, byte) in PENDING.iter().zip(rest) {
+        kept.store(*byte, Ordering::Relaxed);
+    }
+    PENDING_LEN.store(rest.len(), Ordering::Relaxed);
+    CONTINUED.store(journal.continued(), Ordering::Relaxed);
 }
 
 /// Droits `rights`, comme le noyau les attend dans un registre.
@@ -132,6 +172,15 @@ impl Buffer {
     pub fn start_block(&self) -> Option<StartBlock> {
         let bytes: [u8; START_BYTES] = Self::read(start_block_address(self.messages), 0);
         StartBlock::read(&bytes).ok()
+    }
+
+    /// Fait passer [`say`] par le journal de service si le manifeste donne
+    /// la capacité `log` ; sinon rien ne change. À appeler dès le départ :
+    /// ce qui est écrit avant passe par l'appel de développement.
+    pub fn open_log(&self) {
+        if let Some(log) = self.start_block().and_then(|block| block.handle(Cap::Log)) {
+            LOG.store(u64::from(log), Ordering::Relaxed);
+        }
     }
 }
 

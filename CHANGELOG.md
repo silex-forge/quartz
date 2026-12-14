@@ -3,6 +3,45 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.15.0 — 2026-12-14 · « Des pilotes qu'on lit sur un noyau livré »
+
+Sur la clé d'essai, le noyau est livré sans appel de développement : les
+pilotes de Quartz y étaient muets (`ps2: keyboard ready`, `ps2: no mouse`
+ne paraissaient plus), demande Q-6 de l'assemblage. **Prouvé sous QEMU
+seulement.**
+
+- **`basalte.rev` à `8577566`** (Basalte 0.7.15) : journal des services
+  (0.7.13), arrêt (0.7.14), droit `TRANSFER` sur le tampon d'écran
+  (0.7.15). `init` et les services doivent venir de la même révision.
+- **Journal de service** : `quartz_rt::Buffer::open_log` puis
+  `quartz_rt::say` écrivent par la capacité `log` du manifeste quand elle
+  est donnée, sinon par l'appel de développement comme avant. Les quatre
+  pilotes l'ouvrent ; le témoin non. Le noyau signe chaque ligne du nom de
+  la section du manifeste : `quartz_wire::journal` (nouveau module, pur)
+  assemble les morceaux en lignes de 120 octets au plus, retire le nom qui
+  commence la ligne, coupe une ligne trop longue, n'écrit pas une ligne
+  vide. Neuf essais dont une campagne, onze mutants tués (un survivant
+  fermé par un essai : nom vide). Essais et code écrits ensemble : les
+  essais n'ont pas été vus rouges avant le code.
+- **Manifeste des scénarios** : `log` en dernier dans les `caps` des
+  pilotes ; **sections renommées** `[fb]` (était `[screen]`) et `[xhci]`
+  (était `[usb]`) pour que les lignes gardent leur nom ; le client déclare
+  donc `endpoint:fb` et `endpoint:xhci`. Rupture pour qui recopiait ce
+  manifeste ; rien ne change dans les protocoles.
+- **Scénario `livre`** : `scripts/basalte.sh` construit aussi la partition
+  du noyau livré (`cargo xtask dist`), `scripts/services.sh` assemble
+  `esp-livre` à côté de `esp` ; le scénario y attend les lignes des quatre
+  pilotes (pilote PS/2 sans contrôleur, dont la ligne est écrite en trois
+  morceaux, écran, inventaire, contrôleur xHCI et clavier USB) et exige que le témoin, qui n'a que l'appel de développement, soit
+  muet. Trois mutants du journal joués contre lui (jamais ouvert, ligne
+  jamais écrite, ligne en cours oubliée — celui-ci avait survécu tant que
+  le scénario ne lisait que des lignes écrites d'un seul morceau).
+- **Écran de bout en bout** : le scénario `ecran` est vert sans changement
+  de Quartz (QB-15 servie) : tampon confié au témoin, peint, vu sur la
+  capture. Le refus d'un second client reste prouvé sur l'hôte seulement.
+- Protocoles (§ 5, nouveau : journal d'un service), exigences (QB-15
+  offerte), README et manuel à jour.
+
 ## 0.14.0 — 2026-12-14 · « Une souris USB »
 
 Sur un portable réel le bureau n'avait pas de pointeur : le pavé tactile

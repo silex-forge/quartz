@@ -3,7 +3,8 @@
 Comment un client (le compositeur) parle aux pilotes de Quartz. Version 2
 du protocole des entrées (Quartz 0.12.0 : la présence), version 1 de celui
 de l'écran (0.11.0) et de celui de l'inventaire (0.13.0) ; deux sources
-d'entrées depuis 0.14.0 (PS/2 et USB) ; ABI de Basalte 0.7.12 (`1e051e9`).
+d'entrées depuis 0.14.0 (PS/2 et USB) ; journal de service depuis 0.15.0 ;
+ABI de Basalte 0.7.15 (`8577566`).
 
 - Crate des deux côtés : [`quartz-wire`](../../crates/quartz-wire/src/lib.rs)
   (`no_std`, sans `unsafe`, sans allocation, aucun appel au noyau ;
@@ -143,7 +144,7 @@ match client.next(&mut link) {
   fermer le double (il n'est pas parti).
 
 **Deux sources** (0.14.0). `quartz-ps2d` et `quartz-xhcid` parlent le même
-protocole, chacun à son point d'appel (`endpoint:ps2`, `endpoint:usb` dans
+protocole, chacun à son point d'appel (`endpoint:ps2`, `endpoint:xhci` dans
 le manifeste). Le client tient un `Client` par source et **une seule
 notification**, avec un bit par source (`Client::new(1)`, `Client::new(2)`) :
 il attend la notification, puis lit chaque source jusqu'à `None`. Chaque
@@ -187,7 +188,7 @@ devient le détenteur, reconnu par l'étiquette de sa poignée d'appel. Tout
 autre appelant reçoit l'état 3. Le détenteur, relancé, le reçoit de
 nouveau. Le pilote ne peut pas reprendre un tampon confié (Basalte ne
 retire pas une projection déjà faite, exigence QB-8) : la sûreté tient au
-manifeste, qui ne donne `endpoint:screen` qu'au compositeur, et à ce
+manifeste, qui ne donne `endpoint:fb` qu'au compositeur, et à ce
 détenteur unique.
 
 **Le client ne croit rien.** `screen::acquire` vérifie le mode annoncé
@@ -202,16 +203,15 @@ octets (`memory_map`, 512 pages au plus par appel) et y écrit par
 appeler, remettre 0 ; si le mot `info` de la réponse annonce une poignée,
 la lire (`u32`) à l'octet 256 et demander sa taille à `handle_info`.
 
-### État : en attente de Basalte (QB-15)
+### État : servi depuis Basalte 0.7.15 (QB-15)
 
-Basalte 0.7.6 donne le tampon d'écran avec `READ`, `WRITE`, `MAP` et
-`DUPLICATE`, **sans `TRANSFER`** : aucun message ne peut l'emporter. Le
-pilote le constate au démarrage, l'écrit au journal
-(`fb: screen 1280x800 held but not transferable`) et répond l'état 2. Le
-protocole est prouvé sur l'hôte, des deux côtés ; de bout en bout, sous
-QEMU, seul ce refus est prouvé. Il fonctionnera sans changement de Quartz
-dès que le noyau posera le droit (voir
-[exigences-basalte.md](exigences-basalte.md), QB-15).
+Jusqu'à Basalte 0.7.14 le noyau donnait le tampon d'écran **sans
+`TRANSFER`** : aucun message ne pouvait l'emporter ; le pilote le
+constatait, l'écrivait au journal (`fb: screen 1280x800 held but not
+transferable`) et répondait l'état 2. Basalte 0.7.15 pose le droit : sans
+changement de Quartz, le scénario `ecran` est vert (tampon confié au
+témoin, peint, vu sur la capture de l'écran, redonné à son détenteur). Le
+refus d'un second client reste prouvé sur l'hôte seulement.
 
 ## 4. Inventaire (`quartz_wire::inventory`, étiquette `0x5156_0001`)
 
@@ -269,7 +269,32 @@ et suit les ponts : les bus d'un second pont hôte ne sont pas vus. Le
 pilote tient `device-root` entière faute d'un gestionnaire de
 périphériques ; il n'y lit que des pages ECAM et n'écrit rien.
 
-## 5. Preuves
+## 5. Journal d'un service (`quartz_wire::journal`)
+
+Ce n'est pas un protocole entre deux processus, mais c'est ce qu'un
+pilote dit à qui lit la machine. Un noyau livré refuse l'appel de
+développement (`debug_write`) ; depuis Basalte 0.7.13 un service écrit par
+une capacité `log` du manifeste : une ligne par appel, 120 octets au plus,
+que le noyau signe du **nom de la section du manifeste** (`ps2: keyboard
+ready`), au débit de 2 048 octets par seconde (rafale de 4 096, 32 octets
+de coût par ligne ; une ligne refusée est perdue et comptée par le noyau :
+`ps2: 3 lines dropped`).
+
+- Manifeste : ajouter `log` aux `caps` de chaque pilote, **en dernier**
+  pour ne déplacer aucune poignée. Nommer la section du nom court du
+  pilote (`ps2`, `xhci`, `fb`, `inventory`) : c'est ce nom qui paraît.
+- Pilote : `quartz_rt::Buffer::open_log` au départ ; ensuite
+  `quartz_rt::say` assemble ses morceaux en lignes (`journal::Journal`),
+  retire le nom qui commence la ligne (minuscules, chiffres et tirets, 16
+  octets au plus, puis « : ») puisque le noyau met le sien, coupe une
+  ligne trop longue en lignes pleines et n'écrit pas une ligne vide.
+- Sans `log` dans le manifeste, rien ne change : l'appel de développement,
+  donc le silence sous un noyau livré.
+
+Les lignes sont celles d'avant, au nom près si la section s'appelle
+autrement que le pilote. Le témoin, programme d'essai, n'a pas `log`.
+
+## 6. Preuves
 
 | Quoi | Où |
 |---|---|
@@ -285,7 +310,9 @@ périphériques ; il n'y lit que des pages ECAM et n'écrit rien.
 | contrôleur xHCI simulé : mise en service, rapports, débranchement, pannes de chaque étape, attentes bornées, contrôleur hostile | `crates/quartz-xhci/tests/xhci.rs` (18 essais, 2 campagnes) |
 | clavier et souris USB reçus par un autre processus, deux sources à la fois, souris débranchée et rebranchée, avec MSI-X, MSI, ou sans interruption | `scripts/essai-pilotes.py … usb`, `usb-msi`, `usb-scrute` |
 | pilote xHCI tué, relancé, contrôleur remis à zéro, client réabonné seul | `scripts/essai-pilotes.py … usb-mort` |
-| écran confié et peint | `scripts/essai-pilotes.py … ecran` : **rouge** sur Basalte 0.7.6 (QB-15) |
+| écran confié et peint | `scripts/essai-pilotes.py … ecran` (Basalte 0.7.15) |
+| lignes des pilotes écrites sous un noyau livré, par la capacité `log`, témoin muet | `scripts/essai-pilotes.py … livre` |
+| morceaux assemblés en lignes de 120 octets, nom retiré du seul début de ligne | `crates/quartz-wire/tests/journal.rs` (9 essais, 1 campagne) |
 
 Non prouvé : le refus d'un second client de l'écran de bout en bout (hôte
 seulement) ; un client qui inonde le pilote d'appels pendant une rafale

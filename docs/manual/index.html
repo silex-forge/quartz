@@ -15,7 +15,7 @@
     <p class="brand">
       <a href="index.html">Quartz</a>
       <span class="sub">Manuel</span>
-      <span class="version">0.14.0</span>
+      <span class="version">0.15.0</span>
     </p>
     <nav class="site-nav" aria-label="Pages du manuel">
       <ul>
@@ -86,7 +86,7 @@
             <thead><tr><th scope="col">Jalon</th><th scope="col">Contenu</th><th scope="col">État</th></tr></thead>
             <tbody>
             <tr><td>Q.1</td><td>Logique pure : PS/2, espace de configuration PCI, file virtio</td><td><span class="state done">testé sur l'hôte</span></td></tr>
-            <tr><td>Q.2</td><td>Tampon d'écran : présentation, zones abîmées, curseur ; service <code>quartz-fbd</code> écrit (0.11.0), qui confie le tampon à un seul client</td><td><span class="state wip">logique testée sur l'hôte ; service en attente du droit <code>TRANSFER</code> de Basalte (QB-15)</span></td></tr>
+            <tr><td>Q.2</td><td>Tampon d'écran : présentation, zones abîmées, curseur ; service <code>quartz-fbd</code> écrit (0.11.0), qui confie le tampon à un seul client</td><td><span class="state wip">logique testée sur l'hôte ; tampon confié à un autre processus sous QEMU (0.15.0, Basalte 0.7.15)</span></td></tr>
             <tr><td>Q.3</td><td>Contrôleur i8042 : service <code>quartz-ps2d</code> en marche sur Basalte sous QEMU (0.10.0), qui sert un autre processus par messages et survit à sa relance (0.11.0) ; compositeur et matériel réel à faire</td><td><span class="state wip">service et client d'essai en marche sous QEMU</span></td></tr>
             <tr><td>Q.4</td><td>PCI/ECAM : énumération</td><td><span class="state todo">à faire</span></td></tr>
             <tr><td>Q.5</td><td>Transport virtio 1.x sur PCI</td><td><span class="state wip">logique testée sur l'hôte ; négociation sous QEMU à faire</span></td></tr>

@@ -4,7 +4,7 @@
 //! donne le droit d'appeler les pilotes, dans cet ordre :
 //!
 //! ```text
-//! caps = [endpoint:ps2, endpoint:screen, endpoint:inventory, endpoint:usb]
+//! caps = [endpoint:ps2, endpoint:fb, endpoint:inventory, endpoint:xhci]
 //! ```
 //!
 //! Il s'abonne aux deux sources d'entrées, PS/2 et USB, avec la même

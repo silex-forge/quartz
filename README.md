@@ -5,7 +5,7 @@ un système d'exploitation écrit en Rust autour du micro-noyau à capacités
 Basalte (x86_64, UEFI). Chaque pilote vit **hors du noyau**, dans son propre
 processus confiné, avec les seuls droits de son périphérique.
 
-**État : 0.14.0 — le service PS/2 et le service xHCI (claviers et souris USB du protocole de démarrage, sur les ports racine) servent un autre processus par messages, sur Basalte, sous QEMU, et lui disent ce qu'ils ont trouvé (clavier, pointeur, ou rien) ; un service d'inventaire liste le processeur, les tables ACPI et les fonctions PCI. Rien de l'USB n'est prouvé sur un contrôleur réel.** Le
+**État : 0.15.0 — le service PS/2 et le service xHCI (claviers et souris USB du protocole de démarrage, sur les ports racine) servent un autre processus par messages, sur Basalte, sous QEMU, et lui disent ce qu'ils ont trouvé (clavier, pointeur, ou rien) ; un service d'inventaire liste le processeur, les tables ACPI et les fonctions PCI ; le pilote de l'écran confie le tampon à son client ; sous un noyau livré, les pilotes écrivent leurs lignes par leur journal de service. Rien de l'USB n'est prouvé sur un contrôleur réel.** Le
 service de l'écran est écrit mais attend un droit que Basalte ne donne pas
 encore. Les autres jalons (Q.1, Q.2, Q.5 à Q.7) sont de la logique testée
 sur l'hôte, sans processus encore.
@@ -35,7 +35,7 @@ Ce qui tourne sur Basalte, prouvé par un scénario QEMU :
 | Service | Contenu | Preuve |
 |---|---|---|
 | `quartz-ps2d` (`services/ps2`) | Pilote du contrôleur i8042 : reçoit du manifeste son point de réception, les ports `0x60` et `0x64` et les lignes 1 et 12, met le contrôleur en service (`quartz_ps2::controller`), décode clavier et souris (`quartz_ps2::driver`) et sert son abonné par messages (`quartz_wire::input`) sans jamais l'attendre | `scripts/essai-pilotes.py` : quatre touches (dont une tenue et une à préfixe `E0`), un mouvement, un bouton et la molette injectés par le moniteur de QEMU sont reçus par un autre processus ; variante `mort` : le pilote tué est relancé et son client se réabonne seul ; `scripts/mutants-services.py` : le scénario devient rouge quand le pilote est abîmé |
-| `quartz-fbd` (`services/fb`) | Pilote du tampon d'écran : reçoit le tampon cédé par le noyau et le confie au premier client qui le demande, à lui seul (`quartz_wire::screen`) | **rien de bout en bout** : Basalte 0.7.6 donne le tampon sans le droit `TRANSFER`, aucun message ne peut l'emporter (exigence QB-15). Le pilote le dit au journal et répond qu'il n'a rien à offrir ; la variante `ecran` du scénario est rouge |
+| `quartz-fbd` (`services/fb`) | Pilote du tampon d'écran : reçoit le tampon cédé par le noyau et le confie au premier client qui le demande, à lui seul (`quartz_wire::screen`) | `scripts/essai-pilotes.py … ecran` (vert depuis 0.15.0, Basalte 0.7.15 pose le droit `TRANSFER`, exigence QB-15) : le témoin reçoit le tampon, le peint, la capture de l'écran le montre, une seconde demande du même détenteur est servie ; refus d'un second client : hôte seulement |
 | `quartz-xhcid` (`services/xhci`) | Pilote xHCI : trouve les contrôleurs (classe `0c.03.30`, quatre au plus) par la fenêtre ECAM de la MCFG, projette leurs registres, leur donne 309 pages de l'arène DMA et une interruption (MSI-X, sinon MSI, sinon relecture toutes les 8 ms ; une interruption qui se tait est abandonnée pour la relecture), et sert son abonné comme le pilote PS/2 (`quartz_wire::input`) ; pendant la mise en service d'un port il continue de répondre | `scripts/essai-pilotes.py … usb`, `usb-msi`, `usb-scrute` : sous QEMU (`qemu-xhci`, `usb-kbd`, `usb-mouse`), quatre touches, un mouvement, un bouton et la molette reçus par un autre processus, souris débranchée puis rebranchée ; `usb-mort` : pilote tué, relancé, client réabonné ; **rien sur un contrôleur réel** |
 | `quartz-witness` (`services/witness`) | Programme d'essai, jamais livré : il tient la place du compositeur dans les scénarios | — |
 
@@ -190,6 +190,13 @@ python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilote
 python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilotes/travail usb
 python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilotes/travail usb-msi
 python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilotes/travail usb-scrute
+
+# Noyau livré (sans appel de développement) : les pilotes écrivent par leur
+# capacité `log`, le témoin est muet. Partition `esp-livre`.
+python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp-livre target/essai/pilotes/travail livre
+
+# Écran confié au témoin, peint, vu sur la capture.
+python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilotes/travail ecran
 
 # Relance : le pilote xHCI meurt sur F12, son client se réabonne seul.
 scripts/services.sh pilotes quartz-xhcid/essai-mort
