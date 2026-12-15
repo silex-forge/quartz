@@ -80,6 +80,26 @@ fn a_client_reads_back_what_the_driver_listed() {
 }
 
 #[test]
+fn a_cleared_catalog_is_empty_and_takes_new_lines() {
+    // Un pilote dont la liste change (périphériques USB) la refait.
+    let mut catalog = sample();
+    catalog.clear();
+    assert!(catalog.is_empty());
+    assert_eq!(
+        line(&mut Direct(&catalog), 0).unwrap_err(),
+        Error::Refused(STATUS_NO_LINE)
+    );
+    assert!(catalog.push(Section::Usb, b"00:14.0 port 3", b"1234:abcd"));
+    let mut link = Direct(&catalog);
+    assert_eq!(count(&mut link), Ok(1));
+    let only = line(&mut link, 0).unwrap();
+    assert_eq!(
+        (only.section, only.label(), only.value()),
+        (Section::Usb, "00:14.0 port 3", "1234:abcd")
+    );
+}
+
+#[test]
 fn the_wire_format_of_a_line_is_fixed() {
     let catalog = sample();
     let reply = catalog.serve(&call([OP_LINE, 0, 0, 0]));

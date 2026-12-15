@@ -163,6 +163,11 @@ impl Catalog {
         self.count == 0
     }
 
+    /// Vide le catalogue : pour un pilote dont la liste change.
+    pub const fn clear(&mut self) {
+        self.count = 0;
+    }
+
     /// Range une ligne. Tout octet qui n'est pas de l'ASCII imprimable
     /// devient `?` ; la valeur est coupée à ce qui tient. Rend faux, sans
     /// rien ranger, si le catalogue est plein ou si le libellé ne laisse

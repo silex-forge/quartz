@@ -25,8 +25,12 @@ pub const BAR: u32 = 0x3000;
 pub struct Usb {
     /// Vitesse annoncée par le port : 1 pleine, 2 basse, 3 haute, 4 super.
     pub speed: u32,
-    /// Les huit premiers octets du descripteur de périphérique.
-    pub device: [u8; 8],
+    /// Le descripteur de périphérique ; fabricant et produit nuls tant
+    /// qu'un essai ne les pose pas.
+    pub device: [u8; 18],
+    /// Octets de ce descripteur qu'il rend, au plus : un périphérique
+    /// fautif s'arrête avant la fin.
+    pub device_bytes: usize,
     /// Descripteur de configuration complet.
     pub config: Vec<u8>,
     /// Port USB 3 : actif dès le branchement, sans remise à zéro.
@@ -44,7 +48,8 @@ impl Usb {
     pub fn new(config: Vec<u8>) -> Self {
         Self {
             speed: 3,
-            device: [18, 1, 0, 2, 0, 0, 0, 64],
+            device: [18, 1, 0, 2, 0, 0, 0, 64, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1],
+            device_bytes: 18,
             config,
             usb3: false,
             requests: Vec::new(),
@@ -538,7 +543,7 @@ impl Sim {
                 continue;
             }
             let answer: Vec<u8> = match (request[0], request[1], request[3]) {
-                (0x80, 6, 1) => usb.device.to_vec(),
+                (0x80, 6, 1) => usb.device[..usb.device_bytes.min(18)].to_vec(),
                 (0x80, 6, 2) => usb.config.clone(),
                 _ => Vec::new(),
             };

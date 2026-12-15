@@ -12,8 +12,8 @@
 use quartz_essai::campaign;
 use quartz_usb::boot::{Key, Keyboard, Pointer, mouse};
 use quartz_usb::descriptor::{
-    BootInterface, BootKind, CONFIG_MAX, Error, INTERFACES, configuration, max_packet0,
-    total_length,
+    BootInterface, BootKind, CONFIG_MAX, Error, INTERFACES, Identity, configuration, identity,
+    max_packet0, total_length,
 };
 use quartz_usb::request::Setup;
 
@@ -177,6 +177,47 @@ fn the_control_packet_size_is_read_from_the_device_descriptor() {
 }
 
 #[test]
+fn the_identity_is_read_from_a_whole_device_descriptor_only() {
+    // Clavier composite : classe 0 (dite par les interfaces), fabricant
+    // 0x1234, produit 0xABCD.
+    let device = [
+        18, 1, 0, 2, 0, 0, 0, 64, 0x34, 0x12, 0xCD, 0xAB, 0, 1, 1, 2, 0, 1,
+    ];
+    assert_eq!(
+        identity(&device),
+        Some(Identity {
+            vendor: 0x1234,
+            product: 0xABCD,
+            class: 0,
+            subclass: 0,
+            protocol: 0,
+        })
+    );
+    let mut hub = device;
+    hub[4..7].copy_from_slice(&[9, 1, 2]);
+    let found = identity(&hub).unwrap();
+    assert_eq!((found.class, found.subclass, found.protocol), (9, 1, 2));
+    // Tronqué, d'un autre type, d'une autre longueur écrite : rien.
+    assert_eq!(identity(&device[..17]), None);
+    assert_eq!(identity(&[]), None);
+    let mut other = device;
+    other[1] = 2;
+    assert_eq!(identity(&other), None);
+    other = device;
+    other[0] = 17;
+    assert_eq!(identity(&other), None);
+    // Le fabricant 0 n'existe pas : des octets vides ne sont pas une
+    // identité.
+    other = device;
+    other[8..10].copy_from_slice(&[0, 0]);
+    assert_eq!(identity(&other), None);
+    // Ce qui suit les 18 octets est ignoré.
+    let mut longer = device.to_vec();
+    longer.extend_from_slice(&[0xFF; 6]);
+    assert!(identity(&longer).is_some());
+}
+
+#[test]
 fn setup_packets_are_the_ones_of_the_standard() {
     assert_eq!(
         Setup::get_device_descriptor(8).bytes(),
@@ -291,6 +332,9 @@ fn fuzz_any_configuration_is_parsed_in_bounds() {
         }
         let _ = total_length(&bytes);
         let _ = max_packet0(&bytes);
+        if let Some(found) = identity(&bytes) {
+            assert!(found.vendor != 0 && bytes.len() >= 18);
+        }
         if let Ok(found) = configuration(&bytes) {
             assert!(found.interfaces().count() <= INTERFACES);
             for interface in found.interfaces() {

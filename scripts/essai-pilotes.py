@@ -342,6 +342,19 @@ def check_usb(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         machine.expect(rf"^xhci: controller at [0-9a-f]{{2}}:[0-9a-f]{{2}}\.\d, \d+ ports, {interrupt}$")
         machine.expect(r"^xhci: port \d+: keyboard$")
         machine.expect(r"^xhci: port \d+: mouse$")
+        # Chaque périphérique a dit qui il est avant d'être servi (0627 :
+        # le fabricant des périphériques de QEMU), et le pilote sert la
+        # liste de ce qui est branché par le protocole de l'inventaire.
+        for kind in ("keyboard", "mouse"):
+            found = machine.expect(rf"^xhci: port (\d+): {kind}$")
+            port = found.group(1)
+            named = machine.expect(
+                rf"^xhci: port {port}: device (0627:[0-9a-f]{{4}} class 00) at ([0-9a-f]{{2}}:[0-9a-f]{{2}}\.\d)$")
+            if named.start() > found.start():
+                raise SystemExit(f"port {port} : servi avant d'avoir dit qui il est")
+            machine.expect(rf"^witness: usb inventory 6 {re.escape(named.group(2))} port {port} = "
+                           rf"{re.escape(named.group(1))}, {kind}, driver quartz-xhcid$")
+        machine.expect(r"^witness: usb inventory read, 2 lines$")
         # Le pilote PS/2 sert toujours son clavier et sa souris : deux
         # sources à la fois.
         machine.expect(r"^witness: present keyboard pointer$")
@@ -363,12 +376,15 @@ def check_usb(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         machine.command("device_del", id="souris")
         machine.expect(r"^xhci: port \d+: detached$", start)
         machine.expect(r"^witness: usb present keyboard$", start)
+        # La liste de ce qui est branché suit : le clavier seul.
+        machine.expect(r"^witness: usb inventory read, 1 lines$", start)
         press(machine, "b", "05", source="usb ")
         # Rebranchée : servie de nouveau.
         start = machine.mark()
         machine.command("device_add", driver="usb-mouse", bus="xhci.0", id="souris2")
         machine.expect(r"^xhci: port \d+: mouse$", start)
         machine.expect(r"^witness: usb present keyboard pointer$", start)
+        machine.expect(r"^witness: usb inventory read, 2 lines$", start)
         start = machine.mark()
         machine.events(move("x", -3))
         machine.expect(r"^witness: usb pointer dx -3 dy \+0 wheel \+0 buttons 00$", start)
@@ -434,6 +450,12 @@ def main() -> int:
         # L'inventaire : le pont hôte de la machine q35 y est, à son adresse.
         machine.expect(r"^witness: inventory 4 00:00\.0 = 8086:29c0 class 06\.00\.00$")
         machine.expect(r"^witness: inventory 1 threads = 1$")
+        # La mémoire : celle de la machine (256 Mio), moins ce que le
+        # micrologiciel garde ; le noyau n'en distribue pas plus.
+        total = int(machine.expect(r"^witness: inventory 2 total = (\d+) MiB$").group(1))
+        usable = int(machine.expect(r"^witness: inventory 2 usable = (\d+) MiB$").group(1))
+        if not (128 <= total <= 256 and 64 <= usable <= total):
+            raise SystemExit(f"mémoire annoncée : {total} Mio dont {usable} distribués, sur 256")
         machine.expect(r"^witness: inventory 5 tables = .*\bMCFG\b")
         machine.expect(r"^witness: inventory read, \d+ lines$")
         # Un abonné part toujours d'un état perdu, puis apprend ce que le

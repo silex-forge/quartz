@@ -29,8 +29,13 @@
 
 use quartz_usb::boot::{Key, Keyboard, Pointer, mouse};
 use quartz_usb::descriptor::{
-    BootInterface, BootKind, CONFIG_MAX, INTERFACES, configuration, max_packet0, total_length,
+    BootInterface, BootKind, CONFIG_MAX, DEVICE_BYTES, INTERFACES, configuration, identity,
+    max_packet0, total_length,
 };
+
+pub mod roster;
+
+pub use quartz_usb::descriptor::Identity;
 use quartz_usb::request::Setup;
 
 /// Ce que le pilote donne à la logique.
@@ -209,6 +214,14 @@ pub enum Note {
         /// Il a une souris de démarrage.
         pointer: bool,
     },
+    /// Qui est le périphérique branché : dit avant ce qu'il en advient,
+    /// quand il le donne.
+    Identified {
+        /// Port racine.
+        port: u8,
+        /// Fabricant, produit, classe.
+        identity: Identity,
+    },
     /// Un périphérique sans interface de démarrage : laissé là.
     Ignored {
         /// Port racine.
@@ -223,6 +236,11 @@ pub enum Note {
     },
     /// Un périphérique d'entrée retiré.
     Detached {
+        /// Port racine.
+        port: u8,
+    },
+    /// Un périphérique laissé là ou abandonné a quitté son port.
+    Gone {
         /// Port racine.
         port: u8,
     },
@@ -785,7 +803,12 @@ impl Controller {
             if (!connected || replugged)
                 && let Some((word, bit)) = self.passed(port)
             {
+                // Un périphérique laissé là ou abandonné s'en va aussi.
+                let left = *word & bit != 0;
                 *word &= !bit;
+                if left {
+                    sink(Event::Note(Note::Gone { port }));
+                }
             }
             if !connected
                 || self
@@ -1014,6 +1037,25 @@ impl Controller {
                 )
                 .ok_or(Step::Address)?;
             }
+        }
+
+        // Qui il est, pour le journal et l'inventaire. La page de données
+        // est vidée à la mise en service, et chaque transfert entrant vide
+        // d'abord les octets qu'il demande : une réponse courte ne laisse
+        // pas lire ceux d'un autre périphérique (deux gardes, dont chacune
+        // suffit : un mutant de l'une seule ne se voit pas).
+        self.control(
+            host,
+            sink,
+            slot,
+            &mut control,
+            data,
+            Setup::get_device_descriptor(18),
+        )
+        .ok_or(Step::Descriptor)?;
+        let whole: [u8; DEVICE_BYTES] = load_bytes(host, data, 0);
+        if let Some(identity) = identity(&whole) {
+            sink(Event::Note(Note::Identified { port, identity }));
         }
 
         self.control(

@@ -94,6 +94,56 @@ pub fn total_length(bytes: &[u8]) -> Option<u16> {
     }
 }
 
+/// Qui est un périphérique, d'après son descripteur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Identity {
+    /// `idVendor`, jamais nul.
+    pub vendor: u16,
+    /// `idProduct`.
+    pub product: u16,
+    /// `bDeviceClass` : 0 quand ce sont les interfaces qui la disent.
+    pub class: u8,
+    /// `bDeviceSubClass`.
+    pub subclass: u8,
+    /// `bDeviceProtocol`.
+    pub protocol: u8,
+}
+
+/// Octets d'un descripteur de périphérique.
+pub const DEVICE_BYTES: usize = 18;
+
+/// L'identité lue dans un descripteur de périphérique entier (18 octets) ;
+/// `None` si ce n'en est pas un, s'il est tronqué, ou si le fabricant est
+/// nul (aucun fabricant ne porte ce numéro : ce sont des octets vides).
+#[must_use]
+pub fn identity(bytes: &[u8]) -> Option<Identity> {
+    match bytes.get(..DEVICE_BYTES)? {
+        [
+            18,
+            TYPE_DEVICE,
+            _,
+            _,
+            class,
+            subclass,
+            protocol,
+            _,
+            v0,
+            v1,
+            p0,
+            p1,
+            ..,
+        ] => Some(Identity {
+            vendor: u16::from_le_bytes([*v0, *v1]),
+            product: u16::from_le_bytes([*p0, *p1]),
+            class: *class,
+            subclass: *subclass,
+            protocol: *protocol,
+        })
+        .filter(|identity| identity.vendor != 0),
+        _ => None,
+    }
+}
+
 /// L'interface de démarrage que décrit un descripteur d'interface.
 fn boot_interface(descriptor: &[u8]) -> Option<(u8, BootKind)> {
     match descriptor {

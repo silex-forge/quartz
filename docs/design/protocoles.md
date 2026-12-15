@@ -5,7 +5,8 @@ du protocole des entrées (Quartz 0.12.0 : la présence), version 1 de celui
 de l'écran (0.11.0) et de celui de l'inventaire (0.13.0) ; deux sources
 d'entrées depuis 0.14.0 (PS/2 et USB) ; journal de service depuis 0.15.0 ;
 gestionnaire de périphériques, version 1, depuis 0.16.0 ;
-ABI de Basalte 0.7.15 (`8577566`).
+inventaire servi aussi par le pilote xHCI (périphériques USB) et mémoire
+depuis 0.17.0 ; ABI de Basalte 0.8.1 (`7fc4266`).
 
 - Crate des deux côtés : [`quartz-wire`](../../crates/quartz-wire/src/lib.rs)
   (`no_std`, sans `unsafe`, sans allocation, aucun appel au noyau ;
@@ -261,16 +262,31 @@ s'affichent telles quelles) :
 | `Processor` | 1 | `vendor` | fabricant selon CPUID, 12 caractères |
 | | | `brand` | marque selon CPUID |
 | | | `threads` | processeurs logiques en service d'après la MADT, en décimal |
-| `Memory` | 2 | — | aucune ligne encore (pas de source hors du noyau) |
+| `Memory` | 2 | `total` | `<n> MiB` : mémoire vive de la carte du micrologiciel, un peu moins que la mémoire installée (0.17.0, `system_memory()` de Basalte 0.8.1 ; figée au démarrage) |
+| | | `usable` | `<n> MiB` : ce que le noyau en distribue ; pas de mémoire libre |
 | `Screen` | 3 | `mode` | `<largeur>x<hauteur> rgbx` ou `bgrx` ; seulement si le bloc de départ du service porte une géométrie (pas le cas sans `framebuffer` : le compositeur connaît son écran) |
 | `Pci` | 4 | `bb:dd.f` (bus et périphérique en hexadécimal, fonction) | `vvvv:dddd class bb.ss.ii`, suivi de ` driver <nom>` quand un pilote de Quartz sait servir cette classe (cela ne dit pas qu'il tourne) |
 | `Acpi` | 5 | `tables` | signatures des tables, séparées par une espace, quinze par ligne |
-| `Usb` | 6 | — | réservé (pilote xHCI) |
+| `Usb` | 6 | `bb:dd.f port <n>` (le contrôleur, son port racine) | `vvvv:pppp class cc` (fabricant, produit, classe du périphérique : `00` quand ce sont ses interfaces qui la disent) ou `unknown`, puis `, keyboard`, `, mouse` ou `, keyboard and mouse` et `, driver quartz-xhcid` s'il est servi, `, no driver` s'il est laissé là, `, given up` s'il a été abandonné. **Servi par `quartz-xhcid`, à son point d'appel** (0.17.0), pas par `quartz-inventory` |
 | `Storage` | 7 | — | réservé (pilotes de disque) |
 | `Input` | 8 | — | réservé ; la présence d'un clavier et d'un pointeur est dite par le protocole des entrées |
 
 Un client doit ignorer un libellé qu'il ne connaît pas et afficher une
 section vide comme telle : des lignes s'ajouteront.
+
+**Plusieurs sources (0.17.0).** Le protocole est servi par
+`quartz-inventory` (processeur, mémoire, écran, PCI, ACPI : un catalogue
+fixe) et par `quartz-xhcid` à son point d'appel des entrées
+(`endpoint:xhci`, même étiquette `0x5156_0001`) : les périphériques USB
+branchés sur les ports racine, 32 par contrôleur au plus. Le client lit
+chaque source avec les mêmes `count` et `line` et met les lignes bout à
+bout. Le catalogue du pilote xHCI **change** quand on branche ou retire un
+périphérique : il est à jour avant chaque événement « présent », que le
+client prend comme signal pour le relire ; une ligne qui manque en cours
+de lecture (état 2) veut dire que la liste a changé, et se relit. Un
+concentrateur paraît (`class 09 … no driver`), ce qui est branché derrière
+lui non. Micrologiciel : aucune ligne tant que le noyau ne donne pas les
+tables SMBIOS (exigence QB-19, annoncée pour Basalte 0.9.0).
 
 ```rust
 let mut link = InventoryLink { endpoint };          // modèle : quartz_rt
@@ -385,6 +401,8 @@ autrement que le pilote. Le témoin, programme d'essai, n'a pas `log`.
 
 | Quoi | Où |
 |---|---|
+| identité d'un périphérique USB lue dans 18 octets hostiles ; liste de ce qui est branché, une entrée par port | `crates/quartz-usb/tests/usb.rs`, `crates/quartz-xhci/tests/branches.rs` (5 essais, 1 campagne), `tests/xhci.rs` (nom dit avant le sort, descripteur court) |
+| périphériques USB nommés au journal et servis à l'inventaire, liste à jour au débranchement ; mémoire de la machine | `scripts/essai-pilotes.py … usb` (`xhci: port 5: device 0627:0001 class 00 at 00:03.0`, `witness: usb inventory …`), `… entrees` (`witness: inventory 2 total = 251 MiB`) |
 | registre du gestionnaire : masque, propriété, parts de l'arène, requêtes hostiles | `crates/quartz-wire/tests/registre.rs` (10 essais, 1 campagne) |
 | contrôleur xHCI confié au seul pilote dont le masque le permet ; refusé à un masque « stockage » ; rien à prendre pour qui ne tient pas la fonction | `scripts/essai-pilotes.py … usb` (lignes `devmgr: … given to mask 00001000` et `witness: registry denies what the mask does not allow`) |
 | aucune présence USB annoncée avant la fin de la première passe | `scripts/essai-pilotes.py … usb` (refuse `witness: usb present nothing`) |

@@ -11,7 +11,7 @@
 use quartz_banc::xhci::{DMA_BASE, Sim, Usb};
 use quartz_essai::{XorShift, campaign};
 use quartz_usb::boot::{Key, Pointer};
-use quartz_xhci::{Controller, Error, Event, Host, Note, PAGES, Presence, Step};
+use quartz_xhci::{Controller, Error, Event, Host, Identity, Note, PAGES, Presence, Step};
 
 fn poll(controller: &mut Controller, sim: &mut Sim) -> Vec<Event> {
     let mut events = Vec::new();
@@ -211,6 +211,66 @@ fn each_report_goes_to_the_device_it_came_from() {
 }
 
 #[test]
+fn a_device_says_who_it_is_before_what_becomes_of_it() {
+    let mut sim = Sim::new();
+    let mut controller = started(&mut sim);
+    let identified = |port, vendor, product, class| {
+        Event::Note(Note::Identified {
+            port,
+            identity: Identity {
+                vendor,
+                product,
+                class,
+                subclass: 0,
+                protocol: 0,
+            },
+        })
+    };
+    // Une souris qui dit son nom, puis une clé qui dit le sien et n'est
+    // pas servie ; un clavier sans nom (fabricant nul) n'en reçoit pas, et
+    // ne reçoit pas non plus celui du périphérique d'avant.
+    let mut mouse = Usb::mouse();
+    mouse.device[8..12].copy_from_slice(&[0x34, 0x12, 0xCD, 0xAB]);
+    sim.plug(2, mouse);
+    assert_eq!(
+        poll(&mut controller, &mut sim),
+        [identified(2, 0x1234, 0xABCD, 0), attached(2, false, true)]
+    );
+    let mut storage = Usb::storage();
+    storage.device[4] = 8;
+    storage.device[8..12].copy_from_slice(&[0x01, 0x00, 0x02, 0x00]);
+    sim.plug(4, storage);
+    assert_eq!(
+        poll(&mut controller, &mut sim),
+        [
+            identified(4, 1, 2, 8),
+            Event::Note(Note::Ignored { port: 4 })
+        ]
+    );
+    sim.plug(1, Usb::keyboard());
+    assert_eq!(poll(&mut controller, &mut sim), [attached(1, true, false)]);
+}
+
+#[test]
+fn a_short_device_descriptor_never_borrows_the_name_of_the_device_before() {
+    let mut sim = Sim::new();
+    let mut controller = started(&mut sim);
+    let mut mouse = Usb::mouse();
+    mouse.device[8..12].copy_from_slice(&[0x34, 0x12, 0xCD, 0xAB]);
+    sim.plug(2, mouse);
+    assert_eq!(poll(&mut controller, &mut sim).len(), 2);
+    sim.unplug(2);
+    poll(&mut controller, &mut sim);
+    // Le suivant prend la même place et ne rend que huit octets de son
+    // descripteur : les dix autres ne sont pas ceux de la souris.
+    let mut keyboard = Usb::keyboard();
+    keyboard.device[8..12].copy_from_slice(&[0x78, 0x56, 1, 0]);
+    keyboard.device_bytes = 8;
+    sim.plug(2, keyboard);
+    assert_eq!(poll(&mut controller, &mut sim), [attached(2, true, false)]);
+}
+
+#[test]
 fn a_device_without_a_boot_interface_is_left_alone_until_unplugged() {
     let mut sim = Sim::new();
     let mut controller = started(&mut sim);
@@ -223,9 +283,28 @@ fn a_device_without_a_boot_interface_is_left_alone_until_unplugged() {
     let asked = sim.devices[&4].requests.len();
     assert_eq!(poll(&mut controller, &mut sim), []);
     assert_eq!(sim.devices[&4].requests.len(), asked);
+    // Il s'en va : le pilote le dit, pour qui tient la liste de ce qui
+    // est branché.
+    sim.unplug(4);
+    assert_eq!(
+        poll(&mut controller, &mut sim),
+        [Event::Note(Note::Gone { port: 4 })]
+    );
+    assert_eq!(poll(&mut controller, &mut sim), []);
+    sim.plug(4, Usb::storage());
+    assert_eq!(
+        poll(&mut controller, &mut sim),
+        [Event::Note(Note::Ignored { port: 4 })]
+    );
     sim.unplug(4);
     sim.plug(4, Usb::mouse());
-    assert_eq!(poll(&mut controller, &mut sim), [attached(4, false, true)]);
+    assert_eq!(
+        poll(&mut controller, &mut sim),
+        [
+            Event::Note(Note::Gone { port: 4 }),
+            attached(4, false, true)
+        ]
+    );
 }
 
 #[test]
@@ -371,7 +450,13 @@ fn a_transfer_error_gives_the_device_up_until_it_is_plugged_again() {
     assert_eq!(poll(&mut controller, &mut sim), []);
     sim.unplug(1);
     sim.plug(1, Usb::keyboard());
-    assert_eq!(poll(&mut controller, &mut sim), [attached(1, true, false)]);
+    assert_eq!(
+        poll(&mut controller, &mut sim),
+        [
+            Event::Note(Note::Gone { port: 1 }),
+            attached(1, true, false)
+        ]
+    );
 }
 
 #[test]

@@ -3,6 +3,51 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.17.0 — 2026-12-15 · « Ce qui est branché, et combien de mémoire »
+
+L'application Matériel du bureau montrait des sections USB et Mémoire
+vides (demande Q-10 de l'assemblage), et sur un portable réel le bureau
+annonçait un clavier USB sans qu'on sache lequel. **Prouvé sous QEMU
+seulement.**
+
+- **Chaque périphérique USB dit qui il est.** Le pilote lit le descripteur
+  de périphérique entier (18 octets) après l'adressage et écrit
+  `xhci: port 5: device 0627:0001 class 00 at 00:14.0` (fabricant, produit,
+  classe, contrôleur) **avant** `xhci: port 5: keyboard` : sur une machine
+  à plusieurs contrôleurs, c'est la ligne qui dit quel périphérique
+  s'annonce clavier. Un fabricant nul n'est pas une identité ; une réponse
+  courte ne laisse pas lire les octets du périphérique d'avant.
+- **Section USB de l'inventaire, servie par `quartz-xhcid`** à son point
+  d'appel (`endpoint:xhci`, protocole `quartz_wire::inventory` inchangé) :
+  une ligne par périphérique branché, `00:14.0 port 5` puis
+  `0627:0001 class 00, keyboard, driver quartz-xhcid` (ou `no driver`,
+  `given up`). La liste suit les branchements ; elle est à jour avant
+  chaque événement « présent ».
+- **Un périphérique laissé là qui s'en va est dit** (`xhci: port 4: gone`,
+  note `Gone`) : la liste ne garde pas de fantôme.
+- **Section Mémoire** dans `quartz-inventory` : `total` (mémoire vive de la
+  carte du micrologiciel) et `usable` (ce que le noyau distribue), en Mio,
+  par `system_memory()`. **Exige Basalte 0.8.1 (`7fc4266`)**, que
+  `basalte.rev` épingle ; sur un noyau plus ancien la section reste vide
+  et rien d'autre ne change.
+- **`Catalog::clear`** dans `quartz-wire`, pour un pilote dont la liste
+  change. `quartz_xhci::roster` tient la liste par contrôleur (32 entrées
+  au plus, une par port), essayée sur l'hôte et sous campagne.
+- **Micrologiciel** : aucune ligne. Les tables SMBIOS ne sont atteignables
+  par aucune capacité d'aujourd'hui (exigence QB-19, annoncée pour
+  Basalte 0.9.0).
+- **Preuves.** Essais de l'hôte (`quartz-usb` 15, `quartz-xhci` 20 et
+  `branches.rs` 5 dont une campagne, `quartz-wire` inventaire 9) ; mutants
+  de bibliothèque sans survivant (usb 18, xhci 20, wire 86) ; 31 mutants
+  de services tués sur 31 ; scénarios `entrees`, `usb`, `usb-msi`,
+  `usb-scrute`, `usb-mort`, `mort`, `sans-controleur`, `ecran`, `livre`
+  verts sur Basalte 0.8.1, sans une seule panique d'étalonnage de
+  l'horloge sur une quarantaine de démarrages (elle en touchait un sur dix
+  en 0.7.15).
+- **Limites** : ports racine seulement (un concentrateur paraît, ce qui
+  est derrière non) ; ni nom du fabricant ni nom du produit en clair (les
+  chaînes du périphérique ne sont pas lues) ; pas de mémoire libre.
+
 ## 0.16.1 — 2026-12-14 · « Miri en quatre tranches »
 
 Aucun changement des pilotes ni des protocoles.

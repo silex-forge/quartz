@@ -185,20 +185,25 @@ fn trace(source: &[u8], event: Event) {
     .say();
 }
 
-/// Écrit l'inventaire au journal, ligne par ligne.
-fn list_inventory() {
-    let mut link = InventoryLink {
-        endpoint: INVENTORY,
-    };
+/// Écrit au journal, ligne par ligne, l'inventaire que sert `endpoint` :
+/// celui du service d'inventaire (`name` vide) ou celui d'un pilote, dont
+/// la liste peut changer entre deux lectures (une ligne qui manque finit
+/// la lecture sans faute).
+fn list_inventory(endpoint: u64, name: &[u8]) {
+    let mut link = InventoryLink { endpoint };
     let Ok(count) = inventory::count(&mut link) else {
         fail(b"inventory count")
     };
     for index in 0..count {
-        let Ok(line) = inventory::line(&mut link, index) else {
-            fail(b"inventory line")
+        let line = match inventory::line(&mut link, index) {
+            Ok(line) => line,
+            Err(inventory::Error::Refused(inventory::STATUS_NO_LINE)) if !name.is_empty() => break,
+            Err(_) => fail(b"inventory line"),
         };
         Line::new()
-            .text(b"witness: inventory ")
+            .text(b"witness: ")
+            .text(name)
+            .text(b"inventory ")
             .decimal(line.section as u64)
             .text(b" ")
             .text(line.label().as_bytes())
@@ -207,7 +212,9 @@ fn list_inventory() {
             .say();
     }
     Line::new()
-        .text(b"witness: inventory read, ")
+        .text(b"witness: ")
+        .text(name)
+        .text(b"inventory read, ")
         .decimal(count as u64)
         .text(b" lines")
         .say();
@@ -256,7 +263,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         fail(b"no message buffer")
     };
     screen(&mut buffer);
-    list_inventory();
+    list_inventory(INVENTORY, b"");
     registry_bounds(&mut buffer);
 
     let Ok(notification) = notification_create() else {
@@ -273,17 +280,24 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 notification,
                 buffer: &mut buffer,
             };
+            // Vrai quand la source a dit ce qui est présent : le pilote
+            // USB sert alors la liste de ce qui est branché.
+            let mut changed = false;
             loop {
                 match client.next(&mut link) {
                     Ok(Some(event)) => {
                         events = true;
                         trace(name, event);
+                        changed |= matches!(event, Event::Present(_));
                     }
                     Ok(None) => break,
                     Err(Error::Link(_)) => fail(b"input link"),
                     Err(Error::Refused(_)) => fail(b"input refused"),
                     Err(Error::Malformed) => fail(b"input reply"),
                 }
+            }
+            if changed && *endpoint == USB {
+                list_inventory(USB, name);
             }
         }
         // Un pilote lève la notification avant de servir la lecture qui

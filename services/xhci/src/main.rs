@@ -46,8 +46,10 @@ use quartz_rt::device::{PAGE, Region};
 use quartz_rt::{Buffer, Line, ScreenLink, say};
 use quartz_wire::Call;
 use quartz_wire::input::{self, Outbox, Presence, Served};
+use quartz_wire::inventory::{self, Catalog, Section};
 use quartz_wire::registry::{self, Claim, Interrupt, What};
-use quartz_xhci::{Controller, Error, Event, Host, Note, PAGES, Step};
+use quartz_xhci::roster::{Roster, State};
+use quartz_xhci::{Controller, Error, Event, Host, Identity, Note, PAGES, Step};
 
 /// Contrôleurs servis par ce processus, au plus.
 const CONTROLLERS: usize = 4;
@@ -108,6 +110,8 @@ struct Shared {
     subscriber: Option<Subscriber>,
     /// Bits d'interruption reçus pendant une attente, pas encore servis.
     pending: u64,
+    /// Ce qui est branché, pour l'inventaire : refait à chaque changement.
+    catalog: Catalog,
 }
 
 impl Shared {
@@ -115,6 +119,17 @@ impl Shared {
     fn serve(&mut self, call: &Call) {
         // Une poignée au plus est acceptée par message.
         let received = (call.handles > 0).then(|| self.buffer.received());
+        // Le même point d'appel sert l'inventaire de ce qui est branché.
+        if call.label == inventory::LABEL {
+            if let Some(handle) = received {
+                let _ = handle_close(handle);
+            }
+            let _ = reply(
+                message_info(0, 0, inventory::LABEL, false),
+                self.catalog.serve(call),
+            );
+            return;
+        }
         let answer = |words| {
             // Un appelant mort entre-temps n'attend plus de réponse.
             let _ = reply(message_info(0, 0, input::LABEL, false), words);
@@ -226,6 +241,10 @@ struct Unit<'a> {
     interrupt: Option<(u64, u64)>,
     /// Tours de suite où des événements attendaient sans interruption.
     silent: u8,
+    /// Son adresse PCI, pour le journal et l'inventaire.
+    address: u16,
+    /// Ce qui est branché sur ses ports.
+    roster: Roster,
 }
 
 fn place(line: Line, address: u16) -> Line {
@@ -250,8 +269,50 @@ fn reason(error: Error) -> &'static [u8] {
     }
 }
 
-/// Écrit au journal ce qui arrive à un port.
-fn note(note: Note) {
+fn hex16(line: Line, value: u16) -> Line {
+    let [high, low] = value.to_be_bytes();
+    line.hex(high).hex(low)
+}
+
+/// « vvvv:pppp class cc » : qui est un périphérique.
+fn name(line: Line, identity: Identity) -> Line {
+    hex16(hex16(line, identity.vendor).text(b":"), identity.product)
+        .text(b" class ")
+        .hex(identity.class)
+}
+
+/// Refait le catalogue de ce qui est branché : une ligne par périphérique,
+/// « bb:dd.f port N » puis qui il est, ce qu'il sert et qui le sert.
+fn list(catalog: &mut Catalog, units: &[Option<Unit>]) {
+    catalog.clear();
+    for unit in units.iter().flatten() {
+        for entry in unit.roster.entries() {
+            let label = place(Line::new(), unit.address)
+                .text(b" port ")
+                .decimal(u64::from(entry.port));
+            let value = match entry.identity {
+                Some(identity) => name(Line::new(), identity),
+                None => Line::new().text(b"unknown"),
+            };
+            let value = value.text(match entry.state {
+                State::Seen => b"" as &[u8],
+                State::Served {
+                    keyboard: true,
+                    pointer: true,
+                } => b", keyboard and mouse, driver quartz-xhcid",
+                State::Served { keyboard: true, .. } => b", keyboard, driver quartz-xhcid",
+                State::Served { .. } => b", mouse, driver quartz-xhcid",
+                State::Ignored => b", no driver",
+                State::Failed => b", given up",
+            });
+            // Un catalogue plein ne prend plus rien : la suite manque.
+            let _ = catalog.push(Section::Usb, label.bytes(), value.bytes());
+        }
+    }
+}
+
+/// Écrit au journal ce qui arrive à un port du contrôleur à `address`.
+fn note(address: u16, note: Note) {
     let port = |port: u8| Line::new().text(b"xhci: port ").decimal(u64::from(port));
     match note {
         Note::Attached {
@@ -263,6 +324,12 @@ fn note(note: Note) {
             (true, false) => b": keyboard",
             _ => b": mouse",
         }),
+        // Le seul message qui nomme le contrôleur : c'est lui qui dit, sur
+        // une machine qui en a plusieurs, où est le périphérique.
+        Note::Identified { port: at, identity } => place(
+            name(port(at).text(b": device "), identity).text(b" at "),
+            address,
+        ),
         Note::Ignored { port: at } => port(at).text(b": ignored, no boot HID interface"),
         Note::Failed { port: at, step } => port(at).text(match step {
             Step::Reset => b": given up (port reset)",
@@ -274,12 +341,13 @@ fn note(note: Note) {
             Step::Transfer => b": given up (transfer error)",
         }),
         Note::Detached { port: at } => port(at).text(b": detached"),
+        Note::Gone { port: at } => port(at).text(b": gone"),
     }
     .say();
 }
 
 /// L'événement du pilote, dans le vocabulaire du protocole.
-fn wire(event: Event) -> Option<input::Event> {
+fn wire(address: u16, event: Event) -> Option<input::Event> {
     match event {
         Event::Key(key) => Some(input::Event::Key {
             usage: key.usage,
@@ -298,7 +366,7 @@ fn wire(event: Event) -> Option<input::Event> {
             buttons: packet.buttons,
         }),
         Event::Note(what) => {
-            note(what);
+            note(address, what);
             None
         }
     }
@@ -422,6 +490,8 @@ fn bring_up<'a>(
         hardware,
         interrupt: interrupt.map(|irq| (irq, bit)),
         silent: 0,
+        address,
+        roster: Roster::new(),
     })
 }
 
@@ -504,6 +574,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         outbox,
         subscriber: None,
         pending: 0,
+        catalog: Catalog::new(),
     });
 
     let mut units: [Option<Unit>; CONTROLLERS] = [const { None }; CONTROLLERS];
@@ -546,13 +617,18 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         let mut queued = false;
         let mut presence = Presence::NONE;
         let mut busy = false;
+        // Vrai quand la liste de ce qui est branché a changé.
+        let mut listed = false;
         for unit in units.iter_mut().flatten() {
             let mut events = 0u32;
             let served = unit.controller.poll(&mut unit.hardware, &mut |event| {
                 #[cfg(feature = "essai-mort")]
                 death::check(&event, restarts);
                 events = events.saturating_add(1);
-                if let Some(event) = wire(event) {
+                if let Event::Note(what) = event {
+                    listed |= unit.roster.apply(what);
+                }
+                if let Some(event) = wire(unit.address, event) {
                     queued |= shared.borrow_mut().outbox.push(event);
                 }
             });
@@ -597,6 +673,9 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             settled = true;
         }
         let mut state = shared.borrow_mut();
+        if listed {
+            list(&mut state.catalog, &units);
+        }
         if settled {
             queued |= state.outbox.set_presence(presence);
         }

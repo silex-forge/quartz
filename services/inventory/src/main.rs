@@ -23,7 +23,7 @@ use core::arch::x86_64::__cpuid;
 use basalte_acpi::PhysicalMemory;
 use basalte_acpi::enumerate::CopyView;
 use basalte_manifest::Cap;
-use basalte_sys::{handle_close, message_info, process_exit, receive, reply};
+use basalte_sys::{handle_close, message_info, process_exit, receive, reply, system_memory};
 use quartz_pci::{Class, Found, scan};
 use quartz_rt::device::{Functions, Tables, ecam};
 use quartz_rt::{Buffer, Line, say};
@@ -181,6 +181,16 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     // service.
     let mut catalog = Catalog::new();
     processor(&mut catalog);
+    // La mémoire, telle que le noyau l'a comptée au démarrage : la mémoire
+    // vive de la carte du micrologiciel (un peu moins que la mémoire
+    // installée) et ce que le noyau en distribue. Sur un noyau qui ne sait
+    // pas le dire, la section reste vide.
+    if let Ok(memory) = system_memory() {
+        const MIB: u64 = 1 << 20;
+        let mib = |bytes: u64| Line::new().decimal(bytes / MIB).text(b" MiB");
+        catalog.push(Section::Memory, b"total", mib(memory.ram).bytes());
+        catalog.push(Section::Memory, b"usable", mib(memory.usable).bytes());
+    }
     if let Some(screen) = block.framebuffer {
         let mode = Line::new()
             .decimal(u64::from(screen.width))

@@ -26,9 +26,10 @@ PS2 = "services/ps2/src/main.rs"
 XHCI = "services/xhci/src/main.rs"
 RT = "services/rt/src/lib.rs"
 DEVMGR = "services/devmgr/src/main.rs"
+INVENTORY = "services/inventory/src/main.rs"
 REGISTRY = "crates/quartz-wire/src/registry.rs"
 # Le scénario qui doit voir le défaut d'un fichier.
-VARIANTS = {PS2: "entrees", XHCI: "usb", RT: "livre", DEVMGR: "usb", REGISTRY: "usb"}
+VARIANTS = {PS2: "entrees", XHCI: "usb", RT: "livre", DEVMGR: "usb", REGISTRY: "usb", INVENTORY: "entrees"}
 # Borne d'un scénario qui échoue par silence, en secondes.
 DEADLINE_S = "40"
 
@@ -114,6 +115,18 @@ MUTANTS = [
     ("gestionnaire : classe hors du masque confiée", REGISTRY,
      "if base >= 32 || mask & 1 << base == 0 {",
      "if base >= 32 {"),
+    ("xHCI : périphériques branchés jamais retenus", XHCI,
+     "listed |= unit.roster.apply(what);",
+     "let _ = unit.roster.apply(what);"),
+    ("xHCI : liste des périphériques jamais vidée", XHCI,
+     "    catalog.clear();\n    for unit in units.iter().flatten() {",
+     "    for unit in units.iter().flatten() {"),
+    ("xHCI : inventaire jamais servi", XHCI,
+     "if call.label == inventory::LABEL {",
+     "if false {"),
+    ("inventaire : mémoire distribuée dite pour la mémoire vive", INVENTORY,
+     'catalog.push(Section::Memory, b"total", mib(memory.ram).bytes());',
+     'catalog.push(Section::Memory, b"total", mib(memory.usable / 4).bytes());'),
     ("journal de service jamais ouvert", RT,
      "LOG.store(u64::from(log), Ordering::Relaxed);",
      "let _ = log;"),
