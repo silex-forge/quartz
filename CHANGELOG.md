@@ -3,6 +3,30 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.18.0 — 2026-12-15 · « Le protocole des blocs »
+
+Le protocole par lequel un client lira un disque, avant le premier pilote
+qui le servira : le système de fichiers peut s'écrire contre lui dès
+maintenant. **Aucun pilote de disque ne le sert encore ; essayé sur l'hôte
+seulement.**
+
+- **`quartz_wire::block`** (étiquette `0x5142_0001`, version 1) : décrire
+  le disque, confier une fenêtre de mémoire (4 Kio à 1 Mio), lire et
+  écrire des blocs entiers dans cette fenêtre, vider les caches, reprendre
+  la fenêtre. `block::Server` chez le pilote (bornes du disque et de la
+  fenêtre vérifiées avant toute action, quatre clients au plus),
+  `block::Client` chez le client (toute réponse vérifiée mot à mot).
+- **Lecture seule par défaut.** Le droit d'écrire est le point d'appel du
+  pilote, pas un mot du message. `block::ReadOnly` est la logique d'un
+  relais, processus à part, qui ne transmet ni écriture ni vidage et
+  efface le drapeau d'écriture de la description : un client qui ne
+  reçoit que le point d'appel du relais ne peut pas écrire, quoi qu'il
+  envoie.
+- **Limites** : le relais sert un client à la fois ; un client mort sans
+  reprendre sa fenêtre la garde ; pas encore de `Link` modèle dans
+  `quartz-rt` (il vient avec le pilote NVMe).
+- **Preuves** : 17 essais dont une campagne ; 21 mutants.
+
 ## 0.17.0 — 2026-12-15 · « Ce qui est branché, et combien de mémoire »
 
 L'application Matériel du bureau montrait des sections USB et Mémoire

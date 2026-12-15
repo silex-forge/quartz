@@ -6,7 +6,8 @@ de l'écran (0.11.0) et de celui de l'inventaire (0.13.0) ; deux sources
 d'entrées depuis 0.14.0 (PS/2 et USB) ; journal de service depuis 0.15.0 ;
 gestionnaire de périphériques, version 1, depuis 0.16.0 ;
 inventaire servi aussi par le pilote xHCI (périphériques USB) et mémoire
-depuis 0.17.0 ; ABI de Basalte 0.8.1 (`7fc4266`).
+depuis 0.17.0 ; blocs, version 1, depuis 0.18.0 (protocole seul : aucun
+pilote de disque ne le sert encore) ; ABI de Basalte 0.8.1 (`7fc4266`).
 
 - Crate des deux côtés : [`quartz-wire`](../../crates/quartz-wire/src/lib.rs)
   (`no_std`, sans `unsafe`, sans allocation, aucun appel au noyau ;
@@ -372,7 +373,67 @@ let irq = registry::take(&mut link, &claim, What::Interrupt)?;   // si claim.int
 - Parcours PCI du démarrage : pas de branchement à chaud, segment 0 et
   bus du premier pont hôte.
 
-## 6. Journal d'un service (`quartz_wire::journal`)
+## 6. Blocs (`quartz_wire::block`, étiquette `0x5142_0001`)
+
+Lire et écrire un disque par blocs entiers. **État en 0.18.0 : le
+protocole et ses deux côtés sont écrits et essayés sur l'hôte ; aucun
+pilote de disque ne le sert encore** (NVMe d'abord, puis virtio-blk).
+Un client peut s'écrire dès maintenant contre `block::Client`.
+
+Les données ne passent pas par les messages : le client confie une fois
+au pilote une **fenêtre**, une mémoire à lui (4 Kio à 1 Mio, pages
+entières, poignée jointe à la demande, droits lire et écrire, que le
+pilote projette). Chaque lecture en remplit une partie, chaque écriture
+en part.
+
+| Demande | Mots | Poignée | Réponse |
+|---|---|---|---|
+| 1, décrire | 1, 0, 0, 0 | — | état, `taille du bloc \| drapeaux << 32`, nombre de blocs, 0 |
+| 2, confier la fenêtre | 2, 0, 0, 0 | la mémoire | état, octets de la fenêtre, 0, 0 |
+| 3, lire | 3, premier bloc, blocs, décalage dans la fenêtre | — | état, 0, 0, 0 |
+| 4, écrire | 4, premier bloc, blocs, décalage | — | état, 0, 0, 0 |
+| 5, vider les caches du disque | 5, 0, 0, 0 | — | état, 0, 0, 0 |
+| 6, reprendre la fenêtre | 6, 0, 0, 0 | — | état, 0, 0, 0 |
+
+États : 0 servi ; 1 demande refusée ; 2 blocs hors du disque, ou aucun
+bloc ; 3 pas de fenêtre, ou transfert qui n'y tient pas ; 4 **lecture
+seule** ; 5 le disque a refusé ou n'a pas répondu ; 6 trop de clients, ou
+fenêtre tenue par un autre. Taille du bloc : 512, 1 024, 2 048 ou 4 096
+octets. Drapeau 1 : ce point d'appel permet d'écrire. Le décalage est un
+multiple de 512. Une demande est servie en entier avant sa réponse ; une
+lecture refusée ou en échec laisse dans la fenêtre un contenu quelconque.
+Une fenêtre confiée de nouveau remplace la précédente.
+
+**Lecture seule par défaut.** Le droit d'écrire n'est pas un mot du
+message, que le client pourrait forger : c'est le point d'appel. Le pilote
+du disque sert lecture et écriture à qui tient **son** point d'appel
+(`endpoint:<pilote>`), que le manifeste ne donne à personne d'autre qu'au
+**relais** : un processus à part (`block::ReadOnly`) qui ne transmet au
+pilote que décrire, confier, lire et reprendre, répond lui-même l'état 4 à
+écrire et à vider, et efface le drapeau d'écriture de la description. Un
+client ordinaire reçoit du manifeste le point d'appel du relais : aucun de
+ses messages n'atteint l'écriture. Écrire demandera, le jour venu, de
+donner à un service nommé le point d'appel du pilote lui-même : une ligne
+du manifeste, visible et distincte.
+
+Le relais sert **un client à la fois** (le pilote ne voit que le relais :
+une fenêtre) ; un second reçoit l'état 6 jusqu'à ce que le premier
+reprenne sa fenêtre. Un client mort sans la reprendre la garde : limite
+connue, à lever avec le pilote.
+
+```rust
+let mut disk = block::Client::open(&mut link)?;      // géométrie, drapeau
+disk.attach(&mut link, window_handle, 64 * 1024)?;   // la fenêtre
+let span = disk.read(&mut link, lba, 8, 0)?;         // 8 blocs au début de la fenêtre
+// les octets sont dans la fenêtre, de span.offset à span.offset + span.bytes
+```
+
+`block::Client::write` et `flush` refusent sans appeler quand la
+description ne porte pas le drapeau. `link` réalise `block::Link`
+(`call(label, mots, Option<poignée>)`) ; le modèle viendra dans
+`quartz-rt` avec le premier pilote.
+
+## 7. Journal d'un service (`quartz_wire::journal`)
 
 Ce n'est pas un protocole entre deux processus, mais c'est ce qu'un
 pilote dit à qui lit la machine. Un noyau livré refuse l'appel de
@@ -397,10 +458,11 @@ de coût par ligne ; une ligne refusée est perdue et comptée par le noyau :
 Les lignes sont celles d'avant, au nom près si la section s'appelle
 autrement que le pilote. Le témoin, programme d'essai, n'a pas `log`.
 
-## 7. Preuves
+## 8. Preuves
 
 | Quoi | Où |
 |---|---|
+| protocole des blocs : bornes du disque et de la fenêtre, lecture seule au serveur et au relais, réponses hostiles | `crates/quartz-wire/tests/blocs.rs` (17 essais, dont une campagne) ; aucun pilote ne le sert encore |
 | identité d'un périphérique USB lue dans 18 octets hostiles ; liste de ce qui est branché, une entrée par port | `crates/quartz-usb/tests/usb.rs`, `crates/quartz-xhci/tests/branches.rs` (5 essais, 1 campagne), `tests/xhci.rs` (nom dit avant le sort, descripteur court) |
 | périphériques USB nommés au journal et servis à l'inventaire, liste à jour au débranchement ; mémoire de la machine | `scripts/essai-pilotes.py … usb` (`xhci: port 5: device 0627:0001 class 00 at 00:03.0`, `witness: usb inventory …`), `… entrees` (`witness: inventory 2 total = 251 MiB`) |
 | registre du gestionnaire : masque, propriété, parts de l'arène, requêtes hostiles | `crates/quartz-wire/tests/registre.rs` (10 essais, 1 campagne) |

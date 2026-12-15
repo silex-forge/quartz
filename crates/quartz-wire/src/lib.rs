@@ -16,6 +16,10 @@
 //! - [`registry`] : ce qu'un pilote reçoit du gestionnaire de périphériques
 //!   pour son contrôleur, et rien de plus ([`registry::Registry`] chez le
 //!   gestionnaire, [`registry::claim`] et [`registry::take`] chez le pilote) ;
+//! - [`block`] : un disque lu et écrit par blocs entiers, dans une fenêtre
+//!   de mémoire du client ([`block::Server`] chez le pilote,
+//!   [`block::Client`] chez le client, [`block::ReadOnly`] dans le relais
+//!   qui ne laisse passer aucune écriture) ;
 //! - [`journal`] : les lignes qu'un service écrit au journal du noyau
 //!   ([`journal::Journal`]), le seul module qui ne parle pas à un autre
 //!   processus.
@@ -31,6 +35,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod block;
 pub mod input;
 pub mod inventory;
 pub mod journal;
