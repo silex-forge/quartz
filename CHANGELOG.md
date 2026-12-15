@@ -3,6 +3,21 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.18.2 — 2026-12-15 · « Le même nom redit »
+
+Correctif trouvé par la porte complète, que les versions 0.17.0 à 0.18.1
+n'avaient pas passée : **ces trois versions ne sont pas à publier seules.**
+
+- **`quartz_xhci::roster`** : un port qui redisait le même nom pouvait
+  faire annoncer un changement de la liste de ce qui est branché alors
+  qu'elle n'avait pas changé (l'entrée était retirée puis reposée à la
+  première place libre). L'entrée est maintenant remplacée à sa place.
+  Effet du défaut : le pilote xHCI refaisait son catalogue d'inventaire
+  pour rien ; aucune ligne fausse n'était servie.
+- Trouvé par la campagne `xhci-branches` à sa taille de porte complète
+  (graine `0xc7b9c3aab9c594cf`) ; un essai fixe le rejoue, deux mutants le
+  gardent.
+
 ## 0.18.1 — 2026-12-15 · « Délai n'est pas erreur »
 
 Version de stabilisation : aucun changement dans le code des crates ni des

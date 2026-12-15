@@ -68,13 +68,18 @@ impl Roster {
         let before = *self;
         match note {
             Note::Identified { port, identity } => {
-                // Un port qui dit un nom porte un périphérique neuf.
-                self.remove(port);
-                self.put(Entry {
+                // Un port qui dit un nom porte un périphérique neuf : il
+                // prend la place de l'ancien, à la même place de la liste
+                // (le même nom redit ne change donc rien).
+                let fresh = Entry {
                     port,
                     identity: Some(identity),
                     state: State::Seen,
-                });
+                };
+                match self.held(port) {
+                    Some(entry) => *entry = fresh,
+                    None => self.put(fresh),
+                }
             }
             Note::Attached {
                 port,
@@ -104,13 +109,15 @@ impl Roster {
 
     /// Pose l'état du périphérique du port ; un périphérique qui n'a pas
     /// dit son nom entre ici, sans identité.
-    fn set(&mut self, port: u8, state: State) {
-        let held = self
-            .entries
+    fn held(&mut self, port: u8) -> Option<&mut Entry> {
+        self.entries
             .iter_mut()
             .flatten()
-            .find(|entry| entry.port == port);
-        match held {
+            .find(|entry| entry.port == port)
+    }
+
+    fn set(&mut self, port: u8, state: State) {
+        match self.held(port) {
             Some(entry) => entry.state = state,
             None => self.put(Entry {
                 port,

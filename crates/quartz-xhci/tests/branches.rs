@@ -117,6 +117,35 @@ fn a_full_list_drops_the_newcomers_and_keeps_its_bound() {
 }
 
 #[test]
+fn the_same_name_said_again_changes_nothing_wherever_the_entry_sits() {
+    let mut roster = Roster::new();
+    let named = |port| Note::Identified {
+        port,
+        identity: MOUSE,
+    };
+    assert!(roster.apply(named(1)));
+    assert!(roster.apply(named(2)));
+    // La première place se libère : l'entrée du port 2 n'y remonte pas.
+    assert!(roster.apply(Note::Gone { port: 1 }));
+    let before = list(&roster);
+    assert!(!roster.apply(named(2)));
+    assert_eq!(list(&roster), before);
+    // Un autre nom au même port : l'entrée change, sans doublon.
+    assert!(roster.apply(Note::Identified {
+        port: 2,
+        identity: Identity {
+            vendor: 0x4242,
+            ..MOUSE
+        },
+    }));
+    assert_eq!(list(&roster).len(), 1);
+    assert_eq!(
+        list(&roster)[0].identity.map(|identity| identity.vendor),
+        Some(0x4242)
+    );
+}
+
+#[test]
 fn fuzz_one_entry_a_port_whatever_the_notes() {
     campaign("xhci-branches", |rng| {
         let mut roster = Roster::new();
