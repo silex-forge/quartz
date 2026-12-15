@@ -6,6 +6,7 @@
 #   scripts/services.sh pilotes
 #   scripts/services.sh pilotes quartz-ps2d/essai-mort
 #   scripts/services.sh pilotes quartz-xhcid/essai-mort
+#   scripts/services.sh pilotes quartz-nvmed/essai-mort
 # Une fonctionnalité se nomme avec son paquet. Résultat :
 # target/essai/<manifeste>/esp (chargeur, noyau d'essai, image) et
 # target/essai/<manifeste>/esp-livre (chargeur et noyau livrés, image).
@@ -32,7 +33,7 @@ export CARGO_TARGET_DIR="$PWD/target/services"
 sep=$'\x1f'
 CARGO_ENCODED_RUSTFLAGS="-C${sep}relocation-model=pie${sep}-C${sep}link-arg=-zseparate-loadable-segments" \
     cargo build --manifest-path services/Cargo.toml --locked --release \
-    --target x86_64-unknown-none -p quartz-ps2d -p quartz-fbd -p quartz-inventory -p quartz-devmgr -p quartz-xhcid -p quartz-witness \
+    --target x86_64-unknown-none -p quartz-ps2d -p quartz-fbd -p quartz-inventory -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-diskd -p quartz-witness \
     ${features:+--features "$features"}
 
 work="target/essai/$name"
@@ -51,6 +52,8 @@ assemble() {
         "quartz-inventory=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-inventory" \
         "quartz-devmgr=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-devmgr" \
         "quartz-xhcid=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-xhcid" \
+        "quartz-nvmed=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-nvmed" \
+        "quartz-diskd=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-diskd" \
         "quartz-witness=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-witness"
 }
 assemble esp target/basalte/target/run/esp target/basalte/target/quartz-out/boot.img

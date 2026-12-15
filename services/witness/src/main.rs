@@ -4,12 +4,13 @@
 //! donne le droit d'appeler les pilotes, dans cet ordre :
 //!
 //! ```text
-//! caps = [endpoint:ps2, endpoint:fb, endpoint:inventory, endpoint:xhci, registry:0x2]
+//! caps = [endpoint:ps2, endpoint:fb, endpoint:inventory, endpoint:xhci, registry:0x8, endpoint:disk]
 //! ```
 //!
 //! Le dernier est un point d'appel vers le gestionnaire de périphériques
-//! dont le masque ne permet que le stockage : le témoin vérifie qu'il n'en
+//! dont le masque ne permet que l'affichage : le témoin vérifie qu'il n'en
 //! obtient ni un contrôleur USB, ni rien d'une fonction qu'il ne tient pas.
+//! Du disque il ne tient que le relais de lecture seule ([`disk`]).
 //!
 //! Il s'abonne aux deux sources d'entrées, PS/2 et USB, avec la même
 //! notification et un bit par source, comme le fera le bureau.
@@ -20,6 +21,8 @@
 //! échoue s'il trouve ainsi des événements que le pilote n'a pas annoncés.
 #![no_std]
 #![no_main]
+
+mod disk;
 
 use basalte_sys::{
     ACCESS_READ, ACCESS_WRITE, Error as SysError, INIT_SELF, MAX_MAP_PAGES, clock_now, memory_map,
@@ -43,6 +46,7 @@ const SCREEN: u64 = 3;
 const INVENTORY: u64 = 4;
 const USB: u64 = 5;
 const REGISTRY: u64 = 6;
+const DISK: u64 = 7;
 
 /// Les sources d'entrées : poignée, bit levé par le pilote, nom au
 /// journal.
@@ -221,7 +225,7 @@ fn list_inventory(endpoint: u64, name: &[u8]) {
 }
 
 /// Le gestionnaire de périphériques ne confie rien hors du masque du
-/// manifeste : ici le stockage seul, et le témoin demande de l'USB.
+/// manifeste : ici l'affichage seul, et le témoin demande de l'USB.
 fn registry_bounds(buffer: &mut Buffer) {
     let mut link = ScreenLink {
         endpoint: REGISTRY,
@@ -229,8 +233,8 @@ fn registry_bounds(buffer: &mut Buffer) {
     };
     let denied = registry::Error::Refused(registry::STATUS_DENIED);
     // Un contrôleur xHCI, que le pilote tient déjà quand il y en a un, et
-    // le pont hôte, que personne ne tient : ni l'un ni l'autre n'est du
-    // stockage.
+    // le pont hôte, que personne ne tient : ni l'un ni l'autre n'est de
+    // l'affichage.
     for class in [0x0C_03_30, 0x06_00_00] {
         if registry::claim(&mut link, class, 0, 1) != Err(denied) {
             fail(b"registry gave a class outside the mask");
@@ -265,6 +269,8 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     screen(&mut buffer);
     list_inventory(INVENTORY, b"");
     registry_bounds(&mut buffer);
+    disk::check(DISK, &mut buffer);
+    list_inventory(DISK, b"disk ");
 
     let Ok(notification) = notification_create() else {
         fail(b"notification")

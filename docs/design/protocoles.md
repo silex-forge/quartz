@@ -375,10 +375,11 @@ let irq = registry::take(&mut link, &claim, What::Interrupt)?;   // si claim.int
 
 ## 6. Blocs (`quartz_wire::block`, étiquette `0x5142_0001`)
 
-Lire et écrire un disque par blocs entiers. **État en 0.18.0 : le
-protocole et ses deux côtés sont écrits et essayés sur l'hôte ; aucun
-pilote de disque ne le sert encore** (NVMe d'abord, puis virtio-blk).
-Un client peut s'écrire dès maintenant contre `block::Client`.
+Lire et écrire un disque par blocs entiers. **État en 0.19.0 : servi sous
+QEMU par le pilote NVMe (`quartz-nvmed`) et, pour tout client ordinaire,
+par le relais de lecture seule (`quartz-diskd`, section `[disk]`,
+`endpoint:disk`). Rien sur matériel réel.** Le format des messages n'a pas
+changé depuis 0.18.0.
 
 Les données ne passent pas par les messages : le client confie une fois
 au pilote une **fenêtre**, une mémoire à lui (4 Kio à 1 Mio, pages
@@ -408,18 +409,33 @@ Une fenêtre confiée de nouveau remplace la précédente.
 message, que le client pourrait forger : c'est le point d'appel. Le pilote
 du disque sert lecture et écriture à qui tient **son** point d'appel
 (`endpoint:<pilote>`), que le manifeste ne donne à personne d'autre qu'au
-**relais** : un processus à part (`block::ReadOnly`) qui ne transmet au
-pilote que décrire, confier, lire et reprendre, répond lui-même l'état 4 à
-écrire et à vider, et efface le drapeau d'écriture de la description. Un
-client ordinaire reçoit du manifeste le point d'appel du relais : aucun de
-ses messages n'atteint l'écriture. Écrire demandera, le jour venu, de
-donner à un service nommé le point d'appel du pilote lui-même : une ligne
-du manifeste, visible et distincte.
+**relais** (`quartz-diskd`), un processus à part. Le relais sert à ses
+propres clients le même protocole avec un `block::Server` construit en
+lecture seule : il répond lui-même l'état 4 à écrire et à vider, avant
+tout autre examen, ne décrit jamais le drapeau d'écriture, et ne demande
+au pilote que décrire, confier et lire (aucun code du relais n'envoie une
+écriture). Un client ordinaire reçoit du manifeste le point d'appel du
+relais : aucun de ses messages n'atteint l'écriture. Écrire demande deux
+choses, visibles et distinctes : un pilote construit avec la
+fonctionnalité `ecriture` (le pilote livré ne l'a pas : il refuse lui
+aussi par l'état 4, et le code qui écrit n'est pas dans son binaire), et
+une ligne de manifeste qui donne à un service nommé le point d'appel du
+pilote lui-même. Aucun manifeste livré ne le fait.
 
-Le relais sert **un client à la fois** (le pilote ne voit que le relais :
-une fenêtre) ; un second reçoit l'état 6 jusqu'à ce que le premier
-reprenne sa fenêtre. Un client mort sans la reprendre la garde : limite
-connue, à lever avec le pilote.
+Le relais sert **quatre clients à la fois**, chacun avec sa fenêtre et
+reconnu par l'étiquette de son point d'appel ; un cinquième reçoit l'état
+6. Un client relancé garde son étiquette : sa nouvelle fenêtre remplace
+l'ancienne. Un client mort sans reprendre sa fenêtre garde sa place
+jusqu'à sa relance : limite connue. Le relais tient auprès du pilote une
+fenêtre à lui (128 Kio) : une lecture y passe puis est recopiée dans celle
+du client, une copie de plus. Un pilote relancé a oublié cette fenêtre :
+le relais la confie de nouveau et rejoue la lecture, une fois ; le client
+ne voit qu'une lecture plus longue. Le relais transmet aussi au pilote les
+demandes d'inventaire (§ 4) : la ligne du disque (section 7) se lit à
+`endpoint:disk`.
+
+(0.18.0 décrivait un relais qui transmettait les messages, `block::ReadOnly`,
+un client à la fois : jamais servi, retiré en 0.19.0.)
 
 ```rust
 let mut disk = block::Client::open(&mut link)?;      // géométrie, drapeau
@@ -430,8 +446,30 @@ let span = disk.read(&mut link, lba, 8, 0)?;         // 8 blocs au début de la 
 
 `block::Client::write` et `flush` refusent sans appeler quand la
 description ne porte pas le drapeau. `link` réalise `block::Link`
-(`call(label, mots, Option<poignée>)`) ; le modèle viendra dans
-`quartz-rt` avec le premier pilote.
+(`call(label, mots, Option<poignée>)`) ; le modèle est
+`quartz_rt::block::BlockLink`, à recopier comme les autres au-dessus de
+son propre `basalte-sys`.
+
+**Le pilote NVMe** (`quartz-nvmed`, section `[nvme]`,
+`caps = [receive, registry:0x2, log]`, `after = [devmgr]`) réclame au
+gestionnaire le premier contrôleur de classe `01.08.02`, le met en service
+sans interruption (une commande à la fois, attendue en relisant la file
+des réponses), et sert l'espace de noms 1 : blocs de 512 à 4 096 octets
+sans métadonnées, 128 Kio par commande au plus (moins si le contrôleur le
+demande), demandes plus longues découpées. Au départ il écrit, sans rien
+du contenu du disque :
+
+```text
+nvme: controller at 00:03.0, QEMU NVMe Ctrl
+nvme: 16384 blocks of 512 bytes, 8 MiB, read-only
+nvme: block 0 read, boot signature present
+nvme: GPT header present
+```
+
+Ce sont les quatre lignes à relever au premier essai sur une machine
+réelle, où le pilote ne fait que cela et servir des lectures. Un
+contrôleur qui répond faux, se tait ou se dit en panne finit le
+processus : relancé, le pilote remet le contrôleur à zéro.
 
 ## 7. Journal d'un service (`quartz_wire::journal`)
 
@@ -462,11 +500,16 @@ autrement que le pilote. Le témoin, programme d'essai, n'a pas `log`.
 
 | Quoi | Où |
 |---|---|
-| protocole des blocs : bornes du disque et de la fenêtre, lecture seule au serveur et au relais, réponses hostiles | `crates/quartz-wire/tests/blocs.rs` (17 essais, dont une campagne) ; aucun pilote ne le sert encore |
-| identité d'un périphérique USB lue dans 18 octets hostiles ; liste de ce qui est branché, une entrée par port | `crates/quartz-usb/tests/usb.rs`, `crates/quartz-xhci/tests/branches.rs` (5 essais, 1 campagne), `tests/xhci.rs` (nom dit avant le sort, descripteur court) |
+| protocole des blocs : bornes du disque et de la fenêtre, serveur en lecture seule, réponses hostiles | `crates/quartz-wire/tests/blocs.rs` (14 essais, dont une campagne) |
+| contrôleur NVMe : mise en service, identification, lecture, écriture, vidage ; contrôleur hostile (tailles absurdes, réponse d'une autre commande, silence, état fatal) sans jamais sortir des pages du pilote | `crates/quartz-nvme/tests/nvme.rs` (14 essais, dont deux campagnes) contre `quartz_banc::nvme` |
+| disque NVMe de QEMU (`-device nvme`, GPT et ext4) lu d'un bout à l'autre à travers le relais, somme comparée à celle de l'image ; écriture et vidage refusés par le relais, image inchangée au bit près | `scripts/essai-pilotes.py … disque` |
+| blocs de 4 096 octets et 16 Kio par commande | `… disque-4k` |
+| pilote NVMe tué pendant une lecture, relancé, retrouvé par le relais, somme juste | `… disque-mort` (pilote construit avec `essai-mort`) |
+| écriture, vidage et relecture par qui tient le point d'appel du pilote, image changée à ces seuls blocs | `… disque-ecrit` (manifeste `ecriture`, pilote et témoin construits avec `ecriture`) |
+| identité d'un périphérique USB lue dans 18 octets hostiles ; liste de ce qui est branché, une entrée par port | `crates/quartz-usb/tests/usb.rs`, `crates/quartz-xhci/tests/branches.rs` (6 essais, 1 campagne), `tests/xhci.rs` (nom dit avant le sort, descripteur court) |
 | périphériques USB nommés au journal et servis à l'inventaire, liste à jour au débranchement ; mémoire de la machine | `scripts/essai-pilotes.py … usb` (`xhci: port 5: device 0627:0001 class 00 at 00:03.0`, `witness: usb inventory …`), `… entrees` (`witness: inventory 2 total = 251 MiB`) |
 | registre du gestionnaire : masque, propriété, parts de l'arène, requêtes hostiles | `crates/quartz-wire/tests/registre.rs` (10 essais, 1 campagne) |
-| contrôleur xHCI confié au seul pilote dont le masque le permet ; refusé à un masque « stockage » ; rien à prendre pour qui ne tient pas la fonction | `scripts/essai-pilotes.py … usb` (lignes `devmgr: … given to mask 00001000` et `witness: registry denies what the mask does not allow`) |
+| contrôleur xHCI confié au seul pilote dont le masque le permet ; refusé à un autre masque (« affichage » depuis 0.19.0) ; rien à prendre pour qui ne tient pas la fonction | `scripts/essai-pilotes.py … usb` (lignes `devmgr: … given to mask 00001000` et `witness: registry denies what the mask does not allow`) |
 | aucune présence USB annoncée avant la fin de la première passe | `scripts/essai-pilotes.py … usb` (refuse `witness: usb present nothing`) |
 | format des événements, file bornée, abonné unique, présence annoncée, demandes refusées, client sous un pilote hostile, modèle de la file sous appelants hostiles | `crates/quartz-wire/tests/entrees.rs` (26 essais, 3 campagnes) |
 | pilote en vie sans contrôleur, « rien de présent » reçu | `scripts/essai-pilotes.py … sans-controleur` |

@@ -31,7 +31,7 @@ use basalte_sys::{
 };
 use quartz_pci::{Address, BarKind, ConfigAccess, Function, inspect, scan};
 use quartz_rt::device::{Config, Functions, PAGE, Tables, device, ecam};
-use quartz_rt::{Buffer, Line, rights, say};
+use quartz_rt::{Buffer, Line, place, rights, say};
 use quartz_wire::registry::{
     Action, FUNCTIONS, Interrupt, LABEL, REGISTERS_MAX, Registry, STATUS_DEVICE, What, granted,
     status,
@@ -68,15 +68,6 @@ struct Roots {
     device: u64,
     arena: u64,
     irq: u64,
-}
-
-fn place(line: Line, address: u16) -> Line {
-    let [bus, low] = address.to_be_bytes();
-    line.hex(bus)
-        .text(b":")
-        .hex(low >> 3)
-        .text(b".")
-        .decimal(u64::from(low & 7))
 }
 
 /// Programme une interruption pour la fonction : MSI-X d'abord (première
@@ -309,12 +300,15 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                     (Some((device, kind)), Some(kept)) => {
                         *kept = Some(device);
                         let bytes = device.registers.1.saturating_mul(PAGE);
+                        // Le masque du manifeste : les 32 bits bas de
+                        // l'étiquette.
+                        let [.., m3, m2, m1, m0] = call.caller.to_be_bytes();
                         place(Line::new().text(b"devmgr: "), address)
                             .text(b" given to mask ")
-                            .hex((call.caller >> 24) as u8)
-                            .hex((call.caller >> 16) as u8)
-                            .hex((call.caller >> 8) as u8)
-                            .hex(call.caller as u8)
+                            .hex(m3)
+                            .hex(m2)
+                            .hex(m1)
+                            .hex(m0)
                             .text(match kind {
                                 Interrupt::MsiX => b", msi-x" as &[u8],
                                 Interrupt::Msi => b", msi",

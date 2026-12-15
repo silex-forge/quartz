@@ -1,0 +1,24 @@
+[package]
+name = "quartz-diskd"
+description = "Service de Basalte : relais de lecture seule entre les clients et le pilote d'un disque"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "quartz-diskd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+basalte-manifest = { path = "../../target/basalte/lib/manifest" }
+basalte-sys = { path = "../../target/basalte/user/sys" }
+quartz-rt = { path = "../rt" }
+quartz-wire = { path = "../../crates/quartz-wire" }
+
+[lints]
+workspace = true

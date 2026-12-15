@@ -3,6 +3,54 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.19.0 — 2026-12-15 · « Un disque, en lecture seule »
+
+Le premier pilote de disque : NVMe, derrière le gestionnaire de
+périphériques, servi aux clients par un relais de lecture seule. **Sous
+QEMU seulement (`-device nvme`) : rien n'a tourné sur un disque réel.**
+
+- **`quartz-nvme`** (crate) et **`quartz-nvmed`** (service, section
+  `[nvme]`, `caps = [receive, registry:0x2, log]`) : arrêt du contrôleur,
+  files d'administration, identification, une file d'entrées-sorties,
+  lecture de l'espace de noms 1 ; une commande à la fois, sans
+  interruption. Au départ le pilote écrit le modèle, la taille, si le
+  bloc 0 porte la signature d'amorce et si le bloc 1 est un en-tête GPT,
+  rien du contenu : c'est tout ce que fera le premier essai sur une
+  machine réelle, avec servir des lectures.
+- **Lecture seule par défaut, deux fois.** Le pilote livré refuse
+  d'écrire et de vider : ce code n'entre dans le binaire qu'avec la
+  fonctionnalité `ecriture`. Et son point d'appel, qui est le droit
+  d'écrire, n'est donné qu'au relais.
+- **`quartz-diskd`** (section `[disk]`) : le relais. Un `block::Server` en
+  lecture seule devant le pilote, quatre clients, une fenêtre à lui de
+  128 Kio ; un pilote relancé est retrouvé et la lecture rejouée. C'est
+  `endpoint:disk` qu'un client reçoit ; la ligne du disque dans
+  l'inventaire (section 7) s'y lit aussi.
+- **Contrôleur hostile** : tailles de file, de bloc, de disque et de
+  transfert bornées ou refusées, réponse d'une autre commande, silence et
+  état fatal cassent le contrôleur pour de bon (le processus finit, il est
+  relancé). Prouvé contre un contrôleur simulé, pas sous QEMU, qui ne
+  ment pas.
+- **Protocole des blocs : format inchangé.** `block::ReadOnly` et
+  `Relayed` (relais qui transmettait les messages, un client à la fois,
+  jamais servi) sont retirés de `quartz-wire` ; `quartz_rt::block` donne
+  le lien modèle (`BlockLink`) et ce que partagent pilote et relais.
+- **Scénarios** : `disque` (GPT et ext4 lus d'un bout à l'autre à travers
+  le relais, somme comparée à l'image, écriture et vidage refusés, image
+  inchangée), `disque-4k` (blocs de 4 096 octets, 16 Kio par commande),
+  `disque-mort` (pilote tué pendant une lecture), `disque-ecrit`
+  (manifeste `ecriture` : seize blocs écrits, vidés, relus, retrouvés
+  dans l'image, rien d'autre n'y change).
+- Le témoin passe au masque `registry:0x8` (le `0x2` est celui du pilote
+  NVMe) ; `check.sh` vérifie maintenant par clippy **tous** les services
+  et leurs fonctionnalités (`devmgr`, `inventory` et `xhci` ne l'étaient
+  pas : cinq fautes de style corrigées, aucun changement de comportement).
+- Correction d'un document : `protocoles.md` comptait 5 essais dans
+  `branches.rs` en 0.18.2, il y en a 6.
+- **Limites** : espace de noms 1 seul ; pas d'interruption ; blocs sans
+  métadonnées ; un seul contrôleur ; une copie de plus par le relais ;
+  virtio-blk et AHCI restent à écrire.
+
 ## 0.18.2 — 2026-12-15 · « Le même nom redit »
 
 Correctif trouvé par la porte complète, que les versions 0.17.0 à 0.18.1

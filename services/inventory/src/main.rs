@@ -143,10 +143,10 @@ fn threads(view: &mut CopyView<'_>) -> Option<u64> {
 /// Les signatures des tables présentes, quinze par ligne.
 fn tables(catalog: &mut Catalog, view: &CopyView<'_>) {
     let mut line = Line::new();
-    let mut held = 0;
+    let mut held = 0u32;
     for table in view.tables() {
         line = line.text(&table.signature).text(b" ");
-        held += 1;
+        held = held.saturating_add(1);
         if held == 15 {
             catalog.push(Section::Acpi, b"tables", line.bytes().trim_ascii());
             line = Line::new();

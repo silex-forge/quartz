@@ -9,6 +9,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+quartz-nvme.workspace = true
 quartz-pci.workspace = true
 quartz-virtio.workspace = true
 quartz-xhci.workspace = true

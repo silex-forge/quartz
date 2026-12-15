@@ -12,9 +12,9 @@
 use quartz_essai::campaign;
 use quartz_wire::block::{
     Action, CLIENTS, Client, Error, FLAG_WRITABLE, Geometry, LABEL, Link, OP_ATTACH, OP_DETACH,
-    OP_FLUSH, OP_INFO, OP_READ, OP_WRITE, ReadOnly, Relayed, STATUS_BAD_REQUEST, STATUS_BUSY,
-    STATUS_DEVICE, STATUS_NO_WINDOW, STATUS_OK, STATUS_OUT_OF_RANGE, STATUS_READ_ONLY, Server,
-    Span, WINDOW_MAX, WINDOW_MIN, done, status,
+    OP_FLUSH, OP_INFO, OP_READ, OP_WRITE, STATUS_BAD_REQUEST, STATUS_BUSY, STATUS_DEVICE,
+    STATUS_NO_WINDOW, STATUS_OK, STATUS_OUT_OF_RANGE, STATUS_READ_ONLY, Server, Span, WINDOW_MAX,
+    WINDOW_MIN, done, status,
 };
 use quartz_wire::{Call, Words};
 
@@ -326,117 +326,6 @@ fn a_done_action_is_answered_by_its_state_alone() {
     assert_eq!(done(false), [STATUS_DEVICE, 0, 0, 0]);
 }
 
-#[test]
-fn the_relay_lets_no_write_through() {
-    let relay = ReadOnly::new();
-    let read_only = Relayed::Reply(status(STATUS_READ_ONLY));
-    for words in [
-        [OP_WRITE, 0, 1, 0],
-        [OP_WRITE, u64::MAX, u64::MAX, u64::MAX],
-        [OP_FLUSH, 0, 0, 0],
-        [OP_FLUSH, 9, 9, 9],
-    ] {
-        for handles in [0, 1, 7] {
-            assert_eq!(relay.decide(&call(7, words, handles)), read_only);
-        }
-    }
-    // Un détenteur n'y change rien.
-    let mut relay = ReadOnly::new();
-    let attach = call(7, [OP_ATTACH, 0, 0, 0], 1);
-    assert_eq!(relay.decide(&attach), Relayed::Forward);
-    relay.answer(&attach, Some([STATUS_OK, 4096, 0, 0]));
-    assert_eq!(relay.decide(&call(7, [OP_WRITE, 0, 1, 0], 0)), read_only);
-    assert_eq!(relay.decide(&call(7, [OP_FLUSH, 0, 0, 0], 0)), read_only);
-}
-
-#[test]
-fn the_relay_serves_one_holder_and_describes_to_all() {
-    let mut relay = ReadOnly::new();
-    let no_window = Relayed::Reply(status(STATUS_NO_WINDOW));
-    // Sans détenteur : décrire et confier passent, lire non.
-    assert_eq!(
-        relay.decide(&call(7, [OP_INFO, 0, 0, 0], 0)),
-        Relayed::Forward
-    );
-    assert_eq!(relay.decide(&call(7, [OP_READ, 0, 1, 0], 0)), no_window);
-    assert_eq!(relay.decide(&call(7, [OP_DETACH, 0, 0, 0], 0)), no_window);
-    let attach = call(7, [OP_ATTACH, 0, 0, 0], 1);
-    assert_eq!(relay.decide(&attach), Relayed::Forward);
-    // Une fenêtre que le pilote refuse ne fait pas un détenteur.
-    assert_eq!(
-        relay.answer(&attach, Some(status(STATUS_BAD_REQUEST))),
-        status(STATUS_BAD_REQUEST)
-    );
-    assert_eq!(relay.decide(&call(7, [OP_READ, 0, 1, 0], 0)), no_window);
-    assert_eq!(relay.answer(&attach, None), status(STATUS_DEVICE));
-    assert_eq!(relay.decide(&call(7, [OP_READ, 0, 1, 0], 0)), no_window);
-    assert_eq!(
-        relay.answer(&attach, Some([STATUS_OK, 8192, 0, 0])),
-        [STATUS_OK, 8192, 0, 0]
-    );
-    assert_eq!(
-        relay.decide(&call(7, [OP_READ, 5, 1, 0], 0)),
-        Relayed::Forward
-    );
-    // Un autre : décrire, rien de plus.
-    assert_eq!(
-        relay.decide(&call(8, [OP_INFO, 0, 0, 0], 0)),
-        Relayed::Forward
-    );
-    assert_eq!(
-        relay.decide(&call(8, [OP_ATTACH, 0, 0, 0], 1)),
-        Relayed::Reply(status(STATUS_BUSY))
-    );
-    assert_eq!(relay.decide(&call(8, [OP_READ, 5, 1, 0], 0)), no_window);
-    assert_eq!(relay.decide(&call(8, [OP_DETACH, 0, 0, 0], 0)), no_window);
-    // Le détenteur relancé confie de nouveau.
-    assert_eq!(relay.decide(&attach), Relayed::Forward);
-    // Il reprend : la place est libre, quoi que dise le pilote.
-    let detach = call(7, [OP_DETACH, 0, 0, 0], 0);
-    assert_eq!(relay.decide(&detach), Relayed::Forward);
-    assert_eq!(relay.answer(&detach, None), status(STATUS_DEVICE));
-    assert_eq!(relay.decide(&call(7, [OP_READ, 5, 1, 0], 0)), no_window);
-    assert_eq!(
-        relay.decide(&call(8, [OP_ATTACH, 0, 0, 0], 1)),
-        Relayed::Forward
-    );
-}
-
-#[test]
-fn the_relay_refuses_what_is_not_of_the_protocol_and_hides_the_write_flag() {
-    let mut relay = ReadOnly::new();
-    let bad = Relayed::Reply(status(STATUS_BAD_REQUEST));
-    let mut other = call(7, [OP_INFO, 0, 0, 0], 0);
-    other.label = LABEL + 1;
-    assert_eq!(relay.decide(&other), bad);
-    let mut bytes = call(7, [OP_INFO, 0, 0, 0], 0);
-    bytes.bytes = 3;
-    assert_eq!(relay.decide(&bytes), bad);
-    for (words, handles) in [
-        ([0, 0, 0, 0], 0),
-        ([9, 0, 0, 0], 0),
-        ([OP_INFO, 0, 1, 0], 0),
-        ([OP_INFO, 0, 0, 0], 1),
-        ([OP_ATTACH, 0, 0, 0], 0),
-        ([OP_ATTACH, 1, 0, 0], 1),
-        ([OP_READ, 0, 1, 0], 1),
-        ([OP_DETACH, 0, 0, 1], 0),
-    ] {
-        assert_eq!(relay.decide(&call(7, words, handles)), bad, "{words:?}");
-    }
-    let info = call(7, [OP_INFO, 0, 0, 0], 0);
-    assert_eq!(
-        relay.answer(&info, Some([STATUS_OK, 512 | FLAG_WRITABLE << 32, 1000, 0])),
-        [STATUS_OK, 512, 1000, 0]
-    );
-    // Une réponse qui n'est pas une description passe telle quelle : le
-    // client la jugera.
-    assert_eq!(
-        relay.answer(&info, Some([STATUS_OK, 1 << 32, 2, 3])),
-        [STATUS_OK, 1 << 32, 2, 3]
-    );
-}
-
 /// Un pilote en mémoire : le serveur, un disque, les fenêtres des places.
 struct Driver {
     server: Server,
@@ -516,34 +405,6 @@ impl Link for Direct<'_> {
     }
 }
 
-/// Lien d'un client vers le pilote à travers le relais (étiquette 3 chez
-/// le pilote).
-struct Through<'a> {
-    relay: &'a mut ReadOnly,
-    driver: &'a mut Driver,
-    caller: u64,
-    forwarded: usize,
-}
-
-impl Link for Through<'_> {
-    type Error = ();
-
-    fn call(&mut self, label: u32, words: Words, window: Option<u64>) -> Result<Words, ()> {
-        let mut request = call(self.caller, words, u8::from(window.is_some()));
-        request.label = label;
-        Ok(match self.relay.decide(&request) {
-            Relayed::Reply(words) => words,
-            Relayed::Forward => {
-                self.forwarded += 1;
-                let mut onward = request;
-                onward.caller = 3;
-                let reply = self.driver.serve(&onward);
-                self.relay.answer(&request, Some(reply))
-            }
-        })
-    }
-}
-
 #[test]
 fn a_client_reads_and_writes_through_its_window() {
     let mut driver = Driver::new(true);
@@ -606,6 +467,53 @@ fn a_client_reads_and_writes_through_its_window() {
     );
 }
 
+/// Lien qui compte ses appels vers un pilote.
+struct Counted<'a> {
+    driver: &'a mut Driver,
+    calls: usize,
+}
+
+impl Link for Counted<'_> {
+    type Error = ();
+
+    fn call(&mut self, label: u32, words: Words, window: Option<u64>) -> Result<Words, ()> {
+        self.calls += 1;
+        Direct(self.driver).call(label, words, window)
+    }
+}
+
+#[test]
+fn a_client_of_a_read_only_disk_refuses_to_write_without_sending() {
+    // Le disque que décrit le relais : pas de drapeau d'écriture.
+    let mut driver = Driver::new(false);
+    driver.offered = 8192;
+    let before = driver.disk.clone();
+    let mut link = Counted {
+        driver: &mut driver,
+        calls: 0,
+    };
+    let mut client = Client::open(&mut link).unwrap();
+    assert!(!client.writable());
+    client.attach(&mut link, 42, 8192).unwrap();
+    client.read(&mut link, 20, 2, 0).unwrap();
+    let sent = link.calls;
+    assert_eq!(
+        client.write(&mut link, 0, 1, 0),
+        Err(Error::Invalid(STATUS_READ_ONLY))
+    );
+    assert_eq!(
+        client.flush(&mut link),
+        Err(Error::Invalid(STATUS_READ_ONLY))
+    );
+    assert_eq!(link.calls, sent);
+    // Un client malhonnête envoie quand même : le serveur refuse.
+    for words in [[OP_WRITE, 0, 1, 0], [OP_FLUSH, 0, 0, 0]] {
+        assert_eq!(link.call(LABEL, words, None), Ok(status(STATUS_READ_ONLY)));
+    }
+    assert_eq!(link.driver.writes, 0);
+    assert_eq!(link.driver.disk, before);
+}
+
 #[test]
 fn a_client_refuses_a_window_it_cannot_offer_or_that_the_driver_miscounts() {
     let mut driver = Driver::new(true);
@@ -626,51 +534,6 @@ fn a_client_refuses_a_window_it_cannot_offer_or_that_the_driver_miscounts() {
         client.attach(&mut link, 42, 8192),
         Err(Error::Refused(STATUS_BAD_REQUEST))
     );
-}
-
-#[test]
-fn through_the_relay_a_client_reads_and_nothing_is_ever_written() {
-    let mut driver = Driver::new(true);
-    driver.offered = 8192;
-    let before = driver.disk.clone();
-    let mut relay = ReadOnly::new();
-    let mut link = Through {
-        relay: &mut relay,
-        driver: &mut driver,
-        caller: 7,
-        forwarded: 0,
-    };
-    let mut client = Client::open(&mut link).unwrap();
-    assert_eq!(client.geometry(), disk());
-    assert!(!client.writable());
-    client.attach(&mut link, 42, 8192).unwrap();
-    client.read(&mut link, 20, 2, 0).unwrap();
-    assert_eq!(
-        link.driver.windows[0][..1024],
-        link.driver.disk[20 * 512..22 * 512]
-    );
-    // Le client honnête refuse d'écrire sans rien envoyer.
-    let forwarded = link.forwarded;
-    assert_eq!(
-        client.write(&mut link, 0, 1, 0),
-        Err(Error::Invalid(STATUS_READ_ONLY))
-    );
-    assert_eq!(
-        client.flush(&mut link),
-        Err(Error::Invalid(STATUS_READ_ONLY))
-    );
-    // Le client malhonnête envoie quand même : le relais ne transmet pas.
-    for words in [
-        [OP_WRITE, 0, 1, 0],
-        [OP_FLUSH, 0, 0, 0],
-        [OP_WRITE, 20, 2, 0],
-    ] {
-        assert_eq!(link.call(LABEL, words, None), Ok(status(STATUS_READ_ONLY)));
-    }
-    assert_eq!(link.forwarded, forwarded);
-    client.detach(&mut link).unwrap();
-    assert_eq!(link.driver.writes, 0);
-    assert_eq!(link.driver.disk, before);
 }
 
 /// Lien qui répond toujours ces mots.
@@ -752,7 +615,6 @@ fn any_call_leads_to_a_transfer_inside_the_disk_and_the_window() {
         let geometry = Geometry::new(512 << rng.below(4), rng.below(5000) + 1).unwrap();
         let writable = rng.chance(1, 2);
         let mut server = Server::new(geometry, writable);
-        let mut relay = ReadOnly::new();
         let mut windows = [0u64; CLIENTS];
         for _ in 0..40 {
             let small = |rng: &mut quartz_essai::XorShift| match rng.below(4) {
@@ -777,15 +639,6 @@ fn any_call_leads_to_a_transfer_inside_the_disk_and_the_window() {
             if rng.chance(1, 50) {
                 request.bytes = 1;
             }
-            // Le relais ne transmet jamais ce qui écrit.
-            if relay.decide(&request) == Relayed::Forward {
-                assert!(!matches!(request.words[0], OP_WRITE | OP_FLUSH));
-                assert_eq!(request.label, LABEL);
-                let reply = rng
-                    .chance(4, 5)
-                    .then(|| [rng.below(3), rng.next_u64(), 0, 0]);
-                relay.answer(&request, reply);
-            }
             match server.decide(&request) {
                 Action::Attach { slot, caller } => {
                     assert_eq!(caller, request.caller);
@@ -797,7 +650,10 @@ fn any_call_leads_to_a_transfer_inside_the_disk_and_the_window() {
                     let reply = server.attached(slot, caller, bytes);
                     windows[slot] = if reply[0] == STATUS_OK { bytes } else { 0 };
                 }
-                Action::Read { slot, span } | Action::Write { slot, span } => {
+                action @ (Action::Read { slot, span } | Action::Write { slot, span }) => {
+                    // Un serveur en lecture seule n'écrit jamais : c'est
+                    // tout ce qui garde le disque derrière le relais.
+                    assert!(writable || matches!(action, Action::Read { .. }));
                     assert_eq!(request.label, LABEL);
                     assert!(span.blocks >= 1);
                     assert!(span.lba + u64::from(span.blocks) <= geometry.blocks());

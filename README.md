@@ -5,7 +5,7 @@ un système d'exploitation écrit en Rust autour du micro-noyau à capacités
 Basalte (x86_64, UEFI). Chaque pilote vit **hors du noyau**, dans son propre
 processus confiné, avec les seuls droits de son périphérique.
 
-**État : 0.18.2 — le service PS/2 et le service xHCI (claviers et souris USB du protocole de démarrage, sur les ports racine) servent un autre processus par messages, sur Basalte, sous QEMU, et lui disent ce qu'ils ont trouvé (clavier, pointeur, ou rien) ; un service d'inventaire liste le processeur, la mémoire, les tables ACPI et les fonctions PCI, et le pilote xHCI les périphériques USB branchés ; le pilote de l'écran confie le tampon à son client ; sous un noyau livré, les pilotes écrivent leurs lignes par leur journal de service ; un gestionnaire de périphériques tient seul les racines du matériel et confie au pilote xHCI les registres, l'interruption et la part d'arène DMA de son contrôleur, rien d'autre. Le protocole des blocs est écrit, sans pilote de disque encore. Sur un portable réel (essai de l'assemblage, 0.16.0), le pilote xHCI a reçu deux contrôleurs et une souris USB a servi de pointeur ; clavier USB, débranchement et relance n'y sont pas essayés.** Le
+**État : 0.19.0 — le service PS/2 et le service xHCI (claviers et souris USB du protocole de démarrage, sur les ports racine) servent un autre processus par messages, sur Basalte, sous QEMU, et lui disent ce qu'ils ont trouvé (clavier, pointeur, ou rien) ; un service d'inventaire liste le processeur, la mémoire, les tables ACPI et les fonctions PCI, et le pilote xHCI les périphériques USB branchés ; le pilote de l'écran confie le tampon à son client ; sous un noyau livré, les pilotes écrivent leurs lignes par leur journal de service ; un gestionnaire de périphériques tient seul les racines du matériel et confie au pilote xHCI les registres, l'interruption et la part d'arène DMA de son contrôleur, rien d'autre. Un pilote NVMe sert un disque par le protocole des blocs, sous QEMU seulement, et un relais de lecture seule le sert aux clients ordinaires : le pilote livré ne sait pas écrire, et rien n'a tourné sur un disque réel. Sur un portable réel (essai de l'assemblage, 0.16.0), le pilote xHCI a reçu deux contrôleurs et une souris USB a servi de pointeur ; clavier USB, débranchement et relance n'y sont pas essayés.** Le
 service de l'écran est écrit mais attend un droit que Basalte ne donne pas
 encore. Les autres jalons (Q.1, Q.2, Q.5 à Q.7) sont de la logique testée
 sur l'hôte, sans processus encore.
@@ -24,7 +24,8 @@ mutants, Miri) :
 | `quartz-virtio-blk` | Disque virtio : configuration vérifiée (capacité, taille de bloc), requêtes de lecture, d'écriture et de vidage refusées ici si elles sortent de la capacité, regroupées (une seule notification par lot), résultat accepté seulement avec la longueur exacte et un octet d'état connu, effacé avant la soumission ; disque cassé au premier mensonge ; aucune allocation |
 | `quartz-virtio-input` | Entrée virtio : file des événements (tampons de 8 octets offerts, repris avec la longueur exacte, rendus), décodage des codes de Linux en touches (usages USB HID, les mêmes que `quartz-ps2`), boutons, mouvements relatifs cumulés par paquet, position absolue ramenée à 0..65 535 ; débordement annoncé = tout est relâché ; aucune allocation |
 | `quartz-hid` | Vocabulaire commun des pilotes d'entrée : `Key` (usage USB HID) et `Transition` |
-| `quartz-wire` | Protocoles de messages entre un pilote et son client, des deux côtés et sans appel au noyau : blocs (0.18.0 : disque lu et écrit par blocs dans une fenêtre de mémoire du client, relais de lecture seule qui ne transmet aucune écriture ; aucun pilote ne le sert encore), entrées (abonné unique, file bornée à 256 événements, « perdu » au débordement, client qui se réabonne seul) et écran (tampon confié à un seul détenteur, mode vérifié contre la mémoire reçue) ; chaque côté tient l'autre pour hostile ; aucune allocation |
+| `quartz-wire` | Protocoles de messages entre un pilote et son client, des deux côtés et sans appel au noyau : blocs (disque lu et écrit par blocs dans une fenêtre de mémoire du client ; un serveur en lecture seule refuse d'écrire avant tout autre examen : c'est celui du relais ; servi depuis 0.19.0), entrées (abonné unique, file bornée à 256 événements, « perdu » au débordement, client qui se réabonne seul) et écran (tampon confié à un seul détenteur, mode vérifié contre la mémoire reçue) ; chaque côté tient l'autre pour hostile ; aucune allocation |
+| `quartz-nvme` | Contrôleur NVMe, derrière un trait `Host` (registres, pages DMA) : arrêt, files d'administration, identification du contrôleur et de l'espace de noms 1, une file d'entrées-sorties, lire, écrire et vider, une commande à la fois, sans interruption ; le contrôleur est tenu pour hostile (attentes bornées, réponse d'une autre commande, silence ou état fatal : cassé pour de bon ; tailles annoncées bornées ou refusées) ; essayé contre un contrôleur simulé qui refuse toute adresse hors des pages du pilote |
 | `quartz-usb` | USB, côté hôte, sans matériel : requêtes de contrôle standard, descripteur de configuration lu comme une donnée hostile (512 octets au plus, deux interfaces HID du protocole de démarrage retenues, avec leur point de terminaison d'interruption entrant), rapports de démarrage du clavier (touches enfoncées et relâchées par différence, dépassement `ErrorRollOver` ignoré) et de la souris (boutons, mouvement, molette) ; aucune allocation |
 | `quartz-xhci` | Contrôleur hôte xHCI, derrière un trait `Host` (registres, pages DMA, attente) : reprise au micrologiciel, arrêt, remise à zéro, anneaux de commandes, d'événements et de transferts, ports racine, mise en service d'un périphérique (adresse, descripteurs, configuration, protocole de démarrage), rapports rendus en touches et en mouvements, débranchement qui relâche tout ; huit périphériques d'entrée au plus, pas de concentrateur ; toute attente est bornée, tout ce que le contrôleur écrit est tenu pour hostile, et il ne reçoit que des adresses des pages du pilote ; aucune allocation |
 | `quartz-essai` | Banc d'essai : générateur déterministe, campagnes de fuzzing aléatoires et campagnes guidées par des marques déclarées (dépendance de développement seulement) |
@@ -38,6 +39,8 @@ Ce qui tourne sur Basalte, prouvé par un scénario QEMU :
 | `quartz-fbd` (`services/fb`) | Pilote du tampon d'écran : reçoit le tampon cédé par le noyau et le confie au premier client qui le demande, à lui seul (`quartz_wire::screen`) | `scripts/essai-pilotes.py … ecran` (vert depuis 0.15.0, Basalte 0.7.15 pose le droit `TRANSFER`, exigence QB-15) : le témoin reçoit le tampon, le peint, la capture de l'écran le montre, une seconde demande du même détenteur est servie ; refus d'un second client : hôte seulement |
 | `quartz-devmgr` (`services/devmgr`) | Gestionnaire de périphériques, section `[devmgr]` du manifeste : seul à tenir `acpi`, `device-root`, `dma` et `irq-root`. Il parcourt le PCI et, à un pilote qui tient `registry:<masque>` et pour une fonction dont le masque permet la classe, valide décodage et maîtrise du bus, programme MSI-X ou MSI, et confie par messages la mémoire des registres, l'interruption (droit de recevoir seul) et une part de l'arène DMA (`quartz_wire::registry`). Sans IOMMU, le contrôleur lui-même reste libre d'écrire toute la mémoire | `scripts/essai-pilotes.py … usb` : le contrôleur est confié au pilote xHCI (`devmgr: 00:03.0 given to mask 00001000, msi-x`) et refusé au témoin, dont le masque dit « stockage » ; `scripts/mutants-services.py` |
 | `quartz-xhcid` (`services/xhci`) | Pilote xHCI (`caps = [receive, registry:0x1000, log]`, aucune racine du matériel) : réclame au gestionnaire les contrôleurs (classe `0c.03.30`, quatre au plus), en reçoit les registres, 309 pages de l'arène DMA et une interruption déjà programmée (MSI-X, sinon MSI, sinon relecture toutes les 8 ms ; une interruption qui se tait est abandonnée pour la relecture), n'annonce ce qui est branché qu'une fois sa première passe finie (0,4 à 0,5 s sous QEMU), écrit qui est chaque périphérique (`xhci: port 5: device 0627:0001 class 00 at 00:03.0`) et en sert la liste par le protocole de l'inventaire (section USB, 0.17.0), et sert son abonné comme le pilote PS/2 (`quartz_wire::input`) ; pendant la mise en service d'un port il continue de répondre | `scripts/essai-pilotes.py … usb`, `usb-msi`, `usb-scrute` : sous QEMU (`qemu-xhci`, `usb-kbd`, `usb-mouse`), quatre touches, un mouvement, un bouton et la molette reçus par un autre processus, souris débranchée puis rebranchée ; `usb-mort` : pilote tué, relancé, client réabonné ; **rien sur un contrôleur réel** |
+| `quartz-nvmed` (`services/nvme`) | Pilote NVMe (`caps = [receive, registry:0x2, log]`, aucune racine du matériel) : réclame au gestionnaire le premier contrôleur de classe `01.08.02`, en reçoit les registres et 38 pages de l'arène DMA, écrit au journal ce qu'il a lu sans rien du contenu (modèle, taille, signature du bloc 0, en-tête GPT) et sert le disque par `quartz_wire::block`. **Livré en lecture seule** : écrire et vider n'existent que construit avec `ecriture`, et seulement pour qui tient son point d'appel | `scripts/essai-pilotes.py … disque`, `disque-4k`, `disque-mort`, `disque-ecrit` |
+| `quartz-diskd` (`services/disk`) | Relais de lecture seule, section `[disk]` (`caps = [receive, endpoint:nvme, log]`) : le seul à tenir le point d'appel du pilote ; sert quatre clients, refuse d'écrire et de vider, retrouve un pilote relancé, transmet la ligne d'inventaire du disque. C'est `endpoint:disk` qu'un client reçoit | les mêmes |
 | `quartz-witness` (`services/witness`) | Programme d'essai, jamais livré : il tient la place du compositeur dans les scénarios | — |
 
 Les limites : le seul client est le témoin des scénarios, pas encore un
@@ -51,11 +54,12 @@ l'écran n'est prouvé que sur l'hôte. Voir « Services » plus bas et
 
 Ce qui **n'existe pas** :
 
-- aucun processus pilote virtio, aucun pilote de disque (NVMe, AHCI,
-  virtio-blk : à venir) : le protocole des blocs (`quartz_wire::block`,
-  0.18.0) est écrit et essayé sur l'hôte, mais **aucun service ne le sert
-  encore**, ni pilote ni relais de lecture seule ; et aucun client n'a
-  encore reçu l'écran de son service ;
+- aucun processus pilote virtio, aucun pilote AHCI ni virtio-blk ; le
+  pilote NVMe **n'a jamais tourné sur un disque réel**, ne sert que
+  l'espace de noms 1, sans interruption (une commande à la fois), et
+  l'écriture n'a été jouée que sous QEMU, sur une image d'essai ; le seul
+  client du relais est le témoin (aucun système de fichiers) ; et aucun
+  client n'a encore reçu l'écran de son service ;
 - côté USB : les concentrateurs (un périphérique derrière un
   concentrateur, interne ou non, n'est pas vu), les pavés tactiles I2C,
   les tablettes à position absolue, tout ce qui n'est pas un clavier ou
@@ -64,7 +68,7 @@ Ce qui **n'existe pas** :
 - les descripteurs indirects et la file compacte de virtio (refusés à la
   négociation, par décision) ; les capacités PCI étendues ; les pilotes
   virtio de bloc, d'entrée et d'affichage en processus (jalons Q.6 à
-  Q.8) ; NVMe, AHCI ;
+  Q.8) ; AHCI ;
 - ce que Basalte doit encore offrir pour qu'un pilote vive hors du noyau :
   voir [les exigences pour Basalte](docs/design/exigences-basalte.md) ;
 - aucune mesure : les seuils du placement des pilotes (K-A1 à K-A6) ne se
@@ -124,7 +128,7 @@ du code `unsafe` (rappels de `sancov`) : refusé ici.
 ### Mutants
 
 `scripts/mutants.py` tient une liste de défauts écrits à la main (une borne
-retirée, un refus neutralisé, une ligne de table faussée : 249 à cette
+retirée, un refus neutralisé, une ligne de table faussée : 273 à cette
 version). Chacun est joué sur une copie des sources dans `target/mutants/`,
 avec un plafond d'espace d'adressage et un délai ; les tests de sa crate
 doivent échouer. La porte échoue si un mutant survit, si son motif a disparu,
@@ -207,6 +211,19 @@ python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilote
 # Relance : le pilote xHCI meurt sur F12, son client se réabonne seul.
 scripts/services.sh pilotes quartz-xhcid/essai-mort
 python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilotes/travail usb-mort
+
+# Disque NVMe (GPT et ext4) lu d'un bout à l'autre à travers le relais de
+# lecture seule, écriture refusée, image inchangée ; blocs de 4 Kio.
+python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilotes/travail disque
+python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilotes/travail disque-4k
+
+# Relance : le pilote NVMe meurt pendant une lecture, le relais le retrouve.
+scripts/services.sh pilotes quartz-nvmed/essai-mort
+python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilotes/travail disque-mort
+
+# Écriture : pilote et témoin construits pour écrire, manifeste à part.
+scripts/services.sh ecriture quartz-nvmed/ecriture quartz-witness/ecriture
+python3 -I scripts/essai-pilotes.py target/essai/ecriture/esp target/essai/ecriture/travail disque-ecrit
 
 # Le scénario devient-il rouge quand le pilote est abîmé ? (sur une copie)
 python3 -I scripts/mutants-services.py

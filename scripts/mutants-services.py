@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Mutants des services : le scénario QEMU doit devenir rouge quand le
-pilote PS/2 ou le pilote xHCI est abîmé.
+"""Mutants des services : le scénario QEMU doit devenir rouge quand un
+pilote, le relais du disque ou ce qu'ils partagent est abîmé.
 
 Usage : mutants-services.py   (QUARTZ_MUTANT_PREMIER=n pour reprendre au mutant n)
 
 Travaille sur une copie du dépôt dans `target/mutants-services/` (le dépôt
-n'est jamais modifié) : la copie intacte doit passer le scénario
-`entrees`, le scénario `usb` et le scénario `livre`, puis chaque mutant,
-appliqué seul, doit faire échouer le sien (`entrees` pour le pilote PS/2,
-`usb` pour le pilote xHCI, `livre` pour le journal de service). Un mutant qui passe est un survivant : le scénario ne voit pas ce
+n'est jamais modifié) : la copie intacte doit passer les scénarios
+`INTACT`, puis chaque mutant, appliqué seul, doit faire échouer le sien
+(celui de son fichier dans `VARIANTS`, ou celui que `OTHER` lui donne ;
+`SETUPS` dit le manifeste et les fonctionnalités des scénarios qui ne se
+jouent pas sur la construction ordinaire). Un mutant qui passe est un
+survivant : le scénario ne voit pas ce
 défaut. Un mutant qui ne se construit pas est une erreur de cette liste.
 
 Commande lourde (compilations, QEMU) : sur une machine partagée, à lancer
@@ -28,8 +30,25 @@ RT = "services/rt/src/lib.rs"
 DEVMGR = "services/devmgr/src/main.rs"
 INVENTORY = "services/inventory/src/main.rs"
 REGISTRY = "crates/quartz-wire/src/registry.rs"
+NVME = "services/nvme/src/main.rs"
+DISK = "services/disk/src/main.rs"
+BLOCK = "services/rt/src/block.rs"
 # Le scénario qui doit voir le défaut d'un fichier.
-VARIANTS = {PS2: "entrees", XHCI: "usb", RT: "livre", DEVMGR: "usb", REGISTRY: "usb", INVENTORY: "entrees"}
+VARIANTS = {PS2: "entrees", XHCI: "usb", RT: "livre", DEVMGR: "usb", REGISTRY: "usb", INVENTORY: "entrees",
+            NVME: "disque", DISK: "disque", BLOCK: "disque"}
+# Les mutants qu'un autre scénario que celui de leur fichier doit voir.
+OTHER = {
+    "pilote NVMe : morceaux d'une lecture recopiés au même endroit": "disque-ecrit",
+    "pilote NVMe : rien n'est pris dans la fenêtre avant d'écrire": "disque-ecrit",
+    "relais : pilote relancé jamais retrouvé": "disque-mort",
+}
+# Manifeste et fonctionnalités des scénarios qui ne se jouent pas sur la
+# construction ordinaire.
+SETUPS = {
+    "disque-mort": ("pilotes", ["quartz-nvmed/essai-mort"]),
+    "disque-ecrit": ("ecriture", ["quartz-nvmed/ecriture", "quartz-witness/ecriture"]),
+}
+INTACT = ("entrees", "usb", "livre", "disque", "disque-mort", "disque-ecrit")
 # Borne d'un scénario qui échoue par silence, en secondes.
 DEADLINE_S = "40"
 
@@ -136,6 +155,38 @@ MUTANTS = [
     ("journal de service : ligne en cours oubliée entre deux morceaux", RT,
      "PENDING_LEN.store(rest.len(), Ordering::Relaxed);",
      "PENDING_LEN.store(0, Ordering::Relaxed);"),
+    ("pilote NVMe qui se dit inscriptible sans être construit pour écrire", NVME,
+     'const WRITABLE: bool = cfg!(feature = "ecriture");',
+     "const WRITABLE: bool = true;"),
+    ("pilote NVMe : ligne du disque rangée dans une autre section de l'inventaire", NVME,
+     "Section::Storage,", "Section::Usb,"),
+    ("pilote NVMe : morceaux d'une lecture recopiés au même endroit", NVME,
+     "copy(&memory, DATA_AT, window, piece.at, piece.bytes);",
+     "copy(&memory, DATA_AT, window, 0, piece.bytes);"),
+    ("pilote NVMe : rien n'est pris dans la fenêtre avant d'écrire", NVME,
+     "copy(window, piece.at, &memory, DATA_AT, piece.bytes);",
+     "let _ = window;"),
+    ("relais ouvert en écriture", DISK,
+     "*server = Some((Server::new(geometry, false), geometry));",
+     "*server = Some((Server::new(geometry, true), geometry));"),
+    ("relais : morceaux recopiés au début de la fenêtre du client", DISK,
+     "copy(&self.upstream.own, 0, window, piece.at, piece.bytes);",
+     "copy(&self.upstream.own, 0, window, 0, piece.bytes);"),
+    ("relais qui lit toujours le premier bloc", DISK,
+     "match client.read(&mut link, lba, u64::from(blocks), 0) {",
+     "match client.read(&mut link, 0, u64::from(blocks), 0) {"),
+    ("relais : inventaire du disque jamais transmis", DISK,
+     ".map_or(empty, |answer| answer.words)",
+     ".map_or(empty, |_| empty)"),
+    ("relais : pilote relancé jamais retrouvé", DISK,
+     "if self.upstream.connect(self.buffer) != Some(self.geometry) {",
+     "if true {"),
+    ("blocs : morceaux tous lus au premier bloc", BLOCK,
+     "lba: span.lba.saturating_add(u64::from(done)),",
+     "lba: span.lba,"),
+    ("blocs : décalage dans la fenêtre ignoré", BLOCK,
+     "at: u64::from(span.offset).saturating_add(u64::from(done).saturating_mul(block)),",
+     "at: u64::from(done).saturating_mul(block),"),
 ]
 
 
@@ -157,14 +208,16 @@ def scenario(log: pathlib.Path, variant: str) -> bool | None:
     la copie ne se construit pas."""
     environment = dict(os.environ, QUARTZ_ESSAI_DELAI=DEADLINE_S)
     with open(log, "wb") as out:
-        built = subprocess.run(["scripts/services.sh", "pilotes"], cwd=COPY,
+        manifest, features = SETUPS.get(variant, ("pilotes", []))
+        built = subprocess.run(["scripts/services.sh", manifest, *features], cwd=COPY,
                                stdout=out, stderr=subprocess.STDOUT, check=False)
         if built.returncode != 0:
             return None
         played = subprocess.run(
             [sys.executable, "-I", "scripts/essai-pilotes.py",
-             "target/essai/pilotes/esp-livre" if variant == "livre" else "target/essai/pilotes/esp",
-             "target/essai/pilotes/travail", variant],
+             f"target/essai/{manifest}/esp-livre" if variant == "livre"
+             else f"target/essai/{manifest}/esp",
+             f"target/essai/{manifest}/travail", variant],
             cwd=COPY, stdout=out, stderr=subprocess.STDOUT, env=environment, check=False)
     return played.returncode == 0
 
@@ -179,7 +232,7 @@ def main() -> int:
     first = int(os.environ.get("QUARTZ_MUTANT_PREMIER", "1"))
     COPY.mkdir(parents=True, exist_ok=True)
     copy()
-    for variant in ("entrees", "usb", "livre"):
+    for variant in INTACT:
         if not scenario(COPY / f"intact-{variant}.log", variant):
             print(f"la copie intacte ne passe pas : {COPY / f'intact-{variant}.log'}")
             return 1
@@ -190,7 +243,7 @@ def main() -> int:
             continue
         source = (ROOT / path).read_text()
         (COPY / path).write_text(source.replace(original, mutated))
-        passed = scenario(COPY / f"mutant-{rank}.log", VARIANTS[path])
+        passed = scenario(COPY / f"mutant-{rank}.log", OTHER.get(name, VARIANTS[path]))
         (COPY / path).write_text(source)
         # Un mutant qui ne se construit pas n'en est pas un : compté en défaut.
         survivors += passed is not False
