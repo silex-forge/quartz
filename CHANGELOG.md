@@ -3,6 +3,21 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.19.1 — 2026-12-15 · « Miri tient son délai »
+
+Les essais seulement : aucun changement dans le code des crates ni des
+services. **La 0.19.0 n'est pas à publier seule** : sa porte complète
+était verte, mais sa première tranche Miri durait 3 246 s, au-delà des
+30 minutes de la CI.
+
+- **`crates/quartz-nvme/tests/nvme.rs` sous Miri** : disque simulé de 96
+  blocs (1 000 ailleurs), transferts de 24 blocs au plus (256 ailleurs),
+  toujours par une page, deux pages et la liste des pages ; une seule
+  attente menée jusqu'à son échéance (la commande sans réponse) ; six cas
+  par campagne ; vingt lectures pour le tour des files. Hors de Miri les
+  essais gardent leurs tailles.
+- Mesuré : l'essai le plus long passe de 1 219 s à 81 s (temps de Miri).
+
 ## 0.19.0 — 2026-12-15 · « Un disque, en lecture seule »
 
 Le premier pilote de disque : NVMe, derrière le gestionnaire de

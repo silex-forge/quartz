@@ -12,6 +12,19 @@ use quartz_banc::nvme::Sim;
 use quartz_essai::campaign;
 use quartz_nvme::{Controller, Error};
 
+/// Sous Miri, une attente menée jusqu'à son échéance et chaque octet du
+/// disque simulé coûtent cher : une seule attente y est menée à terme (la
+/// commande sans réponse), le disque et les transferts sont plus petits,
+/// mais passent toujours par une page, deux pages et la liste des pages.
+const SLOW: bool = cfg!(miri);
+/// Cas d'une campagne sous Miri : chaque mise en service y coûte des
+/// secondes.
+const SLOW_CASES: usize = 6;
+/// Blocs du disque des essais ordinaires.
+const BLOCKS: usize = if SLOW { 96 } else { 1000 };
+/// Blocs du plus long transfert essayé : trois pages au moins.
+const LONG: u32 = if SLOW { 24 } else { 256 };
+
 /// Commandes d'administration de la mise en service : la première
 /// commande d'entrée-sortie porte ce rang.
 const START: usize = 5;
@@ -27,11 +40,11 @@ fn disk(sim: &Sim, lba: usize, blocks: usize) -> Vec<u8> {
 
 #[test]
 fn the_controller_is_started_and_its_disk_identified() {
-    let mut sim = Sim::new(512, 1000);
+    let mut sim = Sim::new(512, BLOCKS);
     let controller = started(&mut sim);
     assert!(sim.running());
     let info = controller.info();
-    assert_eq!((info.block_bytes, info.blocks), (512, 1000));
+    assert_eq!((info.block_bytes, info.blocks), (512, BLOCKS as u64));
     // 32 pages de données : 256 blocs de 512 octets par commande.
     assert_eq!(info.max_blocks, 256);
     assert_eq!(&info.model[..11], b"QUARTZ DISK");
@@ -43,27 +56,29 @@ fn the_controller_is_started_and_its_disk_identified() {
 
 #[test]
 fn blocks_of_four_kibibytes_and_a_shorter_longest_transfer_are_honoured() {
-    let mut sim = Sim::new(4096, 64);
+    let blocks = if SLOW { 8 } else { 64 };
+    let mut sim = Sim::new(4096, blocks);
     // Transfert le plus long : 2^2 pages, soit quatre blocs.
     sim.longest = 2;
     let mut controller = started(&mut sim);
     let info = *controller.info();
     assert_eq!(
         (info.block_bytes, info.blocks, info.max_blocks),
-        (4096, 64, 4)
+        (4096, blocks as u64, 4)
     );
-    assert_eq!(controller.read(&mut sim, 60, 4), Ok(()));
-    assert_eq!(sim.data(4 * 4096), sim.disk[60 * 4096..]);
+    assert_eq!(controller.read(&mut sim, blocks as u64 - 4, 4), Ok(()));
+    assert_eq!(sim.data(4 * 4096), sim.disk[(blocks - 4) * 4096..]);
     assert_eq!(controller.read(&mut sim, 0, 5), Err(Error::Range));
 }
 
 #[test]
 fn a_read_brings_the_blocks_into_the_data_pages() {
-    let mut sim = Sim::new(512, 1000);
+    let mut sim = Sim::new(512, BLOCKS);
     let mut controller = started(&mut sim);
     // Un bloc, une page ; seize blocs, deux pages ; 256 blocs, la liste
     // des pages.
-    for (lba, blocks) in [(0, 1), (7, 8), (100, 16), (700, 256), (999, 1)] {
+    let last = BLOCKS as u64 - 1;
+    for (lba, blocks) in [(0, 1), (7, 8), (30, 16), (40, LONG), (last, 1)] {
         assert_eq!(controller.read(&mut sim, lba, blocks), Ok(()));
         assert_eq!(
             sim.data(blocks as usize * 512),
@@ -77,7 +92,7 @@ fn a_read_brings_the_blocks_into_the_data_pages() {
 
 #[test]
 fn a_write_takes_the_blocks_from_the_data_pages_and_a_flush_reaches_the_disk() {
-    let mut sim = Sim::new(512, 1000);
+    let mut sim = Sim::new(512, BLOCKS);
     let mut controller = started(&mut sim);
     let fresh: Vec<u8> = (0..24usize * 512).map(|at| (at * 31 % 251) as u8).collect();
     sim.fill_data(&fresh);
@@ -94,12 +109,12 @@ fn a_write_takes_the_blocks_from_the_data_pages_and_a_flush_reaches_the_disk() {
 
 #[test]
 fn blocks_outside_the_disk_never_reach_the_controller() {
-    let mut sim = Sim::new(512, 1000);
+    let mut sim = Sim::new(512, BLOCKS);
     let mut controller = started(&mut sim);
     for (lba, blocks) in [
         (0, 0),
-        (1000, 1),
-        (999, 2),
+        (BLOCKS as u64, 1),
+        (BLOCKS as u64 - 1, 2),
         (0, 257),
         (u64::MAX, 1),
         (u64::MAX - 1, 2),
@@ -110,7 +125,10 @@ fn blocks_outside_the_disk_never_reach_the_controller() {
     assert!(sim.commands.is_empty());
     assert!(!controller.broken());
     // La dernière lecture permise passe.
-    assert_eq!(controller.read(&mut sim, 744, 256), Ok(()));
+    assert_eq!(
+        controller.read(&mut sim, (BLOCKS - LONG as usize) as u64, LONG),
+        Ok(())
+    );
 }
 
 #[test]
@@ -205,15 +223,15 @@ fn absurd_sizes_from_the_controller_are_bounded_or_refused() {
     // Files de 65 536 entrées, sonnettes espacées, attente
     // la plus longue, transfert le plus long démesuré : le pilote garde
     // ses seize entrées et ses 32 pages.
-    let mut sim = Sim::new(512, 600);
+    let mut sim = Sim::new(512, BLOCKS);
     sim.max_entries = u16::MAX;
     sim.stride = 2;
     sim.timeout = 255;
     sim.longest = 40;
     let mut controller = started(&mut sim);
     assert_eq!(controller.info().max_blocks, 256);
-    assert_eq!(controller.read(&mut sim, 300, 256), Ok(()));
-    assert_eq!(sim.data(256 * 512), disk(&sim, 300, 256));
+    assert_eq!(controller.read(&mut sim, 40, LONG), Ok(()));
+    assert_eq!(sim.data(LONG as usize * 512), disk(&sim, 40, LONG as usize));
     // Un disque annoncé plus grand qu'il n'est : la lecture au-delà est
     // refusée par le contrôleur, sans casser le pilote.
     let mut sim = Sim::new(512, 8);
@@ -229,15 +247,17 @@ fn absurd_sizes_from_the_controller_are_bounded_or_refused() {
     // Des sonnettes espacées au plus large tombent hors des registres que
     // le pilote projette : la commande reste sans réponse, le contrôleur
     // est cassé, rien d'autre.
-    let mut sim = Sim::new(512, 8);
-    sim.stride = 15;
-    let mut controller = started(&mut sim);
-    assert_eq!(controller.read(&mut sim, 0, 1), Err(Error::CommandTimeout));
-    assert!(controller.broken());
+    if !SLOW {
+        let mut sim = Sim::new(512, 8);
+        sim.stride = 15;
+        let mut controller = started(&mut sim);
+        assert_eq!(controller.read(&mut sim, 0, 1), Err(Error::CommandTimeout));
+        assert!(controller.broken());
+    }
     // Une attente de 127 secondes qui n'aboutit pas reste une attente
     // bornée.
     let mut sim = Sim::new(512, 8);
-    sim.timeout = 255;
+    sim.timeout = if SLOW { 1 } else { 255 };
     sim.faults.never_starts = true;
     assert_eq!(
         Controller::start(&mut sim).unwrap_err(),
@@ -247,7 +267,7 @@ fn absurd_sizes_from_the_controller_are_bounded_or_refused() {
 
 #[test]
 fn a_refused_command_is_an_error_and_the_controller_goes_on() {
-    let mut sim = Sim::new(512, 1000);
+    let mut sim = Sim::new(512, BLOCKS);
     let mut controller = started(&mut sim);
     // Bloc illisible : « Unrecovered Read Error » (type 2, code 0x81).
     sim.faults.bad_block = Some((12, 0x281));
@@ -299,29 +319,35 @@ fn a_controller_that_lies_or_stops_answering_is_broken_for_good() {
 #[test]
 fn the_queues_wrap_without_losing_a_command() {
     let mut sim = Sim::new(512, 64);
-    // Une file de quatre entrées : elle fait le tour dix fois.
+    // Une file de quatre entrées : elle fait le tour dix fois (cinq sous
+    // Miri).
     sim.max_entries = 3;
     let mut controller = started(&mut sim);
-    for turn in 0..40u64 {
+    for turn in 0..if SLOW { 20u64 } else { 40 } {
         let lba = turn % 60;
         assert_eq!(controller.read(&mut sim, lba, 2), Ok(()), "{turn}");
         assert_eq!(sim.data(1024), disk(&sim, lba as usize, 2));
     }
-    assert_eq!(sim.commands.len(), 40);
+    assert_eq!(sim.commands.len(), if SLOW { 20 } else { 40 });
 }
 
 #[test]
 fn fuzz_the_disk_is_what_a_model_says_whatever_is_read_and_written() {
+    let mut cases = 0;
     campaign("nvme-disque", |rng| {
+        cases += 1;
+        if SLOW && cases > SLOW_CASES {
+            return;
+        }
         // Disque court : vingt mille cas, et jusqu'à six pages par commande
         // (une page, deux pages, liste de pages).
-        let blocks = 1 + rng.index(48);
+        let blocks = 1 + rng.index(if SLOW { 20 } else { 48 });
         let mut sim = Sim::new(512, blocks);
         sim.max_entries = 1 + rng.index(40) as u16;
         sim.stride = rng.index(3) as u8;
         let mut controller = started(&mut sim);
         let mut model = sim.disk.clone();
-        for _ in 0..12 {
+        for _ in 0..if SLOW { 4 } else { 12 } {
             let lba = rng.index(blocks + 2) as u64;
             let count = rng.index(blocks + 3) as u32;
             let inside = count != 0 && lba as usize + count as usize <= blocks;
@@ -350,13 +376,19 @@ fn fuzz_the_disk_is_what_a_model_says_whatever_is_read_and_written() {
 
 #[test]
 fn fuzz_a_hostile_controller_never_takes_the_driver_out_of_its_pages() {
+    let mut cases = 0;
     campaign("nvme-hostile", |rng| {
+        cases += 1;
+        if SLOW && cases > SLOW_CASES {
+            return;
+        }
         let mut sim = Sim::new(512, 64);
         // Le simulateur panique à toute adresse hors des pages du pilote :
         // une faute au hasard, à un rang au hasard, mise en service
         // comprise.
         let rank = rng.index(START + 6);
         match rng.below(7) {
+            0 if SLOW => sim.faults.fatal_at = Some(rank),
             0 => sim.faults.silent_at = Some(rank),
             1 => sim.faults.fatal_at = Some(rank),
             2 => sim.faults.wrong_id_at = Some(rank),
@@ -372,7 +404,7 @@ fn fuzz_a_hostile_controller_never_takes_the_driver_out_of_its_pages() {
         let info = *controller.info();
         assert!(matches!(info.block_bytes, 512 | 1024 | 2048 | 4096));
         assert!(info.max_blocks >= 1 && info.max_blocks <= 256);
-        for _ in 0..8 {
+        for _ in 0..if SLOW { 3 } else { 8 } {
             let lba = rng.index(70) as u64;
             let count = rng.index(20) as u32;
             let _ = match rng.below(3) {
