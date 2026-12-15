@@ -37,6 +37,7 @@ USB, ni le refus d'un second client de l'écran
 Commande lourde (QEMU) : sur une machine partagée, à lancer sous un plafond
 de mémoire.
 """
+import hashlib
 import json
 import os
 import pathlib
@@ -70,7 +71,7 @@ def firmware() -> tuple[str, str]:
 
 class Machine:
     def __init__(self, esp: pathlib.Path, work: pathlib.Path, machine: str = "q35",
-                 devices: tuple[str, ...] = ()):
+                 devices: tuple[str, ...] = (), drives: tuple[str, ...] = ()):
         code, variables = firmware()
         work.mkdir(parents=True, exist_ok=True)
         self.serial = work / "serie.log"
@@ -97,6 +98,7 @@ class Machine:
             "-no-reboot", "-display", "none",
             "-netdev", "user,id=net0,restrict=on", "-device", "e1000e,netdev=net0,romfile=",
             "-qmp", f"unix:{self.sock_path},server=on,wait=off",
+            *(part for drive in drives for part in ("-drive", drive)),
             *(part for device in devices for part in ("-device", device)),
         ])
         for _ in range(100):
@@ -427,13 +429,142 @@ def check_usb(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         machine.close()
 
 
+DISK_VARIANTS = ("disque", "disque-mort", "disque-ecrit")
+# Ce que le témoin construit avec `ecriture` écrit : premier bloc, blocs.
+DISK_WRITTEN = (14400, 16)
+# Le disque d'essai : 8 Mio, blocs de 512 octets, une partition ext4 au
+# bloc 2048.
+DISK_BLOCKS = 16384
+DISK_PARTITION = 2048
+
+
+def disk_image(work: pathlib.Path) -> pathlib.Path:
+    """Disque d'essai : table GPT, une partition ext4 qui porte un fichier."""
+    work.mkdir(parents=True, exist_ok=True)
+    image = work / "disque.img"
+    with open(image, "wb") as file:
+        file.truncate(DISK_BLOCKS * 512)
+    subprocess.run(["sfdisk", "--quiet", str(image)], check=True, text=True,
+                   input=f"label: gpt\nstart={DISK_PARTITION}, size=12288, type=L\n",
+                   stdout=subprocess.DEVNULL)
+    tree = work / "disque-arbre"
+    tree.mkdir(exist_ok=True)
+    (tree / "lisezmoi.txt").write_text("Disque d'essai de Quartz.\n")
+    subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-d", str(tree),
+                    "-E", f"offset={DISK_PARTITION * 512}", str(image), "6144k"],
+                   check=True, stdout=subprocess.DEVNULL)
+    return image
+
+
+def fnv1a(data: bytes) -> str:
+    """La somme que le témoin écrit : FNV-1a sur 64 bits."""
+    value = 0xCBF29CE484222325
+    for byte in data:
+        value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return f"{value:016x}"
+
+
+def check_disk(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
+    """Un disque NVMe à table GPT et partition ext4 : le pilote le décrit,
+    le témoin le lit d'un bout à l'autre à travers le relais de lecture
+    seule (somme comparée à celle de l'image), y trouve la table et le
+    système de fichiers, et se voit refuser d'écrire et de vider. L'image
+    ne doit pas avoir changé d'un octet. Dans la variante `disque-mort`, le
+    pilote meurt à la lecture du dernier bloc : relancé, il est retrouvé
+    par le relais et la somme reste juste.
+
+    La variante `disque-ecrit` se joue sur la partition du manifeste
+    `ecriture`, pilote et témoin construits avec `ecriture` : le témoin y
+    tient le point d'appel du pilote, écrit seize blocs, fait vider et
+    relit ; l'image doit avoir changé à ces blocs, et nulle part ailleurs."""
+    writes = variant == "disque-ecrit"
+    access = "writable" if writes else "read-only"
+    image = disk_image(work)
+    before = image.read_bytes()
+    geometry = rf"{DISK_BLOCKS} blocks of 512 bytes"
+    machine = Machine(esp, work, drives=(f"file={image},if=none,id=disque,format=raw",),
+                      devices=("nvme,serial=quartz,drive=disque",))
+    try:
+        machine.refused = ["witness: FAILED", "disk: FAILED", "panic"]
+        machine.expect(r"^devmgr: [0-9a-f]{2}:[0-9a-f]{2}\.\d given to mask 00000002, ")
+        # Ce que le pilote dit du disque sans rien de son contenu : c'est
+        # ce qu'on lira sur une machine réelle.
+        machine.expect(r"^nvme: controller at [0-9a-f]{2}:[0-9a-f]{2}\.\d, QEMU NVMe Ctrl$")
+        machine.expect(rf"^nvme: {geometry}, 8 MiB, {access}$")
+        machine.expect(r"^nvme: block 0 read, boot signature present$")
+        machine.expect(r"^nvme: GPT header present$")
+        if not writes:
+            machine.expect(rf"^disk: {geometry}, read-only, 4 clients at most$")
+        machine.expect(rf"^witness: disk of {geometry}, {access}$")
+        if variant == "disque-mort":
+            start = machine.expect(r"^nvme: FAILED killed by the scenario$").end()
+            # Relancé : contrôleur remis à zéro, disque décrit de nouveau,
+            # fenêtre du relais confiée de nouveau.
+            machine.expect(r"^nvme: GPT header present$", start)
+            machine.expect(r"^disk: driver found again$", start)
+        found = machine.expect(r"^witness: disk read, checksum ([0-9a-f]{16})$").group(1)
+        if found != fnv1a(before):
+            raise SystemExit(f"somme lue par le témoin : {found} ; celle de l'image : "
+                             f"{fnv1a(before)}")
+        machine.expect(rf"^witness: disk GPT, first partition at block {DISK_PARTITION}$")
+        machine.expect(r"^witness: disk ext4 superblock in the first partition$")
+        if writes:
+            machine.expect(rf"^witness: disk written at block {DISK_WRITTEN[0]}, "
+                           r"flushed and read back$")
+        else:
+            machine.expect(r"^witness: disk write and flush refused by the relay$")
+        machine.expect(r"^witness: disk window given back$")
+        machine.expect(r"^witness: disk inventory 7 [0-9a-f]{2}:[0-9a-f]{2}\.\d = "
+                       rf"QEMU NVMe Ctrl, 8 MiB, {access}, driver quartz-nvmed$")
+        machine.expect(r"^witness: disk inventory read, 1 lines$")
+        # Le témoin sert ensuite ses entrées comme sans disque.
+        machine.expect(r"^witness: present keyboard pointer$")
+        log = machine.log()
+        refused = ["witness: FAILED", "disk: FAILED", "devmgr: FAILED", "panic",
+                   "not given (", " refused ("]
+        if variant != "disque-mort":
+            refused += ["FAILED", "restarting", "disk: driver found again"]
+        for line in refused:
+            if line in log:
+                raise SystemExit(f"« {line} » dans le journal\n{log[-3000:]}")
+    finally:
+        machine.close()
+    # La machine est arrêtée : ce que QEMU a écrit dans l'image y est.
+    after = image.read_bytes()
+    if writes:
+        start, end = DISK_WRITTEN[0] * 512, (DISK_WRITTEN[0] + DISK_WRITTEN[1]) * 512
+        written = bytes((at * 7 + 3) & 0xFF for at in range(end - start))
+        if after[start:end] != written:
+            raise SystemExit("l'image ne porte pas ce que le témoin a écrit")
+        if after[:start] != before[:start] or after[end:] != before[end:]:
+            raise SystemExit("l'image a changé hors des blocs écrits par le témoin")
+        print(f"essai-pilotes ({variant}) : disque NVMe lu d'un bout à l'autre par le témoin "
+              f"au point d'appel du pilote (somme juste), {DISK_WRITTEN[1]} blocs écrits, "
+              "vidés et relus, retrouvés dans l'image, rien d'autre n'y a changé")
+    else:
+        if hashlib.sha256(after).digest() != hashlib.sha256(before).digest():
+            raise SystemExit("l'image du disque a changé : quelque chose y a écrit")
+        print(f"essai-pilotes ({variant}) : disque NVMe lu d'un bout à l'autre par le témoin "
+              "à travers le relais (somme juste), table GPT et ext4 trouvés, écriture et "
+              "vidage refusés, image inchangée"
+              + (" ; pilote NVMe tué, relancé, retrouvé par le relais"
+                 if variant == "disque-mort" else ""))
+    for line in log.splitlines():
+        if line.startswith(("nvme: ", "disk: ", "witness: disk", "init: ")):
+            print("  " + line)
+    return 0
+
+
 def main() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "entrees"
-    if variant not in ("entrees", "mort", "ecran", "sans-controleur", "livre", *USB_VARIANTS):
+    known = ("entrees", "mort", "ecran", "sans-controleur", "livre", *USB_VARIANTS, *DISK_VARIANTS)
+    if variant not in known:
         raise SystemExit(f"variante inconnue : {variant}")
     if variant in USB_VARIANTS:
         return check_usb(pathlib.Path(sys.argv[1]), work, variant)
+    if variant in DISK_VARIANTS:
+        return check_disk(pathlib.Path(sys.argv[1]), work, variant)
     if variant == "sans-controleur":
         return check_absent(pathlib.Path(sys.argv[1]), work)
     if variant == "livre":
@@ -466,6 +597,12 @@ def main() -> int:
         # vie et le dit par le protocole.
         machine.expect(r"^xhci: no controller, serving no device$")
         machine.expect(r"^witness: usb present nothing$")
+        # Pas de contrôleur NVMe non plus : le pilote et le relais restent
+        # en vie, le témoin apprend qu'il n'y a pas de disque.
+        machine.expect(r"^nvme: no controller, serving no disk$")
+        machine.expect(r"^disk: no disk yet$")
+        machine.expect(r"^witness: no disk$")
+        machine.expect(r"^witness: disk inventory read, 0 lines$")
         check_input(machine)
         if variant == "mort":
             check_death(machine)

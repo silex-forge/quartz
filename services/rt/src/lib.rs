@@ -6,6 +6,8 @@
 //!   d'entrée.
 //! - [`device`] : ce qu'un pilote PCI prend à Basalte (tables ACPI,
 //!   fenêtre ECAM, pages de périphérique projetées).
+//! - [`block`] : le client du protocole des blocs et ce que partagent les
+//!   services qui le servent.
 //! - [`InputLink`], [`ScreenLink`] et [`InventoryLink`] : les appels au
 //!   noyau des clients des
 //!   protocoles de `quartz-wire`. Un programme d'un autre dépôt (le
@@ -13,6 +15,7 @@
 //!   `basalte-sys`.
 #![no_std]
 
+pub mod block;
 pub mod device;
 
 use basalte_abi::{BUFFER_HANDLES, BUFFER_RIGHTS};
@@ -272,6 +275,18 @@ impl inventory::Link for InventoryLink {
     fn call(&mut self, label: u32, words: Words) -> Result<Words, Error> {
         call(self.endpoint, message_info(0, 0, label, false), words).map(|reply| reply.words)
     }
+}
+
+/// Ajoute à `line` l'adresse PCI `address` (bus, périphérique, fonction),
+/// écrite `bb:dd.f`.
+#[must_use]
+pub fn place(line: Line, address: u16) -> Line {
+    let [bus, low] = address.to_be_bytes();
+    line.hex(bus)
+        .text(b":")
+        .hex(low >> 3)
+        .text(b".")
+        .decimal(u64::from(low & 7))
 }
 
 /// Une ligne du journal, composée sans allocation ; ce qui dépasse est

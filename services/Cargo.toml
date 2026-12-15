@@ -8,7 +8,7 @@
 # pas et gardent leur règle : aucune dépendance.
 [workspace]
 resolver = "3"
-members = ["rt", "ps2", "fb", "inventory", "devmgr", "xhci", "witness", "image"]
+members = ["rt", "ps2", "fb", "inventory", "devmgr", "xhci", "nvme", "disk", "witness", "image"]
 
 [workspace.package]
 version = "0.18.0"

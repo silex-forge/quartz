@@ -52,6 +52,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "quartz-diskd"
+version = "0.18.0"
+dependencies = [
+ "basalte-manifest",
+ "basalte-sys",
+ "quartz-rt",
+ "quartz-wire",
+]
+
+[[package]]
 name = "quartz-fb"
 version = "0.18.0"
 
@@ -86,6 +96,21 @@ dependencies = [
  "basalte-manifest",
  "basalte-sys",
  "quartz-pci",
+ "quartz-rt",
+ "quartz-wire",
+]
+
+[[package]]
+name = "quartz-nvme"
+version = "0.18.0"
+
+[[package]]
+name = "quartz-nvmed"
+version = "0.18.0"
+dependencies = [
+ "basalte-manifest",
+ "basalte-sys",
+ "quartz-nvme",
  "quartz-rt",
  "quartz-wire",
 ]

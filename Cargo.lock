@@ -6,6 +6,7 @@ version = 4
 name = "quartz-banc"
 version = "0.18.0"
 dependencies = [
+ "quartz-nvme",
  "quartz-pci",
  "quartz-virtio",
  "quartz-xhci",
@@ -25,6 +26,14 @@ dependencies = [
 [[package]]
 name = "quartz-hid"
 version = "0.18.0"
+
+[[package]]
+name = "quartz-nvme"
+version = "0.18.0"
+dependencies = [
+ "quartz-banc",
+ "quartz-essai",
+]
 
 [[package]]
 name = "quartz-pci"

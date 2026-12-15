@@ -18,6 +18,7 @@ members = [
     "crates/quartz-wire",
     "crates/quartz-usb",
     "crates/quartz-xhci",
+    "crates/quartz-nvme",
 ]
 
 [workspace.package]
@@ -40,6 +41,7 @@ quartz-fb = { path = "crates/quartz-fb" }
 quartz-wire = { path = "crates/quartz-wire" }
 quartz-usb = { path = "crates/quartz-usb" }
 quartz-xhci = { path = "crates/quartz-xhci" }
+quartz-nvme = { path = "crates/quartz-nvme" }
 
 # `unsafe_code` est refusé partout ; chaque bibliothèque le verrouille en
 # plus par `#![forbid(unsafe_code)]`.

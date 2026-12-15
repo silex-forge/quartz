@@ -43,7 +43,7 @@ use basalte_sys::{
 };
 use quartz_hid::Transition;
 use quartz_rt::device::{PAGE, Region};
-use quartz_rt::{Buffer, Line, ScreenLink, say};
+use quartz_rt::{Buffer, Line, ScreenLink, place, say};
 use quartz_wire::Call;
 use quartz_wire::input::{self, Outbox, Presence, Served};
 use quartz_wire::inventory::{self, Catalog, Section};
@@ -245,15 +245,6 @@ struct Unit<'a> {
     address: u16,
     /// Ce qui est branché sur ses ports.
     roster: Roster,
-}
-
-fn place(line: Line, address: u16) -> Line {
-    let [bus, low] = address.to_be_bytes();
-    line.hex(bus)
-        .text(b":")
-        .hex(low >> 3)
-        .text(b".")
-        .decimal(u64::from(low & 7))
 }
 
 fn reason(error: Error) -> &'static [u8] {

@@ -14,6 +14,11 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+# Pour le scénario d'écriture seulement : le témoin tient le point d'appel
+# du pilote du disque, et y écrit.
+ecriture = []
+
 [dependencies]
 basalte-sys = { path = "../../target/basalte/user/sys" }
 quartz-fb = { path = "../../crates/quartz-fb" }

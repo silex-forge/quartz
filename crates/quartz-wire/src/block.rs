@@ -26,9 +26,10 @@
 //! n'est pas ouvert en écriture, avant tout autre examen de la demande.
 //! Le droit d'écrire n'est pas un mot du message, que le client pourrait
 //! forger : c'est le point d'appel lui-même. Le pilote du disque sert la
-//! lecture et l'écriture à qui tient son point d'appel ; un **relais**
-//! ([`ReadOnly`]), processus à part, tient ce point d'appel et n'en
-//! laisse passer que décrire, confier, lire et reprendre. Qui ne reçoit du
+//! lecture et l'écriture à qui tient son point d'appel ; un **relais**,
+//! processus à part, tient ce point d'appel et sert à ses propres clients
+//! le même protocole avec un [`Server`] en lecture seule : il ne demande
+//! lui-même au pilote que décrire, confier et lire. Qui ne reçoit du
 //! manifeste que le point d'appel du relais ne peut pas écrire : aucun
 //! message ne franchit le relais vers l'écriture.
 //!
@@ -333,85 +334,6 @@ impl Server {
                 [STATUS_OK, bytes, 0, 0]
             }
             _ => status(STATUS_BAD_REQUEST),
-        }
-    }
-}
-
-/// Ce que le relais fait d'un appel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Relayed {
-    /// Répondre ces mots sans rien transmettre. Une poignée jointe à
-    /// l'appel est à fermer.
-    Reply(Words),
-    /// Transmettre au pilote les mêmes mots, avec la poignée jointe s'il y
-    /// en a une, puis répondre ce que rend [`ReadOnly::answer`].
-    Forward,
-}
-
-/// Le relais de lecture seule : entre un client et le pilote du disque, il
-/// ne transmet que décrire, confier, lire et reprendre.
-///
-/// Le pilote ne voit qu'un demandeur, le relais : il ne lui tient qu'une
-/// fenêtre. Le relais ne sert donc qu'**un détenteur** à la fois, le
-/// premier qui confie une fenêtre ; les autres peuvent décrire, rien de
-/// plus, jusqu'à ce qu'il la reprenne. Un détenteur relancé garde son
-/// étiquette : il confie de nouveau.
-#[derive(Debug, Default)]
-pub struct ReadOnly {
-    holder: Option<u64>,
-}
-
-impl ReadOnly {
-    /// Relais sans détenteur.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { holder: None }
-    }
-
-    /// Ce qu'il faut faire de `call`.
-    #[must_use]
-    pub fn decide(&self, call: &Call) -> Relayed {
-        if call.label != LABEL || call.bytes != 0 {
-            return Relayed::Reply(status(STATUS_BAD_REQUEST));
-        }
-        let [op, ..] = call.words;
-        // Avant tout autre examen : rien de ce qui écrit ne passe.
-        if op == OP_WRITE || op == OP_FLUSH {
-            return Relayed::Reply(status(STATUS_READ_ONLY));
-        }
-        let held = self.holder == Some(call.caller);
-        match (call.words, call.handles) {
-            ([OP_INFO, 0, 0, 0], 0) => Relayed::Forward,
-            ([OP_ATTACH, 0, 0, 0], 1) if held || self.holder.is_none() => Relayed::Forward,
-            ([OP_ATTACH, 0, 0, 0], 1) => Relayed::Reply(status(STATUS_BUSY)),
-            ([OP_READ, _, _, _] | [OP_DETACH, 0, 0, 0], 0) if held => Relayed::Forward,
-            ([OP_READ, _, _, _] | [OP_DETACH, 0, 0, 0], 0) => {
-                Relayed::Reply(status(STATUS_NO_WINDOW))
-            }
-            _ => Relayed::Reply(status(STATUS_BAD_REQUEST)),
-        }
-    }
-
-    /// La réponse à rendre au client pour un appel transmis, d'après celle
-    /// du pilote (`None` : l'appel vers le pilote a échoué).
-    pub fn answer(&mut self, call: &Call, reply: Option<Words>) -> Words {
-        let [op, ..] = call.words;
-        if op == OP_DETACH {
-            // Quoi que le pilote en dise, le détenteur a rendu sa place.
-            self.holder = None;
-        }
-        let Some(reply) = reply else {
-            return status(STATUS_DEVICE);
-        };
-        match (op, reply) {
-            (OP_INFO, [STATUS_OK, described, blocks, 0]) => {
-                [STATUS_OK, described & !(FLAG_WRITABLE << 32), blocks, 0]
-            }
-            (OP_ATTACH, [STATUS_OK, ..]) => {
-                self.holder = Some(call.caller);
-                reply
-            }
-            _ => reply,
         }
     }
 }

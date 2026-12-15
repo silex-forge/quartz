@@ -1,0 +1,17 @@
+[package]
+name = "quartz-nvme"
+description = "Contrôleur NVMe sur l'hôte : mise en service, identification, une file d'entrées-sorties, lecture, écriture et vidage par blocs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+
+[dev-dependencies]
+quartz-banc.workspace = true
+quartz-essai.workspace = true
+
+[lints]
+workspace = true
