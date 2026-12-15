@@ -558,6 +558,11 @@ fn a_client_reads_and_writes_through_its_window() {
         client.read(&mut link, 0, 1, 0),
         Err(Error::Invalid(STATUS_NO_WINDOW))
     );
+    // Et c'est ce qui est dit d'abord, même pour des blocs hors du disque.
+    assert_eq!(
+        client.read(&mut link, 999, 2, 0),
+        Err(Error::Invalid(STATUS_NO_WINDOW))
+    );
     client.attach(&mut link, 42, 8192).unwrap();
     assert_eq!(client.window(), 8192);
     let span = client.read(&mut link, 10, 4, 1024).unwrap();

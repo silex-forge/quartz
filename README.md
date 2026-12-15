@@ -5,7 +5,7 @@ un système d'exploitation écrit en Rust autour du micro-noyau à capacités
 Basalte (x86_64, UEFI). Chaque pilote vit **hors du noyau**, dans son propre
 processus confiné, avec les seuls droits de son périphérique.
 
-**État : 0.18.0 — le service PS/2 et le service xHCI (claviers et souris USB du protocole de démarrage, sur les ports racine) servent un autre processus par messages, sur Basalte, sous QEMU, et lui disent ce qu'ils ont trouvé (clavier, pointeur, ou rien) ; un service d'inventaire liste le processeur, la mémoire, les tables ACPI et les fonctions PCI, et le pilote xHCI les périphériques USB branchés ; le pilote de l'écran confie le tampon à son client ; sous un noyau livré, les pilotes écrivent leurs lignes par leur journal de service ; un gestionnaire de périphériques tient seul les racines du matériel et confie au pilote xHCI les registres, l'interruption et la part d'arène DMA de son contrôleur, rien d'autre. Le protocole des blocs est écrit, sans pilote de disque encore. Sur un portable réel (essai de l'assemblage, 0.16.0), le pilote xHCI a reçu deux contrôleurs et une souris USB a servi de pointeur ; clavier USB, débranchement et relance n'y sont pas essayés.** Le
+**État : 0.18.1 — le service PS/2 et le service xHCI (claviers et souris USB du protocole de démarrage, sur les ports racine) servent un autre processus par messages, sur Basalte, sous QEMU, et lui disent ce qu'ils ont trouvé (clavier, pointeur, ou rien) ; un service d'inventaire liste le processeur, la mémoire, les tables ACPI et les fonctions PCI, et le pilote xHCI les périphériques USB branchés ; le pilote de l'écran confie le tampon à son client ; sous un noyau livré, les pilotes écrivent leurs lignes par leur journal de service ; un gestionnaire de périphériques tient seul les racines du matériel et confie au pilote xHCI les registres, l'interruption et la part d'arène DMA de son contrôleur, rien d'autre. Le protocole des blocs est écrit, sans pilote de disque encore. Sur un portable réel (essai de l'assemblage, 0.16.0), le pilote xHCI a reçu deux contrôleurs et une souris USB a servi de pointeur ; clavier USB, débranchement et relance n'y sont pas essayés.** Le
 service de l'écran est écrit mais attend un droit que Basalte ne donne pas
 encore. Les autres jalons (Q.1, Q.2, Q.5 à Q.7) sont de la logique testée
 sur l'hôte, sans processus encore.
@@ -52,7 +52,9 @@ l'écran n'est prouvé que sur l'hôte. Voir « Services » plus bas et
 Ce qui **n'existe pas** :
 
 - aucun processus pilote virtio, aucun pilote de disque (NVMe, AHCI,
-  virtio-blk : à venir, avec un protocole de blocs), et aucun client n'a
+  virtio-blk : à venir) : le protocole des blocs (`quartz_wire::block`,
+  0.18.0) est écrit et essayé sur l'hôte, mais **aucun service ne le sert
+  encore**, ni pilote ni relais de lecture seule ; et aucun client n'a
   encore reçu l'écran de son service ;
 - côté USB : les concentrateurs (un périphérique derrière un
   concentrateur, interne ou non, n'est pas vu), les pavés tactiles I2C,
@@ -122,11 +124,13 @@ du code `unsafe` (rappels de `sancov`) : refusé ici.
 ### Mutants
 
 `scripts/mutants.py` tient une liste de défauts écrits à la main (une borne
-retirée, un refus neutralisé, une ligne de table faussée : 132 à cette
+retirée, un refus neutralisé, une ligne de table faussée : 248 à cette
 version). Chacun est joué sur une copie des sources dans `target/mutants/`,
 avec un plafond d'espace d'adressage et un délai ; les tests de sa crate
-doivent échouer. La porte échoue si un mutant survit, si son motif a disparu
-ou s'il ne compile pas. Ce n'est pas une mutation systématique de tout le
+doivent échouer. La porte échoue si un mutant survit, si son motif a disparu,
+s'il ne compile pas ou si sa compilation dépasse le délai (hôte chargé : dit
+à part, « DÉLAI DÉPASSÉ À LA COMPILATION », pour ne pas le prendre pour une
+erreur de la liste). Ce n'est pas une mutation systématique de tout le
 code.
 
 ### Tables du clavier

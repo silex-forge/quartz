@@ -3,6 +3,26 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.18.1 — 2026-12-15 · « Délai n'est pas erreur »
+
+Version de stabilisation : aucun changement dans le code des crates ni des
+services, un essai de plus.
+
+- **`scripts/mutants.py`** : un mutant dont la compilation dépasse le
+  délai est annoncé « DÉLAI DÉPASSÉ À LA COMPILATION », et non plus « NE
+  COMPILE PAS ». Sous forte charge de l'hôte, trois mutants anciens de
+  `quartz-wire` avaient été rangés à tort parmi les erreurs de la liste.
+  Les deux cas restent des défauts de la porte.
+- **Un mutant du protocole des blocs survivait** (« sans fenêtre » jamais
+  vérifié avant les bornes du disque, chez le client) : la 0.18.0
+  annonçait ses 21 mutants tués, c'était faux pour celui-là. Une
+  assertion de plus le tue.
+- **README** : dit en toutes lettres que le protocole des blocs (0.18.0)
+  n'est servi par aucun service, ni pilote ni relais ; nombre de mutants
+  redressé (248, et non 132).
+- Le pilote NVMe et le relais de lecture seule ne sont pas dans cette
+  version : travail en cours, hors de `main`.
+
 ## 0.18.0 — 2026-12-15 · « Le protocole des blocs »
 
 Le protocole par lequel un client lira un disque, avant le premier pilote

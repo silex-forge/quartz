@@ -335,7 +335,8 @@ MUTANTS = [
 
 
 def cargo(arguments, limited=False):
-    """Lance cargo dans la copie ; `limited` plafonne l'espace d'adressage."""
+    """Lance cargo dans la copie ; `limited` plafonne l'espace d'adressage.
+    Rend le code de sortie, ou `None` si le délai est dépassé."""
     env = dict(os.environ)
     env["CARGO_TARGET_DIR"] = str(WORK / "target")
     env["CARGO_INCREMENTAL"] = "0"
@@ -354,8 +355,7 @@ def cargo(arguments, limited=False):
             preexec_fn=limit if limited else None,
         )
     except subprocess.TimeoutExpired:
-        # Un mutant qui ne finit pas est vu : le délai le tue.
-        return 1
+        return None
     return done.returncode
 
 
@@ -386,10 +386,17 @@ def main() -> int:
         played += 1
         path.write_text(text.replace(old, new))
         try:
-            if cargo(["test", "-q", "-p", crate, "--no-run"]) != 0:
-                print(f"NE COMPILE PAS {label}", flush=True)
+            built = cargo(["test", "-q", "-p", crate, "--no-run"])
+            if built != 0:
+                # Un délai dépassé à la compilation (hôte chargé) n'est pas
+                # une erreur de cette liste : les deux se disent à part,
+                # et les deux comptent en défaut.
+                verdict = "DÉLAI DÉPASSÉ À LA COMPILATION" if built is None else "NE COMPILE PAS"
+                print(f"{verdict} {label}", flush=True)
                 failures.append(label)
                 continue
+            # Un mutant dont les essais ne finissent pas est vu : le délai
+            # le tue.
             killed = cargo(["test", "-q", "-p", crate], limited=True) != 0
         finally:
             path.write_text(text)

@@ -15,7 +15,7 @@
     <p class="brand">
       <a href="index.html">Quartz</a>
       <span class="sub">Manuel</span>
-      <span class="version">0.18.0</span>
+      <span class="version">0.18.1</span>
     </p>
     <nav class="site-nav" aria-label="Pages du manuel">
       <ul>
@@ -146,7 +146,7 @@ MUTANTS=0 ./check.sh --no-miri   # pour itérer vite</code></pre>
 
       <section id="mutants" aria-labelledby="mutants-titre">
         <h2 id="mutants-titre">Mutants</h2>
-        <p><code>scripts/mutants.py</code> tient une liste de défauts écrits à la main : une borne retirée, un refus neutralisé, une ligne de table faussée. Chacun est joué sur une copie des sources, dans <code>target/mutants/</code> ; les tests de sa crate doivent échouer. La porte échoue si un mutant survit, si son motif a disparu des sources ou s'il ne compile pas.</p>
+        <p><code>scripts/mutants.py</code> tient une liste de défauts écrits à la main : une borne retirée, un refus neutralisé, une ligne de table faussée. Chacun est joué sur une copie des sources, dans <code>target/mutants/</code> ; les tests de sa crate doivent échouer. La porte échoue si un mutant survit, si son motif a disparu des sources, s'il ne compile pas ou si sa compilation dépasse le délai (dit à part : « DÉLAI DÉPASSÉ À LA COMPILATION », pour ne pas prendre un hôte chargé pour une erreur de la liste).</p>
         <p>Tout contrôle nouveau face au périphérique vient avec son mutant.</p>
       </section>
 
