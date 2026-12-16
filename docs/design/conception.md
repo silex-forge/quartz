@@ -63,11 +63,28 @@ deviennent `quartz-pci` et `quartz-virtio`. `silex-rt`, `silex-spawn` et
 | pilote PS/2 | les ports `0x60` et `0x64` (objet à créer, QB-1), les interruptions du clavier et de la souris (QB-2), `RECEIVE` sur son `Endpoint` | tout autre port, DMA, mémoire de périphérique |
 | gestionnaire de périphériques (`devmgr`) | racine mémoire des périphériques, racine des interruptions, arène DMA, tables ACPI, l'ECAM | le tampon d'écran, toute capacité de service |
 | pilote xHCI (`quartz-xhcid`, 0.14.0) | cible : la `Memory` du BAR de son contrôleur, sa part de l'arène DMA, son `Interrupt`, `RECEIVE` sur son `Endpoint`. **Aujourd'hui** (écart daté plus bas) : la racine des périphériques, toute l'arène DMA, la racine des interruptions, la copie des tables ACPI | le tampon d'écran, les ports d'entrée-sortie, toute capacité de service |
+| pilote NVMe (`quartz-nvmed`, 0.19.0) | `SEND` étiqueté vers `devmgr` (masque 0x2, stockage), dont il reçoit le BAR, une part de l'arène DMA ; `RECEIVE` sur son `Endpoint`, qui est le droit d'écrire le disque (construit avec `ecriture`) | toute racine ; tout client autre que les deux relais |
+| relais de lecture seule (`quartz-diskd`, 0.19.0) | `SEND` vers le pilote NVMe, `RECEIVE` sur son `Endpoint` | tout autre droit ; il n'envoie jamais d'écriture |
+| relais d'écriture (`quartz-partd`, 0.20.0) | `SEND` vers le pilote NVMe, `RECEIVE` sur son `Endpoint` | toute adresse de disque hors de la partition d'essai qu'il a trouvée lui-même dans la table GPT (type **et** identifiant unique) |
 | pilote virtio | la `Memory` de ses BAR (sans les pages de la table MSI-X), sa part de l'arène DMA, ses `Interrupt`, `RECEIVE` sur son `Endpoint`, `SEND` étiqueté vers `devmgr` | l'ECAM, les autres fonctions, toute racine |
 
 Chaque processus a un quota de pages, un budget de processeur et un masque
 de cœurs. Un client n'obtient jamais d'adresse physique ni de mémoire de
 périphérique.
+
+**Écrire sur le disque (0.20.0).** Le reste du disque est en lecture
+seule pour tout client : seul le relais d'écriture `quartz-partd` envoie
+des écritures au pilote, et seulement à des adresses qu'il calcule
+lui-même dans la partition « Silex — essai » qu'il a trouvée et vérifiée
+(`gres-gpt`, de Grès ; voir [les protocoles](protocoles.md), §6). Un
+client lui parle en blocs relatifs à la partition ; tout dépassement est
+refusé deux fois (par `block::Server`, puis par `Partition::absolute`).
+Un client mort est reconnu par la mémoire de sa fenêtre, qui rend
+`PeerClosed` (Basalte 0.11.0) : sa fenêtre est défaite, sa place rendue.
+Écart daté : ces deux relais tiennent ensemble le point d'appel du
+pilote, qui reste capable d'écrire tout le disque ; la borne est dans le
+code du relais d'écriture, pas dans une capacité du noyau (une mémoire
+ou un point d'appel borné à une plage de blocs n'existe pas).
 
 **Écart daté (2026-12-13, décision du coordinateur pour le premier
 bureau).** Le protocole de l'écran en version 1 (`quartz_wire::screen`)

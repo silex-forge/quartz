@@ -5,7 +5,7 @@ un système d'exploitation écrit en Rust autour du micro-noyau à capacités
 Basalte (x86_64, UEFI). Chaque pilote vit **hors du noyau**, dans son propre
 processus confiné, avec les seuls droits de son périphérique.
 
-**État : 0.19.1 — le service PS/2 et le service xHCI (claviers et souris USB du protocole de démarrage, sur les ports racine) servent un autre processus par messages, sur Basalte, sous QEMU, et lui disent ce qu'ils ont trouvé (clavier, pointeur, ou rien) ; un service d'inventaire liste le processeur, la mémoire, les tables ACPI et les fonctions PCI, et le pilote xHCI les périphériques USB branchés ; le pilote de l'écran confie le tampon à son client ; sous un noyau livré, les pilotes écrivent leurs lignes par leur journal de service ; un gestionnaire de périphériques tient seul les racines du matériel et confie au pilote xHCI les registres, l'interruption et la part d'arène DMA de son contrôleur, rien d'autre. Un pilote NVMe sert un disque par le protocole des blocs, sous QEMU seulement, et un relais de lecture seule le sert aux clients ordinaires : le pilote livré ne sait pas écrire, et rien n'a tourné sur un disque réel. Sur un portable réel (essai de l'assemblage, 0.16.0), le pilote xHCI a reçu deux contrôleurs et une souris USB a servi de pointeur ; clavier USB, débranchement et relance n'y sont pas essayés.** Le
+**État : 0.20.0 — le service PS/2 et le service xHCI (claviers et souris USB du protocole de démarrage, sur les ports racine) servent un autre processus par messages, sur Basalte, sous QEMU, et lui disent ce qu'ils ont trouvé (clavier, pointeur, ou rien) ; un service d'inventaire liste le processeur, la mémoire, les tables ACPI et les fonctions PCI, et le pilote xHCI les périphériques USB branchés ; le pilote de l'écran confie le tampon à son client ; sous un noyau livré, les pilotes écrivent leurs lignes par leur journal de service ; un gestionnaire de périphériques tient seul les racines du matériel et confie au pilote xHCI les registres, l'interruption et la part d'arène DMA de son contrôleur, rien d'autre. Un pilote NVMe sert un disque par le protocole des blocs, sous QEMU seulement, et un relais de lecture seule le sert aux clients ordinaires ; écrire n'est possible que par un second relais, borné à la partition d'essai de Silex qu'il trouve lui-même dans la table GPT (type et identifiant unique), et seulement si le pilote est construit avec `ecriture` (le pilote construit par défaut ne sait pas écrire) ; rien n'a tourné sur un disque réel. Sur un portable réel (essai de l'assemblage, 0.16.0), le pilote xHCI a reçu deux contrôleurs et une souris USB a servi de pointeur ; clavier USB, débranchement et relance n'y sont pas essayés.** Le
 service de l'écran est écrit mais attend un droit que Basalte ne donne pas
 encore. Les autres jalons (Q.1, Q.2, Q.5 à Q.7) sont de la logique testée
 sur l'hôte, sans processus encore.
@@ -41,7 +41,9 @@ Ce qui tourne sur Basalte, prouvé par un scénario QEMU :
 | `quartz-xhcid` (`services/xhci`) | Pilote xHCI (`caps = [receive, registry:0x1000, log]`, aucune racine du matériel) : réclame au gestionnaire les contrôleurs (classe `0c.03.30`, quatre au plus), en reçoit les registres, 309 pages de l'arène DMA et une interruption déjà programmée (MSI-X, sinon MSI, sinon relecture toutes les 8 ms ; une interruption qui se tait est abandonnée pour la relecture), n'annonce ce qui est branché qu'une fois sa première passe finie (0,4 à 0,5 s sous QEMU), écrit qui est chaque périphérique (`xhci: port 5: device 0627:0001 class 00 at 00:03.0`) et en sert la liste par le protocole de l'inventaire (section USB, 0.17.0), et sert son abonné comme le pilote PS/2 (`quartz_wire::input`) ; pendant la mise en service d'un port il continue de répondre | `scripts/essai-pilotes.py … usb`, `usb-msi`, `usb-scrute` : sous QEMU (`qemu-xhci`, `usb-kbd`, `usb-mouse`), quatre touches, un mouvement, un bouton et la molette reçus par un autre processus, souris débranchée puis rebranchée ; `usb-mort` : pilote tué, relancé, client réabonné ; **rien sur un contrôleur réel** |
 | `quartz-nvmed` (`services/nvme`) | Pilote NVMe (`caps = [receive, registry:0x2, log]`, aucune racine du matériel) : réclame au gestionnaire le premier contrôleur de classe `01.08.02`, en reçoit les registres et 38 pages de l'arène DMA, écrit au journal ce qu'il a lu sans rien du contenu (modèle, taille, signature du bloc 0, en-tête GPT) et sert le disque par `quartz_wire::block`. **Livré en lecture seule** : écrire et vider n'existent que construit avec `ecriture`, et seulement pour qui tient son point d'appel | `scripts/essai-pilotes.py … disque`, `disque-4k`, `disque-mort`, `disque-ecrit` |
 | `quartz-diskd` (`services/disk`) | Relais de lecture seule, section `[disk]` (`caps = [receive, endpoint:nvme, log]`) : le seul à tenir le point d'appel du pilote ; sert quatre clients, refuse d'écrire et de vider, retrouve un pilote relancé, transmet la ligne d'inventaire du disque. C'est `endpoint:disk` qu'un client reçoit | les mêmes |
+| `quartz-partd` (`services/partition`) | Relais d'écriture borné à **une** partition, section `[partition]` (`caps = [receive, endpoint:nvme, log]`) : lit lui-même la table GPT par le pilote (`gres-gpt`, de Grès : en-tête, sommes, bornes, chevauchements), n'accorde rien si la partition du type `8E0FB31F-03CD-42C8-B7E6-420B8F9DD880` **et** de l'identifiant `270F876C-8DDC-4754-B653-9728C30EC9F6` n'y est pas une fois exactement ; sert alors un disque qui **est** la partition (blocs relatifs, traduits par lui seul, tout dépassement refusé, débordement du calcul compris) ; un pilote relancé est retrouvé, la table relue, la même partition exigée. C'est `endpoint:partition` que reçoit qui doit écrire | `scripts/essai-pilotes.py … partition`, `partition-mort`, `partition-autre-type`, `partition-chevauche`, `partition-client-mort` : écrit et relu dans la partition, voisins inchangés à l'octet, refus au-delà de la fin, d'un autre type, d'une table falsifiée ; pilote tué pendant l'écriture ; client tué pendant son écriture |
 | `quartz-witness` (`services/witness`) | Programme d'essai, jamais livré : il tient la place du compositeur dans les scénarios | — |
+| `quartz-victim` (`services/victim`) | Programme d'essai, jamais livré : client des deux relais du disque qui meurt pendant une écriture | `partition-client-mort` |
 
 Les limites : le seul client est le témoin des scénarios, pas encore un
 compositeur. Rien n'est prouvé sur un contrôleur réel (le pilote PS/2 a
@@ -57,9 +59,11 @@ Ce qui **n'existe pas** :
 - aucun processus pilote virtio, aucun pilote AHCI ni virtio-blk ; le
   pilote NVMe **n'a jamais tourné sur un disque réel**, ne sert que
   l'espace de noms 1, sans interruption (une commande à la fois), et
-  l'écriture n'a été jouée que sous QEMU, sur une image d'essai ; le seul
-  client du relais est le témoin (aucun système de fichiers) ; et aucun
-  client n'a encore reçu l'écran de son service ;
+  l'écriture n'a été jouée que sous QEMU, sur une image d'essai ; que
+  le cache du disque soit vidé sur le support n'est **pas prouvé** (QEMU
+  répond au vidage sans qu'on puisse l'observer) ; les seuls clients des
+  relais sont les programmes d'essai (aucun système de fichiers) ; et
+  aucun client n'a encore reçu l'écran de son service ;
 - côté USB : les concentrateurs (un périphérique derrière un
   concentrateur, interne ou non, n'est pas vu), les pavés tactiles I2C,
   les tablettes à position absolue, tout ce qui n'est pas un clavier ou
@@ -94,7 +98,7 @@ Ce qui **n'existe pas** :
 ./check.sh                # tout
 ./check.sh --no-miri      # sans Miri
 ./check.sh --miri-only    # Miri seul
-MIRI_SHARD=2/4 ./check.sh --miri-only    # une tranche de Miri (un crate sur quatre), comme la CI
+MIRI_SHARD=2/6 ./check.sh --miri-only    # une tranche de Miri (un crate sur six), comme la CI
 ./check.sh --mutants-only # mutants seuls
 MUTANTS=0 ./check.sh --no-miri   # pour itérer vite
 ```
@@ -225,6 +229,20 @@ python3 -I scripts/essai-pilotes.py target/essai/pilotes/esp target/essai/pilote
 scripts/services.sh ecriture quartz-nvmed/ecriture quartz-witness/ecriture
 python3 -I scripts/essai-pilotes.py target/essai/ecriture/esp target/essai/ecriture/travail disque-ecrit
 
+# Écriture bornée à la partition d'essai, par le relais quartz-partd :
+# accordée, refusée (autre type, table falsifiée), pilote tué pendant
+# l'écriture ; voisins de la partition comparés à l'octet.
+scripts/services.sh partition quartz-nvmed/ecriture quartz-witness/partition
+python3 -I scripts/essai-pilotes.py target/essai/partition/esp target/essai/partition/travail partition
+python3 -I scripts/essai-pilotes.py target/essai/partition/esp target/essai/partition/travail partition-autre-type
+python3 -I scripts/essai-pilotes.py target/essai/partition/esp target/essai/partition/travail partition-chevauche
+scripts/services.sh partition quartz-nvmed/ecriture quartz-nvmed/essai-mort quartz-witness/partition
+python3 -I scripts/essai-pilotes.py target/essai/partition/esp target/essai/partition/travail partition-mort
+
+# Client tué pendant son écriture : les deux relais défont ses fenêtres.
+scripts/services.sh partition-victime quartz-nvmed/ecriture quartz-nvmed/essai-lent quartz-witness/partition
+python3 -I scripts/essai-pilotes.py target/essai/partition-victime/esp target/essai/partition-victime/travail partition-client-mort
+
 # Le scénario devient-il rouge quand le pilote est abîmé ? (sur une copie)
 python3 -I scripts/mutants-services.py
 ```
@@ -243,7 +261,15 @@ pilotes eux-mêmes n'écrivent jamais une frappe. `quartz-rt` (`services/rt`)
 tient ce que les services partagent : le tampon de messages du fil et les
 appels au noyau des deux protocoles, modèle pour tout autre client. La
 fonctionnalité `essai-mort` de `quartz-ps2d` et de `quartz-xhcid` les fait
-mourir une fois sur F12 : pour les scénarios de relance seulement.
+mourir une fois sur F12 : pour les scénarios de relance seulement ; celle
+de `quartz-nvmed` le fait mourir à la lecture du dernier bloc, et
+`essai-lent` lui fait attendre 100 ms avant chaque écriture (scénario du
+client mort pendant une écriture).
+
+Le relais d'écriture `quartz-partd` dépend de `gres-gpt` (Grès, dépendance
+git au tag `v0.4.1`) : la seule dépendance de Quartz hors de ses dépôts,
+première partie de Silex, jamais tierce. Les bibliothèques de `crates/` n'en
+ont aucune.
 
 ## Documents
 

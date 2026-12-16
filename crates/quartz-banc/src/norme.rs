@@ -7,10 +7,16 @@ const TABLE: &str = include_str!("../donnees/linux-virtio.tsv");
 
 /// Colonnes de la ligne de sorte `kind` et de nom `name`.
 fn line(kind: &str, name: &str) -> Vec<&'static str> {
+    // Les deux premières colonnes d'abord, sans rien allouer : sous Miri,
+    // découper chaque ligne de la table coûtait plus de 150 s à un essai.
     TABLE
         .lines()
+        .filter(|line| {
+            let mut columns = line.split('\t');
+            columns.next() == Some(kind) && columns.next() == Some(name)
+        })
         .map(|line| line.split('\t').collect::<Vec<_>>())
-        .find(|columns| columns.len() >= 3 && columns[0] == kind && columns[1] == name)
+        .find(|columns| columns.len() >= 3)
         .unwrap_or_else(|| panic!("{name} absent des en-têtes"))
 }
 

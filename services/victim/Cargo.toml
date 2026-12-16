@@ -1,0 +1,23 @@
+[package]
+name = "quartz-victim"
+description = "Programme d'essai : client des relais du disque qui meurt pendant une écriture dans la partition d'essai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "quartz-victim"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+basalte-sys = { path = "../../target/basalte/user/sys" }
+quartz-rt = { path = "../rt" }
+quartz-wire = { path = "../../crates/quartz-wire" }
+
+[lints]
+workspace = true

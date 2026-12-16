@@ -110,10 +110,11 @@ services() {
         --locked -p quartz-image -- -D warnings
     local features
     for features in "" quartz-ps2d/essai-mort quartz-xhcid/essai-mort \
-        quartz-nvmed/essai-mort quartz-nvmed/ecriture quartz-witness/ecriture; do
+        quartz-nvmed/essai-mort quartz-nvmed/ecriture quartz-witness/ecriture \
+        quartz-witness/partition "quartz-nvmed/ecriture quartz-nvmed/essai-lent"; do
         CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
             --locked -p quartz-rt -p quartz-ps2d -p quartz-fbd -p quartz-inventory \
-            -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-diskd -p quartz-witness \
+            -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-diskd -p quartz-partd -p quartz-witness -p quartz-victim \
             --target x86_64-unknown-none --features "$features" -- -D warnings
     done
 }

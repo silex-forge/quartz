@@ -322,6 +322,16 @@ impl Server {
         }
     }
 
+    /// Le client de la place `slot` est parti (mort sans reprendre sa
+    /// fenêtre) : la place redevient libre. Le service a déjà défait la
+    /// projection et fermé la poignée. Une place hors de la table ou libre
+    /// ne change rien.
+    pub fn forget(&mut self, slot: usize) {
+        if let Some(window) = self.windows.get_mut(slot) {
+            *window = None;
+        }
+    }
+
     /// La réponse à [`Action::Attach`] : la mémoire reçue fait `bytes`
     /// octets (0 : ce n'est pas une mémoire, ou elle ne se projette pas).
     /// Si l'état rendu n'est pas [`STATUS_OK`], le service défait ce qu'il

@@ -95,6 +95,17 @@ lui est refusée à `memory_physical` : un pilote peut céder une mémoire DMA
 `endpoint_create`, `call`, `receive`, `reply_receive`, `process_create`,
 `process_grant`, `process_kill`, `process_set_budget`, `clock_now`.
 
+Depuis Basalte 0.10.2 (épinglé à 0.11.0, `f033be2`, par Quartz 0.20.0) :
+tout usage neuf d'une mémoire dont le payeur est mort rend `PeerClosed`
+(double, projection, envoi…), une projection déjà faite garde ses pages.
+Les relais du disque s'en servent pour reconnaître un client mort sans
+reprendre sa fenêtre ; aucune demande de plus.
+
+**Non demandé, noté :** une capacité d'écriture bornée par le noyau à une
+plage de blocs n'existe pas ; la borne de la partition d'essai est tenue
+par le code du relais `quartz-partd` (voir [la conception](conception.md),
+§4).
+
 ## Ce qui n'est pas pour Basalte
 
 L'accès volatil et atomique aux fenêtres partagées, les fils et les verrous

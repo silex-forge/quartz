@@ -29,10 +29,10 @@ use basalte_sys::{
     ACCESS_READ, ACCESS_WRITE, Error as SysError, INFO_NOTIFICATION, call, handle_close,
     memory_create, message_info, process_exit, receive, reply,
 };
-use quartz_rt::block::{BlockLink, Disk, Windows, copy, pieces};
+use quartz_rt::block::{Disk, Upstream, Windows, copy, pieces};
 use quartz_rt::device::{PAGE, Region};
 use quartz_rt::{Buffer, Line, say};
-use quartz_wire::block::{self, CLIENTS, Client, Error, Geometry, Server, Span};
+use quartz_wire::block::{self, CLIENTS, Geometry, Server, Span};
 use quartz_wire::inventory::{self, Catalog};
 use quartz_wire::{Call, Words};
 
@@ -53,33 +53,6 @@ fn fail(why: &[u8]) -> ! {
     process_exit(EXIT_KERNEL)
 }
 
-/// Le pilote, vu du relais.
-struct Upstream {
-    endpoint: u64,
-    /// La fenêtre du relais : sa mémoire et sa projection.
-    memory: u64,
-    own: Region,
-    /// Le client du pilote, quand la fenêtre lui est confiée.
-    client: Option<Client>,
-}
-
-impl Upstream {
-    /// Décrit le disque et confie la fenêtre du relais au pilote. `None` :
-    /// pas de disque, ou le pilote refuse.
-    fn connect(&mut self, buffer: &mut Buffer) -> Option<Geometry> {
-        self.client = None;
-        let mut link = BlockLink {
-            endpoint: self.endpoint,
-            buffer,
-        };
-        let mut client = Client::open(&mut link).ok()?;
-        client.attach(&mut link, self.memory, OWN_BYTES).ok()?;
-        let geometry = client.geometry();
-        self.client = Some(client);
-        Some(geometry)
-    }
-}
-
 /// Le disque du relais : le pilote, par la fenêtre du relais.
 struct Relay<'a> {
     upstream: &'a mut Upstream,
@@ -91,28 +64,20 @@ struct Relay<'a> {
 
 impl Relay<'_> {
     /// Fait lire au pilote `blocks` blocs à partir de `lba` dans la
-    /// fenêtre du relais. Un pilote qui ne répond plus ou qui a oublié la
-    /// fenêtre est retrouvé, et la lecture rejouée, une fois.
+    /// fenêtre du relais. Un pilote relancé doit rendre le même disque.
     fn fetch(&mut self, lba: u64, blocks: u32) -> bool {
-        for _ in 0..2 {
-            if let Some(client) = &mut self.upstream.client {
-                let mut link = BlockLink {
-                    endpoint: self.upstream.endpoint,
-                    buffer: self.buffer,
-                };
-                match client.read(&mut link, lba, u64::from(blocks), 0) {
-                    Ok(_) => return true,
-                    Err(Error::Link(_) | Error::Refused(block::STATUS_NO_WINDOW)) => {}
-                    Err(_) => return false,
+        let geometry = self.geometry;
+        self.upstream.run(
+            self.buffer,
+            |client, link, _| client.read(link, lba, u64::from(blocks), 0).map(|_| ()),
+            |upstream, buffer| {
+                if upstream.connect(buffer) != Some(geometry) {
+                    return false;
                 }
-            }
-            if self.upstream.connect(self.buffer) != Some(self.geometry) {
-                self.upstream.client = None;
-                return false;
-            }
-            say(b"disk: driver found again\n");
-        }
-        false
+                say(b"disk: driver found again\n");
+                true
+            },
+        )
     }
 }
 
@@ -225,10 +190,16 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     loop {
         // Une poignée au plus est acceptée par message : la fenêtre.
         buffer.accept(1);
-        let message = match receive(endpoint, u64::MAX) {
+        let message = match receive(endpoint, windows.deadline()) {
             Ok(message) if message.info & INFO_NOTIFICATION != 0 => continue,
             Ok(message) => message,
-            Err(SysError::TimedOut | SysError::WouldBlock) => continue,
+            Err(SysError::TimedOut | SysError::WouldBlock) => {
+                // Rien depuis une seconde : un client est peut-être parti.
+                if let Some((server, _)) = &mut server {
+                    windows.sweep(server, b"disk");
+                }
+                continue;
+            }
             Err(_) => fail(b"receive"),
         };
         let request = Call::from_info(message.label, message.info, message.words);
@@ -251,7 +222,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 };
                 (
                     block::LABEL,
-                    windows.serve(server, &mut relay, &request, received),
+                    windows.serve(server, &mut relay, &request, received, b"disk"),
                 )
             }
             None => {
@@ -261,7 +232,12 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 (block::LABEL, block::status(block::STATUS_DEVICE))
             }
         };
-        // Un appelant mort entre-temps n'attend plus de réponse.
-        let _ = reply(message_info(0, 0, label, false), words);
+        // Un appelant mort entre-temps n'attend plus de réponse : sa
+        // fenêtre est défaite.
+        if reply(message_info(0, 0, label, false), words).is_err()
+            && let Some((server, _)) = &mut server
+        {
+            windows.sweep(server, b"disk");
+        }
     }
 }

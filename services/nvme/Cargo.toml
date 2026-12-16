@@ -22,6 +22,10 @@ ecriture = []
 # première lecture du dernier bloc. Un service livré ne meurt pas sur
 # commande.
 essai-mort = []
+# Pour le scénario du client mort pendant une écriture seulement : chaque
+# écriture attend 100 ms avant ses commandes, de sorte que la mort du
+# client tombe au milieu. Un service livré n'attend pas.
+essai-lent = []
 
 [dependencies]
 basalte-manifest = { path = "../../target/basalte/lib/manifest" }

@@ -495,7 +495,9 @@ fn fuzz_an_honest_controller_under_random_plugs_and_reports() {
         sim.scratch = rng.below(6) as u32;
         let mut controller = started(&mut sim);
         let mut plugged = [false; 5];
-        for _ in 0..rng.below(24) {
+        // Sous Miri, moitié moins d'événements par cas : l'essai y tient
+        // sous 150 s (156 s mesurées avec 24).
+        for _ in 0..rng.below(if cfg!(miri) { 12 } else { 24 }) {
             let port = rng.below(4) as u8 + 1;
             match rng.below(5) {
                 0 if !plugged[usize::from(port)] => {

@@ -266,6 +266,7 @@ MUTANTS = [
     ("quartz-wire", "src/inventory.rs", '            (false, byte) => byte == 0,', '            (false, _) => true,'),
     ("quartz-wire", "src/inventory.rs", '            (true, TAB) if tab.is_none() => {', '            (true, TAB) => {'),
     ("quartz-wire", "src/inventory.rs", '            (true, byte) => printable(byte),', '            (true, _) => true,'),
+    ("quartz-wire", "src/block.rs", '    pub fn forget(&mut self, slot: usize) {\n        if let Some(window) = self.windows.get_mut(slot) {\n            *window = None;\n        }\n    }', '    pub fn forget(&mut self, slot: usize) {\n        let _ = slot;\n    }'),
     ("quartz-wire", "src/block.rs", 'if !self.writable && (op == OP_WRITE || op == OP_FLUSH) {', 'if false {'),
     ("quartz-wire", "src/block.rs", 'if !self.writable && (op == OP_WRITE || op == OP_FLUSH) {', 'if !self.writable && op == OP_FLUSH {'),
     ("quartz-wire", "src/block.rs", 'if !self.writable && (op == OP_WRITE || op == OP_FLUSH) {', 'if !self.writable && op == OP_WRITE {'),

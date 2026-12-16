@@ -1,0 +1,25 @@
+[package]
+name = "quartz-partd"
+description = "Service de Basalte : relais d'écriture borné à une partition, entre ses clients et le pilote d'un disque"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "quartz-partd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+basalte-manifest = { path = "../../target/basalte/lib/manifest" }
+basalte-sys = { path = "../../target/basalte/user/sys" }
+gres-gpt = { git = "https://github.com/silex-forge/gres", tag = "v0.4.1" }
+quartz-rt = { path = "../rt" }
+quartz-wire = { path = "../../crates/quartz-wire" }
+
+[lints]
+workspace = true

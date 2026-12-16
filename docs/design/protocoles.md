@@ -7,7 +7,9 @@ d'entrées depuis 0.14.0 (PS/2 et USB) ; journal de service depuis 0.15.0 ;
 gestionnaire de périphériques, version 1, depuis 0.16.0 ;
 inventaire servi aussi par le pilote xHCI (périphériques USB) et mémoire
 depuis 0.17.0 ; blocs, version 1, depuis 0.18.0 (protocole seul : aucun
-pilote de disque ne le sert encore) ; ABI de Basalte 0.8.1 (`7fc4266`).
+pilote de disque ne le sert encore), servi par le pilote NVMe et son
+relais de lecture seule depuis 0.19.0, par un relais d'écriture borné à
+une partition depuis 0.20.0 ; ABI de Basalte 0.11.0 (`f033be2`).
 
 - Crate des deux côtés : [`quartz-wire`](../../crates/quartz-wire/src/lib.rs)
   (`no_std`, sans `unsafe`, sans allocation, aucun appel au noyau ;
@@ -420,13 +422,66 @@ choses, visibles et distinctes : un pilote construit avec la
 fonctionnalité `ecriture` (le pilote livré ne l'a pas : il refuse lui
 aussi par l'état 4, et le code qui écrit n'est pas dans son binaire), et
 une ligne de manifeste qui donne à un service nommé le point d'appel du
-pilote lui-même. Aucun manifeste livré ne le fait.
+pilote lui-même. Aucun manifeste livré ne le fait ; `partition.silex` le
+donne aux deux relais seulement.
+
+**Écriture bornée à une partition (0.20.0).** Le seul service qui écrive
+pour un client est le relais d'écriture **`quartz-partd`** (section
+`[partition]`, `caps = [receive, endpoint:nvme, log]`, `after = [nvme]`),
+un processus séparé du pilote et du relais de lecture seule. Il lit
+lui-même la table GPT par le pilote, avec `gres-gpt` (Grès) : en-tête au
+bloc 1, révision 1.0, sommes de l'en-tête et des entrées, bornes contre la
+taille du disque, chaque entrée dans la zone utilisable, aucune paire de
+partitions qui se chevauchent ; il n'accorde rien si la partition du type
+« Silex — essai » `8E0FB31F-03CD-42C8-B7E6-420B8F9DD880` **et** de
+l'identifiant unique `270F876C-8DDC-4754-B653-9728C30EC9F6` n'y est pas
+une fois exactement. Une partition qui porte l'identifiant mais un autre
+type, ou une table dont une seule entrée déborde sur sa voisine (sommes
+refaites), est refusée :
+
+```text
+partition: 4096 blocks of 512 bytes from block 4096, granted for writing
+partition: nothing granted, no test partition in the table
+partition: nothing granted, partitions overlap
+```
+
+À ses clients il sert le protocole des blocs pour un disque qui **est** la
+partition : le bloc 0 du client est le premier de la partition, le nombre
+de blocs décrit est le sien, et `block::Server` refuse (état 2) tout ce
+qui en sort. Chaque morceau envoyé au pilote est traduit par
+`Partition::absolute`, qui refuse de nouveau tout dépassement et tout
+débordement du calcul : le pilote ne reçoit jamais une adresse venue d'un
+client, seulement celles que le relais a calculées dans la partition. Un
+pilote relancé est retrouvé, la table **relue**, la même partition
+exigée, l'opération rejouée une fois. Si le pilote n'est pas construit
+avec `ecriture`, la partition est servie en lecture seule. Tables de
+128 à 512 octets par entrée, secteurs de 512 ou 4 096 octets ; un disque
+à blocs de 1 024 ou 2 048 octets n'a pas de partition accordée.
+
+Vider (`flush`) est transmis au pilote, qui envoie la commande NVMe
+`Flush` ; que le cache du disque soit réellement écrit sur le support
+**n'est pas prouvé** : QEMU répond sans qu'on puisse l'observer.
 
 Le relais sert **quatre clients à la fois**, chacun avec sa fenêtre et
 reconnu par l'étiquette de son point d'appel ; un cinquième reçoit l'état
 6. Un client relancé garde son étiquette : sa nouvelle fenêtre remplace
-l'ancienne. Un client mort sans reprendre sa fenêtre garde sa place
-jusqu'à sa relance : limite connue. Le relais tient auprès du pilote une
+l'ancienne. **Un client mort** sans reprendre sa fenêtre est reconnu
+(0.20.0, Basalte 0.11.0) : la mémoire d'un processus mort rend
+`PeerClosed` à tout usage neuf ; les relais l'éprouvent par un double de
+la poignée (aussitôt refermé) avant chaque fenêtre confiée, après une
+réponse qui ne trouve plus son appelant, et toutes les secondes sans
+appel tant qu'ils tiennent des fenêtres ; ils défont alors la projection,
+ferment la poignée et rendent la place (`block::Server::forget`) :
+
+```text
+partition: caller gone before its answer
+partition: client gone, its window released
+disk: client gone, its window released
+```
+
+Une écriture en cours quand son client meurt est menée à son terme : la
+projection déjà faite garde ses pages, les blocs écrits sont ceux que le
+client avait posés. Le relais tient auprès du pilote une
 fenêtre à lui (128 Kio) : une lecture y passe puis est recopiée dans celle
 du client, une copie de plus. Un pilote relancé a oublié cette fenêtre :
 le relais la confie de nouveau et rejoue la lecture, une fois ; le client
@@ -500,12 +555,17 @@ autrement que le pilote. Le témoin, programme d'essai, n'a pas `log`.
 
 | Quoi | Où |
 |---|---|
-| protocole des blocs : bornes du disque et de la fenêtre, serveur en lecture seule, réponses hostiles | `crates/quartz-wire/tests/blocs.rs` (14 essais, dont une campagne) |
+| protocole des blocs : bornes du disque et de la fenêtre, serveur en lecture seule, place d'un client parti rendue, réponses hostiles | `crates/quartz-wire/tests/blocs.rs` (15 essais, dont une campagne) |
 | contrôleur NVMe : mise en service, identification, lecture, écriture, vidage ; contrôleur hostile (tailles absurdes, réponse d'une autre commande, silence, état fatal) sans jamais sortir des pages du pilote | `crates/quartz-nvme/tests/nvme.rs` (14 essais, dont deux campagnes) contre `quartz_banc::nvme` |
 | disque NVMe de QEMU (`-device nvme`, GPT et ext4) lu d'un bout à l'autre à travers le relais, somme comparée à celle de l'image ; écriture et vidage refusés par le relais, image inchangée au bit près | `scripts/essai-pilotes.py … disque` |
 | blocs de 4 096 octets et 16 Kio par commande | `… disque-4k` |
 | pilote NVMe tué pendant une lecture, relancé, retrouvé par le relais, somme juste | `… disque-mort` (pilote construit avec `essai-mort`) |
 | écriture, vidage et relecture par qui tient le point d'appel du pilote, image changée à ces seuls blocs | `… disque-ecrit` (manifeste `ecriture`, pilote et témoin construits avec `ecriture`) |
+| table GPT lue comme une donnée hostile (en-tête, sommes, bornes, chevauchements, entrées de 128 à 512 octets, secteurs de 4 Kio) | essais et campagnes de `gres-gpt`, dans Grès |
+| partition d'essai accordée par le relais d'écriture, écrite à ses deux bords (dont 300 blocs découpés par le relais), vidée, relue ; écritures et lectures au-delà de la fin et dont le calcul déborde refusées ; image comparée à l'octet : ce qui a été écrit est à sa place dans la partition, les voisins sont inchangés | `… partition` (manifeste `partition`, pilote construit avec `ecriture`, témoin avec `partition`) |
+| partition du bon identifiant mais d'un autre type refusée ; table falsifiée (chevauchement, sommes refaites) refusée ; image inchangée | `… partition-autre-type`, `… partition-chevauche` |
+| pilote tué pendant la lecture du disque, retrouvé par les deux relais, table relue, écriture rejouée | `… partition-mort` |
+| client tué pendant qu'il fait écrire 1 Mio : écriture menée à son terme et retrouvée dans l'image, réponse sans destinataire, fenêtres défaites par les deux relais, les autres clients servis | `… partition-client-mort` (manifeste `partition-victime`, pilote construit aussi avec `essai-lent`) |
 | identité d'un périphérique USB lue dans 18 octets hostiles ; liste de ce qui est branché, une entrée par port | `crates/quartz-usb/tests/usb.rs`, `crates/quartz-xhci/tests/branches.rs` (6 essais, 1 campagne), `tests/xhci.rs` (nom dit avant le sort, descripteur court) |
 | périphériques USB nommés au journal et servis à l'inventaire, liste à jour au débranchement ; mémoire de la machine | `scripts/essai-pilotes.py … usb` (`xhci: port 5: device 0627:0001 class 00 at 00:03.0`, `witness: usb inventory …`), `… entrees` (`witness: inventory 2 total = 251 MiB`) |
 | registre du gestionnaire : masque, propriété, parts de l'arène, requêtes hostiles | `crates/quartz-wire/tests/registre.rs` (10 essais, 1 campagne) |
@@ -527,7 +587,11 @@ autrement que le pilote. Le témoin, programme d'essai, n'a pas `log`.
 | lignes des pilotes écrites sous un noyau livré, par la capacité `log`, témoin muet | `scripts/essai-pilotes.py … livre` |
 | morceaux assemblés en lignes de 120 octets, nom retiré du seul début de ligne | `crates/quartz-wire/tests/journal.rs` (9 essais, 1 campagne) |
 
-Non prouvé : le refus d'un second client de l'écran de bout en bout (hôte
+Non prouvé : le vidage du cache d'un disque sur son support (QEMU ne le
+laisse pas voir) ; la place rendue par un relais au départ d'un client
+n'est vue par aucun scénario (il faudrait cinq clients distincts), seule
+l'est la fenêtre défaite, et `forget` par son essai sur l'hôte ; le refus
+d'un second client de l'écran de bout en bout (hôte
 seulement) ; un client qui inonde le pilote d'appels pendant une rafale
 d'interruptions (raisonné, pas mesuré) ; le matériel réel (aucun contrôleur
 xHCI réel, aucun périphérique USB réel).

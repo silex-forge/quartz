@@ -3,6 +3,80 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.20.0 — 2026-12-16 · « Écrire, dans une partition seulement »
+
+Écrire sur un disque devient possible, et seulement dans la partition
+d'essai de Silex, par un relais séparé du pilote. **Sous QEMU seulement :
+rien n'a été écrit sur un disque réel.**
+
+- **`quartz-partd`** (service, section `[partition]`,
+  `caps = [receive, endpoint:nvme, log]`, `after = [nvme]`) : le relais
+  d'écriture. Il lit lui-même la table GPT par le pilote et n'accorde que
+  la partition de type « Silex — essai »
+  `8E0FB31F-03CD-42C8-B7E6-420B8F9DD880` **et** d'identifiant unique
+  `270F876C-8DDC-4754-B653-9728C30EC9F6`, présente une fois exactement ;
+  sinon rien (`partition: nothing granted, …` et sa raison). Il sert un
+  disque qui **est** la partition : blocs relatifs, traduits par lui seul,
+  tout dépassement refusé deux fois (par `block::Server`, puis par
+  `Partition::absolute`, débordement du calcul compris) ; le pilote ne
+  reçoit jamais une adresse venue d'un client. Pilote relancé : retrouvé,
+  table relue, même partition exigée, opération rejouée une fois. Le
+  reste du disque reste en lecture seule (relais `quartz-diskd`).
+- **Grès d'abord : `gres-gpt` (Grès 0.4.1, dépendance git au tag
+  `v0.4.1`) lit la table**, en-tête, sommes, bornes, chevauchements,
+  entrées de 128 à 512 octets, secteurs de 512 ou 4 096 octets.
+  `quartz-gpt`, écrit pour cette version et jamais publié, est supprimé
+  avec ses essais et ses 37 mutants (environ 770 lignes), repris par Grès.
+  Mesuré : `quartz-partd` passe de 46 112 à 46 936 octets (code : 28 260
+  à 31 665 octets, +12 %), lu une fois au départ et à chaque relance du
+  pilote, hors de tout chemin chaud : aucune perte à faire valoir.
+- **Client mort reconnu** (Basalte épinglé à **0.11.0**, `f033be2`) : la
+  mémoire d'un client mort rend `PeerClosed` ; `quartz_rt::block::Windows`
+  l'éprouve (double de la poignée, aussitôt refermé) avant chaque fenêtre
+  confiée, après une réponse sans destinataire, et toutes les secondes
+  sans appel tant qu'il tient des fenêtres ; il défait la projection,
+  ferme la poignée et rend la place (`block::Server::forget`, nouveau).
+  Les deux relais et le pilote en profitent. Une écriture en cours quand
+  son client meurt est menée à son terme (les pages projetées restent).
+- **Scénarios** (manifeste `partition`, pilote construit avec `ecriture`,
+  témoin avec `partition`) : `partition` (deux bords écrits, dont 300
+  blocs découpés par le relais, vidés, relus ; écritures et lectures
+  au-delà de la fin et dont le calcul déborde refusées ; image comparée à
+  l'octet : l'écrit à sa place, **voisins inchangés**),
+  `partition-autre-type`, `partition-chevauche` (table falsifiée, sommes
+  refaites) : rien d'accordé, image inchangée ; `partition-mort` (pilote
+  tué, retrouvé par les deux relais, table relue) ;
+  `partition-client-mort` (manifeste `partition-victime`) : la victime
+  `quartz-victim`, programme d'essai à deux fils, meurt pendant qu'elle
+  fait écrire 1 Mio ; le pilote construit avec `essai-lent` attend 100 ms
+  avant chaque écriture pour que la mort tombe au milieu. Joués sous KVM
+  et sans KVM.
+- **`scripts/mutants-services.py`** : la copie des sources ne garde plus
+  leurs dates ; une source rendue après le dernier mutant d'un passage
+  paraissait plus vieille que le binaire de ce mutant, et Cargo ne
+  reconstruisait pas (vu : copie intacte rouge sur le binaire du mutant
+  précédent). Neuf mutants de plus, 51 en tout (client parti, attente à
+  échéance, adresses et fenêtre du relais d'écriture) ; motifs du témoin et
+  de la victime sans période de 64 Kio, qui cachait un mutant du découpage.
+- **Miri en six tranches** dans la CI (quatre jusqu'ici) : mesurée ici, la
+  première des quatre prenait 1 319 s (`quartz-nvme` et `quartz-xhci`
+  ensemble), au-delà de la moitié des 30 minutes du job. Chaque essai des
+  binaires les plus lourds a été mesuré seul sous Miri : la campagne
+  `xhci-honnete` prenait 156 s, `blk-honnete` 252 s, `blk-adversaire`
+  250 s : sous Miri elles jouent moins d'événements par cas (12 au lieu de
+  24, 16 au lieu de 40, 18 au lieu de 48 ; hors de Miri, inchangées) ;
+  `quartz_banc::norme` ne découpe plus chaque ligne de la table des
+  en-têtes de virtio pour y chercher un nom (158 s pour un essai de
+  `transport.rs`).
+- **Le pilote construit par défaut ne sait toujours pas écrire** :
+  `ecriture` reste une fonctionnalité, à prendre pour une image qui
+  contient le relais d'écriture ; `endpoint:nvme` ne va qu'aux deux
+  relais.
+- **Non prouvé** : le vidage du cache du disque sur son support (QEMU
+  répond au `Flush` sans qu'on puisse l'observer) ; la place rendue au
+  départ d'un client n'est vue par aucun scénario (seulement la fenêtre
+  défaite, et `forget` par son essai) ; rien sur matériel réel.
+
 ## 0.19.1 — 2026-12-15 · « Miri tient son délai »
 
 Les essais seulement : aucun changement dans le code des crates ni des

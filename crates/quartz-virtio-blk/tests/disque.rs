@@ -580,7 +580,9 @@ fn fuzz_honest_disk_matches_a_model_image() {
         let mut flights: BTreeMap<Ticket, Operation> = BTreeMap::new();
         // Requêtes soumises et pas encore servies, dans l'ordre.
         let mut pending: VecDeque<(Operation, u64, Vec<Segment>)> = VecDeque::new();
-        for _ in 0..rng.below(40) {
+        // Sous Miri, moins d'opérations par cas : l'essai y tient sous
+        // 150 s (252 s mesurées avec 40).
+        for _ in 0..rng.below(if cfg!(miri) { 16 } else { 40 }) {
             match rng.below(4) {
                 0 | 1 => {
                     let (operation, sector, segments) = request(rng);
@@ -642,7 +644,9 @@ fn fuzz_hostile_disk_never_gets_a_result_accepted_wrongly() {
         let mut bench = Bench::new(ALL, rng.chance(1, 2));
         let mut flights: BTreeMap<Ticket, u32> = BTreeMap::new();
         let mut heads: Vec<(u16, u32, u64)> = Vec::new();
-        for _ in 0..rng.below(48) {
+        // Sous Miri, moins d'opérations par cas : l'essai y tient sous
+        // 150 s (250 s mesurées avec 48).
+        for _ in 0..rng.below(if cfg!(miri) { 18 } else { 48 }) {
             match rng.below(5) {
                 0 | 1 => {
                     let (operation, sector, segments) = request(rng);

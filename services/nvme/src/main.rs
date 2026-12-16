@@ -169,6 +169,8 @@ impl Disk for Nvme {
 
     #[cfg(feature = "ecriture")]
     fn write(&mut self, span: Span, window: &Region) -> bool {
+        #[cfg(feature = "essai-lent")]
+        slow::pause();
         let memory = self.hardware.memory;
         for piece in self.pieces(span) {
             copy(window, piece.at, &memory, DATA_AT, piece.bytes);
@@ -374,6 +376,33 @@ mod death {
     }
 }
 
+#[cfg(feature = "essai-lent")]
+mod slow {
+    //! Écritures ralenties, pour le scénario du client mort pendant une
+    //! écriture.
+
+    use basalte_sys::{clock_now, handle_close, notification_create, wait};
+
+    /// Marque lue dans l'image de démarrage : cette construction n'est pas
+    /// livrable.
+    #[used]
+    static TEST_BUILD: [u8; 35] = *b"QUARTZ-TEST-BUILD: nvme essai-lent\n";
+
+    /// Attente avant chaque écriture : 100 ms.
+    const PAUSE_NS: u64 = 100_000_000;
+
+    /// Attend [`PAUSE_NS`] sur une notification que rien ne signale.
+    pub fn pause() {
+        let Ok(notification) = notification_create() else {
+            return;
+        };
+        if let Ok(now) = clock_now(0) {
+            let _ = wait(notification, now.saturating_add(PAUSE_NS));
+        }
+        let _ = handle_close(notification);
+    }
+}
+
 // Le point d'entrée que `basalte-sys` appelle doit garder son nom, et le
 // tampon de messages se prend au mot de départ : ce sont les deux seuls
 // `unsafe` du service.
@@ -456,7 +485,10 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 }
                 (inventory::LABEL, catalog.serve(&call))
             }
-            Some((server, nvme)) => (block::LABEL, windows.serve(server, nvme, &call, received)),
+            Some((server, nvme)) => (
+                block::LABEL,
+                windows.serve(server, nvme, &call, received, b"nvme"),
+            ),
             None => {
                 if let Some(handle) = received {
                     let _ = handle_close(handle);

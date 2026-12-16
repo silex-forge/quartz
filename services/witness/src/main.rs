@@ -23,6 +23,8 @@
 #![no_main]
 
 mod disk;
+#[cfg(feature = "partition")]
+mod partition;
 
 use basalte_sys::{
     ACCESS_READ, ACCESS_WRITE, Error as SysError, INIT_SELF, MAX_MAP_PAGES, clock_now, memory_map,
@@ -47,6 +49,8 @@ const INVENTORY: u64 = 4;
 const USB: u64 = 5;
 const REGISTRY: u64 = 6;
 const DISK: u64 = 7;
+#[cfg(feature = "partition")]
+const PARTITION: u64 = 8;
 
 /// Les sources d'entrées : poignée, bit levé par le pilote, nom au
 /// journal.
@@ -270,6 +274,8 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     list_inventory(INVENTORY, b"");
     registry_bounds(&mut buffer);
     disk::check(DISK, &mut buffer);
+    #[cfg(feature = "partition")]
+    partition::check(PARTITION, &mut buffer);
     list_inventory(DISK, b"disk ");
 
     let Ok(notification) = notification_create() else {

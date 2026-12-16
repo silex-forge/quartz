@@ -298,6 +298,45 @@ fn each_caller_has_its_own_window_and_only_its_own() {
 }
 
 #[test]
+fn a_client_gone_leaves_its_place_and_nothing_else() {
+    let mut server = Server::new(disk(), true);
+    for (slot, caller) in [10u64, 11, 12, 13].into_iter().enumerate() {
+        assert_eq!(
+            server.decide(&call(caller, [OP_ATTACH, 0, 0, 0], 1)),
+            Action::Attach { slot, caller }
+        );
+        assert_eq!(server.attached(slot, caller, 4096), [STATUS_OK, 4096, 0, 0]);
+    }
+    // Le client de la place 1 est mort : sa place est libre, sa fenêtre
+    // oubliée, celles des autres intactes.
+    server.forget(1);
+    assert_eq!(
+        server.decide(&call(11, [OP_READ, 0, 1, 0], 0)),
+        Action::Reply(status(STATUS_NO_WINDOW))
+    );
+    for (slot, caller) in [(0, 10u64), (2, 12), (3, 13)] {
+        assert!(matches!(
+            server.decide(&call(caller, [OP_READ, 0, 8, 0], 0)),
+            Action::Read { slot: found, .. } if found == slot
+        ));
+    }
+    assert_eq!(
+        server.decide(&call(14, [OP_ATTACH, 0, 0, 0], 1)),
+        Action::Attach {
+            slot: 1,
+            caller: 14
+        }
+    );
+    // Une place hors de la table, ou déjà libre : rien ne change.
+    server.forget(CLIENTS);
+    server.forget(usize::MAX);
+    assert!(matches!(
+        server.decide(&call(13, [OP_READ, 0, 8, 0], 0)),
+        Action::Read { slot: 3, .. }
+    ));
+}
+
+#[test]
 fn confiding_again_replaces_the_window_and_a_refused_one_leaves_none() {
     let mut server = attached(true, 8192);
     assert_eq!(

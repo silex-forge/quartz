@@ -33,22 +33,37 @@ REGISTRY = "crates/quartz-wire/src/registry.rs"
 NVME = "services/nvme/src/main.rs"
 DISK = "services/disk/src/main.rs"
 BLOCK = "services/rt/src/block.rs"
+PARTITION = "services/partition/src/main.rs"
 # Le scénario qui doit voir le défaut d'un fichier.
 VARIANTS = {PS2: "entrees", XHCI: "usb", RT: "livre", DEVMGR: "usb", REGISTRY: "usb", INVENTORY: "entrees",
-            NVME: "disque", DISK: "disque", BLOCK: "disque"}
+            NVME: "disque", DISK: "disque", BLOCK: "disque", PARTITION: "partition"}
 # Les mutants qu'un autre scénario que celui de leur fichier doit voir.
 OTHER = {
     "pilote NVMe : morceaux d'une lecture recopiés au même endroit": "disque-ecrit",
     "pilote NVMe : rien n'est pris dans la fenêtre avant d'écrire": "disque-ecrit",
     "relais : pilote relancé jamais retrouvé": "disque-mort",
+    "partition : octets à écrire posés une fois, avant de retrouver le pilote": "partition-mort",
+    "partition : type jamais comparé": "partition-autre-type",
+    "blocs : client parti jamais vu": "partition-client-mort",
+    "partition : réponse perdue sans défaire la fenêtre": "partition-client-mort",
+    "relais : client parti jamais cherché au repos": "partition-client-mort",
+    "blocs : attente sans échéance, fenêtres tenues ou non": "partition-client-mort",
 }
 # Manifeste et fonctionnalités des scénarios qui ne se jouent pas sur la
 # construction ordinaire.
 SETUPS = {
     "disque-mort": ("pilotes", ["quartz-nvmed/essai-mort"]),
     "disque-ecrit": ("ecriture", ["quartz-nvmed/ecriture", "quartz-witness/ecriture"]),
+    "partition": ("partition", ["quartz-nvmed/ecriture", "quartz-witness/partition"]),
+    "partition-mort": ("partition", ["quartz-nvmed/ecriture", "quartz-nvmed/essai-mort",
+                                     "quartz-witness/partition"]),
+    "partition-autre-type": ("partition", ["quartz-nvmed/ecriture", "quartz-witness/partition"]),
+    "partition-chevauche": ("partition", ["quartz-nvmed/ecriture", "quartz-witness/partition"]),
+    "partition-client-mort": ("partition-victime", ["quartz-nvmed/ecriture", "quartz-nvmed/essai-lent",
+                                                    "quartz-witness/partition"]),
 }
-INTACT = ("entrees", "usb", "livre", "disque", "disque-mort", "disque-ecrit")
+INTACT = ("entrees", "usb", "livre", "disque", "disque-mort", "disque-ecrit", "partition",
+          "partition-mort", "partition-autre-type", "partition-chevauche", "partition-client-mort")
 # Borne d'un scénario qui échoue par silence, en secondes.
 DEADLINE_S = "40"
 
@@ -173,14 +188,56 @@ MUTANTS = [
      "copy(&self.upstream.own, 0, window, piece.at, piece.bytes);",
      "copy(&self.upstream.own, 0, window, 0, piece.bytes);"),
     ("relais qui lit toujours le premier bloc", DISK,
-     "match client.read(&mut link, lba, u64::from(blocks), 0) {",
-     "match client.read(&mut link, 0, u64::from(blocks), 0) {"),
+     "|client, link, _| client.read(link, lba, u64::from(blocks), 0).map(|_| ()),",
+     "|client, link, _| client.read(link, 0, u64::from(blocks), 0).map(|_| ()),"),
     ("relais : inventaire du disque jamais transmis", DISK,
      ".map_or(empty, |answer| answer.words)",
      ".map_or(empty, |_| empty)"),
     ("relais : pilote relancé jamais retrouvé", DISK,
-     "if self.upstream.connect(self.buffer) != Some(self.geometry) {",
+     "if upstream.connect(buffer) != Some(geometry) {",
      "if true {"),
+    ("partition : adresse du client envoyée telle quelle au pilote", PARTITION,
+     "client.write(link, lba, blocks, 0).map(|_| ())",
+     "client.write(link, piece.lba, blocks, 0).map(|_| ())"),
+    ("partition : lecture à l'adresse du client", PARTITION,
+     "client.read(link, lba, blocks, 0)?;",
+     "client.read(link, piece.lba, blocks, 0)?;"),
+    ("partition : morceaux pris au début de la fenêtre du client", PARTITION,
+     "copy(window, piece.at, own, 0, piece.bytes);",
+     "copy(window, 0, own, 0, piece.bytes);"),
+    ("partition : octets à écrire posés une fois, avant de retrouver le pilote", PARTITION,
+     """            let sent = self.pass(|client, link, own| {
+                if write {
+                    // Retrouver le pilote relit la table dans la fenêtre
+                    // du relais : les octets à écrire y sont posés à
+                    // chaque envoi.
+                    copy(window, piece.at, own, 0, piece.bytes);
+""",
+     """            if write {
+                copy(window, piece.at, &self.upstream.own, 0, piece.bytes);
+            }
+            let sent = self.pass(|client, link, own| {
+                let _ = own;
+                if write {
+"""),
+    ("partition : type jamais comparé", PARTITION,
+     ".find(KIND, UNIQUE)",
+     ".find(Guid::from_fields(0x0FC6_3DAF, 0x8483, 0x4772, [0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4]), UNIQUE)"),
+    ("blocs : client parti jamais vu", BLOCK,
+     "Err(error) => error == Error::PeerClosed,",
+     "Err(_) => false,"),
+    ("partition : réponse perdue sans défaire la fenêtre", PARTITION,
+     "if reply(message_info(0, 0, block::LABEL, false), words).is_err() {",
+     "if reply(message_info(0, 0, block::LABEL, false), words).is_err() && false {"),
+    ("relais : client parti jamais cherché au repos", DISK,
+     """                if let Some((server, _)) = &mut server {
+                    windows.sweep(server, b"disk");
+                }
+                continue;""",
+     """                continue;"""),
+    ("blocs : attente sans échéance, fenêtres tenues ou non", BLOCK,
+     "clock_now(0).map_or(u64::MAX, |now| now.saturating_add(SWEEP_NS))",
+     "u64::MAX"),
     ("blocs : morceaux tous lus au premier bloc", BLOCK,
      "lba: span.lba.saturating_add(u64::from(done)),",
      "lba: span.lba,"),
@@ -194,7 +251,11 @@ def copy() -> None:
     """Copie neuve des sources ; le clone de Basalte est partagé."""
     for name in ["crates", "services", "scripts"]:
         shutil.rmtree(COPY / name, ignore_errors=True)
-        shutil.copytree(ROOT / name, COPY / name, ignore=shutil.ignore_patterns("target"))
+        # Copiés sans leur date : une source rendue après le dernier mutant
+        # garderait sinon une date plus ancienne que le binaire du mutant,
+        # et Cargo ne reconstruirait pas.
+        shutil.copytree(ROOT / name, COPY / name, ignore=shutil.ignore_patterns("target"),
+                        copy_function=shutil.copy)
     for name in ["Cargo.toml", "Cargo.lock", "basalte.rev", "rust-toolchain.toml", "clippy.toml"]:
         shutil.copyfile(ROOT / name, COPY / name)
     link = COPY / "target" / "basalte"

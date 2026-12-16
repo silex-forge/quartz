@@ -5,14 +5,16 @@
 //! seule ne diffèrent que par leur [`Disk`].
 
 use basalte_sys::{
-    ACCESS_READ, ACCESS_WRITE, Error, ObjectType, Rights, call, handle_close, handle_duplicate,
-    handle_info, message_info,
+    ACCESS_READ, ACCESS_WRITE, Error, ObjectType, Rights, call, clock_now, handle_close,
+    handle_duplicate, handle_info, message_info,
 };
-use quartz_wire::block::{self, Action, CLIENTS, Server, Span, WINDOW_MAX, WINDOW_MIN};
+use quartz_wire::block::{
+    self, Action, CLIENTS, Client, Geometry, Server, Span, WINDOW_MAX, WINDOW_MIN,
+};
 use quartz_wire::{Call, Words};
 
 use crate::device::{PAGE, Region};
-use crate::{Buffer, rights};
+use crate::{Buffer, Line, rights};
 
 /// Client du protocole des blocs.
 #[derive(Debug)]
@@ -45,6 +47,76 @@ impl block::Link for BlockLink<'_> {
             let _ = handle_close(double);
         }
         reply.map(|reply| reply.words)
+    }
+}
+
+/// Le pilote d'un disque, vu d'un relais : son point d'appel, et la
+/// fenêtre que le relais lui confie.
+#[derive(Debug)]
+pub struct Upstream {
+    /// Poignée d'appel vers le pilote.
+    pub endpoint: u64,
+    /// La fenêtre du relais : sa mémoire…
+    pub memory: u64,
+    /// … et sa projection.
+    pub own: Region,
+    /// Le client du pilote, quand la fenêtre lui est confiée.
+    pub client: Option<Client>,
+}
+
+impl Upstream {
+    /// Décrit le disque et confie la fenêtre du relais au pilote. `None` :
+    /// pas de disque, ou le pilote refuse.
+    pub fn connect(&mut self, buffer: &mut Buffer) -> Option<Geometry> {
+        self.client = None;
+        let mut link = BlockLink {
+            endpoint: self.endpoint,
+            buffer,
+        };
+        let mut client = Client::open(&mut link).ok()?;
+        client
+            .attach(&mut link, self.memory, self.own.bytes())
+            .ok()?;
+        let geometry = client.geometry();
+        self.client = Some(client);
+        Some(geometry)
+    }
+
+    /// Fait faire `operation` au pilote, avec la fenêtre du relais : ce
+    /// qu'elle y pose pour le pilote, elle le pose à chaque fois, car
+    /// retrouver le pilote peut s'être servi de la fenêtre. Un pilote qui ne répond plus ou
+    /// qui a oublié la fenêtre (il a été relancé) est retrouvé par
+    /// `recover`, qui dit s'il sert toujours le même disque, et
+    /// l'opération est rejouée, une fois.
+    pub fn run(
+        &mut self,
+        buffer: &mut Buffer,
+        mut operation: impl FnMut(
+            &mut Client,
+            &mut BlockLink<'_>,
+            &Region,
+        ) -> Result<(), block::Error<Error>>,
+        mut recover: impl FnMut(&mut Self, &mut Buffer) -> bool,
+    ) -> bool {
+        for _ in 0..2 {
+            if let Some(client) = &mut self.client {
+                let mut link = BlockLink {
+                    endpoint: self.endpoint,
+                    buffer,
+                };
+                match operation(client, &mut link, &self.own) {
+                    Ok(()) => return true,
+                    Err(block::Error::Link(_) | block::Error::Refused(block::STATUS_NO_WINDOW)) => {
+                    }
+                    Err(_) => return false,
+                }
+            }
+            if !recover(self, buffer) {
+                self.client = None;
+                return false;
+            }
+        }
+        false
     }
 }
 
@@ -102,6 +174,23 @@ pub trait Disk {
     fn flush(&mut self) -> bool;
 }
 
+/// Intervalle des vérifications d'un service qui tient des fenêtres :
+/// une seconde.
+const SWEEP_NS: u64 = 1_000_000_000;
+
+/// Vrai si la mémoire `handle` rend `PeerClosed` : son payeur est mort.
+/// Le double qui le vérifie est refermé aussitôt ; tout autre refus (droit
+/// absent) laisse la fenêtre à son client.
+fn peer_gone(handle: u64) -> bool {
+    match handle_duplicate(handle, rights(Rights::READ), 0, 0) {
+        Ok(double) => {
+            let _ = handle_close(double);
+            false
+        }
+        Err(error) => error == Error::PeerClosed,
+    }
+}
+
 /// La fenêtre d'un client : sa poignée et sa projection.
 #[derive(Debug)]
 struct Window {
@@ -135,6 +224,44 @@ impl Windows {
         }
     }
 
+    /// Échéance de l'attente du service : une seconde quand une fenêtre
+    /// est tenue, pour s'apercevoir qu'un client est parti sans appeler
+    /// ([`Self::sweep`]) ; sinon aucune.
+    #[must_use]
+    pub fn deadline(&self) -> u64 {
+        if self.slots.iter().all(Option::is_none) {
+            return u64::MAX;
+        }
+        clock_now(0).map_or(u64::MAX, |now| now.saturating_add(SWEEP_NS))
+    }
+
+    /// Défait la fenêtre de chaque client parti et libère sa place chez
+    /// `server`. Un client est parti quand sa mémoire rend `PeerClosed` :
+    /// son payeur, le client, est mort (Basalte 0.10.2) ; la projection
+    /// faite garde ses pages, mais rien de neuf ne les atteint. Chaque
+    /// départ est dit au journal, signé `who`. Rend le nombre de places
+    /// libérées.
+    pub fn sweep(&mut self, server: &mut Server, who: &[u8]) -> usize {
+        let mut gone = 0usize;
+        for slot in 0..CLIENTS {
+            let dead = self
+                .slots
+                .get(slot)
+                .and_then(Option::as_ref)
+                .is_some_and(|window| peer_gone(window.handle));
+            if dead {
+                self.release(slot);
+                server.forget(slot);
+                gone = gone.saturating_add(1);
+                Line::new()
+                    .text(who)
+                    .text(b": client gone, its window released")
+                    .say();
+            }
+        }
+        gone
+    }
+
     /// Projette la mémoire `handle` à la place `slot` ; rend ses octets,
     /// 0 si ce n'est pas une mémoire de taille permise ou si le noyau
     /// refuse (la poignée est alors fermée).
@@ -166,14 +293,21 @@ impl Windows {
     }
 
     /// Fait de `call` ce que `server` en décide, sur `disk` ; `received`
-    /// est la poignée jointe à l'appel. Rend les mots de la réponse.
+    /// est la poignée jointe à l'appel, `who` signe les lignes du journal.
+    /// Rend les mots de la réponse.
     pub fn serve<D: Disk>(
         &mut self,
         server: &mut Server,
         disk: &mut D,
         call: &Call,
         received: Option<u64>,
+        who: &[u8],
     ) -> Words {
+        // Une place prise par un client parti n'est pas refusée au
+        // suivant.
+        if call.label == block::LABEL && call.words.first() == Some(&block::OP_ATTACH) {
+            self.sweep(server, who);
+        }
         let action = server.decide(call);
         let region = |slots: &[Option<Window>; CLIENTS], slot: usize| {
             slots

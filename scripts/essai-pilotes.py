@@ -41,12 +41,14 @@ import hashlib
 import json
 import os
 import pathlib
+import random
 import re
 import shutil
 import socket
 import subprocess
 import sys
 import time
+import zlib
 
 OVMF = [
     ("/usr/share/edk2/x64/OVMF_CODE.4m.fd", "/usr/share/edk2/x64/OVMF_VARS.4m.fd"),
@@ -565,16 +567,219 @@ def check_disk(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     return 0
 
 
+PARTITION_VARIANTS = ("partition", "partition-mort", "partition-autre-type",
+                      "partition-chevauche", "partition-client-mort")
+# La partition d'essai de Silex : son type et son identifiant, les seuls
+# que le relais d'écriture accepte ; sur le disque d'essai, ses blocs,
+# entre deux voisines.
+PARTITION_TYPE = "8E0FB31F-03CD-42C8-B7E6-420B8F9DD880"
+PARTITION_UNIQUE = "270F876C-8DDC-4754-B653-9728C30EC9F6"
+PARTITION_FIRST, PARTITION_BLOCKS = 4096, 4096
+# Ce que le témoin construit avec `partition` écrit : blocs au début de
+# la partition, blocs jusqu'à sa fin.
+PARTITION_WRITTEN = (16, 300)
+# Ce que la victime (`quartz-victim`, variante `partition-client-mort`)
+# fait écrire avant de mourir : premier bloc et nombre de blocs, dans la
+# partition.
+VICTIM_WRITTEN = (1024, 2048)
+LINUX_TYPE = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+
+
+def partition_image(work: pathlib.Path, variant: str) -> pathlib.Path:
+    """Disque d'essai rempli d'octets quelconques (une écriture égarée s'y
+    voit, même de zéros) : la partition d'essai entre deux voisines. Dans
+    la variante `partition-autre-type`, elle garde son identifiant mais
+    porte le type de Linux ; dans `partition-chevauche`, la table est
+    falsifiée, sommes refaites : la partition déborde d'un bloc sur la
+    suivante."""
+    work.mkdir(parents=True, exist_ok=True)
+    image = work / "disque.img"
+    image.write_bytes(random.Random(0x51A7).randbytes(DISK_BLOCKS * 512))
+    kind = LINUX_TYPE if variant == "partition-autre-type" else PARTITION_TYPE
+    end = PARTITION_FIRST + PARTITION_BLOCKS
+    subprocess.run(["sfdisk", "--quiet", str(image)], check=True, text=True,
+                   input="label: gpt\n"
+                         f"start=2048, size={PARTITION_FIRST - 2048}, type={LINUX_TYPE}\n"
+                         f"start={PARTITION_FIRST}, size={PARTITION_BLOCKS}, type={kind}, "
+                         f"uuid={PARTITION_UNIQUE}, name=silex-essai\n"
+                         f"start={end}, size=4096, type={LINUX_TYPE}\n",
+                   stdout=subprocess.DEVNULL)
+    if variant == "partition-chevauche":
+        data = bytearray(image.read_bytes())
+        header, entries = 512, int.from_bytes(data[512 + 72:512 + 80], "little") * 512
+        count = int.from_bytes(data[header + 80:header + 84], "little")
+        last = entries + 128 + 40
+        if int.from_bytes(data[last:last + 8], "little") != end - 1:
+            raise SystemExit("la table du disque d'essai n'est pas celle attendue")
+        # Le dernier bloc de la partition d'essai devient le premier de la
+        # suivante, et les deux sommes sont refaites : un outil qui ne
+        # vérifie que les sommes croit cette table.
+        data[last:last + 8] = end.to_bytes(8, "little")
+        table = zlib.crc32(data[entries:entries + count * 128])
+        data[header + 88:header + 92] = table.to_bytes(4, "little")
+        data[header + 16:header + 20] = bytes(4)
+        size = int.from_bytes(data[header + 12:header + 16], "little")
+        data[header + 16:header + 20] = zlib.crc32(data[header:header + size]).to_bytes(4, "little")
+        image.write_bytes(data)
+    return image
+
+
+def partition_pattern(at: int) -> int:
+    """L'octet que le témoin écrit à ce rang de la partition."""
+    high = (at >> 16) & 0xFF
+    return (((at * 11 + 5) & 0xFF) ^ ((at >> 8) & 0xFF) ^ (((high << 3) | (high >> 5)) & 0xFF)
+            ^ ((at & 0xFF) >> 5))
+
+
+def victim_pattern(at: int) -> int:
+    """L'octet que la victime fait écrire à ce rang de la partition."""
+    middle = (at >> 8) & 0xFF
+    return (((at * 7 + 3) & 0xFF) ^ 0x5A ^ (((middle << 1) | (middle >> 7)) & 0xFF)
+            ^ ((at >> 16) & 0xFF))
+
+
+def check_partition(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
+    """La partition d'essai, seul endroit du disque où l'on écrit. Sur le
+    manifeste `partition`, pilote NVMe construit avec `ecriture` et témoin
+    avec `partition` : le relais d'écriture lit la table, n'accorde que la
+    partition du type et de l'identifiant attendus, le témoin y écrit ses
+    deux bords et les relit, puis se voit refuser tout ce qui dépasse la
+    fin. L'image est ensuite comparée à ce qu'elle était : ce que le
+    témoin a écrit y est, dans la partition, et rien d'autre n'a changé.
+
+    Variante `partition-mort` : le pilote meurt pendant la lecture du
+    disque et le relais d'écriture le retrouve, relit la table et rejoue
+    l'écriture. Variantes `partition-autre-type` et `partition-chevauche` :
+    rien n'est accordé, et l'image ne change pas d'un octet.
+
+    Variante `partition-client-mort` (manifeste `partition-victime`, pilote
+    construit aussi avec `essai-lent`) : une victime, client des deux
+    relais, meurt pendant qu'elle fait écrire 1 Mio dans la partition. Le
+    relais d'écriture mène l'écriture en cours à son terme (les pages
+    projetées restent), ne trouve personne à qui répondre, et les deux
+    relais défont les fenêtres de la victime ; le témoin est servi comme
+    avant, et l'image porte, dans la partition seulement, ce que le témoin
+    et la victime ont écrit."""
+    image = partition_image(work, variant)
+    before = image.read_bytes()
+    granted = variant in ("partition", "partition-mort", "partition-client-mort")
+    victim = variant == "partition-client-mort"
+    machine = Machine(esp, work, drives=(f"file={image},if=none,id=disque,format=raw",),
+                      devices=("nvme,serial=quartz,drive=disque",))
+    try:
+        machine.refused = ["witness: FAILED", "disk: FAILED", "partition: FAILED", "victim: FAILED",
+                           "panic"]
+        machine.expect(rf"^nvme: {DISK_BLOCKS} blocks of 512 bytes, 8 MiB, writable$")
+        machine.expect(rf"^disk: {DISK_BLOCKS} blocks of 512 bytes, read-only, 4 clients at most$")
+        if granted:
+            machine.expect(rf"^partition: {PARTITION_BLOCKS} blocks of 512 bytes from block "
+                           rf"{PARTITION_FIRST}, granted for writing$")
+        elif variant == "partition-autre-type":
+            machine.expect(r"^partition: nothing granted, no test partition in the table$")
+        else:
+            machine.expect(r"^partition: nothing granted, partitions overlap$")
+        # Le témoin lit d'abord tout le disque par le relais de lecture
+        # seule, qui refuse d'écrire.
+        found = machine.expect(r"^witness: disk read, checksum ([0-9a-f]{16})$").group(1)
+        if found != fnv1a(before):
+            raise SystemExit(f"somme lue par le témoin : {found} ; celle de l'image : "
+                             f"{fnv1a(before)}")
+        machine.expect(r"^witness: disk write and flush refused by the relay$")
+        if variant == "partition-mort":
+            start = machine.expect(r"^nvme: FAILED killed by the scenario$").end()
+            machine.expect(r"^disk: driver found again$", start)
+            machine.expect(r"^partition: driver found again$", start)
+        if granted:
+            head, tail = PARTITION_WRITTEN
+            machine.expect(rf"^witness: partition of {PARTITION_BLOCKS} blocks, writable$")
+            machine.expect(rf"^witness: partition written, {head} blocks at 0 and {tail} up to "
+                           r"its end, flushed and read back$")
+            machine.expect(r"^witness: partition writes and reads past its end refused$")
+            machine.expect(r"^witness: partition window given back$")
+        else:
+            machine.expect(r"^witness: no partition granted$")
+        if victim:
+            start = machine.expect(r"^victim: writing, to die meanwhile$").end()
+            machine.expect(r"^init: victim ended$", start)
+            machine.expect(r"^partition: caller gone before its answer$", start)
+            machine.expect(r"^partition: client gone, its window released$", start)
+            machine.expect(r"^disk: client gone, its window released$", start)
+        machine.expect(r"^witness: present keyboard pointer$")
+        log = machine.log()
+        refused = ["witness: FAILED", "disk: FAILED", "partition: FAILED", "devmgr: FAILED",
+                   "victim: FAILED", "panic", "not given (", " refused ("]
+        if variant != "partition-mort":
+            refused += ["FAILED", "restarting", "driver found again"]
+        if not granted:
+            refused += ["granted for writing", "witness: partition"]
+        if not victim:
+            refused += ["client gone", "caller gone"]
+        for line in refused:
+            if line in log:
+                raise SystemExit(f"« {line} » dans le journal\n{log[-3000:]}")
+    finally:
+        machine.close()
+    # La machine est arrêtée : ce que QEMU a écrit dans l'image y est.
+    after = image.read_bytes()
+    if len(after) != len(before):
+        raise SystemExit("l'image du disque a changé de taille")
+    expected = bytearray(before)
+    if granted:
+        head, tail = PARTITION_WRITTEN
+        writes = [(0, head, partition_pattern), (PARTITION_BLOCKS - tail, tail, partition_pattern)]
+        if victim:
+            writes.append((*VICTIM_WRITTEN, victim_pattern))
+        for first, blocks, pattern in writes:
+            start = (PARTITION_FIRST + first) * 512
+            expected[start:start + blocks * 512] = bytes(
+                pattern(first * 512 + at) for at in range(blocks * 512))
+    low, high = PARTITION_FIRST * 512, (PARTITION_FIRST + PARTITION_BLOCKS) * 512
+    # Les voisins : tout ce qui précède la partition, tout ce qui la suit,
+    # par leur somme avant et après.
+    sums = [hashlib.sha256(data[part]).hexdigest()
+            for data in (before, after) for part in (slice(0, low), slice(high, None))]
+    if sums[:2] != sums[2:]:
+        raise SystemExit("l'image a changé hors de la partition d'essai : "
+                         f"avant {sums[:2]}, après {sums[2:]}")
+    if after != bytes(expected):
+        raise SystemExit("la partition d'essai ne porte pas exactement ce que le témoin a écrit"
+                         if granted else "l'image du disque a changé : quelque chose y a écrit")
+    if granted:
+        print(f"essai-pilotes ({variant}) : partition d'essai accordée par le relais "
+              f"d'écriture, {head} blocs écrits à son début et {tail} jusqu'à sa fin, vidés, "
+              "relus et retrouvés dans l'image à leur place ; écritures et lectures au-delà "
+              "de la fin refusées ; hors de la partition, pas un octet n'a changé (sommes "
+              f"avant et après : {sums[0][:16]}… et {sums[1][:16]}…)"
+              + (" ; pilote NVMe tué, relancé, retrouvé par les deux relais, table relue"
+                 if variant == "partition-mort" else "")
+              + (" ; victime morte pendant son écriture de 1 Mio, écriture menée à son terme "
+                 "et retrouvée dans l'image, réponse sans destinataire, fenêtres de la victime "
+                 "défaites par les deux relais" if victim else ""))
+    else:
+        print(f"essai-pilotes ({variant}) : rien d'accordé par le relais d'écriture ("
+              + ("partition d'un autre type" if variant == "partition-autre-type"
+                 else "table falsifiée, la partition chevauche la suivante")
+              + "), le témoin n'a rien pu écrire, image inchangée")
+    for line in log.splitlines():
+        if line.startswith(("nvme: ", "disk: ", "partition: ", "witness: partition",
+                            "witness: no partition", "victim: ", "init: ")):
+            print("  " + line)
+    return 0
+
+
 def main() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "entrees"
-    known = ("entrees", "mort", "ecran", "sans-controleur", "livre", *USB_VARIANTS, *DISK_VARIANTS)
+    known = ("entrees", "mort", "ecran", "sans-controleur", "livre", *USB_VARIANTS, *DISK_VARIANTS,
+             *PARTITION_VARIANTS)
     if variant not in known:
         raise SystemExit(f"variante inconnue : {variant}")
     if variant in USB_VARIANTS:
         return check_usb(pathlib.Path(sys.argv[1]), work, variant)
     if variant in DISK_VARIANTS:
         return check_disk(pathlib.Path(sys.argv[1]), work, variant)
+    if variant in PARTITION_VARIANTS:
+        return check_partition(pathlib.Path(sys.argv[1]), work, variant)
     if variant == "sans-controleur":
         return check_absent(pathlib.Path(sys.argv[1]), work)
     if variant == "livre":
