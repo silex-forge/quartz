@@ -172,19 +172,23 @@ fn bring_up(
         return None;
     };
     // Les registres : pour une fonction virtio moderne, le BAR de ses
-    // structures ; sinon le premier BAR. De mémoire, posé par le
-    // micrologiciel au début d'une page.
-    let (index, layout) = virtio_layout(&mut config, &function)
-        .map_or((0, None), |(bar, layout)| (bar, Some(layout)));
-    let Some(bar) = function
-        .bars
-        .get(index)
-        .copied()
-        .flatten()
-        .filter(|bar: &Bar| {
-            bar.kind != BarKind::Io && bar.address != 0 && bar.address.is_multiple_of(PAGE)
-        })
-    else {
+    // structures ; sinon le premier BAR de mémoire (une carte Realtek
+    // met ses ports d'entrée-sortie au BAR 0 et ses registres au BAR 2).
+    // De mémoire, posé par le micrologiciel au début d'une page.
+    let usable =
+        |bar: &Bar| bar.kind != BarKind::Io && bar.address != 0 && bar.address.is_multiple_of(PAGE);
+    let layout = virtio_layout(&mut config, &function);
+    let bar = match layout {
+        Some((index, _)) => function.bars.get(index).copied().flatten().filter(usable),
+        None => function
+            .bars
+            .iter()
+            .flatten()
+            .copied()
+            .find(|bar| bar.kind != BarKind::Io),
+    };
+    let layout = layout.map(|(_, layout)| layout);
+    let Some(bar) = bar.filter(usable) else {
         refuse(b"no memory BAR");
         return None;
     };

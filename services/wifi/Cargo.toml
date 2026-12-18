@@ -1,0 +1,26 @@
+[package]
+name = "quartz-wifid"
+description = "Service de Basalte : pilote Wi-Fi de la carte PCIe RTL8851BE, porté de rtw89"
+version.workspace = true
+edition.workspace = true
+# Il réalise la logique portée de rtw89 (quartz-rtw89, BSD-3-Clause).
+license = "BSD-3-Clause"
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "quartz-wifid"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+basalte-manifest = { path = "../../target/basalte/lib/manifest" }
+basalte-sys = { path = "../../target/basalte/user/sys" }
+quartz-rt = { path = "../rt" }
+quartz-rtw89 = { path = "../../crates/quartz-rtw89" }
+quartz-wire = { path = "../../crates/quartz-wire" }
+
+[lints]
+workspace = true

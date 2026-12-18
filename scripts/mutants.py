@@ -372,6 +372,21 @@ MUTANTS = [
     ("quartz-nvme", "src/lib.rs", 'self.transfer(host, NVM_WRITE, lba, blocks)', 'self.transfer(host, NVM_READ, lba, blocks)'),
     ("quartz-nvme", "src/lib.rs", '        if self.broken {\n            return Err(Error::Broken);\n        }\n', ''),
     ("quartz-nvme", "src/lib.rs", '                self.broken = true;\n                return Err(Error::Completion);', '                return Err(Error::Completion);'),
+    # --- quartz-rtw89
+    ("quartz-rtw89", "src/lib.rs", "u32::MAX => Err(Error::Absent),", "u32::MAX => Ok(0),"),
+    ("quartz-rtw89", "src/xtal.rs", "if now & XTAL_SI_CMD_POLL == 0 {", "if true {"),
+    ("quartz-rtw89", "src/xtal.rs", "| XTAL_SI_CMD_POLL;", ";"),
+    ("quartz-rtw89", "src/xtal.rs", "(mode << 24) & XTAL_SI_MODE_MASK", "(mode << 25) & XTAL_SI_MODE_MASK"),
+    ("quartz-rtw89", "src/power.rs", "State::Off => Ok(false),", "State::Off => off(host, chip).map(|()| false),"),
+    ("quartz-rtw89", "src/power.rs", "wait_clear(host, SYS_PW_CTRL, APFM_OFFMAC)?;", ""),
+    ("quartz-rtw89", "src/power.rs", "if chip.cv == CHIP_CAV {", "if chip.cv != CHIP_CAV {"),
+    ("quartz-rtw89", "src/power.rs", "wait_set(host, SYS_PW_CTRL, r::RDY_SYSPWR)?;", ""),
+    ("quartz-rtw89", "src/power.rs", "if state(host)? == State::On {", "if false {"),
+    ("quartz-rtw89", "src/efuse.rs", "if first == 0xFF || second == 0xFF {", "if first == 0xFF {"),
+    ("quartz-rtw89", "src/efuse.rs", "if absent & (1 << word) != 0 {", "if absent & (1 << word) == 0 {"),
+    ("quartz-rtw89", "src/efuse.rs", "const MAC_ADDRESS: usize = 0x400;", "const MAC_ADDRESS: usize = 0x408;"),
+    ("quartz-rtw89", "src/efuse.rs", "if value & EF_RDY != 0 {", "if true {"),
+    ("quartz-rtw89", "src/efuse.rs", "clear32(host, SYS_ISO_CTRL, PWC_EV2EF_B14)?;", ""),
 ]
 
 

@@ -3,6 +3,47 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.22.0 — 2026-12-18 · « Une carte Wi-Fi réelle, trouvée et laissée éteinte »
+
+- Nouvelle crate `quartz-rtw89` (**BSD-3-Clause**, `crates/quartz-rtw89/LICENSE`) :
+  logique de la puce Wi-Fi Realtek RTL8851B portée du pilote `rtw89` de
+  Linux, dont les 107 fichiers portent « GPL-2.0 OR BSD-3-Clause » (pris
+  sous BSD-3-Clause, copyright de Realtek gardé en tête de chaque fichier
+  porté et dans NOTICE). Derrière un trait `Host` (registres, attente) :
+  version de la puce (`rtw89_read_chip_ver`), bus série du quartz,
+  état d'alimentation, allumage (`rtw8851b_pwr_on_func`, avec la reprise
+  de Linux : MAC trouvée allumée éteinte d'abord, un second essai après un
+  échec) et extinction (`rtw8851b_pwr_off_func`, chemin de la première
+  découpe compris), lecture de l'efuse sous son alimentation et décodage
+  de la carte logique (adresse MAC à 0x400, RFE, quartz, pays). Toute
+  attente bornée (bus du quartz 50 ms, alimentation 20 ms, efuse 1 s par
+  octet). 20 essais contre une puce simulée, une campagne de fuzzing du
+  décodage de l'efuse, 14 mutants tous tués. Allumage et efuse ne servent
+  pas encore au pilote.
+- Nouveau service `quartz-wifid` (`services/wifi`, BSD-3-Clause,
+  `caps = [receive, registry:0x4, log]`) : réclame la première carte de
+  classe 02.80.00, en projette les registres (BAR 2, 1 Mio), écrit au
+  journal quatre registres et la version de la puce, puis **laisse
+  toujours la MAC éteinte** (extinction de `rtw89` si elle est allumée) et
+  s'arrête (`wifi: driver stopped`). Manifeste `services/manifests/wifi.silex`.
+- `quartz-devmgr` : pour une fonction qui n'est pas virtio, les registres
+  sont le **premier BAR de mémoire**, plus forcément le BAR 0 (la carte
+  Realtek a ses ports d'entrée-sortie au BAR 0 et ses registres au BAR 2) ;
+  les contrôleurs déjà servis (xHCI, NVMe) ont leur mémoire au BAR 0 et ne
+  changent pas.
+- Scénarios `wifi-absente` (QEMU, sans carte : le pilote le dit et
+  s'arrête), `wifi-config` et `wifi` (carte RTL8851BE réelle prêtée à QEMU
+  par VFIO, `QUARTZ_VFIO`, hors CI). Prouvé sur la carte réelle : vue par
+  l'inventaire (`10ec:b851 class 02.80.00`) sans qu'on touche à ses
+  registres ; confiée au pilote (`msi`), registres lus (MAC éteinte par
+  Linux, `SYS_CFG1` = CAV, version analogique 0, comme Linux), MAC laissée
+  éteinte, carte rendue à `rtw89` qui la sonde sans erreur.
+- Leçon de l'essai : la puce ne survit ni au FLR ni à la remise à zéro du
+  bus que `vfio-pci` fait en la prenant (lien PCIe tombé, « xtal si not
+  ready » côté Linux, redémarrage obligatoire) ; elle se prête **sans
+  remise à zéro** (`reset_method` vide) et sans état D3.
+- Rien ne passe encore par la radio : ni micrologiciel, ni balayage.
+
 ## 0.21.0 — 2026-12-18 · « Une carte réseau virtio »
 
 Une carte réseau est servie, sous QEMU seulement : la carte virtio-net de

@@ -791,10 +791,56 @@ def check_network(esp: pathlib.Path, work: pathlib.Path) -> int:
         machine.close()
 
 
+def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
+    """La carte Wi-Fi RTL8851BE d'une machine réelle, prêtée à QEMU par
+    VFIO (`QUARTZ_VFIO` : son adresse PCI sur l'hôte, liée à `vfio-pci`) :
+    le gestionnaire la confie au pilote, qui en lit la version de la puce
+    par ses registres et par le bus série du quartz. Variante `wifi-absente` :
+    sans carte, le pilote le dit et s'arrête. Variante `wifi-config`
+    (partition du manifeste `pilotes`, où aucun pilote ne réclame la classe
+    02.80.00) : la carte n'est vue que par son espace de configuration, lu
+    par l'inventaire et relu par le témoin ; personne ne touche à ses
+    registres."""
+    devices: tuple[str, ...] = ()
+    if variant in ("wifi", "wifi-config"):
+        host = os.environ.get("QUARTZ_VFIO")
+        if not host:
+            raise SystemExit("QUARTZ_VFIO : adresse PCI de la carte prêtée (ex. 02:00.0)")
+        devices = (f"vfio-pci,host={host}",)
+    machine = Machine(esp, work, devices=devices)
+    try:
+        machine.refused = ["wifi: FAILED", "devmgr: FAILED", "panic"]
+        if variant == "wifi-config":
+            found = machine.expect(r"^witness: inventory 4 ([0-9a-f]{2}:[0-9a-f]{2}\.\d) = "
+                                   r"10ec:b851 class 02\.80\.00")
+            print(f"wifi-config : carte 10ec:b851 vue à {found.group(1)}, registres intouchés")
+            return 0
+        if variant == "wifi-absente":
+            machine.expect(r"^wifi: no wireless card, serving none$")
+            machine.expect(r"^wifi: driver stopped$")
+            print("wifi-absente : pas de carte, le pilote le dit et s'arrête")
+            return 0
+        machine.expect(r"^devmgr: [0-9a-f]{2}:[0-9a-f]{2}\.\d given to mask 00000004, ")
+        machine.expect(r"^wifi: card at [0-9a-f]{2}:[0-9a-f]{2}\.\d, 1024 KiB of registers, ")
+        found = machine.expect(r"^wifi: RTL8851B, chip version (\d+), analog version (\d+)$")
+        # Le pilote ne s'arrête qu'après avoir laissé la MAC éteinte.
+        power = machine.expect(r"^wifi: (MAC was on, switched off|MAC already off)$")
+        machine.expect(r"^wifi: driver stopped$")
+        print(f"wifi : carte confiée au pilote, puce de version {found.group(1)}, "
+              f"partie analogique {found.group(2)} ; {power.group(1)}")
+        for line in machine.log().splitlines():
+            if line.startswith(("devmgr: ", "wifi: ")):
+                print("  " + line)
+        return 0
+    finally:
+        machine.close()
+
+
 def main() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "entrees"
-    known = ("entrees", "mort", "ecran", "sans-controleur", "livre", "reseau", *USB_VARIANTS,
+    known = ("entrees", "mort", "ecran", "sans-controleur", "livre", "reseau", "wifi",
+             "wifi-absente", "wifi-config", *USB_VARIANTS,
              *DISK_VARIANTS, *PARTITION_VARIANTS)
     if variant not in known:
         raise SystemExit(f"variante inconnue : {variant}")
@@ -804,6 +850,8 @@ def main() -> int:
         return check_disk(pathlib.Path(sys.argv[1]), work, variant)
     if variant in PARTITION_VARIANTS:
         return check_partition(pathlib.Path(sys.argv[1]), work, variant)
+    if variant in ("wifi", "wifi-absente", "wifi-config"):
+        return check_wifi(pathlib.Path(sys.argv[1]), work, variant)
     if variant == "reseau":
         return check_network(pathlib.Path(sys.argv[1]), work)
     if variant == "sans-controleur":
