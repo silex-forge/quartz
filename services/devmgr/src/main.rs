@@ -29,17 +29,20 @@ use basalte_sys::{
     CACHE_UNCACHED, Rights, handle_close, handle_info, interrupt_create, interrupt_msi_message,
     memory_derive, message_info, process_exit, receive, reply,
 };
-use quartz_pci::{Address, BarKind, ConfigAccess, Function, inspect, scan};
+use quartz_pci::{Address, Bar, BarKind, ConfigAccess, Function, inspect, scan};
 use quartz_rt::device::{Config, Functions, PAGE, Tables, device, ecam};
 use quartz_rt::{Buffer, Line, place, rights, say};
+use quartz_virtio::transport::locate;
 use quartz_wire::registry::{
-    Action, FUNCTIONS, Interrupt, LABEL, REGISTERS_MAX, Registry, STATUS_DEVICE, What, granted,
-    status,
+    Action, FUNCTIONS, Interrupt, LABEL, REGISTERS_MAX, Region, Registry, STATUS_DEVICE,
+    VirtioLayout, What, granted, status,
 };
 use quartz_wire::{Call, Words};
 
 /// Où la copie des tables ACPI, la page ECAM courante et une table MSI-X
 /// sont projetées.
+/// Vendeur PCI des périphériques virtio.
+const VIRTIO_VENDOR: u16 = 0x1AF4;
 const TABLES_VA: u64 = 344 << 30;
 const CONFIG_VA: u64 = 345 << 30;
 const MSIX_VA: u64 = 346 << 30;
@@ -149,7 +152,7 @@ fn bring_up(
     functions: &mut Functions,
     address: u16,
     previous: Option<Device>,
-) -> Option<(Device, Interrupt)> {
+) -> Option<(Device, Interrupt, Option<VirtioLayout>)> {
     let refuse = |why: &[u8]| {
         place(Line::new().text(b"devmgr: "), address)
             .text(b" refused (")
@@ -168,11 +171,20 @@ fn bring_up(
         refuse(b"configuration space");
         return None;
     };
-    // Les registres : le premier BAR, de mémoire, posé par le
+    // Les registres : pour une fonction virtio moderne, le BAR de ses
+    // structures ; sinon le premier BAR. De mémoire, posé par le
     // micrologiciel au début d'une page.
-    let Some(bar) = function.bars.first().copied().flatten().filter(|bar| {
-        bar.kind != BarKind::Io && bar.address != 0 && bar.address.is_multiple_of(PAGE)
-    }) else {
+    let (index, layout) = virtio_layout(&mut config, &function)
+        .map_or((0, None), |(bar, layout)| (bar, Some(layout)));
+    let Some(bar) = function
+        .bars
+        .get(index)
+        .copied()
+        .flatten()
+        .filter(|bar: &Bar| {
+            bar.kind != BarKind::Io && bar.address != 0 && bar.address.is_multiple_of(PAGE)
+        })
+    else {
         refuse(b"no memory BAR");
         return None;
     };
@@ -194,6 +206,42 @@ fn bring_up(
     Some((
         device,
         interrupt.map_or(Interrupt::Polled, |(_, kind)| kind),
+        layout,
+    ))
+}
+
+/// Pour une fonction virtio moderne (vendeur 0x1AF4) dont les structures
+/// sont toutes dans un même BAR : ce BAR et leur place. Une fonction
+/// virtio dont les capacités sont fausses n'en a pas : son pilote la
+/// refusera.
+fn virtio_layout(config: &mut Config, function: &Function) -> Option<(usize, VirtioLayout)> {
+    if function.header.vendor != VIRTIO_VENDOR {
+        return None;
+    }
+    let found = locate(config, function).ok()?;
+    let bar = found.common.bar;
+    let regions = [
+        Some(found.common),
+        Some(found.notify),
+        Some(found.isr),
+        found.device,
+    ];
+    if regions.iter().flatten().any(|region| region.bar != bar) {
+        return None;
+    }
+    let region = |region: quartz_virtio::transport::Region| Region {
+        offset: region.offset,
+        length: region.length,
+    };
+    Some((
+        usize::from(bar),
+        VirtioLayout {
+            common: region(found.common),
+            notify: region(found.notify),
+            notify_multiplier: found.notify_multiplier,
+            isr: region(found.isr),
+            device: found.device.map(region),
+        },
     ))
 }
 
@@ -297,7 +345,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                     functions.release();
                 }
                 let words = match (brought, devices.get_mut(slot)) {
-                    (Some((device, kind)), Some(kept)) => {
+                    (Some((device, kind, layout)), Some(kept)) => {
                         *kept = Some(device);
                         let bytes = device.registers.1.saturating_mul(PAGE);
                         // Le masque du manifeste : les 32 bits bas de
@@ -315,7 +363,10 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                                 Interrupt::Polled => b", no interrupt",
                             })
                             .say();
-                        registry.claimed(slot, kind, bytes)
+                        match layout {
+                            Some(layout) => registry.claimed_virtio(slot, kind, bytes, layout),
+                            None => registry.claimed(slot, kind, bytes),
+                        }
                     }
                     _ => registry.failed(slot),
                 };

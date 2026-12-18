@@ -21,6 +21,9 @@ ecriture = []
 # Pour les scénarios de la partition d'essai : le témoin tient aussi le
 # point d'appel du relais d'écriture borné à la partition.
 partition = []
+# Pour le scénario de la carte réseau : le témoin tient aussi le point
+# d'appel du pilote virtio-net, et y fait passer une requête ARP.
+reseau = []
 
 [dependencies]
 basalte-sys = { path = "../../target/basalte/user/sys" }

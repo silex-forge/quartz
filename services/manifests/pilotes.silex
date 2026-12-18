@@ -5,7 +5,7 @@
 # capacité `log` (`ps2: keyboard ready`) : elle porte donc le nom court du
 # pilote. Le témoin, programme d'essai, écrit par l'appel de développement.
 [system]
-reserve = 10M
+reserve = 12M
 
 # Le pilote PS/2 : son point de réception, les deux ports du contrôleur
 # i8042 et les deux lignes du clavier et de la souris, rien d'autre.
@@ -65,6 +65,18 @@ restart = 5/30s
 source = boot:quartz-nvmed
 after = [devmgr]
 caps = [receive, registry:0x2, log]
+quota = 1M
+priority = service
+restart = 5/30s
+
+# Le pilote virtio-net : son point de réception et un point d'appel vers
+# le gestionnaire, dont le masque ne permet que la classe de base 0x02
+# (réseau). Son point de réception donne tout le trafic de la carte : seul
+# le client du réseau en reçoit le point d'appel.
+[net]
+source = boot:quartz-netd
+after = [devmgr]
+caps = [receive, registry:0x4, log]
 quota = 1M
 priority = service
 restart = 5/30s

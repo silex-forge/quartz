@@ -3,6 +3,61 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.21.0 — 2026-12-18 · « Une carte réseau virtio »
+
+Une carte réseau est servie, sous QEMU seulement : la carte virtio-net de
+l'émulateur. **Aucune carte réseau réelle n'a de pilote.**
+
+- **`quartz-virtio-net`** (crate de logique, sans entrée-sortie ni
+  allocation) : configuration (adresse de la carte, refusée nulle ou de
+  groupe ; état du lien), file de réception (tampons de 1 536 octets
+  offerts, longueur annoncée vérifiée, trame copiée une fois puis tampon
+  rendu ; trame plus courte qu'un en-tête Ethernet perdue et comptée ;
+  longueur impossible = file cassée), file d'émission (trame copiée
+  derrière un en-tête nul dans une case libre ; file pleine dite, cases
+  reprises quand la carte a fini). Seules l'adresse et l'état du lien sont
+  négociés. 13 essais contre le périphérique simulé de `quartz-banc`,
+  honnête puis hostile (deux campagnes).
+- **Protocole des trames** (`quartz_wire::frames`, étiquette `QN`) : une
+  carte confiée à un seul client, qui confie une fenêtre d'une page ; la
+  trame à émettre à l'octet 0, la trame reçue à l'octet 2048 ; décrire,
+  confier, émettre, recevoir, reprendre. Le serveur n'agit que pour le
+  tenant de la carte et une longueur possible ; le client refuse toute
+  réponse hors du protocole. 10 essais, dont une campagne.
+- **Fonctions virtio modernes dans le registre** : `devmgr` lit les
+  capacités virtio d'une fonction de vendeur `0x1AF4`
+  (`quartz_virtio::transport::locate`), exige ses structures dans un même
+  BAR, confie ce BAR pour registres et en donne la place par une nouvelle
+  demande, `OP_VIRTIO` (`Registry::claimed_virtio`,
+  `registry::virtio`) ; chaque plage est vérifiée contre les registres des
+  deux côtés. Le pilote n'a toujours pas l'espace de configuration.
+- **`quartz-netd`** (service, section `[net]`,
+  `caps = [receive, registry:0x4, log]`) : réclame les cartes de classe
+  `02.00.00` dans l'ordre et garde la première qui est virtio moderne,
+  20 pages DMA (deux anneaux, 32 tampons de réception, 16 cases
+  d'émission), sans interruption ; défait la fenêtre d'un client mort en
+  une seconde au plus. Ligne de démarrage :
+  `net: virtio-net at 00:03.0, address 52:54:00:12:34:56, link up`.
+- `quartz_rt::device::Region` : accès de 8 et 16 bits, copies `load` et
+  `store` qui lisent et écrivent chaque champ aligné d'un seul accès (un
+  indice d'anneau n'est jamais déchiré). `BlockLink` sert aussi le
+  protocole des trames.
+- **Scénario `reseau`** (`scripts/essai-pilotes.py`, manifeste
+  `services/manifests/reseau.silex`, témoin construit avec `reseau`) :
+  à côté de l'e1000e de chaque machine, la carte virtio est confiée au
+  pilote, le témoin envoie une requête ARP et reçoit la réponse de la
+  passerelle de l'émulateur (réseau isolé de l'hôte), sous KVM et sans
+  KVM. Les scénarios `entrees`, `disque` et `livre` restent verts ;
+  `[net]` est aussi dans `pilotes.silex` (réserve portée à 12 Mio), où le
+  pilote dit n'avoir aucune carte virtio.
+- `scripts/table-virtio.py` lit aussi `virtio_net.h` : l'en-tête de 12
+  octets et les bits de fonctionnalité sont comparés aux en-têtes publiés
+  de Linux. Mutants ajoutés pour `quartz-virtio-net`, les trames et la
+  disposition virtio ; porte : clippy des services avec `quartz-netd` et
+  `quartz-witness/reseau`, construction sans `std` de `quartz-virtio-net`.
+- Écart dit : une carte Ethernet qui n'est pas virtio est réclamée le temps
+  de savoir qu'elle ne l'est pas, et reste au masque du réseau.
+
 ## 0.20.0 — 2026-12-16 · « Écrire, dans une partition seulement »
 
 Écrire sur un disque devient possible, et seulement dans la partition

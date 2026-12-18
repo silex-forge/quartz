@@ -50,6 +50,16 @@ impl block::Link for BlockLink<'_> {
     }
 }
 
+/// Le protocole des trames confie sa fenêtre de la même façon : le même
+/// lien sert.
+impl quartz_wire::frames::Link for BlockLink<'_> {
+    type Error = Error;
+
+    fn call(&mut self, label: u32, words: Words, window: Option<u64>) -> Result<Words, Error> {
+        block::Link::call(self, label, words, window)
+    }
+}
+
 /// Le pilote d'un disque, vu d'un relais : son point d'appel, et la
 /// fenêtre que le relais lui confie.
 #[derive(Debug)]

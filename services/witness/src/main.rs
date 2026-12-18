@@ -11,6 +11,8 @@
 //! dont le masque ne permet que l'affichage : le témoin vérifie qu'il n'en
 //! obtient ni un contrôleur USB, ni rien d'une fonction qu'il ne tient pas.
 //! Du disque il ne tient que le relais de lecture seule ([`disk`]).
+//! Construit avec `reseau`, il tient aussi le point d'appel du pilote de
+//! la carte réseau et y fait passer une requête ARP (`net`).
 //!
 //! Il s'abonne aux deux sources d'entrées, PS/2 et USB, avec la même
 //! notification et un bit par source, comme le fera le bureau.
@@ -23,6 +25,8 @@
 #![no_main]
 
 mod disk;
+#[cfg(feature = "reseau")]
+mod net;
 #[cfg(feature = "partition")]
 mod partition;
 
@@ -51,6 +55,8 @@ const REGISTRY: u64 = 6;
 const DISK: u64 = 7;
 #[cfg(feature = "partition")]
 const PARTITION: u64 = 8;
+#[cfg(feature = "reseau")]
+const NETWORK: u64 = 8;
 
 /// Les sources d'entrées : poignée, bit levé par le pilote, nom au
 /// journal.
@@ -276,6 +282,8 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     disk::check(DISK, &mut buffer);
     #[cfg(feature = "partition")]
     partition::check(PARTITION, &mut buffer);
+    #[cfg(feature = "reseau")]
+    net::check(NETWORK, &mut buffer);
     list_inventory(DISK, b"disk ");
 
     let Ok(notification) = notification_create() else {

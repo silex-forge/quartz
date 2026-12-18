@@ -20,6 +20,7 @@ basalte-manifest = { path = "../../target/basalte/lib/manifest" }
 basalte-sys = { path = "../../target/basalte/user/sys" }
 quartz-pci = { path = "../../crates/quartz-pci" }
 quartz-rt = { path = "../rt" }
+quartz-virtio = { path = "../../crates/quartz-virtio" }
 quartz-wire = { path = "../../crates/quartz-wire" }
 
 [lints]

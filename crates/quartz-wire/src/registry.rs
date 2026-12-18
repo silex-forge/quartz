@@ -21,6 +21,7 @@
 //! |---|---|---|
 //! | réclamer | [`OP_CLAIM`], classe, rang, pages DMA | état, adresse et interruption, octets des registres, pages DMA |
 //! | prendre | [`OP_TAKE`], adresse, quoi, 0 | état, octets, 0, 0 et **une poignée** |
+//! | décrire virtio | [`OP_VIRTIO`], adresse, partie, 0 | état, décalage, longueur, multiplicateur |
 //!
 //! « Réclamer » désigne la fonction de rang `rang` parmi celles de la
 //! classe exacte (base, sous-classe, interface) ; le gestionnaire la met
@@ -29,6 +30,14 @@
 //! l'arène DMA ([`What::Dma`]) ou l'interruption ([`What::Interrupt`]).
 //! Un pilote relancé réclame de nouveau : il retrouve la même part de
 //! l'arène.
+//!
+//! Une fonction virtio moderne range ses structures (configuration
+//! commune, notifications, état d'interruption, configuration propre)
+//! où ses capacités PCI le disent, souvent hors du premier BAR. Le
+//! gestionnaire les lit, exige qu'elles soient toutes dans un même BAR,
+//! confie ce BAR pour registres et donne, partie par partie
+//! ([`Part`]), leur place dans ces registres : le pilote n'a toujours pas
+//! l'espace de configuration.
 //!
 //! Chaque côté tient l'autre pour hostile : le gestionnaire ne rend une
 //! [`Action`] que pour une fonction que le masque permet et que le
@@ -45,6 +54,9 @@ pub const LABEL: u32 = 0x5152_0001;
 pub const OP_CLAIM: u64 = 1;
 /// Demande : prendre une capacité d'une fonction réclamée.
 pub const OP_TAKE: u64 = 2;
+/// Demande : où sont, dans ses registres, les structures virtio d'une
+/// fonction réclamée.
+pub const OP_VIRTIO: u64 = 3;
 
 /// État : demande servie.
 pub const STATUS_OK: u64 = 0;
@@ -115,6 +127,88 @@ impl What {
     }
 }
 
+/// Une structure virtio d'une fonction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    /// La configuration commune.
+    Common = 1,
+    /// Les notifications (le mot de multiplicateur suit).
+    Notify = 2,
+    /// L'état d'interruption.
+    Isr = 3,
+    /// La configuration propre au périphérique.
+    Device = 4,
+}
+
+impl Part {
+    const fn from_word(word: u64) -> Option<Self> {
+        Some(match word {
+            1 => Self::Common,
+            2 => Self::Notify,
+            3 => Self::Isr,
+            4 => Self::Device,
+            _ => return None,
+        })
+    }
+}
+
+/// Une plage des registres confiés.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Region {
+    /// Premier octet, depuis le début des registres.
+    pub offset: u32,
+    /// Octets, au moins un.
+    pub length: u32,
+}
+
+impl Region {
+    fn within(self, registers: u64) -> bool {
+        self.length != 0
+            && u64::from(self.offset)
+                .checked_add(u64::from(self.length))
+                .is_some_and(|end| end <= registers)
+    }
+}
+
+/// Où sont les structures virtio d'une fonction, dans ses registres.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtioLayout {
+    /// La configuration commune.
+    pub common: Region,
+    /// Les notifications.
+    pub notify: Region,
+    /// Multiplicateur du décalage de notification de chaque file.
+    pub notify_multiplier: u32,
+    /// L'état d'interruption.
+    pub isr: Region,
+    /// La configuration propre, si la fonction en a une.
+    pub device: Option<Region>,
+}
+
+impl VirtioLayout {
+    fn within(&self, registers: u64) -> bool {
+        self.common.within(registers)
+            && self.notify.within(registers)
+            && self.isr.within(registers)
+            && self.device.is_none_or(|device| device.within(registers))
+    }
+
+    fn part(&self, part: Part) -> Option<Words> {
+        let (region, extra) = match part {
+            Part::Common => (self.common, 0),
+            Part::Notify => (self.notify, self.notify_multiplier),
+            Part::Isr => (self.isr, 0),
+            Part::Device => (self.device?, 0),
+        };
+        Some([
+            STATUS_OK,
+            u64::from(region.offset),
+            u64::from(region.length),
+            u64::from(extra),
+        ])
+    }
+}
+
 /// Les mots d'une réponse qui ne porte qu'un état.
 #[must_use]
 pub const fn status(status: u64) -> Words {
@@ -139,6 +233,7 @@ struct Entry {
     registers: u64,
     interrupt: Interrupt,
     ready: bool,
+    layout: Option<VirtioLayout>,
 }
 
 /// Ce que le service doit faire d'un appel.
@@ -215,6 +310,7 @@ impl Registry {
                     registers: 0,
                     interrupt: Interrupt::Polled,
                     ready: false,
+                    layout: None,
                 });
                 true
             }
@@ -248,14 +344,7 @@ impl Registry {
                 let Some(what) = What::from_word(what) else {
                     return refuse(STATUS_BAD_REQUEST);
                 };
-                // Une fonction inconnue et une fonction d'un autre se
-                // refusent de la même façon : le registre ne renseigne pas.
-                let held = self.entries.iter().enumerate().find_map(|(slot, entry)| {
-                    let entry = entry.as_ref()?;
-                    let mine = entry.owner == Some(mask) && entry.ready;
-                    (u64::from(entry.address) == address && mine).then_some((slot, *entry))
-                });
-                match held {
+                match self.held(mask, address) {
                     None => refuse(STATUS_DENIED),
                     Some((_, entry))
                         if what == What::Interrupt && entry.interrupt == Interrupt::Polled =>
@@ -271,8 +360,31 @@ impl Registry {
                     },
                 }
             }
+            [OP_VIRTIO, address, part, 0] => {
+                let Some(part) = Part::from_word(part) else {
+                    return refuse(STATUS_BAD_REQUEST);
+                };
+                match self.held(mask, address) {
+                    None => refuse(STATUS_DENIED),
+                    Some((_, entry)) => entry
+                        .layout
+                        .and_then(|layout| layout.part(part))
+                        .map_or_else(|| refuse(STATUS_NONE), Action::Reply),
+                }
+            }
             _ => refuse(STATUS_BAD_REQUEST),
         }
+    }
+
+    /// La fonction à `address`, si `mask` la tient et qu'elle est en
+    /// service. Une fonction inconnue et une fonction d'un autre se
+    /// refusent de la même façon : le registre ne renseigne pas.
+    fn held(&self, mask: u32, address: u64) -> Option<(usize, Entry)> {
+        self.entries.iter().enumerate().find_map(|(slot, entry)| {
+            let entry = entry.as_ref()?;
+            let mine = entry.owner == Some(mask) && entry.ready;
+            (u64::from(entry.address) == address && mine).then_some((slot, *entry))
+        })
     }
 
     fn claim(&mut self, mask: u32, class: u64, index: u64, pages: u64) -> Action {
@@ -330,12 +442,41 @@ impl Registry {
     /// ses registres font `registers` octets (des pages entières,
     /// [`REGISTERS_MAX`] au plus), elle prévient par `interrupt`.
     pub fn claimed(&mut self, slot: usize, interrupt: Interrupt, registers: u64) -> Words {
+        self.put_in_service(slot, interrupt, registers, None)
+    }
+
+    /// Comme [`Registry::claimed`], pour une fonction virtio moderne dont
+    /// les structures sont dans les registres confiés, à `layout`. Une
+    /// disposition qui sort des registres ne se garde pas : la mise en
+    /// service échoue.
+    pub fn claimed_virtio(
+        &mut self,
+        slot: usize,
+        interrupt: Interrupt,
+        registers: u64,
+        layout: VirtioLayout,
+    ) -> Words {
+        if layout.within(registers) {
+            self.put_in_service(slot, interrupt, registers, Some(layout))
+        } else {
+            self.failed(slot)
+        }
+    }
+
+    fn put_in_service(
+        &mut self,
+        slot: usize,
+        interrupt: Interrupt,
+        registers: u64,
+        layout: Option<VirtioLayout>,
+    ) -> Words {
         let sound = registers != 0 && registers.is_multiple_of(PAGE) && registers <= REGISTERS_MAX;
         match self.entries.get_mut(slot) {
             Some(Some(entry)) if sound && entry.owner.is_some() && !entry.ready => {
                 entry.ready = true;
                 entry.interrupt = interrupt;
                 entry.registers = registers;
+                entry.layout = layout;
                 [
                     STATUS_OK,
                     u64::from(entry.address) | (interrupt as u64) << 16,
@@ -460,4 +601,56 @@ pub fn take<L: Link>(link: &mut L, claim: &Claim, what: What) -> Result<u64, Err
         ([STATUS_OK, ..], None) => Err(Error::Malformed),
         (_, None) => Err(refusal(reply)),
     }
+}
+
+/// Où sont les structures virtio de la fonction réclamée ; `Ok(None)` :
+/// ce n'est pas une fonction virtio moderne. Chaque plage est vérifiée
+/// contre les registres annoncés.
+///
+/// # Errors
+///
+/// [`Error`] ; une poignée jointe à une réponse est fermée.
+pub fn virtio<L: Link>(
+    link: &mut L,
+    claim: &Claim,
+) -> Result<Option<VirtioLayout>, Error<L::Error>> {
+    let mut ask = |part: Part| -> Result<Option<(Region, u32)>, Error<L::Error>> {
+        let (reply, handle) = link
+            .call_for_handle(LABEL, [OP_VIRTIO, u64::from(claim.address), part as u64, 0])
+            .map_err(Error::Link)?;
+        if let Some(granted) = handle {
+            link.discard(granted.handle);
+            return Err(Error::Malformed);
+        }
+        match reply {
+            [STATUS_OK, offset, length, extra] => {
+                let region = match (u32::try_from(offset), u32::try_from(length)) {
+                    (Ok(offset), Ok(length)) => Region { offset, length },
+                    _ => return Err(Error::Malformed),
+                };
+                let extra = u32::try_from(extra).map_err(|_| Error::Malformed)?;
+                if !region.within(claim.registers) || (part != Part::Notify && extra != 0) {
+                    return Err(Error::Malformed);
+                }
+                Ok(Some((region, extra)))
+            }
+            [STATUS_NONE, 0, 0, 0] => Ok(None),
+            _ => Err(refusal(reply)),
+        }
+    };
+    let Some((common, _)) = ask(Part::Common)? else {
+        return Ok(None);
+    };
+    let (Some((notify, notify_multiplier)), Some((isr, _))) = (ask(Part::Notify)?, ask(Part::Isr)?)
+    else {
+        return Err(Error::Malformed);
+    };
+    let device = ask(Part::Device)?.map(|(region, _)| region);
+    Ok(Some(VirtioLayout {
+        common,
+        notify,
+        notify_multiplier,
+        isr,
+        device,
+    }))
 }

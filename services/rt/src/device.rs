@@ -102,6 +102,119 @@ impl Region {
         }
     }
 
+    /// Lit 16 bits à `offset` ; tout à un hors de la région.
+    #[allow(unsafe_code)]
+    #[must_use]
+    pub fn read16(&self, offset: u64) -> u16 {
+        match self.address(offset, 2) {
+            // SAFETY: comme `read32`, pour deux octets alignés.
+            Some(address) => unsafe {
+                core::ptr::with_exposed_provenance::<u16>(address).read_volatile()
+            },
+            None => u16::MAX,
+        }
+    }
+
+    /// Écrit 16 bits à `offset` ; rien hors de la région.
+    #[allow(unsafe_code)]
+    pub fn write16(&self, offset: u64, value: u16) {
+        if let Some(address) = self.address(offset, 2) {
+            // SAFETY: comme `write32`, pour deux octets alignés.
+            unsafe { core::ptr::with_exposed_provenance_mut::<u16>(address).write_volatile(value) }
+        }
+    }
+
+    /// Lit un octet à `offset`, par un accès d'un octet ; `0xFF` hors de
+    /// la région.
+    #[allow(unsafe_code)]
+    #[must_use]
+    pub fn read8_exact(&self, offset: u64) -> u8 {
+        match self.address(offset, 1) {
+            // SAFETY: comme `read32`, pour un octet.
+            Some(address) => unsafe {
+                core::ptr::with_exposed_provenance::<u8>(address).read_volatile()
+            },
+            None => u8::MAX,
+        }
+    }
+
+    /// Écrit un octet à `offset` ; rien hors de la région.
+    #[allow(unsafe_code)]
+    pub fn write8(&self, offset: u64, value: u8) {
+        if let Some(address) = self.address(offset, 1) {
+            // SAFETY: comme `write32`, pour un octet.
+            unsafe { core::ptr::with_exposed_provenance_mut::<u8>(address).write_volatile(value) }
+        }
+    }
+
+    /// Copie dans `bytes` ce qui est à `offset`. Chaque champ aligné de 2
+    /// ou 4 octets est lu d'un seul accès, jamais déchiré. Faux, sans rien
+    /// lire, si la plage sort de la région.
+    #[must_use]
+    pub fn load(&self, offset: u64, bytes: &mut [u8]) -> bool {
+        if !self.holds(offset, bytes.len()) {
+            return false;
+        }
+        let mut at = offset;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let step = Self::step(at, rest.len());
+            let (head, tail) = rest.split_at_mut(step);
+            match head {
+                [a, b, c, d] => [*a, *b, *c, *d] = self.read32(at).to_le_bytes(),
+                [a, b] => [*a, *b] = self.read16(at).to_le_bytes(),
+                [a] => *a = self.read8_exact(at),
+                _ => {}
+            }
+            rest = tail;
+            at = at.saturating_add(step as u64);
+        }
+        true
+    }
+
+    /// Copie `bytes` à `offset`, champ aligné par champ aligné comme
+    /// [`Region::load`]. Faux, sans rien écrire, si la plage sort de la
+    /// région.
+    #[must_use]
+    pub fn store(&self, offset: u64, bytes: &[u8]) -> bool {
+        if !self.holds(offset, bytes.len()) {
+            return false;
+        }
+        let mut at = offset;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let step = Self::step(at, rest.len());
+            let (head, tail) = rest.split_at(step);
+            match *head {
+                [a, b, c, d] => self.write32(at, u32::from_le_bytes([a, b, c, d])),
+                [a, b] => self.write16(at, u16::from_le_bytes([a, b])),
+                [a] => self.write8(at, a),
+                _ => {}
+            }
+            rest = tail;
+            at = at.saturating_add(step as u64);
+        }
+        true
+    }
+
+    fn holds(&self, offset: u64, len: usize) -> bool {
+        offset
+            .checked_add(len as u64)
+            .is_some_and(|end| end <= self.bytes)
+    }
+
+    /// Le plus grand accès (4, 2 ou 1 octets) aligné à `at` qui tient
+    /// dans `left`.
+    const fn step(at: u64, left: usize) -> usize {
+        if at.is_multiple_of(4) && left >= 4 {
+            4
+        } else if at.is_multiple_of(2) && left >= 2 {
+            2
+        } else {
+            1
+        }
+    }
+
     /// Retire la projection.
     pub fn unmap(self) {
         let pages = self.bytes / PAGE;

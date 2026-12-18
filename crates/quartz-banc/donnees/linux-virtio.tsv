@@ -235,6 +235,115 @@ C	VIRTIO_INPUT_CFG_UNSET	0
 C	VIRTIO_MSI_CONFIG_VECTOR	20
 C	VIRTIO_MSI_NO_VECTOR	65535
 C	VIRTIO_MSI_QUEUE_VECTOR	22
+C	VIRTIO_NET_CTRL_ANNOUNCE	3
+C	VIRTIO_NET_CTRL_GUEST_OFFLOADS	5
+C	VIRTIO_NET_CTRL_GUEST_OFFLOADS_SET	0
+C	VIRTIO_NET_CTRL_MAC	1
+C	VIRTIO_NET_CTRL_MQ	4
+C	VIRTIO_NET_CTRL_NOTF_COAL	6
+C	VIRTIO_NET_CTRL_NOTF_COAL_RX_SET	1
+C	VIRTIO_NET_CTRL_NOTF_COAL_TX_SET	0
+C	VIRTIO_NET_CTRL_NOTF_COAL_VQ_GET	3
+C	VIRTIO_NET_CTRL_NOTF_COAL_VQ_SET	2
+C	VIRTIO_NET_CTRL_RX	0
+C	VIRTIO_NET_CTRL_STATS	8
+C	VIRTIO_NET_CTRL_STATS_GET	1
+C	VIRTIO_NET_CTRL_STATS_QUERY	0
+C	VIRTIO_NET_CTRL_VLAN	2
+C	VIRTIO_NET_ERR	1
+C	VIRTIO_NET_F_CSUM	0
+C	VIRTIO_NET_F_CTRL_GUEST_OFFLOADS	2
+C	VIRTIO_NET_F_CTRL_MAC_ADDR	23
+C	VIRTIO_NET_F_CTRL_RX	18
+C	VIRTIO_NET_F_CTRL_RX_EXTRA	20
+C	VIRTIO_NET_F_CTRL_VLAN	19
+C	VIRTIO_NET_F_CTRL_VQ	17
+C	VIRTIO_NET_F_DEVICE_STATS	50
+C	VIRTIO_NET_F_GSO	6
+C	VIRTIO_NET_F_GUEST_ANNOUNCE	21
+C	VIRTIO_NET_F_GUEST_CSUM	1
+C	VIRTIO_NET_F_GUEST_ECN	9
+C	VIRTIO_NET_F_GUEST_HDRLEN	59
+C	VIRTIO_NET_F_GUEST_TSO4	7
+C	VIRTIO_NET_F_GUEST_TSO6	8
+C	VIRTIO_NET_F_GUEST_UDP_TUNNEL_GSO	65
+C	VIRTIO_NET_F_GUEST_UDP_TUNNEL_GSO_CSUM	66
+C	VIRTIO_NET_F_GUEST_UDP_TUNNEL_GSO_CSUM_MAPPED	47
+C	VIRTIO_NET_F_GUEST_UDP_TUNNEL_GSO_MAPPED	46
+C	VIRTIO_NET_F_GUEST_UFO	10
+C	VIRTIO_NET_F_GUEST_USO4	54
+C	VIRTIO_NET_F_GUEST_USO6	55
+C	VIRTIO_NET_F_HASH_REPORT	57
+C	VIRTIO_NET_F_HOST_ECN	13
+C	VIRTIO_NET_F_HOST_TSO4	11
+C	VIRTIO_NET_F_HOST_TSO6	12
+C	VIRTIO_NET_F_HOST_UDP_TUNNEL_GSO	67
+C	VIRTIO_NET_F_HOST_UDP_TUNNEL_GSO_CSUM	68
+C	VIRTIO_NET_F_HOST_UFO	14
+C	VIRTIO_NET_F_HOST_USO	56
+C	VIRTIO_NET_F_MAC	5
+C	VIRTIO_NET_F_MQ	22
+C	VIRTIO_NET_F_MRG_RXBUF	15
+C	VIRTIO_NET_F_MTU	3
+C	VIRTIO_NET_F_NOTF_COAL	53
+C	VIRTIO_NET_F_RSC_EXT	61
+C	VIRTIO_NET_F_RSS	60
+C	VIRTIO_NET_F_SPEED_DUPLEX	63
+C	VIRTIO_NET_F_STANDBY	62
+C	VIRTIO_NET_F_STATUS	16
+C	VIRTIO_NET_F_VQ_NOTF_COAL	52
+C	VIRTIO_NET_HASH_REPORT_IPv4	1
+C	VIRTIO_NET_HASH_REPORT_IPv6	4
+C	VIRTIO_NET_HASH_REPORT_IPv6_EX	7
+C	VIRTIO_NET_HASH_REPORT_NONE	0
+C	VIRTIO_NET_HASH_REPORT_TCPv4	2
+C	VIRTIO_NET_HASH_REPORT_TCPv6	5
+C	VIRTIO_NET_HASH_REPORT_TCPv6_EX	8
+C	VIRTIO_NET_HASH_REPORT_UDPv4	3
+C	VIRTIO_NET_HASH_REPORT_UDPv6	6
+C	VIRTIO_NET_HASH_REPORT_UDPv6_EX	9
+C	VIRTIO_NET_HDR_F_DATA_VALID	2
+C	VIRTIO_NET_HDR_F_NEEDS_CSUM	1
+C	VIRTIO_NET_HDR_F_RSC_INFO	4
+C	VIRTIO_NET_HDR_F_UDP_TUNNEL_CSUM	8
+C	VIRTIO_NET_HDR_GSO_ECN	128
+C	VIRTIO_NET_HDR_GSO_NONE	0
+C	VIRTIO_NET_HDR_GSO_TCPV4	1
+C	VIRTIO_NET_HDR_GSO_TCPV6	4
+C	VIRTIO_NET_HDR_GSO_UDP	3
+C	VIRTIO_NET_HDR_GSO_UDP_L4	5
+C	VIRTIO_NET_HDR_GSO_UDP_TUNNEL_IPV4	32
+C	VIRTIO_NET_HDR_GSO_UDP_TUNNEL_IPV6	64
+C	VIRTIO_NET_OK	0
+C	VIRTIO_NET_RSS_HASH_TYPE_IP_EX	64
+C	VIRTIO_NET_RSS_HASH_TYPE_IPv4	1
+C	VIRTIO_NET_RSS_HASH_TYPE_IPv6	8
+C	VIRTIO_NET_RSS_HASH_TYPE_TCP_EX	128
+C	VIRTIO_NET_RSS_HASH_TYPE_TCPv4	2
+C	VIRTIO_NET_RSS_HASH_TYPE_TCPv6	16
+C	VIRTIO_NET_RSS_HASH_TYPE_UDP_EX	256
+C	VIRTIO_NET_RSS_HASH_TYPE_UDPv4	4
+C	VIRTIO_NET_RSS_HASH_TYPE_UDPv6	32
+C	VIRTIO_NET_STATS_TYPE_CVQ	4294967296
+C	VIRTIO_NET_STATS_TYPE_REPLY_CVQ	32
+C	VIRTIO_NET_STATS_TYPE_REPLY_RX_BASIC	0
+C	VIRTIO_NET_STATS_TYPE_REPLY_RX_CSUM	1
+C	VIRTIO_NET_STATS_TYPE_REPLY_RX_GSO	2
+C	VIRTIO_NET_STATS_TYPE_REPLY_RX_SPEED	3
+C	VIRTIO_NET_STATS_TYPE_REPLY_TX_BASIC	16
+C	VIRTIO_NET_STATS_TYPE_REPLY_TX_CSUM	17
+C	VIRTIO_NET_STATS_TYPE_REPLY_TX_GSO	18
+C	VIRTIO_NET_STATS_TYPE_REPLY_TX_SPEED	19
+C	VIRTIO_NET_STATS_TYPE_RX_BASIC	1
+C	VIRTIO_NET_STATS_TYPE_RX_CSUM	2
+C	VIRTIO_NET_STATS_TYPE_RX_GSO	4
+C	VIRTIO_NET_STATS_TYPE_RX_SPEED	8
+C	VIRTIO_NET_STATS_TYPE_TX_BASIC	65536
+C	VIRTIO_NET_STATS_TYPE_TX_CSUM	131072
+C	VIRTIO_NET_STATS_TYPE_TX_GSO	262144
+C	VIRTIO_NET_STATS_TYPE_TX_SPEED	524288
+C	VIRTIO_NET_S_ANNOUNCE	2
+C	VIRTIO_NET_S_LINK_UP	1
 C	VIRTIO_PCI_ABI_VERSION	0
 C	VIRTIO_PCI_CAP_BAR	4
 C	VIRTIO_PCI_CAP_CFG_TYPE	3
@@ -895,6 +1004,69 @@ S	virtio_input_event	8
 F	virtio_input_event.type	0	2
 F	virtio_input_event.code	2	2
 F	virtio_input_event.value	4	4
+S	virtio_net_ctrl_coal	8
+F	virtio_net_ctrl_coal.max_packets	0	4
+F	virtio_net_ctrl_coal.max_usecs	4	4
+S	virtio_net_ctrl_coal_rx	8
+F	virtio_net_ctrl_coal_rx.rx_max_packets	0	4
+F	virtio_net_ctrl_coal_rx.rx_usecs	4	4
+S	virtio_net_ctrl_coal_tx	8
+F	virtio_net_ctrl_coal_tx.tx_max_packets	0	4
+F	virtio_net_ctrl_coal_tx.tx_usecs	4	4
+S	virtio_net_ctrl_coal_vq	12
+F	virtio_net_ctrl_coal_vq.vqn	0	2
+F	virtio_net_ctrl_coal_vq.reserved	2	2
+F	virtio_net_ctrl_coal_vq.coal	4	8
+F	virtio_net_ctrl_coal_vq.coal.max_packets	4	4
+F	virtio_net_ctrl_coal_vq.coal.max_usecs	8	4
+S	virtio_net_ctrl_hdr	2
+F	virtio_net_ctrl_hdr.class	0	1
+F	virtio_net_ctrl_hdr.cmd	1	1
+S	virtio_net_ctrl_mq	2
+F	virtio_net_ctrl_mq.virtqueue_pairs	0	2
+S	virtio_net_ctrl_queue_stats	16
+F	virtio_net_ctrl_queue_stats.stats	0	16
+F	virtio_net_ctrl_queue_stats.stats.vq_index	0	2
+F	virtio_net_ctrl_queue_stats.stats.reserved	2	6
+F	virtio_net_ctrl_queue_stats.stats.types_bitmap	8	8
+S	virtio_net_hash_config	16
+F	virtio_net_hash_config.hash_types	0	4
+F	virtio_net_hash_config.reserved	4	8
+F	virtio_net_hash_config.hash_key_length	12	1
+F	virtio_net_hash_config.hash_key_data	13	0
+S	virtio_net_hdr	10
+F	virtio_net_hdr.flags	0	1
+F	virtio_net_hdr.gso_type	1	1
+F	virtio_net_hdr.hdr_len	2	2
+F	virtio_net_hdr.gso_size	4	2
+F	virtio_net_hdr.csum_start	6	2
+F	virtio_net_hdr.csum_offset	8	2
+S	virtio_net_hdr_mrg_rxbuf	12
+F	virtio_net_hdr_mrg_rxbuf.hdr	0	10
+F	virtio_net_hdr_mrg_rxbuf.hdr.flags	0	1
+F	virtio_net_hdr_mrg_rxbuf.hdr.gso_type	1	1
+F	virtio_net_hdr_mrg_rxbuf.hdr.hdr_len	2	2
+F	virtio_net_hdr_mrg_rxbuf.hdr.gso_size	4	2
+F	virtio_net_hdr_mrg_rxbuf.hdr.csum_start	6	2
+F	virtio_net_hdr_mrg_rxbuf.hdr.csum_offset	8	2
+F	virtio_net_hdr_mrg_rxbuf.num_buffers	10	2
+S	virtio_net_rss_config	16
+F	virtio_net_rss_config.hash_types	0	4
+F	virtio_net_rss_config.indirection_table_mask	4	2
+F	virtio_net_rss_config.unclassified_queue	6	2
+F	virtio_net_rss_config.indirection_table	8	2
+F	virtio_net_rss_config.max_tx_vq	10	2
+F	virtio_net_rss_config.hash_key_length	12	1
+F	virtio_net_rss_config.hash_key_data	13	0
+S	virtio_net_rss_config_hdr	8
+F	virtio_net_rss_config_hdr.hash_types	0	4
+F	virtio_net_rss_config_hdr.indirection_table_mask	4	2
+F	virtio_net_rss_config_hdr.unclassified_queue	6	2
+F	virtio_net_rss_config_hdr.indirection_table	8	0
+S	virtio_net_rss_config_trailer	4
+F	virtio_net_rss_config_trailer.max_tx_vq	0	2
+F	virtio_net_rss_config_trailer.hash_key_length	2	1
+F	virtio_net_rss_config_trailer.hash_key_data	3	0
 S	virtio_pci_cap	16
 F	virtio_pci_cap.cap_vndr	0	1
 F	virtio_pci_cap.cap_next	1	1

@@ -20,6 +20,10 @@
 //!   de mémoire du client ([`block::Server`] chez le pilote,
 //!   [`block::Client`] chez le client ; un `Server` en lecture seule dans
 //!   le relais, qui ne laisse passer aucune écriture) ;
+//! - [`frames`] : une carte réseau Ethernet confiée à un seul client, les
+//!   trames passant par une fenêtre de mémoire du client
+//!   ([`frames::Server`] chez le pilote, [`frames::Client`] chez le
+//!   client) ;
 //! - [`journal`] : les lignes qu'un service écrit au journal du noyau
 //!   ([`journal::Journal`]), le seul module qui ne parle pas à un autre
 //!   processus.
@@ -36,6 +40,7 @@
 #![forbid(unsafe_code)]
 
 pub mod block;
+pub mod frames;
 pub mod input;
 pub mod inventory;
 pub mod journal;

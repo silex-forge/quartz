@@ -28,7 +28,7 @@ import re
 import sys
 
 HEADERS = ["virtio_config.h", "virtio_ring.h", "virtio_pci.h", "virtio_blk.h",
-           "virtio_input.h", "virtio_gpu.h", "virtio_ids.h"]
+           "virtio_input.h", "virtio_gpu.h", "virtio_ids.h", "virtio_net.h"]
 SCALARS = {"__u8": 1, "__u16": 2, "__u32": 4, "__u64": 8, "__s32": 4,
            "__le16": 2, "__le32": 4, "__le64": 8,
            "__virtio16": 2, "__virtio32": 4, "__virtio64": 8, "char": 1}

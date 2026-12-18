@@ -347,8 +347,30 @@ let dma = registry::take(&mut link, &claim, What::Dma)?;
 let irq = registry::take(&mut link, &claim, What::Interrupt)?;   // si claim.interrupt != Polled
 ```
 
+**Fonctions virtio modernes (0.21.0).** Une fonction virtio moderne
+(vendeur `0x1AF4`) range ses structures où ses capacités PCI le disent,
+souvent hors du premier BAR (BAR 4 pour la virtio-net de QEMU). Le
+gestionnaire les lit (`quartz_virtio::transport::locate`, qui refuse une
+structure qui recouvre la table MSI-X), exige qu'elles soient toutes dans
+un même BAR, confie ce BAR pour registres, et répond à une troisième
+demande :
+
+| Demande | Mots | Réponse |
+|---|---|---|
+| décrire virtio | `OP_VIRTIO` (3), adresse, partie (1 commune, 2 notifications, 3 état d'interruption, 4 configuration propre), 0 | état, décalage, longueur, multiplicateur (notifications seulement) |
+
+Une fonction qui n'est pas virtio moderne répond `STATUS_NONE` : le
+pilote passe à la suivante de la même classe. Chaque plage est vérifiée
+deux fois contre les registres annoncés, par le gestionnaire avant de la
+garder (`Registry::claimed_virtio`) et par le pilote en la recevant
+(`registry::virtio`). Le pilote n'a toujours pas l'espace de
+configuration.
+
 **Écarts restants, dits.**
 
+- **Une carte Ethernet qui n'est pas virtio est réclamée quand même** par
+  le pilote virtio-net, le temps de savoir qu'elle ne l'est pas : elle
+  reste à son masque, avec sa part de l'arène, et en service.
 - **Pas d'IOMMU (QB-7).** Un contrôleur qui fait de la DMA écrit où il
   veut : la part de l'arène borne le pilote, pas le matériel.
 - **Masque par classe de base**, pas par fonction : un pilote dont le
@@ -526,7 +548,59 @@ réelle, où le pilote ne fait que cela et servir des lectures. Un
 contrôleur qui répond faux, se tait ou se dit en panne finit le
 processus : relancé, le pilote remet le contrôleur à zéro.
 
-## 7. Journal d'un service (`quartz_wire::journal`)
+## 7. Trames (`quartz_wire::frames`, étiquette `0x514E_0001`)
+
+Une carte réseau Ethernet confiée à **un seul** client. Les trames ne
+passent pas par les messages : le client confie une fois au pilote une
+fenêtre d'une page, une mémoire à lui ; la trame à émettre est posée à
+l'octet 0, la trame reçue est rendue à l'octet 2048.
+
+| Demande | Mots | Poignée | Réponse |
+|---|---|---|---|
+| décrire | `OP_INFO` (1), 0, 0, 0 | — | état, adresse de la carte (6 octets bas, petit-boutiste), drapeaux (bit 0 : lien établi), 0 |
+| confier la fenêtre | `OP_ATTACH` (2), 0, 0, 0 | la mémoire (4 096 octets exactement) | état, octets, 0, 0 |
+| émettre | `OP_SEND` (3), octets (14 à 1 514), 0, 0 | — | état (`STATUS_FULL` : file pleine, réessayer) |
+| recevoir | `OP_RECEIVE` (4), 0, 0, 0 | — | état, octets (0 : rien), encore (0 ou 1), 0 |
+| reprendre la fenêtre | `OP_DETACH` (5), 0, 0, 0 | — | état |
+
+Le premier client qui confie sa fenêtre tient la carte jusqu'à ce qu'il
+la rende ou meure (le pilote le voit en une seconde au plus : sa mémoire
+rend `PeerClosed`) ; tout autre est refusé (`STATUS_BUSY`), et émettre,
+recevoir ou reprendre sans tenir la carte est refusé (`STATUS_NO_WINDOW`).
+Qui tient le point d'appel du pilote peut lire et écrire tout le trafic :
+le manifeste ne le donne qu'au gestionnaire de réseau. Émettre n'attend
+pas la carte ; recevoir rend une trame au plus. Le pilote ne prend pas
+d'interruption : il relit ses files à chaque appel, et le client appelle
+assez souvent (le gestionnaire de réseau, à chaque tour).
+
+```rust
+let mut client = frames::Client::open(&mut link)?;     // adresse, lien
+client.attach(&mut link, memory, frames::WINDOW_BYTES)?;
+window.store(frames::SEND_OFFSET, &frame);
+client.send(&mut link, frame.len() as u64)?;           // Ok(false) : file pleine
+while let Some((len, _more)) = client.receive(&mut link)? {
+    window.load(frames::RECEIVE_OFFSET, &mut buffer[..len]);
+}
+```
+
+Le pilote, `quartz-netd` (`services/net`, section `[net]`,
+`caps = [receive, registry:0x4, log]`, `after = [devmgr]`), réclame les
+cartes de classe `02.00.00` dans l'ordre et garde la première qui est
+virtio moderne. Il négocie l'adresse et l'état du lien (`VIRTIO_NET_F_MAC`,
+`VIRTIO_NET_F_STATUS`) et rien d'autre : ni sommes de contrôle déléguées,
+ni segmentation, ni tampons fusionnés. Il offre 32 tampons de réception et
+16 cases d'émission de 1 536 octets (`quartz-virtio-net`). Au démarrage :
+
+```text
+devmgr: 00:03.0 given to mask 00000004, msi-x
+net: virtio-net at 00:03.0, address 52:54:00:12:34:56, link up
+```
+
+Sans carte virtio : `net: no virtio-net card, serving none`, et toute
+demande répond `STATUS_DEVICE`. Une carte cassée finit le processus :
+relancé, le pilote la remet à zéro.
+
+## 8. Journal d'un service (`quartz_wire::journal`)
 
 Ce n'est pas un protocole entre deux processus, mais c'est ce qu'un
 pilote dit à qui lit la machine. Un noyau livré refuse l'appel de
@@ -551,10 +625,14 @@ de coût par ligne ; une ligne refusée est perdue et comptée par le noyau :
 Les lignes sont celles d'avant, au nom près si la section s'appelle
 autrement que le pilote. Le témoin, programme d'essai, n'a pas `log`.
 
-## 8. Preuves
+## 9. Preuves
 
 | Quoi | Où |
 |---|---|
+| protocole des trames : un seul tenant, fenêtre d'une page exactement, longueurs bornées, réponses hostiles refusées par le client | `crates/quartz-wire/tests/trames.rs` (10 essais, dont une campagne) |
+| disposition virtio : donnée au seul tenant, refusée hors des registres des deux côtés | `crates/quartz-wire/tests/registre.rs` |
+| virtio-net : configuration, réception et émission face à un périphérique honnête puis hostile (longueurs impossibles, anneaux griffonnés) | `crates/quartz-virtio-net/tests/trames.rs` (13 essais, dont deux campagnes) |
+| carte virtio-net de QEMU à côté d'une e1000e : la bonne carte confiée au pilote, une requête ARP du témoin et la réponse de la passerelle de l'émulateur à travers le pilote | `scripts/essai-pilotes.py … reseau` |
 | protocole des blocs : bornes du disque et de la fenêtre, serveur en lecture seule, place d'un client parti rendue, réponses hostiles | `crates/quartz-wire/tests/blocs.rs` (15 essais, dont une campagne) |
 | contrôleur NVMe : mise en service, identification, lecture, écriture, vidage ; contrôleur hostile (tailles absurdes, réponse d'une autre commande, silence, état fatal) sans jamais sortir des pages du pilote | `crates/quartz-nvme/tests/nvme.rs` (14 essais, dont deux campagnes) contre `quartz_banc::nvme` |
 | disque NVMe de QEMU (`-device nvme`, GPT et ext4) lu d'un bout à l'autre à travers le relais, somme comparée à celle de l'image ; écriture et vidage refusés par le relais, image inchangée au bit près | `scripts/essai-pilotes.py … disque` |

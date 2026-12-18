@@ -73,7 +73,8 @@ def firmware() -> tuple[str, str]:
 
 class Machine:
     def __init__(self, esp: pathlib.Path, work: pathlib.Path, machine: str = "q35",
-                 devices: tuple[str, ...] = (), drives: tuple[str, ...] = ()):
+                 devices: tuple[str, ...] = (), drives: tuple[str, ...] = (),
+                 netdevs: tuple[str, ...] = ()):
         code, variables = firmware()
         work.mkdir(parents=True, exist_ok=True)
         self.serial = work / "serie.log"
@@ -100,6 +101,7 @@ class Machine:
             "-no-reboot", "-display", "none",
             "-netdev", "user,id=net0,restrict=on", "-device", "e1000e,netdev=net0,romfile=",
             "-qmp", f"unix:{self.sock_path},server=on,wait=off",
+            *(part for netdev in netdevs for part in ("-netdev", netdev)),
             *(part for drive in drives for part in ("-drive", drive)),
             *(part for device in devices for part in ("-device", device)),
         ])
@@ -767,11 +769,33 @@ def check_partition(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     return 0
 
 
+def check_network(esp: pathlib.Path, work: pathlib.Path) -> int:
+    """Une carte virtio-net moderne à côté de l'e1000e de chaque machine :
+    le pilote passe l'e1000e, garde la carte virtio, la met en service, et
+    le témoin, seul client, y fait passer une requête ARP à laquelle la
+    passerelle de l'émulateur répond. Réseau de l'émulateur isolé de
+    l'hôte (`restrict=on`)."""
+    machine = Machine(esp, work, netdevs=("user,id=net1,restrict=on",),
+                      devices=("virtio-net-pci,disable-legacy=on,netdev=net1,romfile=,"
+                               "mac=52:54:00:12:34:56",))
+    try:
+        machine.refused = ["witness: FAILED", "net: FAILED", "panic"]
+        machine.expect(r"^devmgr: [0-9a-f]{2}:[0-9a-f]{2}\.\d given to mask 00000004, ")
+        machine.expect(r"^net: virtio-net at [0-9a-f]{2}:[0-9a-f]{2}\.\d, "
+                       r"address 52:54:00:12:34:56, link up$")
+        machine.expect(r"^witness: network card 52:54:00:12:34:56, link up$")
+        machine.expect(r"^witness: network ARP answered by 52:55:0a:00:02:02$")
+        print("réseau : carte virtio-net confiée au pilote, ARP aller et retour")
+        return 0
+    finally:
+        machine.close()
+
+
 def main() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "entrees"
-    known = ("entrees", "mort", "ecran", "sans-controleur", "livre", *USB_VARIANTS, *DISK_VARIANTS,
-             *PARTITION_VARIANTS)
+    known = ("entrees", "mort", "ecran", "sans-controleur", "livre", "reseau", *USB_VARIANTS,
+             *DISK_VARIANTS, *PARTITION_VARIANTS)
     if variant not in known:
         raise SystemExit(f"variante inconnue : {variant}")
     if variant in USB_VARIANTS:
@@ -780,6 +804,8 @@ def main() -> int:
         return check_disk(pathlib.Path(sys.argv[1]), work, variant)
     if variant in PARTITION_VARIANTS:
         return check_partition(pathlib.Path(sys.argv[1]), work, variant)
+    if variant == "reseau":
+        return check_network(pathlib.Path(sys.argv[1]), work)
     if variant == "sans-controleur":
         return check_absent(pathlib.Path(sys.argv[1]), work)
     if variant == "livre":

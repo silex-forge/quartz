@@ -1,0 +1,26 @@
+[package]
+name = "quartz-netd"
+description = "Service de Basalte : pilote virtio-net, une carte Ethernet confiée à un seul client par le protocole des trames"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "quartz-netd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+basalte-manifest = { path = "../../target/basalte/lib/manifest" }
+basalte-sys = { path = "../../target/basalte/user/sys" }
+quartz-rt = { path = "../rt" }
+quartz-virtio = { path = "../../crates/quartz-virtio" }
+quartz-virtio-net = { path = "../../crates/quartz-virtio-net" }
+quartz-wire = { path = "../../crates/quartz-wire" }
+
+[lints]
+workspace = true

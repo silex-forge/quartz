@@ -598,3 +598,172 @@ fn no_call_gives_a_function_outside_the_mask_or_held_by_another() {
         }
     });
 }
+
+// --- Disposition virtio -----------------------------------------------------
+
+use quartz_wire::registry::{OP_VIRTIO, Part, Region, VirtioLayout, virtio};
+
+/// Classe d'une carte Ethernet ; masque du réseau (classe de base 0x02).
+const ETHERNET: u32 = 0x02_00_00;
+const NETWORK: u64 = 1 << 0x02;
+
+fn layout() -> VirtioLayout {
+    VirtioLayout {
+        common: Region {
+            offset: 0,
+            length: 0x38,
+        },
+        isr: Region {
+            offset: 0x1000,
+            length: 4,
+        },
+        device: Some(Region {
+            offset: 0x2000,
+            length: 0x100,
+        }),
+        notify: Region {
+            offset: 0x3000,
+            length: 0x1000,
+        },
+        notify_multiplier: 4,
+    }
+}
+
+/// Deux cartes : une e1000e en 00:02.0, une virtio-net en 00:03.0.
+fn network() -> (Registry, usize, usize) {
+    let mut registry = Registry::new(100);
+    assert!(registry.push(0x0010, ETHERNET));
+    assert!(registry.push(0x0018, ETHERNET));
+    let Action::Claim { slot: plain, .. } =
+        registry.decide(&call(NETWORK, [OP_CLAIM, u64::from(ETHERNET), 0, 4]))
+    else {
+        panic!()
+    };
+    registry.claimed(plain, Interrupt::Polled, 0x4000);
+    let Action::Claim { slot: modern, .. } =
+        registry.decide(&call(NETWORK, [OP_CLAIM, u64::from(ETHERNET), 1, 4]))
+    else {
+        panic!()
+    };
+    (registry, plain, modern)
+}
+
+#[test]
+fn a_virtio_function_describes_its_structures_to_its_holder_only() {
+    let (mut registry, _, modern) = network();
+    assert_eq!(
+        registry.claimed_virtio(modern, Interrupt::Polled, 0x4000, layout())[0],
+        STATUS_OK
+    );
+    let ask = |part: Part| [OP_VIRTIO, 0x0018, part as u64, 0];
+    assert_eq!(
+        registry.decide(&call(NETWORK, ask(Part::Common))),
+        Action::Reply([STATUS_OK, 0, 0x38, 0])
+    );
+    assert_eq!(
+        registry.decide(&call(NETWORK, ask(Part::Notify))),
+        Action::Reply([STATUS_OK, 0x3000, 0x1000, 4])
+    );
+    assert_eq!(
+        registry.decide(&call(NETWORK, ask(Part::Isr))),
+        Action::Reply([STATUS_OK, 0x1000, 4, 0])
+    );
+    assert_eq!(
+        registry.decide(&call(NETWORK, ask(Part::Device))),
+        Action::Reply([STATUS_OK, 0x2000, 0x100, 0])
+    );
+    // Pas au masque d'un autre ; pas pour une fonction qui n'est pas virtio.
+    assert_eq!(
+        registry.decide(&call(STORAGE, ask(Part::Common))),
+        refused(STATUS_DENIED)
+    );
+    assert_eq!(
+        registry.decide(&call(NETWORK, [OP_VIRTIO, 0x0010, Part::Common as u64, 0])),
+        refused(STATUS_NONE)
+    );
+    for words in [
+        [OP_VIRTIO, 0x0018, 0, 0],
+        [OP_VIRTIO, 0x0018, 5, 0],
+        [OP_VIRTIO, 0x0018, 1, 1],
+    ] {
+        assert_eq!(
+            registry.decide(&call(NETWORK, words)),
+            refused(STATUS_BAD_REQUEST),
+            "{words:?}"
+        );
+    }
+}
+
+#[test]
+fn a_layout_outside_the_registers_is_not_kept() {
+    let mut beyond = layout();
+    beyond.notify.offset = 0x3800;
+    let mut empty = layout();
+    empty.isr.length = 0;
+    let mut wrapping = layout();
+    wrapping.device = Some(Region {
+        offset: u32::MAX,
+        length: 2,
+    });
+    for bad in [beyond, empty, wrapping] {
+        let (mut registry, _, modern) = network();
+        assert_eq!(
+            registry.claimed_virtio(modern, Interrupt::Polled, 0x4000, bad),
+            status(STATUS_DEVICE)
+        );
+        assert_eq!(registry.owner(0x0018), None);
+    }
+}
+
+#[test]
+fn a_driver_reads_the_layout_through_its_link() {
+    struct Virtio(Registry, Vec<u64>);
+    impl Link for Virtio {
+        type Error = ();
+        fn call_for_handle(
+            &mut self,
+            label: u32,
+            words: Words,
+        ) -> Result<(Words, Option<Granted>), ()> {
+            let mut request = call(NETWORK, words);
+            request.label = label;
+            Ok(match self.0.decide(&request) {
+                Action::Reply(words) => (words, None),
+                Action::Claim { slot, address } => {
+                    let words = if address == 0x0018 {
+                        self.0
+                            .claimed_virtio(slot, Interrupt::Polled, 0x4000, layout())
+                    } else {
+                        self.0.claimed(slot, Interrupt::Polled, 0x4000)
+                    };
+                    (words, None)
+                }
+                Action::Take { .. } => panic!(),
+            })
+        }
+        fn discard(&mut self, handle: u64) {
+            self.1.push(handle);
+        }
+    }
+    let mut registry = Registry::new(100);
+    assert!(registry.push(0x0010, ETHERNET));
+    assert!(registry.push(0x0018, ETHERNET));
+    let mut link = Virtio(registry, Vec::new());
+    let plain = claim(&mut link, ETHERNET, 0, 4).unwrap().unwrap();
+    assert_eq!(virtio(&mut link, &plain), Ok(None));
+    let modern = claim(&mut link, ETHERNET, 1, 4).unwrap().unwrap();
+    assert_eq!(virtio(&mut link, &modern), Ok(Some(layout())));
+    // Une réponse hors des registres annoncés n'est pas gardée.
+    let mut fixed = Fixed([STATUS_OK, 0x3F00, 0x200, 0], None, Vec::new());
+    assert_eq!(virtio(&mut fixed, &modern), Err(Error::Malformed));
+    let mut fixed = Fixed(
+        [STATUS_OK, 0, 0x38, 0],
+        Some(Granted {
+            handle: 5,
+            bytes: 0,
+        }),
+        Vec::new(),
+    );
+    assert_eq!(virtio(&mut fixed, &modern), Err(Error::Malformed));
+    assert_eq!(fixed.2, [5]);
+}
