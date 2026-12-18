@@ -3,6 +3,22 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.29.0 — 2026-12-18 · « Chaque carte dans sa mémoire »
+
+- Basalte 0.18.0 (`1dd5c03`, `basalte.rev`) : IOMMU Intel (VT-d) et appel
+  `memory_attach`.
+- `quartz-devmgr` ouvre chaque part de l'arène DMA qu'il confie à un
+  pilote à la seule fonction PCI de ce pilote (`quartz_rt::device::attach`
+  : page de configuration dérivée le temps de l'appel, puis
+  `memory_attach`) : avec une IOMMU, la carte ne voit plus que sa mémoire,
+  ni le reste de l'arène ni la mémoire du système. Journal :
+  `devmgr: 02:00.0 DMA of 512 pages attached` ; si le noyau refuse, rien
+  n'est donné (`… NOT attached, refused`). Sans IOMMU, sans effet.
+- `quartz_rt::device::Functions::config_base` : adresse physique de la
+  page de configuration d'une fonction.
+- Limites de Basalte 0.18.0 : pas de remappage des interruptions, VT-d et
+  segment 0 seulement.
+
 ## 0.28.0 — 2026-12-18 · « Éteinte avant l'arrêt »
 
 - `quartz-wire` : nouvelle demande Wi-Fi `OP_POWER_DOWN` (13), permise à

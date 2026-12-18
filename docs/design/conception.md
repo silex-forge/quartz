@@ -118,7 +118,11 @@ contrôleur (1 Mio au plus) et pour la page de sa table MSI-X ;
    contrôleur malveillant ou un périphérique USB qui corromprait le
    contrôleur lit et écrit donc toute la mémoire : l'isolement du
    processus ne vaut que contre les défauts du pilote, pas contre le
-   matériel. À fermer avec l'IOMMU (jalon 2.5 de Silex).
+   matériel. À fermer avec l'IOMMU (jalon 2.5 de Silex). **Réduit en
+   0.29.0** : avec une IOMMU Intel, Basalte 0.18.0 et `memory_attach`,
+   chaque part de l'arène DMA n'est ouverte qu'à la fonction de son
+   pilote ; reste sans garde une machine sans IOMMU, et les
+   interruptions ne sont pas remappées.
 2. **(Fermé en 0.16.0 : `quartz-devmgr` tient seul les racines et confie
    au pilote les registres, l'interruption et la part d'arène de son
    contrôleur ; écarts restants dans [les protocoles](protocoles.md), §5.)

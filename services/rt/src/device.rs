@@ -10,7 +10,7 @@ use basalte_acpi::PhysicalMemory;
 use basalte_acpi::enumerate::CopyView;
 use basalte_sys::{
     ACCESS_READ, ACCESS_WRITE, CACHE_UNCACHED, Error, INIT_SELF, Rights, handle_close, handle_info,
-    memory_derive, memory_map, memory_unmap,
+    memory_attach, memory_derive, memory_map, memory_unmap,
 };
 use quartz_pci::{Address, Ecam, Segment};
 
@@ -255,6 +255,24 @@ pub fn device(root: u64, address: u64, len: u64, va: u64) -> Result<(Region, u64
     }
 }
 
+/// Ouvre la mémoire DMA `dma` (droit `DMA`) à la seule fonction PCI dont
+/// la page de configuration est à l'adresse physique `config`, dérivée de
+/// la racine des périphériques `root` le temps de l'appel : la fonction
+/// passe dans son propre domaine de l'IOMMU, où n'entrent que ses
+/// mémoires attachées (Basalte 0.18.0, `memory_attach`). Sans IOMMU, sans
+/// effet. La fin de la mémoire l'en retire.
+///
+/// # Errors
+///
+/// Le refus du noyau : `Busy` (déjà attachée), `InvalidArgument` (hors de
+/// l'arène ou de l'ECAM).
+pub fn attach(root: u64, config: u64, dma: u64) -> Result<(), Error> {
+    let page = memory_derive(root, config / PAGE, 1, device_rights(), CACHE_UNCACHED)?;
+    let attached = memory_attach(dma, page);
+    let _ = handle_close(page);
+    attached
+}
+
 /// Une mémoire scellée par le noyau (copie des tables, image de
 /// démarrage), projetée en entier en lecture seule.
 #[derive(Debug)]
@@ -370,6 +388,13 @@ impl Functions {
             region.unmap();
             let _ = handle_close(handle);
         }
+    }
+
+    /// Adresse physique de la page de configuration de `address` ; `None`
+    /// hors de la fenêtre ECAM.
+    #[must_use]
+    pub const fn config_base(&self, address: Address) -> Option<u64> {
+        self.ecam.function_base(address)
     }
 
     /// La page de configuration de `address`, projetée ; `None` si elle

@@ -371,8 +371,10 @@ configuration.
 - **Une carte Ethernet qui n'est pas virtio est réclamée quand même** par
   le pilote virtio-net, le temps de savoir qu'elle ne l'est pas : elle
   reste à son masque, avec sa part de l'arène, et en service.
-- **Pas d'IOMMU (QB-7).** Un contrôleur qui fait de la DMA écrit où il
-  veut : la part de l'arène borne le pilote, pas le matériel.
+- **IOMMU (QB-7), depuis la 0.29.0.** La part de l'arène confiée à un
+  pilote est ouverte à sa seule fonction (`memory_attach` de Basalte
+  0.18.0) : avec une IOMMU Intel, la part borne aussi le matériel. Sans
+  IOMMU, un contrôleur qui fait de la DMA écrit où il veut.
 - **Masque par classe de base**, pas par fonction : un pilote dont le
   masque dit « bus série » peut réclamer tout contrôleur de bus série
   (USB, mais aussi FireWire, SMBus) qu'un autre n'a pas déjà. Un seul

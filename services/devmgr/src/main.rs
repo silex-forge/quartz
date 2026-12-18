@@ -30,7 +30,7 @@ use basalte_sys::{
     memory_derive, message_info, process_exit, receive, reply,
 };
 use quartz_pci::{Address, Bar, BarKind, ConfigAccess, Function, inspect, scan};
-use quartz_rt::device::{Config, Functions, PAGE, Tables, device, ecam};
+use quartz_rt::device::{Config, Functions, PAGE, Tables, attach, device, ecam};
 use quartz_rt::{Buffer, Line, place, rights, say};
 use quartz_virtio::transport::locate;
 use quartz_wire::registry::{
@@ -62,8 +62,25 @@ fn fail(why: &[u8]) -> ! {
 struct Device {
     /// Première page et pages de la mémoire des registres.
     registers: (u64, u64),
+    /// Adresse physique de sa page de configuration : la mémoire DMA
+    /// donnée au pilote n'est ouverte qu'à elle (IOMMU).
+    config: u64,
+    /// Sa place sur le bus (bus, puis périphérique et fonction), pour le
+    /// journal.
+    address: u16,
     /// L'interruption créée pour le pilote, pas encore prise.
     interrupt: Option<u64>,
+}
+
+/// Dit au journal la mémoire DMA ouverte (ou refusée) à une fonction :
+/// `devmgr: 02:00.0 DMA of 256 pages attached`.
+fn dma_line(address: u16, pages: u64, outcome: &[u8]) {
+    place(Line::new().text(b"devmgr: "), address)
+        .text(b" DMA of ")
+        .decimal(pages)
+        .text(b" pages")
+        .text(outcome)
+        .say();
 }
 
 /// Les racines, que seul ce processus tient.
@@ -166,6 +183,7 @@ fn bring_up(
     }
     let [bus, low] = address.to_be_bytes();
     let place = Address::new(bus, low >> 3, low & 7)?;
+    let config_base = functions.config_base(place)?;
     let mut config = Config(functions.page(place)?);
     let Ok(function) = inspect(&mut config) else {
         refuse(b"configuration space");
@@ -205,6 +223,8 @@ fn bring_up(
     let interrupt = interrupt(roots, &mut config, &function);
     let device = Device {
         registers: (bar.address / PAGE, pages),
+        config: config_base,
+        address,
         interrupt: interrupt.map(|(irq, _)| irq),
     };
     Some((
@@ -393,12 +413,26 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                             .ok()
                             .map(|handle| (handle, memory, pages.saturating_mul(PAGE)))
                     }
-                    (What::Dma, Some(_)) => {
+                    // La mémoire DMA n'est ouverte qu'à la fonction du
+                    // pilote (son domaine de l'IOMMU) ; si le noyau
+                    // refuse, rien n'est donné.
+                    (What::Dma, Some(device)) => {
                         let kept = memory.union(Rights::DMA);
                         let wanted = rights(kept.union(Rights::TRANSFER));
                         let (first, pages) = (u64::from(first), u64::from(pages));
                         memory_derive(roots.arena, first, pages, wanted, CACHE_UNCACHED)
                             .ok()
+                            .and_then(|handle| match attach(roots.device, device.config, handle) {
+                                Ok(()) => {
+                                    dma_line(device.address, pages, b" attached");
+                                    Some(handle)
+                                }
+                                Err(_) => {
+                                    dma_line(device.address, pages, b" NOT attached, refused");
+                                    let _ = handle_close(handle);
+                                    None
+                                }
+                            })
                             .map(|handle| (handle, kept, pages.saturating_mul(PAGE)))
                     }
                     // Lier et acquitter, rien d'autre : le message MSI
