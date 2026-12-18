@@ -44,7 +44,7 @@ const INIT_RDY: u8 = 7;
 /// téléchargement.
 const WD_CH12: u32 = 12 << 16;
 const WD_FW_DL: u32 = 1 << 20;
-const WD_BYTES: usize = 24;
+pub(crate) const WD_BYTES: usize = 24;
 /// En-tête H2C de l'en-tête du micrologiciel : catégorie MAC (1), classe
 /// FWDL (3), fonction FWHDR_DL (0), séquence 0.
 const H2C_FWHDR_DL: u32 = 1 | 3 << 2;
@@ -62,7 +62,7 @@ const SETTLE_US: u32 = 5000;
 
 /// Le descripteur WD d'un paquet de `len` octets sur l'anneau des
 /// commandes (`rtw89_core_fill_txdesc`).
-fn wd(len: usize, download: bool) -> Result<[u8; WD_BYTES], Error> {
+pub(crate) fn wd(len: usize, download: bool) -> Result<[u8; WD_BYTES], Error> {
     let size = u32::try_from(len).map_err(|_| Error::Corrupt)?;
     let mut wd = [0u8; WD_BYTES];
     let dword0 = WD_CH12 | if download { WD_FW_DL } else { 0 };
@@ -166,14 +166,15 @@ fn download<D: Host + Dma>(
 
 /// Prépare la MAC et le PCIe, puis télécharge le micrologiciel, jusqu'à
 /// cinq fois (`rtw89_mac_partial_init`). La MAC doit être allumée
-/// ([`crate::power::on`]).
+/// ([`crate::power::on`]). Rend l'anneau des commandes, où la suite
+/// reprend.
 ///
 /// # Errors
 ///
 /// [`Error::Rejected`] si le micrologiciel est refusé, [`Error::Timeout`]
 /// si la puce ne répond pas, [`Error::Unsupported`] si la mémoire DMA ne
 /// convient pas, [`Error::Absent`] sans carte.
-pub fn boot<D: Host + Dma>(dev: &mut D, image: &Image<'_>) -> Result<(), Error> {
+pub fn boot<D: Host + Dma>(dev: &mut D, image: &Image<'_>) -> Result<Commands, Error> {
     mac::pre_init(dev)?;
     pci::pre_init(dev)?;
     let mut commands = Commands::new();
@@ -184,5 +185,5 @@ pub fn boot<D: Host + Dma>(dev: &mut D, image: &Image<'_>) -> Result<(), Error> 
             break;
         }
     }
-    result
+    result.map(|()| commands)
 }

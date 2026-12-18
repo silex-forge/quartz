@@ -3,6 +3,54 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.25.0 — 2026-12-18 · « Les réseaux entendus »
+
+- `quartz-rtw89` : fin de l'initialisation de la MAC (`mac_init`,
+  `rtw89_mac_init` après l'initialisation partielle, réglages PCIe d'après
+  le téléchargement, filtres de réception, rapports de PPDU, coexistence
+  qui donne l'antenne au Wi-Fi) ; tables BB et RF tirées des éléments du
+  fichier du micrologiciel (`elements`, `tables`, `gain`), moteur
+  conditionnel des tables, pages RF envoyées au micrologiciel, NCTL, canal
+  à 20 MHz en 2,4 et 5 GHz (`phy`, `channel`) ; diversité d'antenne
+  (`rtw89_phy_antdiv_init` puis `antdiv_set_ant`, antenne principale) ;
+  réglage du quartz par l'efuse et compensation de l'écart de fréquence
+  (`rtw89_phy_cfo_init`) ; calibrations RF de l'initialisation (`rfk` :
+  `dpk_init`, `aack`, `rck`, `dack` avec `addck`, `rx_dck`), une
+  calibration en retard étant notée sans arrêter l'ouverture, comme Linux ;
+  le tout dans l'ordre de `rtw89_core_start` (`radio::start`, qui nomme
+  l'étape qui échoue).
+- `quartz-rtw89` : file de réception RXQ et RPQ (`pci::Receiver`, seize
+  tampons par file en attendant la mémoire DMA au-delà de 512 pages),
+  lecture des descripteurs de réception, des trames, des rapports de PPDU
+  et du signal, des messages du micrologiciel (`rx`) ; commandes avec
+  attente de leur fin et de leur numéro (`station::Link`, `h2c`) ; port 0
+  d'une station sans lien (`port`, `rtw89_mac_port_update`), macid délié,
+  rôle créé, station déconnectée, table d'adresses ; balayage passif
+  délégué au micrologiciel sur 38 canaux, 105 ms par canal faute de
+  requêtes de sonde (`scan`, `rtw89_hw_scan_start`), filtre de réception
+  rétabli dans tous les cas ; lecture des balises et réponses de sonde
+  (SSID, canal, RSN), réseaux dédoublonnés par BSSID au meilleur signal.
+  Une lecture tout à un n'est une absence de carte que si `SYS_CFG1`
+  l'est aussi (les horloges CMAC valent tout à un, carte vivante) ; les
+  lectures CMAC réveillent l'horloge comme Linux.
+- `quartz-wifid` : ouvre la radio, déclare la station, balaye et écrit
+  chaque réseau entendu (SSID, BSSID, canal, signal, sécurité), ce qu'il a
+  reçu, et l'étape et le code d'un échec ; le réglage du quartz est écrit
+  avec l'adresse. Prouvé sur la carte réelle prêtée à QEMU : balayage des
+  38 canaux jusqu'à sa fin, le seul réseau que Linux voit au même endroit
+  trouvé au même canal et à quelques dB près, carte rendue à Linux.
+- Corrigés en chemin, sur la carte : `role_maintain` portait le mode
+  « suppression » au lieu de « création » ; sans port 0 réglé, le
+  micrologiciel restait sur le premier canal ; sans calibrations RF, la
+  radio entendait des PPDU sans en décoder un.
+- Écarts à Linux, notés : pas de calibrations par canal (`rfk_channel`),
+  de puissance d'émission ni d'arrêt de l'émission autour de `rx_dck` ;
+  aucun envoi : ni requête de sonde, ni association.
+- `check.sh` passe aussi clippy sur `quartz-wifid` ; mutants de la
+  réception, des commandes, du balayage, du port, du quartz et des
+  calibrations ; essais contre la puce simulée, campagne de fuzzing de la
+  lecture des balises.
+
 ## 0.24.0 — 2026-12-18 · « Le micrologiciel en marche »
 
 - `quartz-rtw89` : analyse du fichier du micrologiciel (`firmware`,

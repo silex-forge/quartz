@@ -19,21 +19,43 @@
 //!   code, l'adresse MAC ;
 //! - [`firmware`] : le fichier du micrologiciel, lu à l'exécution ;
 //! - [`mac`], [`pci`], [`fwdl`] : files de la MAC, anneaux DMA du PCIe et
-//!   téléchargement du micrologiciel (`rtw89_mac_partial_init`).
+//!   téléchargement du micrologiciel (`rtw89_mac_partial_init`) ;
+//! - [`mac_init`] : la suite de `rtw89_mac_init` (MAC, DMA, filtre de
+//!   réception, coexistence Bluetooth qui laisse l'antenne au Wi-Fi) ;
+//! - [`elements`], [`tables`], [`gain`], [`phy`], [`channel`] : tables BB
+//!   et RF du fichier du micrologiciel, bande de base, radio, canal ;
+//! - [`rfk`] : calibrations RF de l'initialisation (`rtw8851b_rfk_init`) ;
+//! - [`radio`] : de la fin du téléchargement à une carte qui écoute ;
+//! - [`h2c`], [`rx`], [`station`], [`scan`] : commandes au micrologiciel,
+//!   paquets reçus, rôle de station et balayage délégué.
 //!
 //! La carte est tenue pour **hostile** : toute attente est bornée, et un
 //! registre tout à un dit qu'il n'y a plus de carte.
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod channel;
 pub mod efuse;
+pub mod elements;
 pub mod firmware;
 pub mod fwdl;
+pub mod gain;
+pub mod h2c;
 mod io;
 pub mod mac;
+pub mod mac_init;
 pub mod pci;
+pub mod phy;
+pub mod phy_regs;
+pub mod port;
 pub mod power;
+pub mod radio;
 pub mod regs;
+pub mod rfk;
+pub mod rx;
+pub mod scan;
+pub mod station;
+pub mod tables;
 pub mod xtal;
 
 /// Ce que le pilote donne à la logique : les registres de la carte.
@@ -99,12 +121,19 @@ pub struct Chip {
 
 /// Lit `register` et dit si la carte est encore là.
 ///
+/// Certains registres valent tout à un sur une carte bien vivante (les
+/// horloges CMAC toutes ouvertes, `R_AX_CK_EN`) : une valeur tout à un
+/// n'est une absence que si `SYS_CFG1`, qui porte la version de la puce et
+/// ne vaut jamais tout à un, le dit aussi.
+///
 /// # Errors
 ///
-/// [`Error::Absent`] si le registre est tout à un.
+/// [`Error::Absent`] si la carte ne répond plus que des uns.
 pub fn read32<H: Host>(host: &mut H, register: u32) -> Result<u32, Error> {
-    match host.read32(register) {
-        u32::MAX => Err(Error::Absent),
+    match io::mac_read32(host, register) {
+        u32::MAX if register == regs::SYS_CFG1 || host.read32(regs::SYS_CFG1) == u32::MAX => {
+            Err(Error::Absent)
+        }
         value => Ok(value),
     }
 }

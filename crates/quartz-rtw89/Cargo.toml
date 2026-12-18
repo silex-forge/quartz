@@ -1,6 +1,6 @@
 [package]
 name = "quartz-rtw89"
-description = "Logique pure du pilote Wi-Fi RTL8851BE, portée du pilote rtw89 de Linux : registres, mise sous tension, efuse, micrologiciel"
+description = "Logique pure du pilote Wi-Fi RTL8851BE, portée du pilote rtw89 de Linux : registres, mise sous tension, efuse, micrologiciel, radio, balayage"
 version.workspace = true
 edition.workspace = true
 # Portée de fichiers de rtw89 sous « GPL-2.0 OR BSD-3-Clause », prise sous

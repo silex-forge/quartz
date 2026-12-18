@@ -115,7 +115,7 @@ services() {
         "quartz-nvmed/ecriture quartz-nvmed/essai-lent"; do
         CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
             --locked -p quartz-rt -p quartz-ps2d -p quartz-fbd -p quartz-inventory \
-            -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-netd -p quartz-diskd -p quartz-partd -p quartz-witness -p quartz-victim \
+            -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-netd -p quartz-diskd -p quartz-partd -p quartz-witness -p quartz-victim -p quartz-wifid \
             --target x86_64-unknown-none --features "$features" -- -D warnings
     done
 }

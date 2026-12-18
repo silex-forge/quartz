@@ -263,3 +263,27 @@ fn fuzz_parsing_never_panics_and_stays_inside_the_file() {
         }
     });
 }
+
+#[test]
+fn elements_start_after_the_last_entry_aligned_on_sixteen() {
+    // Table de 16 + 2 × 16 octets, puis 10 et 7 octets : fin à 65, 80.
+    let file = multi(&[entry(1, 5, vec![1; 10]), entry(0, 1, vec![2; 7])]);
+    assert_eq!(firmware::elements_start(&file), Ok(Some(80)));
+    let exact = multi(&[entry(1, 5, vec![1; 16])]);
+    assert_eq!(firmware::elements_start(&exact), Ok(Some(48)));
+    assert_eq!(firmware::elements_start(&[0x00, 1, 2]), Ok(None));
+    assert_eq!(firmware::elements_start(&file[..40]), Err(Error::Corrupt));
+    let mut none = file.clone();
+    none[1] = 0;
+    assert_eq!(firmware::elements_start(&none), Err(Error::Corrupt));
+}
+
+#[test]
+fn the_real_file_has_its_tables_where_linux_finds_them() {
+    // Le fichier n'est jamais dans le dépôt : essai sauté sans lui.
+    let Some(file) = std::env::var_os("QUARTZ_RTW89_FW").and_then(|path| std::fs::read(path).ok())
+    else {
+        return;
+    };
+    assert_eq!(firmware::elements_start(&file), Ok(Some(1_164_448)));
+}

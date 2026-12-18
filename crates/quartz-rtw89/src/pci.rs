@@ -44,7 +44,8 @@ const RX_RINGS: usize = 0x4000;
 const COMMANDS: usize = 0x5000;
 const COMMAND_BYTES: usize = 0x800;
 const RX_BUFFERS: usize = 0x15000;
-const RX_BUFFER_BYTES: usize = 0x3000;
+/// Place d'un tampon de réception dans la mémoire DMA.
+pub const RX_BUFFER_BYTES: usize = 0x3000;
 /// Octets de mémoire DMA qu'il faut au pilote.
 pub const DMA_BYTES: usize = RX_BUFFERS + 2 * RX_DESCRIPTORS as usize * RX_BUFFER_BYTES;
 /// Limite de ce que la carte adresse sans DAC.
@@ -423,5 +424,85 @@ impl Commands {
     /// [`Error::Timeout`] si elle ne lit plus l'anneau.
     pub fn drain<H: Host>(&self, host: &mut H) -> Result<(), Error> {
         self.wait(host, 0)
+    }
+}
+
+/// Index de RXQ et RPQ : hôte (bits 0-11), matériel (bits 16-27).
+const RX_IDX: [u32; 2] = [0x1050, 0x1054];
+
+/// Les deux anneaux de réception, vus du pilote : le prochain tampon à
+/// lire de chacun (`bd_ring.wp`, qui part de 0 sur cette puce :
+/// `rx_ring_eq_is_full` faux).
+#[derive(Debug, Default)]
+pub struct Receiver {
+    next: [u16; 2],
+    taken: [u32; 2],
+}
+
+/// File de réception.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Queue {
+    /// Trames, rapports de PPDU et messages du micrologiciel.
+    Rxq = 0,
+    /// Rapports de libération des émissions.
+    Rpq = 1,
+}
+
+impl Receiver {
+    /// Anneaux vides, juste remis à zéro par [`pre_init`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            next: [0; 2],
+            taken: [0; 2],
+        }
+    }
+
+    /// Nombre de tampons rendus à la carte, par file (RXQ, RPQ).
+    #[must_use]
+    pub const fn taken(&self) -> [u32; 2] {
+        self.taken
+    }
+
+    /// Copie dans `out` le prochain tampon rempli de `queue` et le rend à
+    /// la carte (`rtw89_pci_rxbd_deliver`, puis l'écriture de l'index
+    /// hôte) ; `false` si la file est vide.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] si la carte donne un index hors de l'anneau ;
+    /// [`Error::Unsupported`] si la mémoire DMA ne se lit pas.
+    pub fn take<D: Host + Dma>(
+        &mut self,
+        dev: &mut D,
+        queue: Queue,
+        out: &mut [u8; RX_BUFFER_BYTES],
+    ) -> Result<bool, Error> {
+        let index = queue as usize;
+        let register = *RX_IDX.get(index).ok_or(Error::Corrupt)?;
+        let next = self.next.get_mut(index).ok_or(Error::Corrupt)?;
+        let hardware =
+            u16::try_from((read32(dev, register)? & HW_IDX) >> 16).map_err(|_| Error::Corrupt)?;
+        if hardware >= RX_DESCRIPTORS {
+            return Err(Error::Corrupt);
+        }
+        if hardware == *next {
+            return Ok(false);
+        }
+        let buffer = index
+            .checked_mul(usize::from(RX_DESCRIPTORS))
+            .and_then(|first| first.checked_add(usize::from(*next)))
+            .and_then(|slot| slot.checked_mul(RX_BUFFER_BYTES))
+            .and_then(|at| at.checked_add(RX_BUFFERS))
+            .ok_or(Error::Corrupt)?;
+        if !dev.load(buffer, out) {
+            return Err(Error::Unsupported);
+        }
+        *next = next.wrapping_add(1) % RX_DESCRIPTORS;
+        dev.write16(register, *next);
+        if let Some(taken) = self.taken.get_mut(index) {
+            *taken = taken.saturating_add(1);
+        }
+        Ok(true)
     }
 }

@@ -15,9 +15,14 @@
 //!
 //! Ce qu'il fait aujourd'hui : il trouve la carte, lit ses registres,
 //! écrit au journal la version de la puce, allume la MAC, lit l'efuse
-//! (adresse MAC, type de façade radio), puis laisse la MAC éteinte
-//! (séquence d'extinction de `rtw89`) et s'arrête. Il n'a pas encore de
-//! protocole : son point de réception ne sert pas.
+//! (adresse MAC, type de façade radio, réglage du quartz), démarre le
+//! micrologiciel lu dans l'image de démarrage, ouvre la radio (tables BB
+//! et RF, calibrations de l'initialisation, canal 1), déclare une station
+//! sans lien, fait faire au micrologiciel un balayage passif des 38 canaux
+//! et écrit au journal chaque réseau entendu (SSID, BSSID, canal, signal,
+//! sécurité). Il arrête ensuite le DMA, laisse la MAC éteinte (séquence
+//! d'extinction de `rtw89`) et s'arrête. Il n'a pas encore de protocole :
+//! son point de réception ne sert pas.
 //!
 //! Sans IOMMU, la carte peut lire et écrire toute la mémoire physique.
 #![no_std]
@@ -30,7 +35,9 @@ use basalte_sys::{
 use quartz_rt::device::{PAGE, Region, Sealed};
 use quartz_rt::{Buffer, Line, ScreenLink, place, say};
 use quartz_rtw89::firmware::{self, Image};
-use quartz_rtw89::{Chip, Dma, Error, Host, efuse, fwdl, identify, pci, power};
+use quartz_rtw89::scan::{Network, Networks, Security};
+use quartz_rtw89::station::{self, Heard, Link};
+use quartz_rtw89::{Chip, Dma, Error, Host, efuse, fwdl, identify, pci, power, radio};
 use quartz_wire::registry::{self, Claim, What};
 
 /// Classe, sous-classe et interface d'un contrôleur réseau « autre ».
@@ -66,11 +73,21 @@ struct Registers {
     memory: Region,
     /// Adresse physique de la mémoire DMA, celle que voit la carte.
     physical: u64,
+    /// Dernier registre lu tout à un : de quoi dire où une carte a cessé
+    /// de répondre.
+    all_ones: Option<u32>,
+    /// Dernier registre lu : celui qu'une attente trop longue guettait.
+    last_read: u32,
 }
 
 impl Host for Registers {
     fn read32(&mut self, offset: u32) -> u32 {
-        self.registers.read32(u64::from(offset))
+        let value = self.registers.read32(u64::from(offset));
+        self.last_read = offset;
+        if value == u32::MAX {
+            self.all_ones = Some(offset);
+        }
+        value
     }
 
     fn write32(&mut self, offset: u32, value: u32) {
@@ -174,6 +191,8 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Registers, u16)> {
         registers: region,
         memory,
         physical,
+        all_ones: None,
+        last_read: 0,
     };
     report(&mut registers);
     Some((registers, address))
@@ -260,9 +279,11 @@ fn serve(registers: &mut Registers, file: Option<&[u8]>) {
             return;
         }
     };
-    read_efuse(registers);
+    let info = read_efuse(registers);
     // Le DMA a servi dès que le téléchargement a commencé, réussi ou non.
-    let dma_used = if let Some(image) = file.and_then(|file| recognize(file, chip)) {
+    let dma_used = if let Some((file, image)) =
+        file.and_then(|file| recognize(file, chip).map(|image| (file, image)))
+    {
         Line::new()
             .text(b"wifi: firmware ")
             .decimal(u64::from(image.version()[0]))
@@ -277,7 +298,12 @@ fn serve(registers: &mut Registers, file: Option<&[u8]>) {
             .text(b" sections")
             .say();
         match fwdl::boot(registers, &image) {
-            Ok(()) => say(b"wifi: firmware running\n"),
+            Ok(commands) => {
+                say(b"wifi: firmware running\n");
+                if let Some(info) = info {
+                    listen(registers, Link::new(commands), file, info, chip);
+                }
+            }
             Err(error) => Line::new()
                 .text(b"wifi: firmware not started (")
                 .text(why(error))
@@ -302,6 +328,172 @@ fn serve(registers: &mut Registers, file: Option<&[u8]>) {
     shut(registers, chip);
 }
 
+/// Met la carte en écoute, déclare la station, balaye une fois et écrit
+/// au journal les réseaux entendus.
+/// Dit au journal à quelle étape l'ouverture de la radio a échoué, et le
+/// dernier registre lu.
+fn radio_failed(registers: &Registers, failed: radio::Failed) {
+    let line = Line::new()
+        .text(b"wifi: radio start failed at ")
+        .text(failed.step.as_bytes())
+        .text(b" (")
+        .text(why(failed.error))
+        .text(b")");
+    let line = hex(
+        line.text(b", last register read "),
+        u64::from(registers.last_read),
+        4,
+    );
+    match registers.all_ones {
+        Some(offset) => hex(line.text(b", last all-ones "), u64::from(offset), 4),
+        None => line,
+    }
+    .say();
+}
+
+fn listen(registers: &mut Registers, mut link: Link, file: &[u8], info: efuse::Info, chip: Chip) {
+    let mut buffer: station::Buffer = [0; pci::RX_BUFFER_BYTES];
+    let step = |what: &[u8], result: Result<(), Error>| match result {
+        Ok(()) => true,
+        Err(error) => {
+            let line = Line::new()
+                .text(b"wifi: ")
+                .text(what)
+                .text(b" failed (")
+                .text(why(error))
+                .text(b")");
+            match error {
+                Error::Rejected(code) => line.text(b", code ").decimal(u64::from(code)),
+                _ => line,
+            }
+            .say();
+            false
+        }
+    };
+    let started = radio::start(registers, &mut link, &mut buffer, file, &info, chip.cv);
+    let started = match started {
+        Ok(started) => started,
+        Err(failed) => {
+            radio_failed(registers, failed);
+            return;
+        }
+    };
+    if let Err(error) = started.calibration {
+        Line::new()
+            .text(b"wifi: rf calibration late (")
+            .text(why(error))
+            .text(b"), going on like Linux")
+            .say();
+    }
+    say(b"wifi: radio listening\n");
+    match link.station(registers, &mut buffer, info.mac) {
+        // Codes de retour que Linux ne lit pas : notés s'ils ne sont pas nuls.
+        Ok(codes) if codes != [0; 3] => {
+            let line = Line::new().text(b"wifi: station codes");
+            codes
+                .iter()
+                .fold(line, |line, code| line.text(b" ").decimal(u64::from(*code)))
+                .say();
+        }
+        Ok(_) => {}
+        Err(error) => {
+            step(b"station", Err(error));
+            return;
+        }
+    }
+    let mut networks = Networks::new();
+    let mut heard = Heard::default();
+    let scanned = link.scan(registers, &mut buffer, &mut heard, |network| {
+        networks.add(network);
+    });
+    Line::new()
+        .text(b"wifi: heard ")
+        .decimal(u64::from(heard.frames))
+        .text(b" frames, ")
+        .decimal(u64::from(heard.reports))
+        .text(b" reports, ")
+        .decimal(u64::from(heard.messages))
+        .text(b" messages, ")
+        .decimal(u64::from(heard.channels))
+        .text(b" channels, ")
+        .decimal(u64::from(heard.others))
+        .text(b" others")
+        .say();
+    for (cat, class, func, w2) in heard.first.iter().take(heard.messages as usize) {
+        let line = Line::new()
+            .text(b"wifi: message ")
+            .decimal(u64::from(*cat))
+            .text(b".")
+            .decimal(u64::from(*class))
+            .text(b".")
+            .decimal(u64::from(*func));
+        hex(line.text(b" "), u64::from(*w2), 4).say();
+    }
+    // Où en sont les anneaux de réception : paquets pris et index bruts.
+    let [rxq, rpq] = link.taken();
+    let line = Line::new()
+        .text(b"wifi: rx taken ")
+        .decimal(u64::from(rxq))
+        .text(b" ")
+        .decimal(u64::from(rpq));
+    let line = hex(line.text(b", RXQ "), u64::from(registers.read32(0x1050)), 4);
+    hex(line.text(b" RPQ "), u64::from(registers.read32(0x1054)), 4).say();
+    Line::new()
+        .text(b"wifi: scan ")
+        .text(if scanned.is_ok() {
+            b"done"
+        } else {
+            b"cut short"
+        })
+        .text(b", ")
+        .decimal(networks.len() as u64)
+        .text(b" networks")
+        .say();
+    for network in networks.iter() {
+        print(network);
+    }
+    if networks.lost() > 0 {
+        Line::new()
+            .text(b"wifi: ")
+            .decimal(u64::from(networks.lost()))
+            .text(b" more access points not kept")
+            .say();
+    }
+    step(b"scan", scanned);
+}
+
+/// Une ligne du journal par réseau : nom (octets non imprimables
+/// remplacés), point d'accès, canal, signal, sécurité.
+fn print(network: &Network) {
+    let mut line = Line::new().text(b"wifi: network \"");
+    for byte in network.ssid() {
+        let shown = if (0x20..0x7F).contains(byte) && *byte != b'"' {
+            *byte
+        } else {
+            b'?'
+        };
+        line = line.text(&[shown]);
+    }
+    line = line.text(b"\" ");
+    for (index, byte) in network.bssid.iter().enumerate() {
+        if index > 0 {
+            line = line.text(b":");
+        }
+        line = line.hex(*byte);
+    }
+    line = line.text(b" channel ").decimal(u64::from(network.channel));
+    line = match network.signal {
+        Some(dbm) => line.text(b" ").signed(i64::from(dbm)).text(b" dBm"),
+        None => line.text(b" signal unknown"),
+    };
+    line.text(match network.security {
+        Security::Open => b" open" as &[u8],
+        Security::Legacy => b" wep-or-wpa1",
+        Security::Rsn => b" rsn",
+    })
+    .say();
+}
+
 /// Le micrologiciel de cette puce dans le fichier de l'image de
 /// démarrage ; `None`, avec la raison au journal, sinon.
 fn recognize(file: &[u8], chip: Chip) -> Option<Image<'_>> {
@@ -319,7 +511,7 @@ fn recognize(file: &[u8], chip: Chip) -> Option<Image<'_>> {
 }
 
 /// Lit l'efuse et écrit l'adresse MAC et le type de façade radio.
-fn read_efuse(registers: &mut Registers) {
+fn read_efuse(registers: &mut Registers) -> Option<efuse::Info> {
     let mut physical = [0u8; efuse::PHYSICAL_SIZE];
     let mut logical = [0xFFu8; efuse::LOGICAL_SIZE];
     let decoded = efuse::read(registers, 0, &mut physical)
@@ -330,7 +522,7 @@ fn read_efuse(registers: &mut Registers) {
             .text(why(error))
             .text(b")")
             .say();
-        return;
+        return None;
     }
     let info = efuse::info(&logical);
     let mut line = Line::new().text(b"wifi: address ");
@@ -342,7 +534,10 @@ fn read_efuse(registers: &mut Registers) {
     }
     line.text(b", RFE type ")
         .decimal(u64::from(info.rfe_type))
+        .text(b", crystal ")
+        .hex(info.xtal_cap)
         .say();
+    Some(info)
 }
 
 /// Laisse la MAC éteinte, toujours, avant l'arrêt du pilote.

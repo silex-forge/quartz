@@ -85,6 +85,31 @@ pub fn select(file: &[u8], cv: u8) -> Result<&[u8], Error> {
     Err(Error::Unsupported)
 }
 
+/// Où commencent les éléments (tables BB et RF) : après la dernière
+/// entrée du fichier, aligné sur 16 octets (`rtw89_mfw_get_size`, puis
+/// `ALIGN(offset, RTW89_FW_ELEMENT_ALIGN)`) ; `None` pour un fichier sans
+/// signature multiple, qui n'en porte pas.
+///
+/// # Errors
+///
+/// [`Error::Corrupt`] si la table sort du fichier.
+pub fn elements_start(file: &[u8]) -> Result<Option<usize>, Error> {
+    let Some((&MFW_SIG, rest)) = file.split_first() else {
+        return Ok(None);
+    };
+    let count = usize::from(*rest.first().ok_or(Error::Corrupt)?);
+    let last = count
+        .checked_sub(1)
+        .and_then(|index| index.checked_mul(MFW_ENTRY))
+        .and_then(|at| at.checked_add(MFW_HEADER))
+        .ok_or(Error::Corrupt)?;
+    let end = word(file, last.checked_add(4).ok_or(Error::Corrupt)?)?
+        .checked_add(word(file, last.checked_add(8).ok_or(Error::Corrupt)?)?)
+        .and_then(|end| end.checked_next_multiple_of(16))
+        .ok_or(Error::Corrupt)?;
+    Ok(Some(end))
+}
+
 /// Mot de 32 bits petit-boutiste à `at`, en `usize`.
 fn word(bytes: &[u8], at: usize) -> Result<usize, Error> {
     let end = at.checked_add(4).ok_or(Error::Corrupt)?;

@@ -26,6 +26,30 @@ pub const WCPU_FW_CTRL: u32 = 0x1E0;
 /// Adresse simulée de la mémoire DMA vue par la carte.
 pub const DMA_ADDRESS: u64 = 0x3456_0000;
 
+/// Index hôte et matériel de RXQ.
+pub const RXQ_IDX: u32 = 0x1050;
+
+/// Un tampon reçu tel que la carte l'écrit : mot de tête, descripteur
+/// court de type `kind` et de PPDU `ppdu`, puis `data`.
+pub fn rx_buffer(kind: u32, ppdu: u32, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(0xC000u32 | data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32 | kind << 24).to_le_bytes());
+    out.extend_from_slice(&(ppdu << 4).to_le_bytes());
+    out.extend_from_slice(&[0; 8]);
+    out.extend_from_slice(data);
+    out
+}
+
+/// Un message du micrologiciel de la catégorie MAC.
+pub fn c2h_buffer(class: u32, func: u32, body: &[u8]) -> Vec<u8> {
+    let mut data = Vec::new();
+    data.extend_from_slice(&(1 | class << 2 | func << 8).to_le_bytes());
+    data.extend_from_slice(&(8 + body.len() as u32).to_le_bytes());
+    data.extend_from_slice(body);
+    rx_buffer(10, 0, &data)
+}
+
 /// Une écriture vue par la puce : adresse, valeur, largeur en octets.
 pub type Write = (u32, u32, u8);
 
@@ -81,6 +105,18 @@ pub struct Sim {
     /// Octets de sections attendus et reçus.
     pub expected: usize,
     pub received: usize,
+    /// Le micrologiciel tourne : les paquets non bruts sont des commandes.
+    pub running: bool,
+    /// Commandes H2C reçues : (catégorie, classe, fonction, contenu).
+    pub h2c: Vec<(u8, u8, u8, Vec<u8>)>,
+    /// Code rendu pour chaque commande (classe, fonction) ; 0 sinon.
+    pub refuse: BTreeMap<(u8, u8), u8>,
+    /// Le micrologiciel ne répond plus aux commandes.
+    pub mute: bool,
+    /// Tampons à livrer sur RXQ au départ du balayage.
+    pub scan_packets: Vec<Vec<u8>>,
+    /// Tampons pas encore livrés, faute de place dans l'anneau.
+    pub backlog: std::collections::VecDeque<Vec<u8>>,
 }
 
 impl Sim {
@@ -114,6 +150,12 @@ impl Sim {
             cpu_starts: 0,
             expected: 0,
             received: 0,
+            running: false,
+            h2c: Vec::new(),
+            refuse: BTreeMap::new(),
+            mute: false,
+            scan_packets: Vec::new(),
+            backlog: std::collections::VecDeque::new(),
         }
         .ready()
     }
@@ -159,6 +201,10 @@ impl Sim {
 
     /// Le processeur de la carte qui reçoit le micrologiciel.
     fn firmware(&mut self, packet: &Packet) {
+        if self.running {
+            self.command(packet);
+            return;
+        }
         let ctrl = self.reg(WCPU_FW_CTRL);
         if packet.fwdl() {
             self.received += packet.payload.len();
@@ -179,6 +225,70 @@ impl Sim {
             .sum();
         self.received = 0;
         self.regs.insert(WCPU_FW_CTRL, ctrl | 0x4);
+    }
+
+    /// Une commande au micrologiciel en marche : notée, puis acquittée
+    /// si elle le demande ; l'ordre de balayage livre `scan_packets`, puis
+    /// la fin du balayage.
+    fn command(&mut self, packet: &Packet) {
+        let hdr0 = u32::from_le_bytes(packet.payload[..4].try_into().unwrap());
+        let hdr1 = u32::from_le_bytes(packet.payload[4..8].try_into().unwrap());
+        let (cat, class, func, seq) = (
+            (hdr0 & 3) as u8,
+            (hdr0 >> 2 & 0x3F) as u8,
+            (hdr0 >> 8) as u8,
+            (hdr0 >> 24) as u8,
+        );
+        let len = (hdr1 & 0x3FFF) as usize;
+        assert_eq!(len, packet.payload.len(), "longueur de l'en-tête H2C");
+        let body = packet.payload[8..].to_vec();
+        self.h2c.push((cat, class, func, body.clone()));
+        if self.mute || hdr1 & 1 << 15 == 0 {
+            return;
+        }
+        let status = self.refuse.get(&(class, func)).copied().unwrap_or(0);
+        let w2 = u32::from(class) << 2
+            | u32::from(func) << 8
+            | u32::from(status) << 16
+            | u32::from(seq) << 24;
+        self.deliver(c2h_buffer(0, 1, &w2.to_le_bytes()));
+        if (class, func) == (9, 0x17) && body[2] & 0x10 != 0 && status == 0 {
+            for raw in std::mem::take(&mut self.scan_packets) {
+                self.deliver(raw);
+            }
+            self.deliver(c2h_buffer(1, 9, &(5u32 << 16).to_le_bytes()));
+        }
+    }
+
+    /// Livre un tampon sur RXQ, ou le garde s'il n'y a plus de place.
+    pub fn deliver(&mut self, raw: Vec<u8>) {
+        self.backlog.push_back(raw);
+        self.flush();
+    }
+
+    /// Écrit ce qui attend dans les tampons libres de RXQ.
+    fn flush(&mut self) {
+        let len = self.reg(0x1020) & 0xFFFF;
+        if len == 0 {
+            return;
+        }
+        while let Some(raw) = self.backlog.front() {
+            let index = self.reg(RXQ_IDX);
+            let host = index & 0xFFF;
+            let hw = (index >> 16) & 0xFFF;
+            if (hw + 1) % len == host {
+                return;
+            }
+            let base = u64::from(self.reg(0x1100));
+            let bd = (base - self.address) as usize + hw as usize * 8;
+            let size = u16::from_le_bytes([self.memory[bd], self.memory[bd + 1]]) as usize;
+            assert!(raw.len() <= size, "tampon trop petit");
+            let low = u32::from_le_bytes(self.memory[bd + 4..bd + 8].try_into().unwrap());
+            let at = (u64::from(low) - self.address) as usize;
+            let raw = self.backlog.pop_front().unwrap();
+            self.memory[at..at + raw.len()].copy_from_slice(&raw);
+            self.regs.insert(RXQ_IDX, host | ((hw + 1) % len) << 16);
+        }
     }
 
     pub fn reg(&self, offset: u32) -> u32 {
@@ -272,6 +382,11 @@ impl Sim {
                     self.regs.insert(0x10A4, word);
                 }
                 self.regs.insert(offset, value & !0x300);
+            }
+            RXQ_IDX => {
+                let hw = self.reg(RXQ_IDX) & 0x0FFF_0000;
+                self.regs.insert(offset, value & 0xFFFF | hw);
+                self.flush();
             }
             CH12_IDX => {
                 let hw = self.reg(CH12_IDX) & 0x0FFF_0000;

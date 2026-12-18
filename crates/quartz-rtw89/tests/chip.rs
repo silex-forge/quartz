@@ -4,7 +4,7 @@
 
 mod sim;
 
-use quartz_rtw89::{Chip, Error, identify, xtal};
+use quartz_rtw89::{Chip, Error, identify, read32, xtal};
 use sim::{Sim, XTAL_SI_CTRL};
 
 #[test]
@@ -22,6 +22,17 @@ fn registers_all_ones_mean_no_chip() {
     let mut sim = Sim::new();
     sim.dead = true;
     assert_eq!(identify(&mut sim), Err(Error::Absent));
+}
+
+#[test]
+fn a_register_all_ones_on_a_live_chip_is_a_value() {
+    // R_AX_CK_EN : toutes les horloges CMAC ouvertes.
+    let mut sim = Sim::new();
+    sim.regs.insert(0xC004, u32::MAX);
+    assert_eq!(read32(&mut sim, 0xC004), Ok(u32::MAX));
+    sim.dead = true;
+    assert_eq!(read32(&mut sim, 0xC004), Err(Error::Absent));
+    assert_eq!(read32(&mut sim, 0xF0), Err(Error::Absent));
 }
 
 #[test]

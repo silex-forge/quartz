@@ -45,7 +45,7 @@ fn the_firmware_reaches_the_chip_whole_and_in_order() {
     let bytes = firmware(&[3 * PART_SIZE + 5, 100, PART_SIZE]);
     let image = Image::parse(&bytes).unwrap();
     let mut sim = Sim::new();
-    assert_eq!(fwdl::boot(&mut sim, &image), Ok(()));
+    assert_eq!(fwdl::boot(&mut sim, &image).map(drop), Ok(()));
     assert_eq!(sim.cpu_starts, 1);
     // En-tête : WD sans FW_DL, en-tête H2C (MAC, FWDL, FWHDR_DL), puis
     // l'en-tête du micrologiciel sans sa partie dynamique.
@@ -84,7 +84,7 @@ fn buffers_are_never_rewritten_before_the_chip_reads_them() {
     let image = Image::parse(&bytes).unwrap();
     let mut sim = Sim::new();
     sim.lazy = true;
-    assert_eq!(fwdl::boot(&mut sim, &image), Ok(()));
+    assert_eq!(fwdl::boot(&mut sim, &image).map(drop), Ok(()));
     let sent: Vec<u8> = sim.packets[1..]
         .iter()
         .flat_map(|packet| packet.payload.clone())
@@ -98,7 +98,10 @@ fn a_refused_firmware_is_reported_after_five_tries() {
     let image = Image::parse(&bytes).unwrap();
     let mut sim = Sim::new();
     sim.fw_status = 2;
-    assert_eq!(fwdl::boot(&mut sim, &image), Err(Error::Rejected(2)));
+    assert_eq!(
+        fwdl::boot(&mut sim, &image).map(drop),
+        Err(Error::Rejected(2))
+    );
     assert_eq!(sim.cpu_starts, 5);
 }
 
@@ -108,7 +111,7 @@ fn a_silent_processor_is_a_bounded_timeout() {
     let image = Image::parse(&bytes).unwrap();
     let mut sim = Sim::new();
     sim.h2c_silent = true;
-    assert_eq!(fwdl::boot(&mut sim, &image), Err(Error::Timeout));
+    assert_eq!(fwdl::boot(&mut sim, &image).map(drop), Err(Error::Timeout));
     assert!(sim.packets.is_empty());
     assert!(sim.waited <= 5 * 500_000, "{} µs", sim.waited);
 }

@@ -827,12 +827,17 @@ def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         machine.expect(r"^wifi: card at [0-9a-f]{2}:[0-9a-f]{2}\.\d, 1024 KiB of registers, ")
         found = machine.expect(r"^wifi: RTL8851B, chip version (\d+), analog version (\d+)$")
         machine.expect(r"^wifi: MAC powered on, chip version \d+$")
-        address = machine.expect(r"^wifi: address ((?:[0-9a-f]{2}:){5}[0-9a-f]{2}), RFE type (\d+)$")
+        address = machine.expect(r"^wifi: address ((?:[0-9a-f]{2}:){5}[0-9a-f]{2}), RFE type (\d+), crystal [0-9a-f]{2}$")
         loaded = "micrologiciel absent de l'image"
         if firmware.group(1).startswith("firmware file"):
             version = machine.expect(r"^wifi: firmware (\d+\.\d+\.\d+\.\d+), (\d+) sections$")
             started = machine.expect(r"^wifi: (firmware running|firmware not started \(.*\))$")
             loaded = f"micrologiciel {version.group(1)} : {started.group(1)}"
+            if started.group(1) == "firmware running":
+                # Radio en écoute, station déclarée, un balayage passif.
+                heard = machine.expect(r"^wifi: (scan (?:done|cut short), \d+ networks|"
+                                       r"(?:radio start|station) failed .*)$")
+                loaded += f" ; {heard.group(1)}"
         # Le pilote ne s'arrête qu'après avoir laissé la MAC éteinte.
         power = machine.expect(r"^wifi: (MAC was on, switched off)$")
         machine.expect(r"^wifi: driver stopped$")
@@ -842,7 +847,7 @@ def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         for line in machine.log().splitlines():
             if line.startswith(("devmgr: ", "wifi: ")):
                 print("  " + line)
-        if loaded.endswith(")"):
+        if loaded.endswith(")") or ("firmware running" in loaded and "scan done" not in loaded):
             return 1
         return 0
     finally:
