@@ -20,11 +20,12 @@ restart = 5/30s
 # Le pilote Wi-Fi : son point de réception et un point d'appel vers le
 # gestionnaire, dont le masque ne permet que la classe de base 0x02
 # (réseau). Il en reçoit les registres, l'interruption et une part de
-# l'arène DMA de la carte, rien d'autre.
+# l'arène DMA de la carte, rien d'autre. L'image de démarrage, en lecture
+# seule : il y lit le micrologiciel (entrée `rtw8851b_fw`).
 [wifi]
 source = boot:quartz-wifid
 after = [devmgr]
-caps = [receive, registry:0x4, log]
+caps = [receive, registry:0x4, log, boot-image]
 quota = 2M
 priority = service
 restart = never

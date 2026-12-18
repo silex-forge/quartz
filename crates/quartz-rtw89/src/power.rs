@@ -9,6 +9,7 @@
 //! L'extinction est celle que Linux fait en retirant la carte : la puce
 //! est laissée comme le pilote `rtw89` de l'hôte s'attend à la trouver.
 
+use crate::io::{clear8, clear32, set8, set32};
 use crate::regs::{
     AFC_AFEDIG, APFM_OFFMAC, APFM_SWLPS, EN_WLON, FEN_BB_GLB_RSTN, FEN_BBRSTB, FPWMDELAY,
     IC_PWR_STATE, LPSOP_ASWRM, LPSOP_DSWRM, MAC_AX_NOTIFY_PWR_MAJOR, SCOREBOARD, SOP_ASWRM,
@@ -53,23 +54,6 @@ pub fn state<H: Host>(host: &mut H) -> Result<State, Error> {
         1 => State::On,
         other => State::Other(other),
     })
-}
-
-fn set32<H: Host>(host: &mut H, register: u32, bits: u32) -> Result<(), Error> {
-    let value = read32(host, register)?;
-    host.write32(register, value | bits);
-    Ok(())
-}
-
-fn clear32<H: Host>(host: &mut H, register: u32, bits: u32) -> Result<(), Error> {
-    let value = read32(host, register)?;
-    host.write32(register, value & !bits);
-    Ok(())
-}
-
-fn clear8<H: Host>(host: &mut H, register: u32, bits: u8) {
-    let value = host.read8(register);
-    host.write8(register, value & !bits);
 }
 
 /// Attend que les bits `bits` de `register` retombent.
@@ -135,11 +119,6 @@ fn wait_set<H: Host>(host: &mut H, register: u32, bits: u32) -> Result<(), Error
         host.pause(POLL_US);
     }
     Err(Error::Timeout)
-}
-
-fn set8<H: Host>(host: &mut H, register: u32, bits: u8) {
-    let value = host.read8(register);
-    host.write8(register, value | bits);
 }
 
 /// `rtw8851b_pwr_on_func`, carte PCIe.

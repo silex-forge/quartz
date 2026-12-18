@@ -8,6 +8,7 @@
 //! registres (« DDV »), puis la carte logique qu'elle code, d'où viennent
 //! l'adresse MAC, le type de façade radio (RFE) et le réglage du quartz.
 
+use crate::io::{clear32, set32};
 use crate::regs::{
     EF_ADDR_MASK, EF_RDY, EFUSE_CTRL, ISO_EB2CORE, PMC_DBG_CTRL2, PWC_EV2EF_B14, PWC_EV2EF_B15,
     SYS_ISO_CTRL, SYSON_DIS_PMCR_AX_WRMSK,
@@ -42,18 +43,6 @@ pub struct Info {
     pub xtal_cap: u8,
     /// Code de pays, deux lettres ou 0xFF.
     pub country: [u8; 2],
-}
-
-fn set32<H: Host>(host: &mut H, register: u32, bits: u32) -> Result<(), Error> {
-    let value = read32(host, register)?;
-    host.write32(register, value | bits);
-    Ok(())
-}
-
-fn clear32<H: Host>(host: &mut H, register: u32, bits: u32) -> Result<(), Error> {
-    let value = read32(host, register)?;
-    host.write32(register, value & !bits);
-    Ok(())
 }
 
 /// Lit `bytes.len()` octets de la carte physique à partir de `start`,

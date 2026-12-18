@@ -4,7 +4,7 @@
 //! (Realtek, famille `rtw89`), logique portée dans `quartz-rtw89`.
 //!
 //! ```text
-//! caps = [receive, registry:0x4, log]
+//! caps = [receive, registry:0x4, log, boot-image]
 //! ```
 //!
 //! Il ne tient aucune racine du matériel. Il réclame au gestionnaire de
@@ -24,23 +24,32 @@
 #![no_main]
 
 use basalte_manifest::Cap;
-use basalte_sys::{ACCESS_READ, ACCESS_WRITE, handle_close, process_exit, spin_delay};
-use quartz_rt::device::{PAGE, Region};
+use basalte_sys::{
+    ACCESS_READ, ACCESS_WRITE, handle_close, memory_physical, process_exit, spin_delay,
+};
+use quartz_rt::device::{PAGE, Region, Sealed};
 use quartz_rt::{Buffer, Line, ScreenLink, place, say};
-use quartz_rtw89::{Chip, Error, Host, efuse, identify, power};
+use quartz_rtw89::firmware::{self, Image};
+use quartz_rtw89::{Chip, Dma, Error, Host, efuse, fwdl, identify, pci, power};
 use quartz_wire::registry::{self, Claim, What};
 
 /// Classe, sous-classe et interface d'un contrôleur réseau « autre ».
 const CLASS_WIRELESS: u32 = 0x02_80_00;
 /// Contrôleurs examinés, au plus.
 const CARDS: u64 = 4;
-/// Pages de l'arène DMA demandées : les anneaux et le micrologiciel en
-/// morceaux, plus tard.
+/// Pages de l'arène DMA demandées : anneaux, tampons des commandes et de
+/// la réception (`quartz_rtw89::pci::DMA_BYTES`).
 const DMA_PAGES: u64 = 256;
+/// Adresse de la mémoire DMA projetée.
+const DMA_VA: u64 = 376 << 30;
 /// Pages des registres projetées, au plus : le BAR fait 1 Mio.
 const REGISTER_PAGES: u64 = 256;
 /// Adresse des registres projetés.
 const REGISTERS_VA: u64 = 372 << 30;
+/// Adresse de l'image de démarrage projetée.
+const IMAGE_VA: u64 = 380 << 30;
+/// Entrée de l'image qui porte le micrologiciel (`rtw8851b_fw-1.bin`).
+const FIRMWARE_ENTRY: &str = "rtw8851b_fw";
 /// Code de sortie : appel au noyau refusé.
 const EXIT_KERNEL: u64 = 4;
 
@@ -51,28 +60,59 @@ fn fail(why: &[u8], code: u64) -> ! {
     process_exit(code)
 }
 
-/// Les registres de la carte, projetés.
-struct Registers(Region);
+/// La carte : ses registres et sa mémoire DMA, projetés.
+struct Registers {
+    registers: Region,
+    memory: Region,
+    /// Adresse physique de la mémoire DMA, celle que voit la carte.
+    physical: u64,
+}
 
 impl Host for Registers {
     fn read32(&mut self, offset: u32) -> u32 {
-        self.0.read32(u64::from(offset))
+        self.registers.read32(u64::from(offset))
     }
 
     fn write32(&mut self, offset: u32, value: u32) {
-        self.0.write32(u64::from(offset), value);
+        self.registers.write32(u64::from(offset), value);
     }
 
     fn read8(&mut self, offset: u32) -> u8 {
-        self.0.read8_exact(u64::from(offset))
+        self.registers.read8_exact(u64::from(offset))
     }
 
     fn write8(&mut self, offset: u32, value: u8) {
-        self.0.write8(u64::from(offset), value);
+        self.registers.write8(u64::from(offset), value);
+    }
+
+    fn read16(&mut self, offset: u32) -> u16 {
+        self.registers.read16(u64::from(offset))
+    }
+
+    fn write16(&mut self, offset: u32, value: u16) {
+        self.registers.write16(u64::from(offset), value);
     }
 
     fn pause(&mut self, microseconds: u32) {
         let _ = spin_delay(u64::from(microseconds).saturating_mul(1000));
+    }
+}
+
+impl Dma for Registers {
+    fn address(&self) -> u64 {
+        self.physical
+    }
+
+    fn size(&self) -> usize {
+        usize::try_from(self.memory.bytes()).unwrap_or(0)
+    }
+
+    fn store(&mut self, offset: usize, bytes: &[u8]) -> bool {
+        self.memory.store(offset as u64, bytes)
+    }
+
+    fn load(&mut self, offset: usize, bytes: &mut [u8]) -> bool {
+        self.memory.load(offset as u64, bytes)
     }
 }
 
@@ -110,6 +150,17 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Registers, u16)> {
         let _ = handle_close(handle);
         return None;
     };
+    let memory = registry::take(link, &claim, What::Dma)
+        .ok()
+        .and_then(|dma| {
+            let physical = memory_physical(dma).ok()?;
+            let memory = Region::map(dma, DMA_VA, DMA_PAGES, ACCESS_READ | ACCESS_WRITE).ok()?;
+            Some((memory, physical))
+        });
+    let Some((memory, physical)) = memory else {
+        refuse(b"DMA pages not given");
+        return None;
+    };
     place(Line::new().text(b"wifi: card at "), address)
         .text(b", ")
         .decimal(claim.registers / 1024)
@@ -119,7 +170,11 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Registers, u16)> {
             registry::Interrupt::Polled => b" KiB of registers, no interrupt",
         })
         .say();
-    let mut registers = Registers(region);
+    let mut registers = Registers {
+        registers: region,
+        memory,
+        physical,
+    };
     report(&mut registers);
     Some((registers, address))
 }
@@ -154,13 +209,17 @@ fn why(error: Error) -> &'static [u8] {
         Error::Absent => b"registers all ones",
         Error::Timeout => b"chip silent",
         Error::Corrupt => b"inconsistent data",
+        Error::Unsupported => b"unsupported",
+        Error::Rejected(2) => b"checksum refused",
+        Error::Rejected(3) => b"security refused",
+        Error::Rejected(_) => b"version refused",
     }
 }
 
 /// Identifie la puce, l'allume, lit l'efuse, puis la laisse éteinte : la MAC est éteinte
 /// comme Linux le fait en retirant la carte. Le pilote ne s'arrête
 /// qu'après.
-fn serve(registers: &mut Registers) {
+fn serve(registers: &mut Registers, file: Option<&[u8]>) {
     let chip = match identify(registers) {
         Ok(chip) => {
             Line::new()
@@ -197,11 +256,66 @@ fn serve(registers: &mut Registers) {
                 .text(why(error))
                 .text(b")")
                 .say();
-            chip
+            shut(registers, chip);
+            return;
         }
     };
     read_efuse(registers);
+    // Le DMA a servi dès que le téléchargement a commencé, réussi ou non.
+    let dma_used = if let Some(image) = file.and_then(|file| recognize(file, chip)) {
+        Line::new()
+            .text(b"wifi: firmware ")
+            .decimal(u64::from(image.version()[0]))
+            .text(b".")
+            .decimal(u64::from(image.version()[1]))
+            .text(b".")
+            .decimal(u64::from(image.version()[2]))
+            .text(b".")
+            .decimal(u64::from(image.version()[3]))
+            .text(b", ")
+            .decimal(image.sections().len() as u64)
+            .text(b" sections")
+            .say();
+        match fwdl::boot(registers, &image) {
+            Ok(()) => say(b"wifi: firmware running\n"),
+            Err(error) => Line::new()
+                .text(b"wifi: firmware not started (")
+                .text(why(error))
+                .text(b")")
+                .say(),
+        }
+        true
+    } else {
+        false
+    };
+    if dma_used {
+        // Le DMA arrêté avant l'extinction : la carte ne touche plus à la
+        // mémoire.
+        if let Err(error) = pci::deinit(registers) {
+            Line::new()
+                .text(b"wifi: DMA not stopped (")
+                .text(why(error))
+                .text(b")")
+                .say();
+        }
+    }
     shut(registers, chip);
+}
+
+/// Le micrologiciel de cette puce dans le fichier de l'image de
+/// démarrage ; `None`, avec la raison au journal, sinon.
+fn recognize(file: &[u8], chip: Chip) -> Option<Image<'_>> {
+    match firmware::select(file, chip.cv).and_then(Image::parse) {
+        Ok(image) => Some(image),
+        Err(error) => {
+            Line::new()
+                .text(b"wifi: firmware refused (")
+                .text(why(error))
+                .text(b")")
+                .say();
+            None
+        }
+    }
 }
 
 /// Lit l'efuse et écrit l'adresse MAC et le type de façade radio.
@@ -266,11 +380,29 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let Some(manager) = manager else {
         fail(b"no registry capability", EXIT_KERNEL)
     };
+    // Le micrologiciel, lu dans l'image de démarrage : jamais copié.
+    let image = block
+        .handle(Cap::BootImage)
+        .and_then(|handle| Sealed::map(u64::from(handle), IMAGE_VA));
+    let file = image.as_ref().and_then(|image| {
+        let parsed = basalte_bootimg::Image::parse(image.bytes()).ok()?;
+        parsed
+            .find(FIRMWARE_ENTRY)
+            .map(|entry| parsed.bytes(&entry))
+    });
+    match file {
+        Some(file) => Line::new()
+            .text(b"wifi: firmware file, ")
+            .decimal(file.len() as u64)
+            .text(b" bytes")
+            .say(),
+        None => say(b"wifi: no firmware in the boot image\n"),
+    }
     if let Some((mut registers, _)) = bring_up(&mut ScreenLink {
         endpoint: manager,
         buffer: &mut buffer,
     }) {
-        serve(&mut registers);
+        serve(&mut registers, file);
     }
     say(b"wifi: driver stopped\n");
     process_exit(0)

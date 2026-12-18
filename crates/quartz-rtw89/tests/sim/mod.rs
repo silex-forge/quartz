@@ -10,15 +10,39 @@
 
 use std::collections::BTreeMap;
 
-use quartz_rtw89::Host;
+use quartz_rtw89::{Dma, Host};
 
 pub const SYS_PW_CTRL: u32 = 0x04;
 pub const EFUSE_CTRL: u32 = 0x30;
 pub const XTAL_SI_CTRL: u32 = 0x270;
 pub const IC_PWR_STATE: u32 = 0x3F0;
 
+/// Index hôte et matériel de l'anneau des commandes (CH12).
+pub const CH12_IDX: u32 = 0x1080;
+/// Base de l'anneau CH12.
+pub const CH12_DESA: u32 = 0x1160;
+/// État du téléchargement du micrologiciel.
+pub const WCPU_FW_CTRL: u32 = 0x1E0;
+/// Adresse simulée de la mémoire DMA vue par la carte.
+pub const DMA_ADDRESS: u64 = 0x3456_0000;
+
 /// Une écriture vue par la puce : adresse, valeur, largeur en octets.
 pub type Write = (u32, u32, u8);
+
+/// Un paquet lu par la puce sur l'anneau des commandes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Packet {
+    /// Le descripteur WD (24 octets).
+    pub wd: [u8; 24],
+    /// Ce qui suit le descripteur.
+    pub payload: Vec<u8>,
+}
+
+impl Packet {
+    pub fn fwdl(&self) -> bool {
+        self.wd[2] & 0x10 != 0
+    }
+}
 
 pub struct Sim {
     pub regs: BTreeMap<u32, u32>,
@@ -38,6 +62,25 @@ pub struct Sim {
     pub waited: u64,
     /// Tout est à un : pas de puce derrière le BAR.
     pub dead: bool,
+    /// La mémoire DMA, à [`DMA_ADDRESS`].
+    pub memory: Vec<u8>,
+    pub address: u64,
+    /// Registres du PHY PCIe (page, registre) écrits par MDIO.
+    pub mdio: BTreeMap<(u16, u16), u16>,
+    /// Paquets lus sur l'anneau des commandes, dans l'ordre.
+    pub packets: Vec<Packet>,
+    /// La puce ne lit un descripteur qu'une lecture de l'index sur deux.
+    pub lazy: bool,
+    reads: u32,
+    /// Le processeur de la carte ne se dit jamais prêt à recevoir.
+    pub h2c_silent: bool,
+    /// État final du micrologiciel (7 : prêt).
+    pub fw_status: u8,
+    /// Mises en route du processeur de la carte.
+    pub cpu_starts: u32,
+    /// Octets de sections attendus et reçus.
+    pub expected: usize,
+    pub received: usize,
 }
 
 impl Sim {
@@ -60,7 +103,82 @@ impl Sim {
             writes: Vec::new(),
             waited: 0,
             dead: false,
+            memory: vec![0xA5; 0x80000],
+            address: DMA_ADDRESS,
+            mdio: BTreeMap::new(),
+            packets: Vec::new(),
+            lazy: false,
+            reads: 0,
+            h2c_silent: false,
+            fw_status: 7,
+            cpu_starts: 0,
+            expected: 0,
+            received: 0,
         }
+        .ready()
+    }
+
+    /// Les bits que la puce lève seule : files de la MAC prêtes.
+    fn ready(mut self) -> Self {
+        self.regs.insert(0x8D00, 3);
+        self.regs.insert(0x9100, 3);
+        self
+    }
+
+    /// Lit le descripteur suivant de l'anneau CH12 et le paquet qu'il
+    /// désigne, comme la puce.
+    fn consume(&mut self) {
+        let index = self.reg(CH12_IDX);
+        let host = index & 0xFFFF;
+        let hw = (index >> 16) & 0xFFF;
+        if hw == host {
+            return;
+        }
+        let base = u64::from(self.reg(CH12_DESA)) | u64::from(self.reg(CH12_DESA + 4)) << 32;
+        let bd = (base - self.address) as usize + hw as usize * 8;
+        let len = u16::from_le_bytes([self.memory[bd], self.memory[bd + 1]]) as usize;
+        let opt = u16::from_le_bytes([self.memory[bd + 2], self.memory[bd + 3]]);
+        assert_eq!(opt & 0x4000, 0x4000, "descripteur sans LS");
+        let low = u32::from_le_bytes(self.memory[bd + 4..bd + 8].try_into().unwrap());
+        let dma = u64::from(low) | u64::from(opt >> 6 & 0xFF) << 32;
+        let at = (dma - self.address) as usize;
+        let buffer = self.memory[at..at + len].to_vec();
+        let mut wd = [0u8; 24];
+        wd.copy_from_slice(&buffer[..24]);
+        let size = (u32::from_le_bytes(wd[8..12].try_into().unwrap()) & 0x3FFF) as usize;
+        assert_eq!(len, 24 + size, "longueur du descripteur");
+        let packet = Packet {
+            wd,
+            payload: buffer[24..].to_vec(),
+        };
+        self.firmware(&packet);
+        self.packets.push(packet);
+        let next = (hw + 1) % 256;
+        self.regs.insert(CH12_IDX, host | next << 16);
+    }
+
+    /// Le processeur de la carte qui reçoit le micrologiciel.
+    fn firmware(&mut self, packet: &Packet) {
+        let ctrl = self.reg(WCPU_FW_CTRL);
+        if packet.fwdl() {
+            self.received += packet.payload.len();
+            if self.expected > 0 && self.received == self.expected {
+                let status = u32::from(self.fw_status) << 5;
+                self.regs.insert(WCPU_FW_CTRL, ctrl & !0xE0 | status);
+            }
+            return;
+        }
+        let header = &packet.payload[8..];
+        let count = header[25] as usize;
+        self.expected = (0..count)
+            .map(|index| {
+                let at = 32 + 16 * index + 4;
+                let w1 = u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
+                (w1 & 0xFF_FFFF) as usize + if w1 >> 28 & 1 == 1 { 8 } else { 0 }
+            })
+            .sum();
+        self.received = 0;
+        self.regs.insert(WCPU_FW_CTRL, ctrl | 0x4);
     }
 
     pub fn reg(&self, offset: u32) -> u32 {
@@ -126,9 +244,83 @@ impl Sim {
                 }
                 self.regs.insert(offset, value);
             }
+            0x88 => {
+                self.regs.insert(offset, value);
+                let ctrl = self.reg(WCPU_FW_CTRL);
+                if value & 2 != 0 && ctrl & 1 != 0 {
+                    self.cpu_starts += 1;
+                    if !self.h2c_silent {
+                        self.regs.insert(WCPU_FW_CTRL, ctrl | 0x2);
+                    }
+                }
+            }
+            0x1000 => {
+                // RST_BDRAM retombe aussitôt.
+                self.regs.insert(offset, value & !0x8);
+            }
+            0x10A0 => {
+                let flags = value & 0x300;
+                let address = (value & 0x1F) as u16;
+                let page = ((value >> 12) & 3) as u16;
+                if flags & 0x100 != 0 {
+                    let data = (self.reg(0x10A4) & 0xFFFF) as u16;
+                    self.mdio.insert((page, address), data);
+                }
+                if flags & 0x200 != 0 {
+                    let data = self.mdio.get(&(page, address)).copied().unwrap_or(0);
+                    let word = self.reg(0x10A4) & 0xFFFF | u32::from(data) << 16;
+                    self.regs.insert(0x10A4, word);
+                }
+                self.regs.insert(offset, value & !0x300);
+            }
+            CH12_IDX => {
+                let hw = self.reg(CH12_IDX) & 0x0FFF_0000;
+                self.regs.insert(offset, value & 0xFFFF | hw);
+                if !self.lazy {
+                    while self.reg(CH12_IDX) & 0xFFFF != (self.reg(CH12_IDX) >> 16) & 0xFFF {
+                        self.consume();
+                    }
+                }
+            }
             _ => {
                 self.regs.insert(offset, value);
             }
+        }
+    }
+
+    /// Les octets d'une plage de la mémoire DMA, par adresse de la carte.
+    pub fn dma(&self, address: u64, len: usize) -> &[u8] {
+        let at = (address - self.address) as usize;
+        &self.memory[at..at + len]
+    }
+}
+
+impl Dma for Sim {
+    fn address(&self) -> u64 {
+        self.address
+    }
+
+    fn size(&self) -> usize {
+        self.memory.len()
+    }
+
+    fn store(&mut self, offset: usize, bytes: &[u8]) -> bool {
+        match self.memory.get_mut(offset..offset + bytes.len()) {
+            Some(target) => {
+                target.copy_from_slice(bytes);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn load(&mut self, offset: usize, bytes: &mut [u8]) -> bool {
+        match self.memory.get(offset..offset + bytes.len()) {
+            Some(source) => {
+                bytes.copy_from_slice(source);
+                true
+            }
+            None => false,
         }
     }
 }
@@ -142,7 +334,37 @@ impl Host for Sim {
             offset.is_multiple_of(4),
             "lecture de 32 bits mal alignée : {offset:#x}"
         );
+        if offset == CH12_IDX && self.lazy {
+            self.reads += 1;
+            if self.reads.is_multiple_of(2) {
+                self.consume();
+            }
+        }
         self.reg(offset)
+    }
+
+    fn read16(&mut self, offset: u32) -> u16 {
+        if self.dead {
+            return u16::MAX;
+        }
+        assert!(
+            offset.is_multiple_of(2),
+            "lecture de 16 bits mal alignée : {offset:#x}"
+        );
+        let word = self.reg(offset & !3);
+        (word >> ((offset & 2) * 8)) as u16
+    }
+
+    fn write16(&mut self, offset: u32, value: u16) {
+        assert!(
+            offset.is_multiple_of(2),
+            "écriture de 16 bits mal alignée : {offset:#x}"
+        );
+        self.writes.push((offset, u32::from(value), 2));
+        let aligned = offset & !3;
+        let shift = (offset & 2) * 8;
+        let word = self.reg(aligned) & !(0xFFFF << shift) | u32::from(value) << shift;
+        self.written(aligned, word);
     }
 
     fn write32(&mut self, offset: u32, value: u32) {

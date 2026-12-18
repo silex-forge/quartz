@@ -255,16 +255,17 @@ pub fn device(root: u64, address: u64, len: u64, va: u64) -> Result<(Region, u64
     }
 }
 
-/// La copie des tables ACPI (`caps = [acpi]`), projetée en lecture.
+/// Une mémoire scellée par le noyau (copie des tables, image de
+/// démarrage), projetée en entier en lecture seule.
 #[derive(Debug)]
-pub struct Tables {
+pub struct Sealed {
     va: u64,
     bytes: usize,
 }
 
-impl Tables {
-    /// Projette la copie de la poignée `handle` à `va` ; `None` si le
-    /// noyau refuse.
+impl Sealed {
+    /// Projette toute la mémoire `handle` à `va` ; `None` si le noyau
+    /// refuse.
     #[must_use]
     pub fn map(handle: u64, va: u64) -> Option<Self> {
         let info = handle_info(handle, 0).ok()?;
@@ -273,20 +274,41 @@ impl Tables {
         Some(Self { va, bytes })
     }
 
-    /// La copie, relue et validée.
+    /// Les octets projetés.
     #[allow(unsafe_code)]
     #[must_use]
-    pub fn view(&self) -> Option<CopyView<'_>> {
-        let address = usize::try_from(self.va).ok()?;
+    pub fn bytes(&self) -> &[u8] {
+        let Ok(address) = usize::try_from(self.va) else {
+            return &[];
+        };
         // SAFETY: `map` a projeté `bytes` octets en lecture à `va`, jamais
-        // retirés ; la copie est scellée par le noyau, personne n'y écrit.
-        let copy = unsafe {
+        // retirés ; la mémoire est scellée par le noyau, personne n'y
+        // écrit.
+        unsafe {
             core::slice::from_raw_parts(
                 core::ptr::with_exposed_provenance::<u8>(address),
                 self.bytes,
             )
-        };
-        CopyView::parse(copy).ok()
+        }
+    }
+}
+
+/// La copie des tables ACPI (`caps = [acpi]`), projetée en lecture.
+#[derive(Debug)]
+pub struct Tables(Sealed);
+
+impl Tables {
+    /// Projette la copie de la poignée `handle` à `va` ; `None` si le
+    /// noyau refuse.
+    #[must_use]
+    pub fn map(handle: u64, va: u64) -> Option<Self> {
+        Sealed::map(handle, va).map(Self)
+    }
+
+    /// La copie, relue et validée.
+    #[must_use]
+    pub fn view(&self) -> Option<CopyView<'_>> {
+        CopyView::parse(self.0.bytes()).ok()
     }
 }
 

@@ -12,6 +12,10 @@
 # target/essai/<manifeste>/esp (chargeur, noyau d'essai, image) et
 # target/essai/<manifeste>/esp-livre (chargeur et noyau livrés, image).
 #
+# QUARTZ_WIFI_FW=<fichier> pose le micrologiciel du Wi-Fi (rtw8851b_fw-1.bin,
+# décompressé, ou .zst décompressé ici par zstd) comme entrée de données
+# `rtw8851b_fw` de l'image. Il n'est jamais copié dans le dépôt.
+#
 # Commande lourde : sur une machine partagée, à lancer sous un plafond de
 # mémoire.
 set -euo pipefail
@@ -39,6 +43,16 @@ CARGO_ENCODED_RUSTFLAGS="-C${sep}relocation-model=pie${sep}-C${sep}link-arg=-zse
 
 work="target/essai/$name"
 mkdir -p "$work"
+firmware=()
+if [[ -n "${QUARTZ_WIFI_FW:-}" ]]; then
+    case "$QUARTZ_WIFI_FW" in
+    *.zst)
+        zstd -dqf "$QUARTZ_WIFI_FW" -o "$work/rtw8851b_fw.bin"
+        firmware=("data:rtw8851b_fw=$work/rtw8851b_fw.bin")
+        ;;
+    *) firmware=("data:rtw8851b_fw=$QUARTZ_WIFI_FW") ;;
+    esac
+fi
 # Deux partitions : `esp`, noyau d'essai (appel de développement permis),
 # et `esp-livre`, noyau livré de `cargo xtask dist`, où un service n'écrit
 # que par sa capacité `log`. Mêmes services, même manifeste ; `init` vient
@@ -59,7 +73,8 @@ assemble() {
         "quartz-diskd=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-diskd" \
         "quartz-partd=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-partd" \
         "quartz-witness=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-witness" \
-        "quartz-victim=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-victim"
+        "quartz-victim=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-victim" \
+        ${firmware[@]+"${firmware[@]}"}
 }
 assemble esp target/basalte/target/run/esp target/basalte/target/quartz-out/boot.img
 assemble esp-livre target/basalte/target/dist/esp target/basalte/target/dist/esp/silex/boot.img

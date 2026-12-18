@@ -16,7 +16,10 @@
 //! - [`power`] : état d'alimentation et extinction de la MAC
 //!   (`rtw8851b_pwr_on_func`, `rtw8851b_pwr_off_func`) ;
 //! - [`efuse`] : la carte physique de l'efuse, la carte logique qu'elle
-//!   code, l'adresse MAC.
+//!   code, l'adresse MAC ;
+//! - [`firmware`] : le fichier du micrologiciel, lu à l'exécution ;
+//! - [`mac`], [`pci`], [`fwdl`] : files de la MAC, anneaux DMA du PCIe et
+//!   téléchargement du micrologiciel (`rtw89_mac_partial_init`).
 //!
 //! La carte est tenue pour **hostile** : toute attente est bornée, et un
 //! registre tout à un dit qu'il n'y a plus de carte.
@@ -24,6 +27,11 @@
 #![forbid(unsafe_code)]
 
 pub mod efuse;
+pub mod firmware;
+pub mod fwdl;
+mod io;
+pub mod mac;
+pub mod pci;
 pub mod power;
 pub mod regs;
 pub mod xtal;
@@ -38,6 +46,10 @@ pub trait Host {
     fn read8(&mut self, offset: u32) -> u8;
     /// Écrit l'octet à `offset` ; rien hors du BAR.
     fn write8(&mut self, offset: u32, value: u8);
+    /// Mot de 16 bits à `offset` (aligné sur 2) ; tout à un hors du BAR.
+    fn read16(&mut self, offset: u32) -> u16;
+    /// Écrit le mot de 16 bits à `offset` ; rien hors du BAR.
+    fn write16(&mut self, offset: u32, value: u16);
     /// Attend `microseconds` microsecondes environ.
     fn pause(&mut self, microseconds: u32);
 }
@@ -49,8 +61,31 @@ pub enum Error {
     Absent,
     /// La carte n'a pas répondu dans le temps permis.
     Timeout,
-    /// Ce que la carte a donné est incohérent.
+    /// Ce que la carte ou le fichier du micrologiciel a donné est
+    /// incohérent.
     Corrupt,
+    /// Un format que ce pilote ne sait pas lire, rien pour cette puce, ou
+    /// une mémoire DMA que la carte ne peut pas atteindre.
+    Unsupported,
+    /// Le micrologiciel téléchargé a été refusé par la puce, avec l'état
+    /// qu'elle donne (2 : somme de contrôle, 3 : sécurité, 4 : version).
+    Rejected(u8),
+}
+
+/// La mémoire DMA que le pilote donne à la logique : contiguë, vue par la
+/// carte à partir de [`Dma::address`]. La carte y lit et écrit pendant
+/// que la logique s'en sert.
+pub trait Dma {
+    /// Adresse, pour la carte, du premier octet.
+    fn address(&self) -> u64;
+    /// Octets de la mémoire.
+    fn size(&self) -> usize;
+    /// Écrit `bytes` à `offset` ; faux, sans rien écrire, hors de la
+    /// mémoire.
+    fn store(&mut self, offset: usize, bytes: &[u8]) -> bool;
+    /// Lit `bytes.len()` octets à `offset` ; faux, sans rien lire, hors de
+    /// la mémoire.
+    fn load(&mut self, offset: usize, bytes: &mut [u8]) -> bool;
 }
 
 /// Version de la puce.

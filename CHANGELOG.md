@@ -3,6 +3,48 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.24.0 — 2026-12-18 · « Le micrologiciel en marche »
+
+- `quartz-rtw89` : analyse du fichier du micrologiciel (`firmware`,
+  `rtw89_mfw_recognize`, `rtw89_fw_hdr_parser_v0`) — entrée « CE » puis
+  normale, de la version la plus proche sans dépasser celle de la puce,
+  hors micrologiciel de production ; en-tête, en-tête dynamique, sections,
+  sommes de contrôle et signatures ; le fichier vient du disque, il est
+  tenu pour hostile (toute longueur vérifiée, campagne de fuzzing).
+- `quartz-rtw89` : files de la MAC aux quotas du téléchargement (`mac`,
+  `rtw89_mac_dmac_pre_init`), réglages PCIe et anneaux DMA (`pci`,
+  `rtw89_pci_ops_mac_pre_init_ax` ; mémoire sous 4 Gio, la carte
+  n'adressant au-delà qu'avec un réglage de l'espace de configuration),
+  anneau des commandes CH12 (un tampon n'est réécrit qu'une fois lu par
+  la puce, huit descripteurs de marge comme Linux), téléchargement
+  (`fwdl`, `rtw89_fw_download` : en-tête en commande H2C, sections en
+  paquets de 2 020 octets, cinq essais, état d'échec rendu) et arrêt du
+  DMA avant l'extinction (`rtw89_pci_ops_deinit`). Nouveau trait `Dma`
+  (mémoire vue par la carte) à côté de `Host`, qui gagne les accès de
+  16 bits ; accès partagés dans un module `io`. Essais contre une puce
+  simulée qui lit les descripteurs comme la carte, recolle le
+  micrologiciel reçu et, en mode paresseux, détecte un tampon réécrit trop
+  tôt ; 34 mutants tués.
+- Écarts à Linux, notés : les accès à l'espace de configuration de
+  `rtw89_pci_auto_refclk_cal` ne sont pas faits (ils n'effacent qu'un bit
+  déjà effacé par Linux ; le PHY PCIe est réglé par MDIO comme Linux) ;
+  16 descripteurs par anneau de réception au lieu de 256, la part DMA
+  d'une carte étant de 2 Mio au plus (demande à Basalte).
+- `quartz-wifid` (`caps` + `boot-image`) : lit le micrologiciel dans
+  l'image de démarrage, le choisit pour la version de la puce et le
+  démarre, puis arrête le DMA et éteint la MAC. Prouvé sur la carte
+  réelle prêtée à QEMU : `wifi: firmware 0.29.41.5, 3 sections`,
+  `wifi: firmware running` au premier essai ; carte rendue, que Linux
+  sonde sans erreur.
+- `quartz-image` : entrées de données `data:<nom>=<fichier>`, posées
+  telles quelles, qu'aucun service ne peut prendre pour source ; noms en
+  double refusés. `scripts/services.sh` y pose le micrologiciel quand
+  `QUARTZ_WIFI_FW` le désigne (un `.zst` est décompressé dans `target/`) :
+  le fichier de Realtek n'est jamais dans le dépôt ni dans la CI.
+- `quartz-rt` : `device::Sealed`, une mémoire scellée projetée en lecture
+  seule (copie des tables ACPI, image de démarrage) ; `Tables` s'appuie
+  dessus.
+
 ## 0.23.0 — 2026-12-18 · « La carte allumée, son adresse lue »
 
 - `quartz-wifid` allume la MAC (`quartz_rtw89::power::on`, séquence de

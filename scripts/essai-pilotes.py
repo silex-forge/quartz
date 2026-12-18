@@ -815,25 +815,35 @@ def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
                                    r"10ec:b851 class 02\.80\.00")
             print(f"wifi-config : carte 10ec:b851 vue à {found.group(1)}, registres intouchés")
             return 0
+        # Le micrologiciel n'est dans l'image que si l'assemblage l'a reçu
+        # (QUARTZ_WIFI_FW) : jamais dans le dépôt ni dans la CI.
+        firmware = machine.expect(r"^wifi: (firmware file, \d+ bytes|no firmware in the boot image)$")
         if variant == "wifi-absente":
             machine.expect(r"^wifi: no wireless card, serving none$")
             machine.expect(r"^wifi: driver stopped$")
-            print("wifi-absente : pas de carte, le pilote le dit et s'arrête")
+            print(f"wifi-absente : {firmware.group(1)} ; pas de carte, le pilote le dit et s'arrête")
             return 0
         machine.expect(r"^devmgr: [0-9a-f]{2}:[0-9a-f]{2}\.\d given to mask 00000004, ")
         machine.expect(r"^wifi: card at [0-9a-f]{2}:[0-9a-f]{2}\.\d, 1024 KiB of registers, ")
         found = machine.expect(r"^wifi: RTL8851B, chip version (\d+), analog version (\d+)$")
         machine.expect(r"^wifi: MAC powered on, chip version \d+$")
         address = machine.expect(r"^wifi: address ((?:[0-9a-f]{2}:){5}[0-9a-f]{2}), RFE type (\d+)$")
+        loaded = "micrologiciel absent de l'image"
+        if firmware.group(1).startswith("firmware file"):
+            version = machine.expect(r"^wifi: firmware (\d+\.\d+\.\d+\.\d+), (\d+) sections$")
+            started = machine.expect(r"^wifi: (firmware running|firmware not started \(.*\))$")
+            loaded = f"micrologiciel {version.group(1)} : {started.group(1)}"
         # Le pilote ne s'arrête qu'après avoir laissé la MAC éteinte.
         power = machine.expect(r"^wifi: (MAC was on, switched off)$")
         machine.expect(r"^wifi: driver stopped$")
         print(f"wifi : carte confiée au pilote, puce de version {found.group(1)}, "
               f"partie analogique {found.group(2)} ; MAC allumée, efuse lu (RFE "
-              f"{address.group(2)}) ; {power.group(1)}")
+              f"{address.group(2)}) ; {loaded} ; {power.group(1)}")
         for line in machine.log().splitlines():
             if line.startswith(("devmgr: ", "wifi: ")):
                 print("  " + line)
+        if loaded.endswith(")"):
+            return 1
         return 0
     finally:
         machine.close()
