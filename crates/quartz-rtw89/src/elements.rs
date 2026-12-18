@@ -84,6 +84,46 @@ impl<'a> Reg2<'a> {
     }
 }
 
+/// Un élément du fichier, lu en place.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Element<'a> {
+    /// `hdr->id`.
+    pub id: u32,
+    /// `hdr->aid`.
+    pub aid: u16,
+    /// L'union qui suit la partie fixe de l'en-tête (octet 24), avec le
+    /// corps : `size + 8` octets.
+    pub body: &'a [u8],
+}
+
+/// Les éléments à partir de `start`, dans l'ordre de
+/// `__rtw89_fw_recognize_elements` (fw.c:1663) : chacun aligné sur 16
+/// octets après le précédent. Le parcours s'arrête au premier élément
+/// dont le corps dépasse le fichier.
+pub(crate) fn walk(file: &[u8], start: usize) -> impl Iterator<Item = Element<'_>> {
+    let mut offset = Some(start);
+    core::iter::from_fn(move || {
+        let at = offset.take()?;
+        if at.checked_add(HDR_SIZE)? >= file.len() {
+            return None;
+        }
+        let size = usize::try_from(le32(file, at.checked_add(4)?)?).ok()?;
+        let elm_end = at.checked_add(REG2_REGS)?.checked_add(size)?;
+        if elm_end > file.len() {
+            return None;
+        }
+        let element = Element {
+            id: le32(file, at)?,
+            aid: le16(file, at.checked_add(12)?)?,
+            body: file.get(at.checked_add(HDR_SIZE)?..elm_end)?,
+        };
+        // offset += sizeof(*hdr) + elm_size, aligné sur 16. L'en-tête
+        // compte 32 octets avec la partie fixe de l'union.
+        offset = elm_end.checked_next_multiple_of(RTW89_FW_ELEMENT_ALIGN);
+        Some(element)
+    })
+}
+
 /// Cherche le premier élément `id` à partir de `start` (fin des
 /// micrologiciels, alignée sur 16), comme `__rtw89_fw_recognize_elements`
 /// (fw.c:1663) puis `rtw89_build_phy_tbl_from_elm` (fw.c:1194) :
@@ -96,32 +136,17 @@ impl<'a> Reg2<'a> {
 /// un élément dont le corps dépasse le fichier arrête le parcours.
 #[must_use]
 pub fn find(file: &[u8], start: usize, id: u32, aid: u16) -> Option<Reg2<'_>> {
-    let mut offset = start;
-    while offset.checked_add(HDR_SIZE)? < file.len() {
-        let size = usize::try_from(le32(file, offset.checked_add(4)?)?).ok()?;
-        let body_start = offset.checked_add(REG2_REGS)?;
-        let elm_end = offset.checked_add(REG2_REGS)?.checked_add(size)?;
-        if elm_end > file.len() {
-            return None;
-        }
-        let elm_id = le32(file, offset)?;
-        let elm_aid = le16(file, offset.checked_add(12)?)?;
-        let idx = *file.get(offset.checked_add(HDR_SIZE)?)?;
-        let wanted = elm_id == id
-            && (elm_aid == 0 || elm_aid == aid)
-            && (id != RTW89_FW_ELEMENT_ID_RADIO_A || idx == 0);
-        if wanted {
-            let pairs = size / PAIR;
-            let body_end = body_start.checked_add(pairs.checked_mul(PAIR)?)?;
-            return Some(Reg2 {
-                body: file.get(body_start..body_end)?,
-            });
-        }
-        // offset += sizeof(*hdr) + elm_size, aligné sur 16. L'en-tête
-        // compte 32 octets avec la partie fixe de l'union.
-        offset = elm_end.checked_next_multiple_of(RTW89_FW_ELEMENT_ALIGN)?;
-    }
-    None
+    let element = walk(file, start).find(|e| {
+        e.id == id
+            && (e.aid == 0 || e.aid == aid)
+            && (id != RTW89_FW_ELEMENT_ID_RADIO_A || e.body.first() == Some(&0))
+    })?;
+    // Les paires suivent `idx` et `rsvd[7]`.
+    let regs = element.body.get(REG2_REGS.checked_sub(HDR_SIZE)?..)?;
+    let pairs = regs.len() / PAIR;
+    Some(Reg2 {
+        body: regs.get(..pairs.checked_mul(PAIR)?)?,
+    })
 }
 
 #[cfg(test)]

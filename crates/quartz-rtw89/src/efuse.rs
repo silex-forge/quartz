@@ -151,3 +151,101 @@ pub fn info(logical: &[u8]) -> Info {
         country: [byte(COUNTRY_CODE), byte(COUNTRY_CODE.saturating_add(1))],
     }
 }
+
+// --- TSSI (rtw8851b_efuse_parsing_tssi, rtw8851b_phycap_parsing_tssi) -------
+
+/// Début de la zone « phycap » de la carte physique (`phycap_addr`,
+/// rtw8851b.c:2675) : le pilote la lit avec [`read`].
+pub const PHYCAP_ADDR: u32 = 0x580;
+/// Octets de la zone « phycap » (`phycap_size`, rtw8851b.c:2676).
+pub const PHYCAP_SIZE: usize = 128;
+/// `TSSI_CCK_CH_GROUP_NUM` (core.h:7039).
+pub const TSSI_CCK_CH_GROUP_NUM: usize = 6;
+/// `TSSI_MCS_2G_CH_GROUP_NUM` (core.h:7040).
+pub const TSSI_MCS_2G_CH_GROUP_NUM: usize = 5;
+/// `TSSI_MCS_5G_CH_GROUP_NUM` (core.h:7041).
+pub const TSSI_MCS_5G_CH_GROUP_NUM: usize = 14;
+/// `TSSI_MCS_CH_GROUP_NUM` (core.h:7043).
+pub const TSSI_MCS_CH_GROUP_NUM: usize = TSSI_MCS_2G_CH_GROUP_NUM + TSSI_MCS_5G_CH_GROUP_NUM;
+/// `TSSI_TRIM_CH_GROUP_NUM` (core.h:7036).
+pub const TSSI_TRIM_CH_GROUP_NUM: usize = 8;
+
+/// `path_a_tssi.cck_tssi` dans la carte logique (`struct rtw8851b_efuse`,
+/// rtw8851b.h:29 : `rsvd[0x210]` puis `struct rtw8851b_tssi_offset`).
+const TSSI_CCK: usize = 0x210;
+/// `path_a_tssi.bw40_tssi`.
+const TSSI_BW40_2G: usize = TSSI_CCK + TSSI_CCK_CH_GROUP_NUM;
+/// `path_a_tssi.bw40_1s_tssi_5g`, après `rsvd[7]`.
+const TSSI_BW40_5G: usize = TSSI_BW40_2G + TSSI_MCS_2G_CH_GROUP_NUM + 7;
+/// `path_a_therm`.
+const PATH_A_THERM: usize = 0x2D0;
+/// `tssi_trim_addr[RF_PATH_A] - phycap_addr` (rtw8851b.c:690, 0x5D6) :
+/// place du premier groupe dans la zone phycap, les suivants en
+/// descendant.
+const TSSI_TRIM: usize = 0x5D6 - 0x580;
+
+/// Ce que l'efuse dit de la TSSI, chemin A (`struct rtw89_tssi_info`,
+/// core.h:7048).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tssi {
+    /// `thermal[RF_PATH_A]` : valeur du thermomètre à l'étalonnage en
+    /// usine, 0xFF si l'efuse ne la porte pas.
+    pub thermal: u8,
+    /// `tssi_cck[RF_PATH_A]` : décalage DE de la CCK, par groupe de
+    /// canaux.
+    pub cck: [i8; TSSI_CCK_CH_GROUP_NUM],
+    /// `tssi_mcs[RF_PATH_A]` : décalage DE de l'OFDM, 2,4 GHz puis 5 GHz.
+    pub mcs: [i8; TSSI_MCS_CH_GROUP_NUM],
+    /// `tssi_trim[RF_PATH_A]` : correction par groupe de canaux, zéro si
+    /// la zone phycap n'est pas programmée.
+    pub trim: [i8; TSSI_TRIM_CH_GROUP_NUM],
+}
+
+/// Un octet de l'efuse rangé dans le `s8` de Linux.
+const fn signed(byte: u8) -> i8 {
+    i8::from_ne_bytes([byte])
+}
+
+/// Copie `out.len()` octets de `map` à partir de `at` (0xFF hors de la
+/// carte, comme une efuse vierge).
+fn copy_signed(map: &[u8], at: usize, out: &mut [i8]) {
+    for (i, slot) in out.iter_mut().enumerate() {
+        let byte = map.get(at.saturating_add(i)).copied().unwrap_or(0xFF);
+        *slot = signed(byte);
+    }
+}
+
+/// Les valeurs TSSI de l'efuse : `rtw8851b_efuse_parsing_tssi`
+/// (rtw8851b.c:592) sur la carte logique `logical`, et
+/// `rtw8851b_phycap_parsing_tssi` (rtw8851b.c:687) sur la zone phycap
+/// `phycap` ([`PHYCAP_SIZE`] octets lus à [`PHYCAP_ADDR`]).
+#[must_use]
+pub fn tssi(logical: &[u8], phycap: &[u8]) -> Tssi {
+    let mut tssi = Tssi {
+        thermal: logical.get(PATH_A_THERM).copied().unwrap_or(0xFF),
+        cck: [0; TSSI_CCK_CH_GROUP_NUM],
+        mcs: [0; TSSI_MCS_CH_GROUP_NUM],
+        trim: [0; TSSI_TRIM_CH_GROUP_NUM],
+    };
+    copy_signed(logical, TSSI_CCK, &mut tssi.cck);
+    let (mcs_2g, mcs_5g) = tssi.mcs.split_at_mut(TSSI_MCS_2G_CH_GROUP_NUM);
+    copy_signed(logical, TSSI_BW40_2G, mcs_2g);
+    copy_signed(logical, TSSI_BW40_5G, mcs_5g);
+
+    // « addrs are in decreasing order »
+    let base = TSSI_TRIM;
+    let mut pg = false;
+    for (j, slot) in tssi.trim.iter_mut().enumerate() {
+        let byte = base
+            .checked_sub(j)
+            .and_then(|at| phycap.get(at))
+            .copied()
+            .unwrap_or(0xFF);
+        *slot = signed(byte);
+        pg |= byte != 0xFF;
+    }
+    if !pg {
+        tssi.trim = [0; TSSI_TRIM_CH_GROUP_NUM];
+    }
+    tssi
+}

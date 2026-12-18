@@ -3,6 +3,35 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.27.0 — 2026-12-18 · « Connectée »
+
+- `quartz-rtw89` : calibrations RF d'un canal, dans l'ordre de Linux
+  (`rfk::channel`, `rtw8851b_rfk_channel`) : RX DCK, IQK, TSSI et DPK ;
+  celles d'un changement de bande (`rfk::band_changed`) et de la fin d'un
+  balayage (`rfk::scan`). Un retard n'arrête pas les suivantes : le
+  rapport dit laquelle a tardé ; un bus SWSI bloqué arrête tout. Modules
+  `iqk`, `dpk`, `tssi` (table thermique tirée de l'élément du
+  micrologiciel, sinon celle de Linux), registres et tables tirés de
+  `rtw8851b_rfk.c` et `rtw8851b_rfk_table.c` (`rfk_regs`, `rfk_tables`).
+  `efuse::tssi` lit les valeurs TSSI de l'efuse (thermomètre, décalages
+  CCK et OFDM) et de la zone phycap (ajustements d'usine).
+  `elements::walk` parcourt les éléments du micrologiciel.
+- `quartz-rtw89` : `Link::released`, les trames émises acquittées et
+  perdues d'après les rapports de libération, cumulées.
+- `quartz-wifid` : lit la zone phycap de l'efuse ; calibre le canal avant
+  chaque authentification (et la bande quand elle change), comme Linux ;
+  un échec est dit sans arrêter l'association. Trames de groupe du point
+  d'accès acceptées (DHCP, ARP ; nos propres trames renvoyées écartées),
+  désauthentification diffusée reconnue. Au journal : chaque trame EAPOL
+  (séquence, informations de clé, compteur de rejeu, rien de secret) et
+  les compteurs des trames de données à la fin d'une association ou de
+  l'essai.
+- **Prouvé sur la carte réelle prêtée à QEMU, dans Silex entier** :
+  association, WPA2-Personnel (clés CCMP posées dans la carte), bail DHCP
+  du routeur, nom résolu, connexion TCP et réponse HTTP 200 d'un serveur
+  d'Internet ; aucune trame perdue. Avec un correctif de Tourmaline
+  (vérification du MIC du message 3 sur les octets reçus), à verser.
+
 ## 0.26.0 — 2026-12-18 · « Une carte qui se sert »
 
 - `quartz-wire` : le protocole des trames sert aussi une carte Wi-Fi

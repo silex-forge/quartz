@@ -42,6 +42,7 @@ pub struct Link {
     /// L'émission par l'hôte : ses tampons reviennent par les rapports de
     /// libération que lit [`Link::receive`].
     tx: Transmitter,
+    released: tx::Released,
 }
 
 impl Link {
@@ -53,6 +54,10 @@ impl Link {
             receiver: Receiver::new(),
             seq: Sequence::default(),
             tx: Transmitter::new(Band::Band2G, crate::assoc::MACID),
+            released: tx::Released {
+                acked: 0,
+                failed: 0,
+            },
         }
     }
 
@@ -70,6 +75,13 @@ impl Link {
         security: Option<tx::Security>,
     ) -> Result<(), Error> {
         self.tx.send(dev, frame, kind, security)
+    }
+
+    /// Trames émises acquittées et perdues depuis l'ouverture, d'après les
+    /// rapports de libération (compteurs qui tournent).
+    #[must_use]
+    pub const fn released(&self) -> tx::Released {
+        self.released
     }
 
     /// Tampons d'émission posés pas encore rendus : (données, gestion).
@@ -149,7 +161,10 @@ impl Link {
         buffer: &'b mut Buffer,
     ) -> Result<Option<Packet<'b>>, Error> {
         while self.receiver.take(dev, Queue::Rpq, buffer)? {
-            let _ = self.tx.reclaim(buffer);
+            if let Ok(released) = self.tx.reclaim(buffer) {
+                self.released.acked = self.released.acked.wrapping_add(released.acked);
+                self.released.failed = self.released.failed.wrapping_add(released.failed);
+            }
         }
         if !self.receiver.take(dev, Queue::Rxq, buffer)? {
             return Ok(None);

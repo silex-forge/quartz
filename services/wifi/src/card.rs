@@ -7,12 +7,15 @@
 
 use quartz_rtw89::assoc::{self, Peer, Session, TxKey};
 use quartz_rtw89::channel::{Band, Channel};
+use quartz_rtw89::efuse::Tssi;
 use quartz_rtw89::radio::{self, Started};
+use quartz_rtw89::rfk;
 use quartz_rtw89::rx::{self, Packet};
 use quartz_rtw89::scan::{self, Network, Networks};
 use quartz_rtw89::sme::{Sme, State, Step, Target, Why};
 use quartz_rtw89::station::{Buffer, Heard, Link};
-use quartz_rtw89::tx::{Cipher, Kind, Security};
+use quartz_rtw89::tssi::Track;
+use quartz_rtw89::tx::{self, Cipher, Kind, Security};
 use quartz_rtw89::txpwr::Power;
 use quartz_rtw89::wlan::{self, AssocRequest, Ccmp, DataHeader, Leave};
 use quartz_rtw89::{Dma, Error, Host, pci};
@@ -45,6 +48,30 @@ pub enum News {
     /// Une commande à la carte a échoué à cette étape.
     Broken(&'static str, Error),
 }
+
+/// Compteurs des trames de données, pour le journal.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Counters {
+    /// Trames de données du point d'accès entendues, quelle que soit leur
+    /// adresse.
+    pub heard: u32,
+    /// Trames de données reçues pendant l'association.
+    pub received: u32,
+    /// Dont EAPOL (poignée de main WPA2).
+    pub received_eapol: u32,
+    /// Trames de données reçues mais refusées (mal formées, non
+    /// déchiffrées).
+    pub refused: u32,
+    /// Trames de données confiées à la carte.
+    pub sent: u32,
+    /// Dont EAPOL.
+    pub sent_eapol: u32,
+    /// Trames que la carte n'a pas prises.
+    pub not_sent: u32,
+}
+
+/// Type Ethernet d'EAPOL.
+const ETH_P_PAE: [u8; 2] = [0x88, 0x8E];
 
 /// Les trames Ethernet reçues, en attente du client.
 struct Queue {
@@ -105,6 +132,30 @@ impl Queue {
     }
 }
 
+/// Ce que les calibrations RF d'un canal demandent : les valeurs TSSI de
+/// l'efuse, la table thermique du micrologiciel, l'état entre deux appels
+/// et la bande du dernier canal réglé.
+pub struct Rf {
+    /// Valeurs TSSI de l'efuse.
+    pub tssi: Tssi,
+    /// Table thermique (élément du micrologiciel, sinon celle de Linux).
+    pub track: Track,
+    state: rfk::State,
+    band: Option<Band>,
+}
+
+impl Rf {
+    /// Rien encore de calibré.
+    pub const fn new(tssi: Tssi, track: Track) -> Self {
+        Self {
+            tssi,
+            track,
+            state: rfk::State::new(),
+            band: None,
+        }
+    }
+}
+
 /// La carte ouverte et ce qu'elle sert ; `'f` : le fichier du
 /// micrologiciel, d'où viennent les tables de puissance.
 pub struct Card<'f, D> {
@@ -114,6 +165,7 @@ pub struct Card<'f, D> {
     buffer: Buffer,
     started: Started,
     power: Option<Power<'f>>,
+    rf: Rf,
     mac: [u8; 6],
     networks: Networks,
     scanned: bool,
@@ -124,6 +176,7 @@ pub struct Card<'f, D> {
     pn: u64,
     seq: u16,
     queue: Queue,
+    counters: Counters,
     /// Dernier signal entendu, pour le rapport de débit (2 × (dBm + 110)).
     rssi: u8,
     news: Option<News>,
@@ -148,6 +201,7 @@ impl<'f, D: Host + Dma> Card<'f, D> {
         link: Link,
         started: Started,
         power: Option<Power<'f>>,
+        rf: Rf,
         mac: [u8; 6],
     ) -> Self {
         Self {
@@ -156,6 +210,7 @@ impl<'f, D: Host + Dma> Card<'f, D> {
             buffer: [0; pci::RX_BUFFER_BYTES],
             started,
             power,
+            rf,
             mac,
             networks: Networks::new(),
             scanned: false,
@@ -166,6 +221,15 @@ impl<'f, D: Host + Dma> Card<'f, D> {
             pn: 0,
             seq: 0,
             queue: Queue::new(),
+            counters: Counters {
+                heard: 0,
+                received: 0,
+                received_eapol: 0,
+                refused: 0,
+                sent: 0,
+                sent_eapol: 0,
+                not_sent: 0,
+            },
             rssi: 0,
             news: None,
         }
@@ -174,6 +238,12 @@ impl<'f, D: Host + Dma> Card<'f, D> {
     /// L'adresse de la carte.
     pub const fn mac(&self) -> [u8; 6] {
         self.mac
+    }
+
+    /// Les compteurs des trames de données, et les rapports de
+    /// libération de la carte (acquittées, perdues).
+    pub const fn counters(&self) -> (Counters, tx::Released) {
+        (self.counters, self.link.released())
     }
 
     /// Ce qui est arrivé depuis la dernière question.
@@ -189,6 +259,7 @@ impl<'f, D: Host + Dma> Card<'f, D> {
             return Err(Error::Unsupported);
         }
         let mut networks = Networks::new();
+        rfk::scan(&mut self.dev, true);
         let result = self.link.scan_active(
             &mut self.dev,
             &mut self.buffer,
@@ -198,6 +269,7 @@ impl<'f, D: Host + Dma> Card<'f, D> {
                 networks.add(network);
             },
         );
+        rfk::scan(&mut self.dev, false);
         self.networks = networks;
         self.scanned = true;
         result.map(|()| self.networks.len())
@@ -250,6 +322,7 @@ impl<'f, D: Host + Dma> Card<'f, D> {
             &channel,
         )?;
         self.link.set_band(band);
+        self.calibrate(&channel);
         let bss = assoc::Bss {
             bssid: network.bssid,
             band,
@@ -271,6 +344,27 @@ impl<'f, D: Host + Dma> Card<'f, D> {
         );
         self.act(step, now);
         Ok(())
+    }
+
+    /// Les calibrations RF du canal (`rtw89_chip_rfk_channel`, avant
+    /// l'authentification comme Linux), précédées de celles d'un
+    /// changement de bande ; un échec est dit, sans arrêter l'association,
+    /// comme Linux.
+    fn calibrate(&mut self, channel: &Channel) {
+        let rf = &mut self.rf;
+        if rf.band != Some(channel.band()) {
+            if let Err(error) =
+                rfk::band_changed(&mut self.dev, &mut rf.state, channel, &rf.tssi, &rf.track)
+            {
+                self.news = Some(News::Broken("band calibration", error));
+            }
+            rf.band = Some(channel.band());
+        }
+        if let Err(failed) =
+            rfk::channel(&mut self.dev, &mut rf.state, channel, &rf.tssi, &rf.track)
+        {
+            self.news = Some(News::Broken("channel calibration", failed.error));
+        }
     }
 
     /// Quitte le point d'accès : désauthentification, clés et tables
@@ -363,6 +457,11 @@ impl<'f, D: Host + Dma> Card<'f, D> {
             .transmit(&mut self.dev, frame, Kind::Data { tid: 0 }, security)
         {
             Ok(()) => {
+                self.counters.sent = self.counters.sent.wrapping_add(1);
+                if eth.get(12..14) == Some(&ETH_P_PAE[..]) {
+                    self.counters.sent_eapol = self.counters.sent_eapol.wrapping_add(1);
+                    eapol_line(b"wifi: eapol out", frame, eth);
+                }
                 if ccmp.is_some() {
                     self.pn = self.pn.wrapping_add(1);
                 }
@@ -373,7 +472,10 @@ impl<'f, D: Host + Dma> Card<'f, D> {
                 self.poll(0);
                 Sent::Full
             }
-            Err(_) => Sent::Failed,
+            Err(_) => {
+                self.counters.not_sent = self.counters.not_sent.wrapping_add(1);
+                Sent::Failed
+            }
         }
     }
 
@@ -429,8 +531,15 @@ impl<'f, D: Host + Dma> Card<'f, D> {
             return;
         };
         let to_us = frame.get(4..10) == Some(&self.mac[..]);
+        // Adresse de groupe (diffusion, multidiffusion : DHCP, ARP), sauf
+        // nos propres trames que le point d'accès renvoie à tous.
+        let group = frame.get(4).is_some_and(|first| first & 1 != 0)
+            && frame.get(16..22) != Some(&self.mac[..]);
         let from_ap = frame.get(10..16) == Some(&target.bssid[..]);
-        if !to_us && frame.get(4) != Some(&0xFF) {
+        if from_ap && frame.first().is_some_and(|fc| fc & 0x0C == 0x08) {
+            self.counters.heard = self.counters.heard.wrapping_add(1);
+        }
+        if !to_us && !group {
             return;
         }
         if !from_ap {
@@ -455,13 +564,25 @@ impl<'f, D: Host + Dma> Card<'f, D> {
                 None => None,
             },
             0xC0 | 0xA0 => wlan::parse_leave(frame)
-                .filter(|left| left.to == self.mac)
+                .filter(|left| left.to == self.mac || left.to == [0xFF; 6])
                 .and_then(|left| self.sme.deauthenticated(left.from, left.reason)),
             _ if fc & 0x0C == 0x08 => {
-                if matches!(self.sme.state(), State::Associated { .. }) && to_us {
+                if matches!(self.sme.state(), State::Associated { .. }) {
                     let mut eth = [0; ETHERNET_MAX];
                     if let Ok(received) = wlan::to_ethernet(frame, decrypted, &mut eth) {
+                        self.counters.received = self.counters.received.wrapping_add(1);
+                        if eth.get(12..14) == Some(&ETH_P_PAE[..]) {
+                            self.counters.received_eapol =
+                                self.counters.received_eapol.wrapping_add(1);
+                            eapol_line(
+                                b"wifi: eapol in",
+                                frame,
+                                eth.get(..received.len).unwrap_or(&[]),
+                            );
+                        }
                         self.queue.push(eth.get(..received.len).unwrap_or(&[]));
+                    } else {
+                        self.counters.refused = self.counters.refused.wrapping_add(1);
                     }
                 }
                 None
@@ -558,6 +679,34 @@ impl<'f, D: Host + Dma> Card<'f, D> {
         }
         self.dev
     }
+}
+
+/// Une trame EAPOL au journal, sans rien de secret : numéro de séquence
+/// 802.11 et bit de répétition, informations de clé, compteur de rejeu.
+fn eapol_line(what: &[u8], frame: &[u8], eth: &[u8]) {
+    let be = |at: usize, len: usize| {
+        eth.get(at..at.saturating_add(len)).map_or(0, |bytes| {
+            bytes.iter().fold(0_u64, |acc, b| acc << 8 | u64::from(*b))
+        })
+    };
+    let seq = frame
+        .get(22..24)
+        .and_then(|b| <[u8; 2]>::try_from(b).ok())
+        .map_or(0, |b| u64::from(u16::from_le_bytes(b) >> 4));
+    let retry = frame.get(1).map_or(0, |flags| u64::from(flags >> 3 & 1));
+    quartz_rt::Line::new()
+        .text(what)
+        .text(b" seq ")
+        .decimal(seq)
+        .text(b" retry ")
+        .decimal(retry)
+        .text(b" info ")
+        .decimal(be(19, 2))
+        .text(b" replay ")
+        .decimal(be(23, 8))
+        .text(b" len ")
+        .decimal(eth.len() as u64)
+        .say();
 }
 
 /// Un réseau vu, sous la forme du protocole des trames.

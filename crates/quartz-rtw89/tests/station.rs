@@ -265,5 +265,9 @@ fn frames_sent_through_the_link_come_back_while_it_receives() {
         while link.receive(&mut sim, &mut buffer).unwrap().is_some() {}
     }
     assert_eq!(link.in_flight(), (0, 0));
+    // Les rapports s'additionnent : toutes acquittées, aucune perdue.
+    let released = link.released();
+    assert_eq!(released.acked, 3 * u16::from(tx::MGMT_SLOTS));
+    assert_eq!(released.failed, 0);
     link.set_band(quartz_rtw89::channel::Band::Band5G);
 }

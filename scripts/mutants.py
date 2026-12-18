@@ -447,6 +447,13 @@ MUTANTS = [
     ("quartz-wire", "src/wifi.rs", "            || padding.iter().any(|byte| *byte != 0)\n", ""),
     ("quartz-wire", "src/frames.rs", "                    index @ 1..=3,", "                    index @ 0..=3,"),
     ("quartz-wire", "src/frames.rs", "([OP_SCAN..=OP_KEYS, ..], 0) if !self.wifi => Action::Reply(status(STATUS_BAD_REQUEST)),", ""),
+    # Calibrations d'un canal (0.27.0).
+    ("quartz-rtw89", "src/rfk.rs", "if report.late() {", "if false {"),
+    ("quartz-rtw89", "src/rfk.rs", "report.iqk_timeout = iqk.late;", "report.iqk_timeout = false;"),
+    ("quartz-rtw89", "src/rfk.rs", "report.dpk_timeout = dpk.late;", "report.dpk_timeout = false;"),
+    ("quartz-rtw89", "src/tssi.rs", "if bitmap & NEEDED_TYPES != NEEDED_TYPES {", "if false {"),
+    ("quartz-rtw89", "src/tssi.rs", "if thermal == 0xff {", "if false {"),
+    ("quartz-rtw89", "src/station.rs", "self.released.acked = self.released.acked.wrapping_add(released.acked);", ""),
 ]
 
 

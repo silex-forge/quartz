@@ -12,32 +12,51 @@
 // rtw89 de Linux, sous « GPL-2.0 OR BSD-3-Clause », pris ici sous
 // BSD-3-Clause.
 // Copyright(c) 2019-2026 Realtek Corporation
-//! Calibrations RF faites une fois à l'initialisation
-//! (`rtw8851b_rfk_init`, rtw8851b.c:1754), chemin A et PHY 0 seuls : la
-//! RTL8851B n'a qu'une radio.
+// Portage aussi de rtw8851b.c (rtw8851b_rfk_channel,
+// rtw8851b_rfk_band_changed, rtw8851b_rfk_scan) : les calibrations de
+// chaque canal, dont le détail est dans iqk.rs, tssi.rs et dpk.rs.
+//! Calibrations RF, chemin A et PHY 0 seuls : la RTL8851B n'a qu'une
+//! radio. Toutes sont faites par le pilote, aucune par le micrologiciel.
 //!
-//! Ordre de Linux : `lck_init` (rien à écrire), `dpk_init`, `aack`, `rck`,
-//! `dack` (avec l'ADDCK), `rx_dck`. Toutes sont faites par le pilote,
-//! aucune par le micrologiciel.
+//! - [`init`] : une fois à l'initialisation (`rtw8851b_rfk_init`,
+//!   rtw8851b.c:1754). Ordre de Linux : `lck_init` (rien à écrire),
+//!   `dpk_init`, `aack`, `rck`, `dack` (avec l'ADDCK), `rx_dck`.
+//! - [`band_changed`] : au premier réglage d'un canal et à chaque
+//!   changement de bande (`rtw8851b_rfk_band_changed`, la TSSI de la
+//!   bande).
+//! - [`channel`] : avant de rejoindre un BSS (`rtw8851b_rfk_channel`) :
+//!   DCK RX, IQK, TSSI, DPK.
+//! - [`scan`] : au début et à la fin d'un balayage
+//!   (`rtw8851b_rfk_scan`).
 //!
 //! Linux ne fait que journaliser une attente échue, puis continue. Ici, la
-//! suite est faite jusqu'au bout de la même façon, et [`init`] rend
-//! [`Error::Timeout`] à la fin si une attente a échoué : la puce est dans
-//! l'état où Linux la laisse.
+//! suite est faite jusqu'au bout de la même façon, et l'erreur
+//! ([`Error::Timeout`]) est rendue à la fin : la puce est dans l'état où
+//! Linux la laisse.
 //!
 //! Non porté :
-//! - `rtw89_btc_ntfy_wl_rfk` (coexistence Bluetooth, avant et après
-//!   `rx_dck`) : notification au micrologiciel ;
+//! - la coexistence Bluetooth : `rtw89_btc_ntfy_wl_rfk` autour de chaque
+//!   calibration (tableau de bord Wi-Fi vers Bluetooth et politique, par
+//!   H2C), `rtw89_btc_ntfy_conn_rfk` (un drapeau du pilote) et
+//!   `rtw89_btc_ntfy_preserve_bt_time` (attente de 30 ms si un casque A2DP
+//!   est connecté). L'antenne est laissée au Wi-Fi
+//!   ([`crate::mac_init::coex_wifi`]) et le Bluetooth n'est pas utilisé ;
 //! - `rtw89_chip_stop_sch_tx` et `rtw89_chip_resume_sch_tx` autour de
-//!   `rx_dck` : micrologiciel prêt, `rtw89_set_hw_sch_tx_en` passe par une
-//!   H2C (`rtw89_hw_sch_tx_en_h2c`). Rien n'émet à l'initialisation ;
-//! - les lectures qui ne servent qu'au journal, et l'état de `lck_init`
-//!   (moyenne thermique pour `lck_track`).
+//!   `rx_dck`, de l'IQK et de la DPK : micrologiciel prêt,
+//!   `rtw89_set_hw_sch_tx_en` passe par une H2C
+//!   (`rtw89_hw_sch_tx_en_h2c`). Rien n'émet à l'initialisation ni avant
+//!   l'authentification ; à refaire avant un changement de canal en
+//!   cours d'association ;
+//! - les lectures qui ne servent qu'au journal, l'état de `lck_init`
+//!   (moyenne thermique pour `lck_track`) et le suivi périodique
+//!   (`rtw8851b_rfk_track` : `_dpk_track`, `lck_track`).
 
-use crate::io;
+use crate::channel::Channel;
+use crate::efuse::Tssi;
 use crate::phy::{phy_read32_mask, phy_write32, phy_write32_mask, read_rf, write_rf};
 use crate::phy_regs::*;
-use crate::{Error, Host};
+use crate::tssi::Track;
+use crate::{Error, Host, dpk, io, iqk};
 
 /// `RF_RX` (rtw8851b_rfk.c:82), mode RF de réception.
 const RF_RX: u32 = 0x3;
@@ -59,7 +78,8 @@ pub fn init<H: Host>(host: &mut H) -> Result<(), Error> {
     let aack = aack(host)?;
     let rck = rck(host)?;
     let dack = dack(host)?;
-    let rx_dck = rx_dck(host)?;
+    // rtw8851b_rfk_init pose is_tssi_mode à faux.
+    let rx_dck = rx_dck(host, false)?;
     if aack && rck && dack && rx_dck {
         Ok(())
     } else {
@@ -71,7 +91,7 @@ pub fn init<H: Host>(host: &mut H) -> Result<(), Error> {
 
 /// Lectures de `read_poll_timeout_atomic(…, interval, timeout, …)` :
 /// une toutes les `interval` µs jusqu'à `timeout` compris.
-const fn tries(interval: u32, timeout: u32) -> u32 {
+pub(crate) const fn tries(interval: u32, timeout: u32) -> u32 {
     match timeout.checked_div(interval) {
         Some(n) => n.saturating_add(1),
         None => 1,
@@ -79,7 +99,12 @@ const fn tries(interval: u32, timeout: u32) -> u32 {
 }
 
 /// `read_poll_timeout_atomic` : vrai si `ready` l'a dit à temps.
-fn poll<H, F>(host: &mut H, interval: u32, timeout: u32, mut ready: F) -> Result<bool, Error>
+pub(crate) fn poll<H, F>(
+    host: &mut H,
+    interval: u32,
+    timeout: u32,
+    mut ready: F,
+) -> Result<bool, Error>
 where
     H: Host,
     F: FnMut(&mut H) -> Result<bool, Error>,
@@ -129,9 +154,11 @@ fn poll_bb_bit<H: Host>(host: &mut H, addr: u32, bit: u32) -> Result<bool, Error
 
 /// Une ligne d'une table de calibration (`struct rtw89_reg5_def`).
 #[derive(Clone, Copy)]
-enum Def {
+pub(crate) enum Def {
     /// `RTW89_DECL_RFK_WM` : champ d'un registre BB.
     Wm(u32, u32, u32),
+    /// `RTW89_DECL_RFK_WRF` : champ d'un registre RF du chemin A.
+    Wrf(u32, u32, u32),
     /// `RTW89_DECL_RFK_DELAY` : attente en µs.
     Delay(u32),
 }
@@ -189,14 +216,21 @@ const DACK_MANUAL_OFF_DEFS: [Def; 3] = [
     Def::Wm(0xc224, 0x1, 0x0),
 ];
 
-/// `rtw89_rfk_parser` (phy.c:8472), lignes `WM` et `DELAY` seules.
-fn parse<H: Host>(host: &mut H, defs: &[Def]) {
+/// `rtw89_rfk_parser` (phy.c:8472), lignes `WM`, `WRF` et `DELAY`.
+///
+/// # Errors
+///
+/// Celles de [`write_rf`] : une ligne `WRF` dont le bus SWSI reste occupé
+/// arrête la table.
+pub(crate) fn parse<H: Host>(host: &mut H, defs: &[Def]) -> Result<(), Error> {
     for def in defs {
         match *def {
             Def::Wm(addr, mask, data) => phy_write32_mask(host, addr, mask, data),
+            Def::Wrf(addr, mask, data) => write_rf(host, addr, mask, data)?,
             Def::Delay(us) => host.pause(us),
         }
     }
+    Ok(())
 }
 
 // --- dpk_init, aack, rck --------------------------------------------------
@@ -287,7 +321,7 @@ const fn low8(value: u32) -> u8 {
 fn dack<H: Host>(host: &mut H) -> Result<bool, Error> {
     let mut dack = Dack::default();
     let drck = drck(host)?;
-    parse(host, &DACK_MANUAL_OFF_DEFS);
+    parse(host, &DACK_MANUAL_OFF_DEFS)?;
     write_rf(host, RR_MOD, RFREG_MASK, 0x3_37e1)?;
     write_rf(host, RR_RSV1, RR_RSV1_RST, 0x0)?;
 
@@ -358,14 +392,14 @@ fn dack_s0_done<H: Host>(host: &mut H) -> bool {
 
 /// `_dack_s0` (rtw8851b_rfk.c:481), seul appel de `_dack`.
 fn dack_s0<H: Host>(host: &mut H, dack: &mut Dack) -> Result<bool, Error> {
-    parse(host, &DACK_S0_1_DEFS);
+    parse(host, &DACK_S0_1_DEFS)?;
     // _dack_reset (240)
     phy_write32_mask(host, R_DCOF0, B_DCOF0_RST, 0x0);
     phy_write32_mask(host, R_DCOF0, B_DCOF0_RST, 0x1);
     phy_write32_mask(host, R_DCOF1, B_DCOF1_S, 0x1);
     // « [DACK]S0 DACK timeout »
     let in_time = poll(host, 1, 10_000, |host| Ok(dack_s0_done(host)))?;
-    parse(host, &DACK_S0_2_DEFS);
+    parse(host, &DACK_S0_2_DEFS)?;
     dack_backup_s0(host, dack);
     for index in 0..2 {
         dack_reload_by_path(host, dack, index);
@@ -438,7 +472,7 @@ const fn dadck_code(dc: u32) -> u8 {
 
 /// `_new_dadck` (rtw8851b_rfk.c:427) : décalage continu des CNA.
 fn new_dadck<H: Host>(host: &mut H, dack: &mut Dack) -> Result<bool, Error> {
-    parse(host, &DADCK_SETUP_DEFS);
+    parse(host, &DADCK_SETUP_DEFS)?;
     // « [DACK]S0 DADCK timeout »
     let in_time = poll_bb_bit(host, R_ADDCKR0, 0x1)?;
 
@@ -452,7 +486,7 @@ fn new_dadck<H: Host>(host: &mut H, dack: &mut Dack) -> Result<bool, Error> {
     phy_write32_mask(host, R_DACKN0_CTL, B_DACKN0_V, u32::from(ic));
     phy_write32_mask(host, R_DACKN1_CTL, B_DACKN1_V, u32::from(qc));
 
-    parse(host, &DADCK_POST_DEFS);
+    parse(host, &DADCK_POST_DEFS)?;
     Ok(in_time)
 }
 
@@ -460,34 +494,40 @@ fn new_dadck<H: Host>(host: &mut H, dack: &mut Dack) -> Result<bool, Error> {
 
 /// `rtw8851b_rx_dck` (rtw8851b_rfk.c:3435) pour la PHY 0, sans la
 /// coexistence ni l'arrêt de l'émission (voir le module) : décalage
-/// continu de la réception.
-fn rx_dck<H: Host>(host: &mut H) -> Result<bool, Error> {
+/// continu de la réception. `tssi_mode` : `rtwdev->is_tssi_mode[RF_PATH_A]`.
+fn rx_dck<H: Host>(host: &mut H, tssi_mode: bool) -> Result<bool, Error> {
     let rx_mode = wait_rx_mode(host)?;
-    let dck = rx_dck_path_a(host)?;
+    let dck = rx_dck_path_a(host, tssi_mode)?;
     Ok(rx_mode && dck)
 }
 
 /// `_wait_rx_mode` (rtw8851b_rfk.c:221), `kpath` = `RF_A` : attend que la
 /// radio ne soit plus en émission (mode 2).
-fn wait_rx_mode<H: Host>(host: &mut H) -> Result<bool, Error> {
+pub(crate) fn wait_rx_mode<H: Host>(host: &mut H) -> Result<bool, Error> {
     poll(host, 2, 5000, |host| {
         Ok(read_rf(host, RR_MOD, RR_MOD_MASK)? != 2)
     })
 }
 
-/// `_rx_dck` (rtw8851b_rfk.c:633), `is_tssi_mode` faux (posé par
-/// `rtw8851b_rfk_init`), une seule radio.
-fn rx_dck_path_a<H: Host>(host: &mut H) -> Result<bool, Error> {
+/// `_rx_dck` (rtw8851b_rfk.c:633), une seule radio : le suivi TSSI est
+/// suspendu pendant la mesure si la TSSI est en marche.
+fn rx_dck_path_a<H: Host>(host: &mut H, tssi_mode: bool) -> Result<bool, Error> {
     let rf_reg5 = read_rf(host, RR_RSV1, RFREG_MASK)?;
+    if tssi_mode {
+        phy_write32_mask(host, R_P0_TSSI_TRK, B_P0_TSSI_TRK_EN, 0x1);
+    }
     write_rf(host, RR_RSV1, RR_RSV1_RST, 0x0)?;
     write_rf(host, RR_MOD, RR_MOD_MASK, RF_RX)?;
     let in_time = set_rx_dck(host, RF_RX)?;
     write_rf(host, RR_RSV1, RFREG_MASK, rf_reg5)?;
+    if tssi_mode {
+        phy_write32_mask(host, R_P0_TSSI_TRK, B_P0_TSSI_TRK_EN, 0x0);
+    }
     Ok(in_time)
 }
 
 /// `_set_rx_dck` (rtw8851b_rfk.c:613).
-fn set_rx_dck<H: Host>(host: &mut H, rf_mode: u32) -> Result<bool, Error> {
+pub(crate) fn set_rx_dck<H: Host>(host: &mut H, rf_mode: u32) -> Result<bool, Error> {
     write_rf(host, RR_DCK, RR_DCK_LV, 0x0)?;
     write_rf(host, RR_DCK, RR_DCK_LV, 0x1)?;
     let in_time = poll_rf(host, RR_DCK, 0x100, 2, 2000)?;
@@ -506,4 +546,155 @@ fn rxbb_ofst_swap<H: Host>(host: &mut H, rf_mode: u32) -> Result<(), Error> {
     write_rf(host, RR_LUTWD0, RFREG_MASK, val)?;
     write_rf(host, RR_LUTWE2, RR_LUTWE2_DIS, 0x0)?;
     Ok(())
+}
+
+// --- Calibrations de chaque canal (rtw8851b_rfk_channel) --------------------
+
+/// Ce que les calibrations gardent d'un appel à l'autre :
+/// `rtwdev->is_tssi_mode[RF_PATH_A]`, faux à l'initialisation ([`init`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct State {
+    tssi_mode: bool,
+}
+
+impl State {
+    /// L'état après [`init`] : TSSI arrêtée.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { tssi_mode: false }
+    }
+
+    /// Vrai si la TSSI est en marche (posé par [`channel`] et
+    /// [`band_changed`]).
+    #[must_use]
+    pub const fn tssi_mode(&self) -> bool {
+        self.tssi_mode
+    }
+}
+
+/// Ce que les calibrations d'un canal laissent savoir, pour le journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Report {
+    /// Le DCK RX n'a pas fini à temps.
+    pub rx_dck_timeout: bool,
+    /// Une mesure de l'IQK n'a pas fini à temps.
+    pub iqk_timeout: bool,
+    /// Une mesure de la DPK n'a pas fini à temps.
+    pub dpk_timeout: bool,
+    /// L'IQK de l'émission a échoué : correction à bande étroite gardée.
+    pub iqk_tx_fail: bool,
+    /// L'IQK de la réception a échoué : correction à bande étroite gardée.
+    pub iqk_rx_fail: bool,
+    /// La DPK a échoué : la prédistorsion reste coupée sur ce canal.
+    pub dpk_fail: bool,
+    /// `path_ok` de la DPK (jeux de coefficients valides).
+    pub dpk_path_ok: u8,
+}
+
+impl Report {
+    /// Vrai si une attente a échoué.
+    #[must_use]
+    pub const fn late(&self) -> bool {
+        self.rx_dck_timeout || self.iqk_timeout || self.dpk_timeout
+    }
+}
+
+/// [`channel`] n'est pas allé au bout, ou une calibration n'a pas fini à
+/// temps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Failed {
+    /// [`Error::Timeout`] : une attente a échoué (voir [`Report::late`])
+    /// ou le bus SWSI est resté occupé ; [`Error::Absent`] sans carte.
+    pub error: Error,
+    /// Ce qui a été fait jusque-là.
+    pub report: Report,
+}
+
+/// Calibrations RF d'un canal (`rtw8851b_rfk_channel`, rtw8851b.c:1767),
+/// PHY 0 : DCK RX, IQK, TSSI puis DPK, chemin A, canal de 20 MHz.
+///
+/// Linux les fait pour une station quand mac80211 ajoute le point d'accès
+/// (`rtw89_core_sta_link_add`, core.c:5765), donc avant
+/// l'authentification et l'association, une fois le canal réglé
+/// ([`crate::channel::set_channel`]) et [`band_changed`] fait.
+///
+/// `tssi` vient de l'efuse ([`crate::efuse::tssi`]), `track` du fichier du
+/// micrologiciel ou de [`crate::tssi::Track::DEFAULT`].
+///
+/// Comme dans Linux, une calibration qui n'a pas fini à temps n'arrête
+/// pas les suivantes : tout est fait, puis l'erreur est rendue. Une
+/// erreur du bus arrête tout.
+///
+/// Ni la coexistence Bluetooth (`rtw89_btc_ntfy_conn_rfk`,
+/// `rtw89_btc_ntfy_wl_rfk`, `rtw89_btc_ntfy_preserve_bt_time`) ni l'arrêt
+/// de l'émission (`rtw89_chip_stop_sch_tx`) ne sont faits : voir le
+/// module.
+///
+/// # Errors
+///
+/// [`Failed`], avec ce qui a été mesuré.
+pub fn channel<H: Host>(
+    host: &mut H,
+    state: &mut State,
+    channel: &Channel,
+    tssi: &Tssi,
+    track: &Track,
+) -> Result<Report, Failed> {
+    let mut report = Report::default();
+    let bus = |report: Report| move |error| Failed { error, report };
+
+    let rx_dck = rx_dck(host, state.tssi_mode).map_err(bus(report))?;
+    report.rx_dck_timeout = !rx_dck;
+
+    let iqk = iqk::iqk(host, channel).map_err(bus(report))?;
+    report.iqk_timeout = iqk.late;
+    report.iqk_tx_fail = iqk.tx_fail;
+    report.iqk_rx_fail = iqk.rx_fail;
+
+    crate::tssi::tssi(host, channel, tssi, track).map_err(bus(report))?;
+    state.tssi_mode = true;
+
+    let dpk = dpk::dpk(host, channel, state.tssi_mode).map_err(bus(report))?;
+    report.dpk_timeout = dpk.late;
+    report.dpk_fail = dpk.fail;
+    report.dpk_path_ok = dpk.path_ok;
+
+    if report.late() {
+        Err(Failed {
+            error: Error::Timeout,
+            report,
+        })
+    } else {
+        Ok(report)
+    }
+}
+
+/// Réglages TSSI de la bande (`rtw8851b_rfk_band_changed`, rtw8851b.c:1785,
+/// soit `rtw8851b_tssi_scan`), PHY 0. Linux l'appelle à la fin de
+/// `__rtw89_set_channel` (core.c:598) au premier réglage d'un canal, puis
+/// à chaque changement de bande, après `rtw89_btc_ntfy_switch_band`.
+///
+/// # Errors
+///
+/// [`Error::Timeout`] si le bus SWSI reste occupé, [`Error::Absent`] sans
+/// carte. Rien n'y est attendu.
+pub fn band_changed<H: Host>(
+    host: &mut H,
+    state: &mut State,
+    channel: &Channel,
+    tssi: &Tssi,
+    track: &Track,
+) -> Result<(), Error> {
+    crate::tssi::tssi_scan(host, channel, tssi, track)?;
+    state.tssi_mode = true;
+    Ok(())
+}
+
+/// Début (`start`) ou fin d'un balayage (`rtw8851b_rfk_scan`,
+/// rtw8851b.c:1792, soit `rtw8851b_wifi_scan_notify`), PHY 0. Linux
+/// l'appelle dans `rtw89_core_scan_start` (core.c:7075) et
+/// `rtw89_core_scan_complete` (core.c:7104). Rien au début ; à la fin, le
+/// décalage de puissance TSSI reprend sa valeur d'origine.
+pub fn scan<H: Host>(host: &mut H, start: bool) {
+    crate::tssi::scan_notify(host, start);
 }

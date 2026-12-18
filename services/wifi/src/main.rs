@@ -48,6 +48,7 @@ use quartz_rtw89::firmware::{self, Image};
 use quartz_rtw89::scan::{Network, Security};
 use quartz_rtw89::sme::Why;
 use quartz_rtw89::station::{self, Heard, Link};
+use quartz_rtw89::tssi::Track;
 use quartz_rtw89::txpwr::Power;
 use quartz_rtw89::{Chip, Dma, Error, Host, efuse, fwdl, identify, pci, power, radio};
 use quartz_wire::Call;
@@ -329,7 +330,7 @@ fn open(mut registers: Registers, file: Option<&[u8]>) -> Option<(Card<'_, Regis
         Ok(commands) => {
             say(b"wifi: firmware running\n");
             match info {
-                Some(info) => listen(&mut registers, Link::new(commands), file, &info, chip),
+                Some((info, _)) => listen(&mut registers, Link::new(commands), file, &info, chip),
                 None => None,
             }
         }
@@ -342,13 +343,22 @@ fn open(mut registers: Registers, file: Option<&[u8]>) -> Option<(Card<'_, Regis
             None
         }
     };
-    match opened {
-        Some((link, started, mac)) => {
-            let power = info.and_then(|info| Power::new(file, info.rfe_type, info.country).ok());
+    // `listen` ne réussit qu'avec l'efuse lu.
+    match opened.zip(info) {
+        Some(((link, started, mac), (info, tssi))) => {
+            let power = Power::new(file, info.rfe_type, info.country).ok();
             if power.is_none() {
                 say(b"wifi: no transmit power tables\n");
             }
-            Some((Card::new(registers, link, started, power, mac), chip))
+            // La table thermique de l'élément du micrologiciel (`aid` 0 sur
+            // les puces AX), sinon celle de Linux.
+            let track = firmware::elements_start(file)
+                .ok()
+                .flatten()
+                .and_then(|start| Track::from_firmware(file, start, 0).ok().flatten())
+                .unwrap_or(Track::DEFAULT);
+            let rf = card::Rf::new(tssi, track);
+            Some((Card::new(registers, link, started, power, rf, mac), chip))
         }
         None => {
             stop_dma(&mut registers);
@@ -474,6 +484,31 @@ fn scan(card: &mut Card<'_, Registers>) -> bool {
     card.found().is_some()
 }
 
+/// Les compteurs des trames de données, au journal.
+fn counters(card: &Card<'_, Registers>) {
+    let (data, released) = card.counters();
+    Line::new()
+        .text(b"wifi: data heard ")
+        .decimal(u64::from(data.heard))
+        .text(b", in ")
+        .decimal(u64::from(data.received))
+        .text(b" (eapol ")
+        .decimal(u64::from(data.received_eapol))
+        .text(b", bad ")
+        .decimal(u64::from(data.refused))
+        .text(b"), out ")
+        .decimal(u64::from(data.sent))
+        .text(b" (eapol ")
+        .decimal(u64::from(data.sent_eapol))
+        .text(b", bad ")
+        .decimal(u64::from(data.not_sent))
+        .text(b"), acked ")
+        .decimal(u64::from(released.acked))
+        .text(b", lost ")
+        .decimal(u64::from(released.failed))
+        .say();
+}
+
 /// Ce que le journal dit de l'association.
 fn tell(card: &mut Card<'_, Registers>) {
     match card.news() {
@@ -482,6 +517,7 @@ fn tell(card: &mut Card<'_, Registers>) {
             .decimal(u64::from(aid))
             .say(),
         Some(News::Failed(why)) => {
+            counters(card);
             let line = Line::new().text(b"wifi: association ended (");
             match why {
                 Why::AuthTimeout => line.text(b"no authentication answer"),
@@ -742,7 +778,7 @@ fn recognize(file: &[u8], chip: Chip) -> Option<Image<'_>> {
 }
 
 /// Lit l'efuse et écrit l'adresse MAC et le type de façade radio.
-fn read_efuse(registers: &mut Registers) -> Option<efuse::Info> {
+fn read_efuse(registers: &mut Registers) -> Option<(efuse::Info, efuse::Tssi)> {
     let mut physical = [0u8; efuse::PHYSICAL_SIZE];
     let mut logical = [0xFFu8; efuse::LOGICAL_SIZE];
     let decoded = efuse::read(registers, 0, &mut physical)
@@ -756,6 +792,18 @@ fn read_efuse(registers: &mut Registers) -> Option<efuse::Info> {
         return None;
     }
     let info = efuse::info(&logical);
+    // La zone phycap (ajustements d'usine de la TSSI), lue par le même
+    // accès ; illisible, elle compte pour vierge.
+    let mut phycap = [0xFFu8; efuse::PHYCAP_SIZE];
+    if let Err(error) = efuse::read(registers, efuse::PHYCAP_ADDR, &mut phycap) {
+        phycap.fill(0xFF);
+        Line::new()
+            .text(b"wifi: phycap not read (")
+            .text(why(error))
+            .text(b")")
+            .say();
+    }
+    let tssi = efuse::tssi(&logical, &phycap);
     let mut line = Line::new().text(b"wifi: address ");
     for (index, byte) in info.mac.iter().enumerate() {
         if index > 0 {
@@ -768,7 +816,7 @@ fn read_efuse(registers: &mut Registers) -> Option<efuse::Info> {
         .text(b", crystal ")
         .hex(info.xtal_cap)
         .say();
-    Some(info)
+    Some((info, tssi))
 }
 
 /// Laisse la MAC éteinte, toujours, avant l'arrêt du pilote.
@@ -858,6 +906,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         if now_ms() > trial_end
             && let Some((_, card, chip)) = found.take()
         {
+            counters(&card);
             say(b"wifi: trial over, card switched off\n");
             let mut registers = card.stop();
             shut(&mut registers, chip);

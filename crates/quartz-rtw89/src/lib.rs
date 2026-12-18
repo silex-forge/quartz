@@ -24,7 +24,9 @@
 //!   réception, coexistence Bluetooth qui laisse l'antenne au Wi-Fi) ;
 //! - [`elements`], [`tables`], [`gain`], [`phy`], [`channel`] : tables BB
 //!   et RF du fichier du micrologiciel, bande de base, radio, canal ;
-//! - [`rfk`] : calibrations RF de l'initialisation (`rtw8851b_rfk_init`) ;
+//! - [`rfk`] : calibrations RF de l'initialisation (`rtw8851b_rfk_init`)
+//!   et de chaque canal (`rtw8851b_rfk_channel` : DCK RX, IQK, [`tssi`],
+//!   DPK) ;
 //! - [`radio`] : de la fin du téléchargement à une carte qui écoute ;
 //! - [`h2c`], [`rx`], [`station`], [`scan`] : commandes au micrologiciel,
 //!   paquets reçus, rôle de station et balayage délégué ;
@@ -49,6 +51,7 @@
 
 pub mod assoc;
 pub mod channel;
+mod dpk;
 pub mod efuse;
 pub mod elements;
 pub mod firmware;
@@ -56,6 +59,7 @@ pub mod fwdl;
 pub mod gain;
 pub mod h2c;
 mod io;
+mod iqk;
 pub mod mac;
 pub mod mac_init;
 pub mod pci;
@@ -67,12 +71,15 @@ pub mod probe;
 pub mod radio;
 pub mod regs;
 pub mod rfk;
+pub mod rfk_regs;
+mod rfk_tables;
 pub mod rx;
 pub mod scan;
 pub mod sch;
 pub mod sme;
 pub mod station;
 pub mod tables;
+pub mod tssi;
 pub mod tx;
 pub mod txpwr;
 pub mod wlan;

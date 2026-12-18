@@ -46,6 +46,10 @@ pub struct Sim {
     pub fw_reply: Option<u8>,
     /// Commandes reçues par registres (`R_AX_H2CREG_DATA0..3`).
     pub h2c_regs: Vec<[u32; 4]>,
+    /// Lecture d'un registre de 32 bits calculée par l'essai (rapports
+    /// du moteur de calibration selon la sélection écrite) ; `None` : la
+    /// valeur rangée.
+    pub hook: Option<fn(&Sim, u32) -> Option<u32>>,
 }
 
 /// `R_AX_H2CREG_DATA0`, `R_AX_H2CREG_CTRL`, `R_AX_C2HREG_DATA0`,
@@ -72,6 +76,7 @@ impl Sim {
             waited: 0,
             fw_reply: Some(4),
             h2c_regs: Vec::new(),
+            hook: None,
         }
     }
 
@@ -121,7 +126,10 @@ impl Host for Sim {
             o if (RF_DIRECT..RF_DIRECT + 0x400).contains(&o) => {
                 self.rf_load(((o - RF_DIRECT) >> 2) as u8)
             }
-            _ => self.reg(offset),
+            _ => match self.hook.and_then(|hook| hook(self, offset)) {
+                Some(value) => value,
+                None => self.reg(offset),
+            },
         }
     }
 
