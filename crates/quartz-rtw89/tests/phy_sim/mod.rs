@@ -41,7 +41,19 @@ pub struct Sim {
     pub rf_writes: Vec<(u8, u32)>,
     /// Microsecondes attendues.
     pub waited: u64,
+    /// Réponse du micrologiciel aux commandes par registres : numéro de
+    /// la réponse, ou `None` pour un micrologiciel muet.
+    pub fw_reply: Option<u8>,
+    /// Commandes reçues par registres (`R_AX_H2CREG_DATA0..3`).
+    pub h2c_regs: Vec<[u32; 4]>,
 }
+
+/// `R_AX_H2CREG_DATA0`, `R_AX_H2CREG_CTRL`, `R_AX_C2HREG_DATA0`,
+/// `R_AX_C2HREG_CTRL`.
+pub const H2CREG_DATA0: u32 = 0x8140;
+pub const H2CREG_CTRL: u32 = 0x8160;
+pub const C2HREG_DATA0: u32 = 0x8150;
+pub const C2HREG_CTRL: u32 = 0x8164;
 
 impl Sim {
     pub fn new() -> Self {
@@ -58,6 +70,22 @@ impl Sim {
             writes: Vec::new(),
             rf_writes: Vec::new(),
             waited: 0,
+            fw_reply: Some(4),
+            h2c_regs: Vec::new(),
+        }
+    }
+
+    /// Le micrologiciel lit une commande déposée dans les registres : il
+    /// la note, libère la boîte et répond (en-tête seul, longueur 1 mot).
+    fn h2c_reg(&mut self) {
+        let words = [0, 4, 8, 12].map(|at| self.reg(H2CREG_DATA0 + at));
+        self.h2c_regs.push(words);
+        let ctrl = self.reg(H2CREG_CTRL) & !0xff;
+        self.regs.insert(H2CREG_CTRL, ctrl);
+        if let Some(id) = self.fw_reply {
+            self.regs.insert(C2HREG_DATA0, u32::from(id) | 1 << 8);
+            let ctrl = self.reg(C2HREG_CTRL) & !0xff | 1;
+            self.regs.insert(C2HREG_CTRL, ctrl);
         }
     }
 
@@ -149,6 +177,9 @@ impl Host for Sim {
         let old = self.reg(base);
         self.regs
             .insert(base, old & !(0xff << shift) | u32::from(value) << shift);
+        if offset == H2CREG_CTRL && value & 1 != 0 {
+            self.h2c_reg();
+        }
     }
 
     fn read16(&mut self, offset: u32) -> u16 {

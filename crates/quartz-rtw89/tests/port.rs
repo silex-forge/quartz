@@ -52,3 +52,45 @@ fn a_missing_card_is_reported() {
     sim.dead = true;
     assert_eq!(port::update(&mut sim), Err(quartz_rtw89::Error::Absent));
 }
+
+#[test]
+fn an_infra_port_follows_the_beacons_of_its_bss() {
+    let mut sim = Sim::new();
+    sim.regs.insert(0xC400, 1 << 12);
+    let config = port::Config::infra(200, 3);
+    port::configure(&mut sim, &config).unwrap();
+    // Type 2 (INFRA), protection TBTT et BRK_SETUP, filtre BSSID,
+    // synchronisation sur les balises ; pas d'émission de balises.
+    assert_eq!(
+        sim.read32(0xC400),
+        1 << 2 | 2 << 10 | 1 << 13 | 1 << 16 | 1 << 4 | 1 << 3
+    );
+    assert_eq!(sim.read32(0xC414) & 0xFFFF, 200);
+    // Période DTIM dans B_AX_DTIM_NUM_MASK (bits 15:8 de 0xC426).
+    assert_eq!(sim.read32(0xC424) >> 16 & 0xFF00, 3 << 8);
+    assert!(sim.waited < 1000);
+}
+
+#[test]
+fn a_running_infra_port_waits_one_of_its_own_beacons() {
+    let mut sim = Sim::new();
+    sim.regs.insert(0xC400, 1 << 2);
+    port::configure(&mut sim, &port::Config::infra(50, 1)).unwrap();
+    assert!((51_000..52_000).contains(&sim.waited));
+}
+
+#[test]
+fn a_bss_without_beacon_interval_gets_the_default() {
+    let mut sim = Sim::new();
+    port::configure(&mut sim, &port::Config::infra(0, 1)).unwrap();
+    assert_eq!(sim.read32(0xC414) & 0xFFFF, 100);
+}
+
+#[test]
+fn update_is_the_no_link_configuration() {
+    let mut a = Sim::new();
+    let mut b = Sim::new();
+    port::update(&mut a).unwrap();
+    port::configure(&mut b, &port::Config::NO_LINK).unwrap();
+    assert_eq!(a.writes, b.writes);
+}

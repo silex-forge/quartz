@@ -28,6 +28,63 @@ pub const DMA_ADDRESS: u64 = 0x3456_0000;
 
 /// Index hôte et matériel de RXQ.
 pub const RXQ_IDX: u32 = 0x1050;
+/// Index hôte et matériel de RPQ.
+pub const RPQ_IDX: u32 = 0x1054;
+/// Index hôte et matériel de l'anneau de données ACH0.
+pub const ACH0_IDX: u32 = 0x1058;
+/// Index hôte et matériel de l'anneau de gestion CH8.
+pub const CH8_IDX: u32 = 0x1078;
+
+/// Un rapport de libération (RPQ) tel que la carte l'écrit : mot de tête
+/// (longueur depuis le début du tampon), descripteur court, puis un mot
+/// par trame (numéro, file, statut).
+pub fn rpp_buffer(entries: &[(u16, u8, u8)]) -> Vec<u8> {
+    let mut data = Vec::new();
+    for &(seq, qsel, status) in entries {
+        let word = u32::from(seq) << 16 | u32::from(status) << 13 | u32::from(qsel) << 8;
+        data.extend_from_slice(&word.to_le_bytes());
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&(0xC000u32 | (4 + 16 + data.len()) as u32).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&[0; 12]);
+    out.extend_from_slice(&data);
+    out
+}
+
+/// Une trame lue par la puce sur un anneau d'émission (ACH0 ou CH8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxFrame {
+    /// Canal DMA de l'anneau lu (0 : ACH0, 8 : CH8).
+    pub channel: u8,
+    /// Longueur donnée par le descripteur de l'anneau.
+    pub bd_len: usize,
+    /// Le descripteur WD : corps puis informations (48 octets).
+    pub wd: [u8; 48],
+    /// `rtw89_pci_tx_wp_info`.
+    pub wp: [u8; 8],
+    /// `rtw89_pci_tx_addr_info_32`.
+    pub addr: [u8; 8],
+    /// La trame que désigne `addr`.
+    pub frame: Vec<u8>,
+}
+
+impl TxFrame {
+    /// Mot `index` du descripteur WD (0-5 : corps, 6-11 : informations).
+    pub fn word(&self, index: usize) -> u32 {
+        u32::from_le_bytes(self.wd[index * 4..index * 4 + 4].try_into().unwrap())
+    }
+
+    /// Numéro du tampon (`seq0` sans `RTW89_PCI_TXWP_VALID`).
+    pub fn seq(&self) -> u16 {
+        u16::from_le_bytes([self.wp[0], self.wp[1]]) & 0x7FFF
+    }
+
+    /// File (`qsel`) du descripteur.
+    pub fn qsel(&self) -> u8 {
+        (self.word(2) >> 17 & 0x3F) as u8
+    }
+}
 
 /// Un tampon reçu tel que la carte l'écrit : mot de tête, descripteur
 /// court de type `kind` et de PPDU `ppdu`, puis `data`.
@@ -117,6 +174,18 @@ pub struct Sim {
     pub scan_packets: Vec<Vec<u8>>,
     /// Tampons pas encore livrés, faute de place dans l'anneau.
     pub backlog: std::collections::VecDeque<Vec<u8>>,
+    /// Second mot d'en-tête de chaque commande H2C (accusés demandés).
+    pub h2c_hdr1: Vec<u32>,
+    /// Paquets délestés gardés par le micrologiciel, par numéro.
+    pub offloaded: BTreeMap<u8, Vec<u8>>,
+    /// Ajouts de paquets encore à refuser (longueur 0 dans la réponse).
+    pub pkt_refusals: u32,
+    /// Trames lues sur les anneaux ACH0 et CH8, dans l'ordre.
+    pub tx: Vec<TxFrame>,
+    /// Statut rendu sur RPQ pour chaque trame émise ; aucun rapport sinon.
+    pub release: Option<u8>,
+    /// Rapports pas encore livrés sur RPQ, faute de place.
+    pub rpq_backlog: std::collections::VecDeque<Vec<u8>>,
 }
 
 impl Sim {
@@ -139,7 +208,7 @@ impl Sim {
             writes: Vec::new(),
             waited: 0,
             dead: false,
-            memory: vec![0xA5; 0x80000],
+            memory: vec![0xA5; 0x100000],
             address: DMA_ADDRESS,
             mdio: BTreeMap::new(),
             packets: Vec::new(),
@@ -156,6 +225,12 @@ impl Sim {
             mute: false,
             scan_packets: Vec::new(),
             backlog: std::collections::VecDeque::new(),
+            h2c_hdr1: Vec::new(),
+            offloaded: BTreeMap::new(),
+            pkt_refusals: 0,
+            tx: Vec::new(),
+            release: None,
+            rpq_backlog: std::collections::VecDeque::new(),
         }
         .ready()
     }
@@ -243,6 +318,7 @@ impl Sim {
         assert_eq!(len, packet.payload.len(), "longueur de l'en-tête H2C");
         let body = packet.payload[8..].to_vec();
         self.h2c.push((cat, class, func, body.clone()));
+        self.h2c_hdr1.push(hdr1);
         if self.mute || hdr1 & 1 << 15 == 0 {
             return;
         }
@@ -252,12 +328,38 @@ impl Sim {
             | u32::from(status) << 16
             | u32::from(seq) << 24;
         self.deliver(c2h_buffer(0, 1, &w2.to_le_bytes()));
+        if (class, func) == (9, 1) {
+            self.packet_offload(&body);
+        }
         if (class, func) == (9, 0x17) && body[2] & 0x10 != 0 && status == 0 {
             for raw in std::mem::take(&mut self.scan_packets) {
                 self.deliver(raw);
             }
             self.deliver(c2h_buffer(1, 9, &(5u32 << 16).to_le_bytes()));
         }
+    }
+
+    /// Délestage d'un paquet (`H2C_FUNC_PACKET_OFLD`) : ajout (0) ou
+    /// retrait (1), puis la réponse `PKT_OFLD_RSP` (classe 1, fonction 2)
+    /// avec le numéro, l'opération et la longueur (0 : refusé).
+    fn packet_offload(&mut self, body: &[u8]) {
+        let w0 = u32::from_le_bytes(body[..4].try_into().unwrap());
+        let (id, op) = (w0 as u8, (w0 >> 8 & 7) as u8);
+        let len = match op {
+            0 if self.pkt_refusals > 0 => {
+                self.pkt_refusals -= 1;
+                0
+            }
+            0 => {
+                let len = (w0 >> 16) as usize;
+                assert_eq!(len, body.len() - 4, "longueur du paquet délesté");
+                self.offloaded.insert(id, body[4..].to_vec());
+                len as u32
+            }
+            _ => self.offloaded.remove(&id).map_or(0, |p| p.len() as u32),
+        };
+        let w2 = u32::from(id) | u32::from(op) << 8 | len << 16;
+        self.deliver(c2h_buffer(1, 2, &w2.to_le_bytes()));
     }
 
     /// Livre un tampon sur RXQ, ou le garde s'il n'y a plus de place.
@@ -268,26 +370,100 @@ impl Sim {
 
     /// Écrit ce qui attend dans les tampons libres de RXQ.
     fn flush(&mut self) {
-        let len = self.reg(0x1020) & 0xFFFF;
+        let mut backlog = std::mem::take(&mut self.backlog);
+        self.fill(0, &mut backlog);
+        self.backlog = backlog;
+    }
+
+    /// Livre un rapport sur RPQ, ou le garde s'il n'y a plus de place.
+    pub fn deliver_rpq(&mut self, raw: Vec<u8>) {
+        self.rpq_backlog.push_back(raw);
+        self.flush_rpq();
+    }
+
+    fn flush_rpq(&mut self) {
+        let mut backlog = std::mem::take(&mut self.rpq_backlog);
+        self.fill(1, &mut backlog);
+        self.rpq_backlog = backlog;
+    }
+
+    /// Écrit `backlog` dans les tampons libres de la file `queue` (0 : RXQ,
+    /// 1 : RPQ).
+    fn fill(&mut self, queue: u32, backlog: &mut std::collections::VecDeque<Vec<u8>>) {
+        let len = self.reg(0x1020) >> (16 * queue) & 0xFFFF;
         if len == 0 {
             return;
         }
-        while let Some(raw) = self.backlog.front() {
-            let index = self.reg(RXQ_IDX);
+        let (idx, desa) = if queue == 0 {
+            (RXQ_IDX, 0x1100)
+        } else {
+            (RPQ_IDX, 0x1108)
+        };
+        while let Some(raw) = backlog.front() {
+            let index = self.reg(idx);
             let host = index & 0xFFF;
             let hw = (index >> 16) & 0xFFF;
             if (hw + 1) % len == host {
                 return;
             }
-            let base = u64::from(self.reg(0x1100));
+            let base = u64::from(self.reg(desa));
             let bd = (base - self.address) as usize + hw as usize * 8;
             let size = u16::from_le_bytes([self.memory[bd], self.memory[bd + 1]]) as usize;
             assert!(raw.len() <= size, "tampon trop petit");
             let low = u32::from_le_bytes(self.memory[bd + 4..bd + 8].try_into().unwrap());
             let at = (u64::from(low) - self.address) as usize;
-            let raw = self.backlog.pop_front().unwrap();
+            let raw = backlog.pop_front().unwrap();
             self.memory[at..at + raw.len()].copy_from_slice(&raw);
-            self.regs.insert(RXQ_IDX, host | ((hw + 1) % len) << 16);
+            self.regs.insert(idx, host | ((hw + 1) % len) << 16);
+        }
+    }
+
+    /// Lit tout ce que l'hôte a posé sur l'anneau d'émission `idx`, comme
+    /// la puce, puis rend un rapport par trame si `release` le dit.
+    fn transmit(&mut self, idx: u32, desa: u32, channel: u8) {
+        loop {
+            let index = self.reg(idx);
+            let host = index & 0xFFFF;
+            let hw = (index >> 16) & 0xFFF;
+            if hw == host {
+                return;
+            }
+            let base = u64::from(self.reg(desa)) | u64::from(self.reg(desa + 4)) << 32;
+            let bd = (base - self.address) as usize + hw as usize * 8;
+            let len = u16::from_le_bytes([self.memory[bd], self.memory[bd + 1]]) as usize;
+            let opt = u16::from_le_bytes([self.memory[bd + 2], self.memory[bd + 3]]);
+            assert_eq!(opt & 0x4000, 0x4000, "descripteur sans LS");
+            let low = u32::from_le_bytes(self.memory[bd + 4..bd + 8].try_into().unwrap());
+            let at = (u64::from(low) - self.address) as usize;
+            let page = self.memory[at..at + len].to_vec();
+            let body0 = u32::from_le_bytes(page[..4].try_into().unwrap());
+            let wd_len = if body0 & 1 << 22 != 0 { 48 } else { 24 };
+            assert_eq!(len, wd_len + 16, "longueur du descripteur");
+            let mut wd = [0u8; 48];
+            wd[..wd_len].copy_from_slice(&page[..wd_len]);
+            let wp: [u8; 8] = page[wd_len..wd_len + 8].try_into().unwrap();
+            let addr: [u8; 8] = page[wd_len + 8..wd_len + 16].try_into().unwrap();
+            let length = u16::from_le_bytes([addr[0], addr[1]]) as usize;
+            let option = u16::from_le_bytes([addr[2], addr[3]]);
+            assert_eq!(option & 0x803F, 0x8001, "une seule adresse, MSDU_LS");
+            let dma = u64::from(u32::from_le_bytes(addr[4..].try_into().unwrap()))
+                | u64::from(option >> 6 & 0xFF) << 32;
+            let start = (dma - self.address) as usize;
+            let frame = self.memory[start..start + length].to_vec();
+            let frame = TxFrame {
+                channel,
+                bd_len: len,
+                wd,
+                wp,
+                addr,
+                frame,
+            };
+            assert_eq!(frame.word(2) & 0x3FFF, length as u32, "TXPKT_SIZE");
+            self.regs.insert(idx, host | ((hw + 1) % 256) << 16);
+            if let Some(status) = self.release {
+                self.deliver_rpq(rpp_buffer(&[(frame.seq(), frame.qsel(), status)]));
+            }
+            self.tx.push(frame);
         }
     }
 
@@ -387,6 +563,21 @@ impl Sim {
                 let hw = self.reg(RXQ_IDX) & 0x0FFF_0000;
                 self.regs.insert(offset, value & 0xFFFF | hw);
                 self.flush();
+            }
+            RPQ_IDX => {
+                let hw = self.reg(RPQ_IDX) & 0x0FFF_0000;
+                self.regs.insert(offset, value & 0xFFFF | hw);
+                self.flush_rpq();
+            }
+            ACH0_IDX => {
+                let hw = self.reg(offset) & 0x0FFF_0000;
+                self.regs.insert(offset, value & 0xFFFF | hw);
+                self.transmit(ACH0_IDX, 0x1110, 0);
+            }
+            CH8_IDX => {
+                let hw = self.reg(offset) & 0x0FFF_0000;
+                self.regs.insert(offset, value & 0xFFFF | hw);
+                self.transmit(CH8_IDX, 0x1150, 8);
             }
             CH12_IDX => {
                 let hw = self.reg(CH12_IDX) & 0x0FFF_0000;

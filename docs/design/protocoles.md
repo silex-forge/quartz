@@ -573,6 +573,26 @@ pas la carte ; recevoir rend une trame au plus. Le pilote ne prend pas
 d'interruption : il relit ses files à chaque appel, et le client appelle
 assez souvent (le gestionnaire de réseau, à chaque tour).
 
+**Carte Wi-Fi** (0.26.0) : `OP_INFO` porte alors le drapeau `FLAG_WIFI`
+(bit 1), le lien (bit 0) ne valant qu'une fois associé. Sept demandes de
+plus, refusées (`STATUS_BAD_REQUEST`) par une carte Ethernet et
+(`STATUS_NO_WINDOW`) à qui ne tient pas la carte :
+
+| Demande | Mots | Réponse |
+|---|---|---|
+| balayer | `OP_SCAN` (6), 0, 0, 0 | état (`STATUS_FULL` : balayage refusé, associé) ; le pilote rend la main balayage fini |
+| état du balayage | `OP_SCAN_STATE` (7), 0, 0, 0 | état, fini (0 ou 1), nombre de réseaux, 0 |
+| un réseau | `OP_SCAN_RESULT` (8), indice, 0, 0 | état, 48 octets (`wifi::Bss` à l'octet 2048 de la fenêtre), 0, 0 |
+| s'associer | `OP_ASSOCIATE` (9), 0, 0, 0 | état ; le réseau (`wifi::Bss`, 48 octets) est posé à l'octet 0 |
+| état de l'association | `OP_ASSOCIATION` (10), 0, 0, 0 | état, `Association` (0 libre, 1 en cours, 2 associé, 3 échec), 0, 0 |
+| quitter | `OP_DISASSOCIATE` (11), 0, 0, 0 | état |
+| poser les clés | `OP_KEYS` (12), 16, 16, indice du groupe (1 à 3) | état ; clé de la paire puis du groupe à l'octet 0, effacées de la fenêtre par le client |
+
+`wifi::Bss` : BSSID (6 octets), longueur du SSID (au plus 32), SSID
+complété de zéros (32), canal (2, petit-boutiste), signal en dBm (1, signé),
+sécurité (1 : 0 ouvert, 1 WEP, 2 WPA2-Personnel, 3 WPA3-Personnel,
+4 entreprise), 5 zéros ; tout autre contenu est refusé.
+
 ```rust
 let mut client = frames::Client::open(&mut link)?;     // adresse, lien
 client.attach(&mut link, memory, frames::WINDOW_BYTES)?;

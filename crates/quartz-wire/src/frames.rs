@@ -20,6 +20,23 @@
 //! carte : une file pleine répond [`STATUS_FULL`], et le client réessaie.
 //! Recevoir rend au plus une trame et dit s'il en reste.
 //!
+//! Une carte Wi-Fi (drapeau [`FLAG_WIFI`]) sert aussi, au tenant de la
+//! carte seulement :
+//!
+//! | Demande | Mots | Réponse |
+//! |---|---|---|
+//! | balayer | [`OP_SCAN`], 0, 0, 0 | état ([`STATUS_FULL`] : balayage en cours) |
+//! | état du balayage | [`OP_SCAN_STATE`], 0, 0, 0 | état, fini (0 ou 1), réseaux, 0 |
+//! | un réseau | [`OP_SCAN_RESULT`], indice, 0, 0 | état, octets rendus ([`crate::wifi::BSS_BYTES`] ou 0), 0, 0 |
+//! | s'associer | [`OP_ASSOCIATE`], 0, 0, 0 | état ; le réseau est posé à [`SEND_OFFSET`] |
+//! | état de l'association | [`OP_ASSOCIATION`], 0, 0, 0 | état, [`crate::wifi::Association`], 0, 0 |
+//! | quitter | [`OP_DISASSOCIATE`], 0, 0, 0 | état |
+//! | poser les clés | [`OP_KEYS`], 16, 16, indice du groupe (1 à 3) | état ; clé de la paire puis du groupe à [`SEND_OFFSET`] |
+//!
+//! Un réseau est rendu à [`RECEIVE_OFFSET`] sous la forme de
+//! [`crate::wifi::Bss`]. Les trames d'une carte Wi-Fi restent des trames
+//! Ethernet : le pilote les convertit, EAPOL compris.
+//!
 //! Le premier client qui confie une fenêtre tient la carte jusqu'à ce
 //! qu'il la reprenne ou meure ([`Server::forget`]) ; tout autre est
 //! refusé ([`STATUS_BUSY`]). Qui reçoit du manifeste le point d'appel du
@@ -45,6 +62,20 @@ pub const OP_SEND: u64 = 3;
 pub const OP_RECEIVE: u64 = 4;
 /// Demande : reprendre la fenêtre et rendre la carte.
 pub const OP_DETACH: u64 = 5;
+/// Demande (Wi-Fi) : lancer un balayage.
+pub const OP_SCAN: u64 = 6;
+/// Demande (Wi-Fi) : le balayage est-il fini, combien de réseaux.
+pub const OP_SCAN_STATE: u64 = 7;
+/// Demande (Wi-Fi) : le réseau d'indice donné du dernier balayage.
+pub const OP_SCAN_RESULT: u64 = 8;
+/// Demande (Wi-Fi) : s'associer au réseau posé dans la fenêtre.
+pub const OP_ASSOCIATE: u64 = 9;
+/// Demande (Wi-Fi) : l'état de l'association.
+pub const OP_ASSOCIATION: u64 = 10;
+/// Demande (Wi-Fi) : quitter le point d'accès et oublier les clés.
+pub const OP_DISASSOCIATE: u64 = 11;
+/// Demande (Wi-Fi) : poser les clés posées dans la fenêtre.
+pub const OP_KEYS: u64 = 12;
 
 /// État : demande servie.
 pub const STATUS_OK: u64 = 0;
@@ -61,6 +92,8 @@ pub const STATUS_DEVICE: u64 = 5;
 
 /// Drapeau de la description : le lien est établi.
 pub const FLAG_LINK_UP: u64 = 1;
+/// Drapeau de la description : la carte est une carte Wi-Fi.
+pub const FLAG_WIFI: u64 = 2;
 
 /// Octets de la fenêtre : une page.
 pub const WINDOW_BYTES: u64 = 4096;
@@ -99,6 +132,30 @@ pub enum Action {
     Receive,
     /// Défaire la fenêtre, puis répondre [`done`] (vrai).
     Detach,
+    /// Lancer un balayage, puis répondre [`Server::scanning`].
+    Scan,
+    /// Répondre [`Server::scan_state`].
+    ScanState,
+    /// Copier le réseau `index` du dernier balayage à [`RECEIVE_OFFSET`],
+    /// s'il existe, puis répondre [`Server::scan_result`].
+    ScanResult {
+        /// Indice du réseau.
+        index: usize,
+    },
+    /// Lire le réseau à [`SEND_OFFSET`] ([`crate::wifi::Bss::decode`]),
+    /// demander l'association, puis répondre [`done`] (faux : réseau mal
+    /// formé ou demande impossible).
+    Associate,
+    /// Répondre [`Server::association`].
+    Association,
+    /// Quitter le point d'accès, oublier les clés, puis répondre [`done`].
+    Disassociate,
+    /// Lire à [`SEND_OFFSET`] la clé de la paire puis celle du groupe, les
+    /// poser, puis répondre [`done`].
+    Keys {
+        /// Indice de la clé de groupe, de 1 à 3.
+        group_index: u8,
+    },
 }
 
 /// Ce qu'est devenue une trame à émettre.
@@ -137,6 +194,7 @@ fn frame_len(len: u64) -> Option<usize> {
 pub struct Server {
     mac: [u8; 6],
     link_up: bool,
+    wifi: bool,
     /// Le tenant de la carte, une fois sa fenêtre acceptée.
     owner: Option<u64>,
     /// Le demandeur d'une fenêtre en cours d'examen.
@@ -150,6 +208,19 @@ impl Server {
         Self {
             mac,
             link_up,
+            wifi: false,
+            owner: None,
+            pending: None,
+        }
+    }
+
+    /// Serveur de la carte Wi-Fi d'adresse `mac`, lien tombé.
+    #[must_use]
+    pub const fn wifi(mac: [u8; 6]) -> Self {
+        Self {
+            mac,
+            link_up: false,
+            wifi: true,
             owner: None,
             pending: None,
         }
@@ -173,7 +244,8 @@ impl Server {
             ([OP_INFO, 0, 0, 0], 0) => {
                 let [a, b, c, d, e, f] = self.mac;
                 let mac = u64::from_le_bytes([a, b, c, d, e, f, 0, 0]);
-                let flags = if self.link_up { FLAG_LINK_UP } else { 0 };
+                let link = if self.link_up { FLAG_LINK_UP } else { 0 };
+                let flags = link | if self.wifi { FLAG_WIFI } else { 0 };
                 Action::Reply([STATUS_OK, mac, flags, 0])
             }
             ([OP_ATTACH, 0, 0, 0], 1) => match self.owner {
@@ -188,9 +260,32 @@ impl Server {
                     }
                 }
             },
-            ([OP_SEND | OP_RECEIVE | OP_DETACH, ..], 0) if !self.owns(call.caller) => {
+            ([OP_SCAN..=OP_KEYS, ..], 0) if !self.wifi => Action::Reply(status(STATUS_BAD_REQUEST)),
+            ([OP_SEND | OP_RECEIVE | OP_DETACH | OP_SCAN..=OP_KEYS, ..], 0)
+                if !self.owns(call.caller) =>
+            {
                 Action::Reply(status(STATUS_NO_WINDOW))
             }
+            ([OP_SCAN, 0, 0, 0], 0) => Action::Scan,
+            ([OP_SCAN_STATE, 0, 0, 0], 0) => Action::ScanState,
+            ([OP_SCAN_RESULT, index, 0, 0], 0) => match usize::try_from(index) {
+                Ok(index) => Action::ScanResult { index },
+                Err(_) => Action::Reply(status(STATUS_BAD_REQUEST)),
+            },
+            ([OP_ASSOCIATE, 0, 0, 0], 0) => Action::Associate,
+            ([OP_ASSOCIATION, 0, 0, 0], 0) => Action::Association,
+            ([OP_DISASSOCIATE, 0, 0, 0], 0) => Action::Disassociate,
+            (
+                [
+                    OP_KEYS,
+                    crate::wifi::CCMP_KEY_BYTES,
+                    crate::wifi::CCMP_KEY_BYTES,
+                    index @ 1..=3,
+                ],
+                0,
+            ) => Action::Keys {
+                group_index: u8::try_from(index).unwrap_or(1),
+            },
             ([OP_SEND, len, 0, 0], 0) => match frame_len(len) {
                 Some(len) => Action::Send { len },
                 None => Action::Reply(status(STATUS_BAD_REQUEST)),
@@ -233,6 +328,39 @@ impl Server {
             Sent::Full => STATUS_FULL,
             Sent::Failed => STATUS_DEVICE,
         })
+    }
+
+    /// La réponse à [`Action::Scan`] : lancé, ou un balayage déjà en
+    /// cours ([`STATUS_FULL`]).
+    #[must_use]
+    pub const fn scanning(started: bool) -> Words {
+        status(if started { STATUS_OK } else { STATUS_FULL })
+    }
+
+    /// La réponse à [`Action::ScanState`] : le nombre de réseaux du
+    /// dernier balayage fini, `None` tant qu'aucun n'est fini.
+    #[must_use]
+    pub fn scan_state(found: Option<usize>) -> Words {
+        match found.and_then(|found| u64::try_from(found).ok()) {
+            Some(found) => [STATUS_OK, 1, found, 0],
+            None => status(STATUS_OK),
+        }
+    }
+
+    /// La réponse à [`Action::ScanResult`] : un réseau copié ou non.
+    #[must_use]
+    pub const fn scan_result(copied: bool) -> Words {
+        if copied {
+            [STATUS_OK, crate::wifi::BSS_BYTES as u64, 0, 0]
+        } else {
+            status(STATUS_OK)
+        }
+    }
+
+    /// La réponse à [`Action::Association`].
+    #[must_use]
+    pub const fn association(state: crate::wifi::Association) -> Words {
+        [STATUS_OK, state as u64, 0, 0]
     }
 
     /// La réponse à [`Action::Receive`] : la longueur de la trame copiée
@@ -289,6 +417,7 @@ fn refusal<E>(reply: Words) -> Error<E> {
 pub struct Client {
     mac: [u8; 6],
     link_up: bool,
+    wifi: bool,
     attached: bool,
 }
 
@@ -305,13 +434,14 @@ impl Client {
         let [STATUS_OK, mac, flags, 0] = reply else {
             return Err(refusal(reply));
         };
-        if mac & !MAC_MASK != 0 || flags & !FLAG_LINK_UP != 0 {
+        if mac & !MAC_MASK != 0 || flags & !(FLAG_LINK_UP | FLAG_WIFI) != 0 {
             return Err(Error::Malformed);
         }
         let [a, b, c, d, e, f, ..] = mac.to_le_bytes();
         Ok(Self {
             mac: [a, b, c, d, e, f],
             link_up: flags & FLAG_LINK_UP != 0,
+            wifi: flags & FLAG_WIFI != 0,
             attached: false,
         })
     }
@@ -320,6 +450,12 @@ impl Client {
     #[must_use]
     pub const fn mac(&self) -> [u8; 6] {
         self.mac
+    }
+
+    /// La carte est-elle une carte Wi-Fi ?
+    #[must_use]
+    pub const fn is_wifi(&self) -> bool {
+        self.wifi
     }
 
     /// Le lien était-il établi à la description ?
@@ -424,6 +560,130 @@ impl Client {
         match reply {
             [STATUS_OK, 0, 0, 0] => Ok(()),
             _ => Err(refusal(reply)),
+        }
+    }
+
+    fn wifi_window<E>(&self) -> Result<(), Error<E>> {
+        self.window()?;
+        if self.wifi {
+            Ok(())
+        } else {
+            Err(Error::Invalid(STATUS_BAD_REQUEST))
+        }
+    }
+
+    fn wifi_call<L: Link>(&mut self, link: &mut L, words: Words) -> Result<Words, Error<L::Error>> {
+        self.wifi_window()?;
+        link.call(LABEL, words, None).map_err(Error::Link)
+    }
+
+    /// Lance un balayage ; `false` : un balayage est déjà en cours.
+    ///
+    /// # Errors
+    ///
+    /// [`Error`].
+    pub fn scan<L: Link>(&mut self, link: &mut L) -> Result<bool, Error<L::Error>> {
+        match self.wifi_call(link, [OP_SCAN, 0, 0, 0])? {
+            [STATUS_OK, 0, 0, 0] => Ok(true),
+            [STATUS_FULL, 0, 0, 0] => Ok(false),
+            reply => Err(refusal(reply)),
+        }
+    }
+
+    /// Le nombre de réseaux du dernier balayage fini ; `None` tant
+    /// qu'aucun n'est fini.
+    ///
+    /// # Errors
+    ///
+    /// [`Error`].
+    pub fn scan_state<L: Link>(&mut self, link: &mut L) -> Result<Option<usize>, Error<L::Error>> {
+        match self.wifi_call(link, [OP_SCAN_STATE, 0, 0, 0])? {
+            [STATUS_OK, 0, 0, 0] => Ok(None),
+            [STATUS_OK, 1, found, 0] => usize::try_from(found)
+                .map(Some)
+                .map_err(|_| Error::Malformed),
+            reply => Err(refusal(reply)),
+        }
+    }
+
+    /// Fait copier le réseau `index` à [`RECEIVE_OFFSET`] ; `false` s'il
+    /// n'existe pas.
+    ///
+    /// # Errors
+    ///
+    /// [`Error`].
+    pub fn scan_result<L: Link>(
+        &mut self,
+        link: &mut L,
+        index: usize,
+    ) -> Result<bool, Error<L::Error>> {
+        let index = u64::try_from(index).map_err(|_| Error::Invalid(STATUS_BAD_REQUEST))?;
+        match self.wifi_call(link, [OP_SCAN_RESULT, index, 0, 0])? {
+            [STATUS_OK, 0, 0, 0] => Ok(false),
+            [STATUS_OK, bytes, 0, 0] if bytes == crate::wifi::BSS_BYTES as u64 => Ok(true),
+            reply => Err(refusal(reply)),
+        }
+    }
+
+    /// Demande l'association au réseau posé à [`SEND_OFFSET`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error`].
+    pub fn associate<L: Link>(&mut self, link: &mut L) -> Result<(), Error<L::Error>> {
+        match self.wifi_call(link, [OP_ASSOCIATE, 0, 0, 0])? {
+            [STATUS_OK, 0, 0, 0] => Ok(()),
+            reply => Err(refusal(reply)),
+        }
+    }
+
+    /// L'état de l'association.
+    ///
+    /// # Errors
+    ///
+    /// [`Error`].
+    pub fn association<L: Link>(
+        &mut self,
+        link: &mut L,
+    ) -> Result<crate::wifi::Association, Error<L::Error>> {
+        match self.wifi_call(link, [OP_ASSOCIATION, 0, 0, 0])? {
+            [STATUS_OK, state, 0, 0] => {
+                crate::wifi::Association::from_code(state).ok_or(Error::Malformed)
+            }
+            reply => Err(refusal(reply)),
+        }
+    }
+
+    /// Quitte le point d'accès.
+    ///
+    /// # Errors
+    ///
+    /// [`Error`].
+    pub fn disassociate<L: Link>(&mut self, link: &mut L) -> Result<(), Error<L::Error>> {
+        match self.wifi_call(link, [OP_DISASSOCIATE, 0, 0, 0])? {
+            [STATUS_OK, 0, 0, 0] => Ok(()),
+            reply => Err(refusal(reply)),
+        }
+    }
+
+    /// Pose les clés CCMP posées à [`SEND_OFFSET`] : la clé de la paire
+    /// puis celle du groupe d'indice `group_index` (1 à 3).
+    ///
+    /// # Errors
+    ///
+    /// [`Error`].
+    pub fn install_keys<L: Link>(
+        &mut self,
+        link: &mut L,
+        group_index: u8,
+    ) -> Result<(), Error<L::Error>> {
+        if !(1..=3).contains(&group_index) {
+            return Err(Error::Invalid(STATUS_BAD_REQUEST));
+        }
+        let key = crate::wifi::CCMP_KEY_BYTES;
+        match self.wifi_call(link, [OP_KEYS, key, key, u64::from(group_index)])? {
+            [STATUS_OK, 0, 0, 0] => Ok(()),
+            reply => Err(refusal(reply)),
         }
     }
 }

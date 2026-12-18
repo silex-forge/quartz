@@ -796,11 +796,13 @@ def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     VFIO (`QUARTZ_VFIO` : son adresse PCI sur l'hôte, liée à `vfio-pci`) :
     le gestionnaire la confie au pilote, qui en lit la version de la puce
     par ses registres et par le bus série du quartz. Variante `wifi-absente` :
-    sans carte, le pilote le dit et s'arrête. Variante `wifi-config`
+    sans carte, le pilote le dit et répond « en panne » à tout appel. Variante `wifi-config`
     (partition du manifeste `pilotes`, où aucun pilote ne réclame la classe
     02.80.00) : la carte n'est vue que par son espace de configuration, lu
     par l'inventaire et relu par le témoin ; personne ne touche à ses
-    registres."""
+    registres. Pour `wifi`, le pilote est construit avec `essai-arret`
+    (`scripts/services.sh wifi quartz-wifid/essai-arret`) : il balaye une
+    fois, sert la carte, puis l'éteint au bout de 40 s."""
     devices: tuple[str, ...] = ()
     if variant in ("wifi", "wifi-config"):
         host = os.environ.get("QUARTZ_VFIO")
@@ -820,8 +822,7 @@ def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         firmware = machine.expect(r"^wifi: (firmware file, \d+ bytes|no firmware in the boot image)$")
         if variant == "wifi-absente":
             machine.expect(r"^wifi: no wireless card, serving none$")
-            machine.expect(r"^wifi: driver stopped$")
-            print(f"wifi-absente : {firmware.group(1)} ; pas de carte, le pilote le dit et s'arrête")
+            print(f"wifi-absente : {firmware.group(1)} ; pas de carte, le pilote le dit et ne sert rien")
             return 0
         machine.expect(r"^devmgr: [0-9a-f]{2}:[0-9a-f]{2}\.\d given to mask 00000004, ")
         machine.expect(r"^wifi: card at [0-9a-f]{2}:[0-9a-f]{2}\.\d, 1024 KiB of registers, ")
@@ -834,13 +835,15 @@ def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
             started = machine.expect(r"^wifi: (firmware running|firmware not started \(.*\))$")
             loaded = f"micrologiciel {version.group(1)} : {started.group(1)}"
             if started.group(1) == "firmware running":
-                # Radio en écoute, station déclarée, un balayage passif.
+                # Radio en écoute, station déclarée, un balayage actif, puis
+                # la carte servie jusqu'à la fin de l'essai.
                 heard = machine.expect(r"^wifi: (scan (?:done|cut short), \d+ networks|"
                                        r"(?:radio start|station) failed .*)$")
                 loaded += f" ; {heard.group(1)}"
-        # Le pilote ne s'arrête qu'après avoir laissé la MAC éteinte.
+                if heard.group(1).startswith("scan"):
+                    machine.expect(r"^wifi: trial over, card switched off$")
+        # Le pilote ne rend la carte qu'après avoir laissé la MAC éteinte.
         power = machine.expect(r"^wifi: (MAC was on, switched off)$")
-        machine.expect(r"^wifi: driver stopped$")
         print(f"wifi : carte confiée au pilote, puce de version {found.group(1)}, "
               f"partie analogique {found.group(2)} ; MAC allumée, efuse lu (RFE "
               f"{address.group(2)}) ; {loaded} ; {power.group(1)}")

@@ -310,7 +310,7 @@ pub fn config_bb_reg<H: Host>(host: &mut H, addr: u32, data: u32) {
 /// `rtw89_mac_txpwr_write32` (mac.h:1588) par `rtw89_mac_get_txpwr_cr_ax`
 /// (mac.c:6269), PHY 0, quota SCC : seuls `R_AX_PWR_RATE_CTRL` à
 /// `CMAC1_START_ADDR_AX` exclu sont permis.
-fn txpwr_write32<H: Host>(host: &mut H, reg: u32, val: u32) -> Result<(), Error> {
+pub(crate) fn txpwr_write32<H: Host>(host: &mut H, reg: u32, val: u32) -> Result<(), Error> {
     if !(R_AX_PWR_RATE_CTRL..CMAC1_START_ADDR_AX).contains(&reg) {
         return Err(Error::Unsupported);
     }

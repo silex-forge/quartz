@@ -15,6 +15,11 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+# Image d'essai seulement : au bout de 40 s, DMA arrêté et MAC éteinte,
+# pour rendre éteinte la carte prêtée à l'émulateur.
+essai-arret = []
+
 [dependencies]
 basalte-bootimg = { path = "../../target/basalte/lib/bootimg" }
 basalte-manifest = { path = "../../target/basalte/lib/manifest" }

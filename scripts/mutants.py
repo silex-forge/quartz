@@ -232,7 +232,7 @@ MUTANTS = [
     ("quartz-virtio-net", "src/lib.rs", '            self.slots.offer(ring, slot, SLOT_BYTES, true)?;\n            return copied;', '            return copied;'),
     # --- quartz-wire
     ("quartz-wire", "src/lib.rs", 'handles: high >> 1 & 7,', 'handles: high >> 1 & 3,'),
-    ("quartz-wire", "src/frames.rs", '([OP_SEND | OP_RECEIVE | OP_DETACH, ..], 0) if !self.owns(call.caller) => {', '([OP_SEND | OP_RECEIVE | OP_DETACH, ..], 0) if false => {'),
+    ("quartz-wire", "src/frames.rs", "                if !self.owns(call.caller) =>\n", "                if false =>\n"),
     ("quartz-wire", "src/frames.rs", 'Some(owner) if owner != call.caller => Action::Reply(status(STATUS_BUSY)),', 'Some(_) if false => Action::Reply(status(STATUS_BUSY)),'),
     ("quartz-wire", "src/frames.rs", 'let asked = self.pending.take() == Some(caller);', 'let asked = true;'),
     ("quartz-wire", "src/frames.rs", '            [STATUS_OK, len, more @ (0 | 1), 0] => match frame_len(len) {\n                Some(len) => Ok(Some((len, more == 1))),\n                None => Err(Error::Malformed),\n            },', '            [STATUS_OK, len, more @ (0 | 1), 0] => Ok(Some((len as usize, more == 1))),'),
@@ -409,8 +409,8 @@ MUTANTS = [
     ("quartz-rtw89", "src/rx.rs", "let rxd = if dword0 & (1 << 31) != 0 {", "let rxd = if false {"),
     ("quartz-rtw89", "src/rx.rs", "3 => Event::EnterChannel(bits(w2, 0xFF)),", "4 => Event::EnterChannel(bits(w2, 0xFF)),"),
     ("quartz-rtw89", "src/rx.rs", "i8::try_from(i16::from(rssi >> 1).checked_sub(110)?).ok()", "i8::try_from(i16::from(rssi).checked_sub(110)?).ok()"),
-    ("quartz-rtw89", "src/h2c.rs", "let rec_ack = seq.is_multiple_of(4);", "let rec_ack = false;"),
-    ("quartz-rtw89", "src/scan.rs", "48 if found.security != Security::Open => found.security = Security::Rsn,", "48 => found.security = Security::Rsn,"),
+    ("quartz-rtw89", "src/h2c.rs", "let rec_ack = rec_ack || seq.is_multiple_of(4);", "let rec_ack = rec_ack;"),
+    ("quartz-rtw89", "src/scan.rs", "48 if found.security != Security::Open => {", "48 => {"),
     ("quartz-rtw89", "src/scan.rs", "if kind != 0 || !(subtype == 8 || subtype == 5) {", "if kind != 0 {"),
     ("quartz-rtw89", "src/scan.rs", "if network.signal > known.signal {", "if true {"),
     ("quartz-rtw89", "src/scan.rs", "let w1 = 1 | u32::from(PKT_NONE) << 24;", "let w1 = u32::from(PKT_NONE) << 24;"),
@@ -435,6 +435,18 @@ MUTANTS = [
     ("quartz-rtw89", "src/mac.rs", "(0x904C, 0x0030_0030),", "(0x904C, 0),"),
     ("quartz-rtw89", "src/mac.rs", "poll32(host, PLE_INI_STATUS, INI_RDY, INI_RDY, INI_POLLS, 1)?;", ""),
     ("quartz-rtw89", "src/mac.rs", "host.write32(HCI_FC_CTRL, control & !FC_EN | FC_CH12_EN);", "host.write32(HCI_FC_CTRL, control & !FC_EN);"),
+    # Wi-Fi servi (0.26.0) : conduite de l'association, trames, émission,
+    # balises, protocole.
+    ("quartz-rtw89", "src/sme.rs", "if self.tries >= MAX_TRIES {", "if false {"),
+    ("quartz-rtw89", "src/sme.rs", "if aid == 0 || aid > MAX_AID {", "if aid == 0 {"),
+    ("quartz-rtw89", "src/sme.rs", "if now < self.deadline {", "if false {"),
+    ("quartz-rtw89", "src/tx.rs", "if fc & 0xC != 0 || security.is_some() {", "if fc & 0xC != 0 {"),
+    ("quartz-rtw89", "src/scan.rs", "if *version != [1, 0] {", "if false {"),
+    ("quartz-rtw89", "src/wlan.rs", "        if !decrypted {", "        if false {"),
+    ("quartz-rtw89", "src/wlan.rs", "if request.rsne.is_some() {", "if false {"),
+    ("quartz-wire", "src/wifi.rs", "            || padding.iter().any(|byte| *byte != 0)\n", ""),
+    ("quartz-wire", "src/frames.rs", "                    index @ 1..=3,", "                    index @ 0..=3,"),
+    ("quartz-wire", "src/frames.rs", "([OP_SCAN..=OP_KEYS, ..], 0) if !self.wifi => Action::Reply(status(STATUS_BAD_REQUEST)),", ""),
 ]
 
 

@@ -203,6 +203,7 @@ impl Link for Wire {
             Action::Send { .. } => Server::sent(Sent::Queued),
             Action::Receive => Server::received(Some(64), false),
             Action::Detach => done(true),
+            other => panic!("une carte Ethernet ne rend pas {other:?}"),
         })
     }
 }
@@ -273,7 +274,8 @@ fn forged_replies_are_refused() {
     assert_eq!(client.send(&mut wire, 60), Err(Error::Malformed));
     wire.forged = Some([STATUS_OK, 1 << 48, 0, 0]);
     assert_eq!(Client::open(&mut wire).err(), Some(Error::Malformed));
-    wire.forged = Some([STATUS_OK, 0, 2, 0]);
+    // Drapeau inconnu (2 est celui d'une carte Wi-Fi).
+    wire.forged = Some([STATUS_OK, 0, 4, 0]);
     assert_eq!(Client::open(&mut wire).err(), Some(Error::Malformed));
     wire.forged = Some(status(STATUS_BUSY));
     assert_eq!(
@@ -317,6 +319,7 @@ fn fuzz_server_never_acts_for_a_stranger() {
                     assert_eq!(owner, Some(caller));
                     owner = None;
                 }
+                other => panic!("une carte Ethernet ne rend pas {other:?}"),
             }
             if rng.chance(1, 32) {
                 server.forget();

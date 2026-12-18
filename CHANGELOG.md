@@ -3,6 +3,52 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.26.0 — 2026-12-18 · « Une carte qui se sert »
+
+- `quartz-wire` : le protocole des trames sert aussi une carte Wi-Fi
+  (drapeau `FLAG_WIFI` de `INFO`) : balayage (`OP_SCAN`, `OP_SCAN_STATE`,
+  `OP_SCAN_RESULT`), association (`OP_ASSOCIATE`, `OP_ASSOCIATION`,
+  `OP_DISASSOCIATE`) et pose des clés (`OP_KEYS`, clé de la paire puis du
+  groupe, 16 octets chacune, par la fenêtre) ; réseaux et états en format
+  fixe (`wifi::Bss`, 48 octets, `Security`, `Association`), enregistrement
+  mal formé refusé ; une carte Ethernet refuse ces appels, un client qui
+  n'a pas la fenêtre aussi.
+- `quartz-rtw89` : conduite de l'association écrite pour Silex (`sme` :
+  authentification ouverte puis demande d'association, 200 ms et trois
+  essais chacune comme mac80211, refus, AID impossible et
+  désauthentification) ; trames de gestion et de données (`wlan` :
+  authentification, demande d'association avec RSN et WMM, réponses,
+  désauthentification et dissociation, 802.3 vers 802.11 avec en-tête QoS
+  et CCMP et retour) ; émission (`tx` : descripteurs, file de données et
+  de gestion, chiffrement CCMP par la carte, tampons rendus par les
+  rapports de la RPQ) ; association côté micrologiciel (`assoc` : table
+  CMAC, `join_info`, adresses, débits et HT du point d'accès, clés de la
+  paire et du groupe dans la table de sécurité, départ) ; port d'une
+  station liée (`port`) ; lecture des débits, du DTIM, de l'intervalle des
+  balises, du RSN détaillé et de WMM dans les balises (`scan`).
+- `quartz-rtw89` : puissance d'émission (`txpwr` : par débit, décalages,
+  forme du spectre, limites et limites RU du domaine réglementaire tiré
+  de l'efuse, référence et ajustements d'usine), ordonnanceur d'émission
+  arrêté et repris par la boîte aux lettres du micrologiciel autour de
+  chaque changement de canal (`sch`) ; balayage actif (`probe`,
+  `Link::scan_active` : une requête de sonde par bande déposée chez le
+  micrologiciel, émise sur chaque canal, DFS compris après une balise
+  entendue, comme Linux).
+- `quartz-wifid` : ne s'arrête plus après un balayage ; il sert la carte
+  à un client par le protocole des trames (`card.rs`) : balayage actif,
+  association, clés, trames Ethernet converties en 802.11 et retour, file
+  de seize trames reçues ; sans carte ou carte restée éteinte, « en
+  panne » à tout appel. Avec `essai-arret` (image d'essai seulement), un
+  balayage au démarrage puis, au bout de 40 s, DMA arrêté et MAC éteinte.
+  Arène DMA à la taille de `pci::DMA_BYTES` (émission comprise).
+- Prouvé sur la carte réelle prêtée à QEMU, dans Silex entier (service
+  `reseau` et gestionnaire de Tourmaline comme client) : deux balayages
+  actifs, trois points d'accès sur les quatre que Linux voit au même
+  moment, mêmes BSSID ; carte éteinte à 40 s et rendue saine à Linux.
+  L'association n'est pas encore essayée sur la carte.
+- `scripts/essai-pilotes.py` : scénarios `wifi` et `wifi-absente` à la
+  mesure du pilote qui sert.
+
 ## 0.25.0 — 2026-12-18 · « Les réseaux entendus »
 
 - `quartz-rtw89` : fin de l'initialisation de la MAC (`mac_init`,

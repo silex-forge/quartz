@@ -13,6 +13,7 @@ mod sim;
 use quartz_rtw89::pci::{self, Commands};
 use quartz_rtw89::scan::{Network, Security};
 use quartz_rtw89::station::{Buffer, Heard, Link};
+use quartz_rtw89::tx;
 use quartz_rtw89::{Error, Host};
 use sim::{Sim, c2h_buffer, rx_buffer};
 
@@ -245,4 +246,24 @@ fn only_the_six_low_bits_of_a_scan_answer_count() {
         link.scan(&mut sim, &mut buffer, &mut Heard::default(), |_| {}),
         Ok(())
     );
+}
+
+#[test]
+fn frames_sent_through_the_link_come_back_while_it_receives() {
+    let (mut sim, mut link, mut buffer) = running();
+    sim.release = Some(0);
+    let mut frame = vec![0xB0, 0, 0, 0];
+    frame.extend_from_slice(&[0x02; 6]);
+    frame.extend_from_slice(&MAC);
+    frame.extend_from_slice(&[0x02; 6]);
+    frame.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
+    // Plus de trames que de tampons de gestion : la réception rend les
+    // tampons au fil des rapports de libération.
+    for _ in 0..3 * tx::MGMT_SLOTS {
+        link.transmit(&mut sim, &frame, tx::Kind::Mgmt, None)
+            .unwrap();
+        while link.receive(&mut sim, &mut buffer).unwrap().is_some() {}
+    }
+    assert_eq!(link.in_flight(), (0, 0));
+    link.set_band(quartz_rtw89::channel::Band::Band5G);
 }

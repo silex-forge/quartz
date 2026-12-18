@@ -19,6 +19,7 @@
 //! | `0x04000` | anneaux de réception RXQ et RPQ |
 //! | `0x05000` | tampons de l'anneau des commandes ([`COMMAND_BUFFERS`] × 2 Kio) |
 //! | `0x15000` | tampons de réception, 12 Kio chacun |
+//! | `0x75000` | tampons d'émission de [`crate::tx`] (ACH0 puis CH8) |
 //!
 //! Linux donne 256 tampons à chaque anneau de réception ; la part DMA d'une
 //! carte (2 Mio au plus aujourd'hui) n'en permet que [`RX_DESCRIPTORS`].
@@ -27,7 +28,7 @@ use crate::io::{clear32, mask32, poll32, set32};
 use crate::{Dma, Error, Host, read32};
 
 /// Descripteurs par anneau d'émission.
-const TX_DESCRIPTORS: u16 = 256;
+pub(crate) const TX_DESCRIPTORS: u16 = 256;
 /// Descripteurs par anneau de réception (Linux : 256).
 pub const RX_DESCRIPTORS: u16 = 16;
 /// Tampons de l'anneau des commandes, réutilisés tour à tour.
@@ -38,16 +39,18 @@ const MULTITAG: u16 = 8;
 /// Taille d'un tampon de réception (`RTW89_PCI_RX_BUF_SIZE`).
 pub const RX_BUFFER: u16 = 11_498;
 
-const TX_RINGS: usize = 0x0;
-const RING_BYTES: usize = 0x800;
+pub(crate) const TX_RINGS: usize = 0x0;
+pub(crate) const RING_BYTES: usize = 0x800;
 const RX_RINGS: usize = 0x4000;
 const COMMANDS: usize = 0x5000;
 const COMMAND_BYTES: usize = 0x800;
 const RX_BUFFERS: usize = 0x15000;
 /// Place d'un tampon de réception dans la mémoire DMA.
 pub const RX_BUFFER_BYTES: usize = 0x3000;
+/// Début des tampons d'émission ([`crate::tx`]), après ceux de réception.
+pub(crate) const TX_BUFFERS: usize = RX_BUFFERS + 2 * RX_DESCRIPTORS as usize * RX_BUFFER_BYTES;
 /// Octets de mémoire DMA qu'il faut au pilote.
-pub const DMA_BYTES: usize = RX_BUFFERS + 2 * RX_DESCRIPTORS as usize * RX_BUFFER_BYTES;
+pub const DMA_BYTES: usize = TX_BUFFERS + crate::tx::DMA_BYTES;
 /// Limite de ce que la carte adresse sans DAC.
 const DMA_LIMIT: u64 = 1 << 32;
 
@@ -168,7 +171,7 @@ fn check_memory<D: Dma>(dev: &D) -> Result<(), Error> {
 }
 
 /// Adresse pour la carte de `offset` dans la mémoire DMA, en 32 bits.
-fn bus<D: Dma>(dev: &D, offset: usize) -> Result<u32, Error> {
+pub(crate) fn bus<D: Dma>(dev: &D, offset: usize) -> Result<u32, Error> {
     u64::try_from(offset)
         .ok()
         .and_then(|offset| dev.address().checked_add(offset))
@@ -176,7 +179,7 @@ fn bus<D: Dma>(dev: &D, offset: usize) -> Result<u32, Error> {
         .ok_or(Error::Unsupported)
 }
 
-fn store<D: Dma>(dev: &mut D, offset: usize, bytes: &[u8]) -> Result<(), Error> {
+pub(crate) fn store<D: Dma>(dev: &mut D, offset: usize, bytes: &[u8]) -> Result<(), Error> {
     if dev.store(offset, bytes) {
         Ok(())
     } else {

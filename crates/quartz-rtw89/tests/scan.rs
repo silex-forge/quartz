@@ -331,6 +331,7 @@ fn seen(bssid: u8, ssid: &[u8], signal: Option<i8>, channel: u8) -> scan::Networ
         channel,
         signal,
         security: Security::Open,
+        ..scan::Network::EMPTY
     }
 }
 
@@ -357,4 +358,85 @@ fn beyond_sixty_four_networks_are_counted_not_kept() {
         networks.add(seen(bssid, b"x", None, 1));
     }
     assert_eq!((networks.len(), networks.lost()), (64, 6));
+}
+
+/// L'élément RSN de WPA2-Personnel (groupe CCMP, paire CCMP, PSK).
+const RSN_PSK: [u8; 20] = [
+    1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0,
+];
+
+#[test]
+fn the_rsn_element_says_which_keys_the_network_takes() {
+    let psk = scan::rsn(&RSN_PSK).unwrap();
+    assert_eq!(
+        psk,
+        scan::Rsn {
+            psk: true,
+            sae: false,
+            eap: false,
+            ccmp: true
+        }
+    );
+    // Mode de transition : PSK et SAE.
+    let mut mixed = RSN_PSK.to_vec();
+    mixed[12] = 2;
+    mixed.splice(18..18, [0, 0x0f, 0xac, 8]);
+    let mixed = scan::rsn(&mixed).unwrap();
+    assert!(mixed.psk && mixed.sae && mixed.ccmp);
+    // Groupe TKIP : pas de CCMP partout.
+    let mut tkip = RSN_PSK;
+    tkip[5] = 2;
+    assert!(!scan::rsn(&tkip).unwrap().ccmp);
+    // 802.1X seul.
+    let mut eap = RSN_PSK;
+    eap[17] = 1;
+    let eap = scan::rsn(&eap).unwrap();
+    assert!(eap.eap && !eap.psk);
+    // Version seule : les valeurs par défaut de 802.11 (CCMP, 802.1X).
+    let bare = scan::rsn(&[1, 0]).unwrap();
+    assert!(bare.ccmp && bare.eap && !bare.psk);
+    // Version inconnue, listes tronquées : refusé.
+    assert_eq!(scan::rsn(&[2, 0]), None);
+    assert_eq!(scan::rsn(&RSN_PSK[..10]), None);
+    assert_eq!(scan::rsn(&[]), None);
+}
+
+#[test]
+fn a_beacon_gives_what_association_needs() {
+    // Intervalle de balise 100, débits 1, 2, 5.5, 11 de base puis 6…54,
+    // TIM de période 3, élément WMM de Microsoft.
+    let mut frame = beacon(
+        8,
+        [2; 6],
+        0x11,
+        &[
+            (0, b"maison"),
+            (1, &[0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24]),
+            (5, &[0, 3, 0, 0]),
+            (48, &RSN_PSK),
+            (50, &[0x30, 0x48, 0x60, 0x6c]),
+            (221, &[0x00, 0x50, 0xf2, 2, 1, 1, 0]),
+        ],
+    );
+    frame[32..34].copy_from_slice(&100u16.to_le_bytes());
+    let network = scan::network(&frame, 6).unwrap();
+    assert_eq!(network.beacon_int, 100);
+    assert_eq!(network.dtim_period, 3);
+    assert!(network.wmm);
+    assert_eq!(
+        network.rates(),
+        [
+            0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6c
+        ]
+    );
+    assert_eq!(network.rsn, scan::rsn(&RSN_PSK));
+    // Sans TIM ni WMM : période 1, pas de WMM ; un autre élément du
+    // fabricant n'est pas le WMM.
+    let plain = beacon(8, [2; 6], 0x01, &[(0, b"x"), (221, &[0x00, 0x50, 0xf2, 4])]);
+    let network = scan::network(&plain, 1).unwrap();
+    assert_eq!(
+        (network.dtim_period, network.wmm, network.rsn),
+        (1, false, None)
+    );
+    assert!(network.rates().is_empty());
 }

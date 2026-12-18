@@ -10,12 +10,16 @@
 //! l'anneau des commandes, réponses lues dans la file de réception ; puis
 //! un rôle de station et un balayage passif.
 
+mod active;
+
+use crate::channel::Band;
 use crate::fwdl::wd;
 use crate::h2c::{self, Sequence};
 use crate::mac_init;
 use crate::pci::{Commands, Queue, RX_BUFFER_BYTES, Receiver};
 use crate::rx::{self, Event, Packet};
 use crate::scan::{self, CHANNEL_ENTRY, CHANNELS, Network};
+use crate::tx::{self, Kind, Transmitter};
 use crate::{Dma, Error, Host};
 
 /// Attente d'une réponse du micrologiciel : 1 s par pas de 100 µs
@@ -35,6 +39,9 @@ pub struct Link {
     commands: Commands,
     receiver: Receiver,
     seq: Sequence,
+    /// L'émission par l'hôte : ses tampons reviennent par les rapports de
+    /// libération que lit [`Link::receive`].
+    tx: Transmitter,
 }
 
 impl Link {
@@ -45,7 +52,35 @@ impl Link {
             commands,
             receiver: Receiver::new(),
             seq: Sequence::default(),
+            tx: Transmitter::new(Band::Band2G, crate::assoc::MACID),
         }
+    }
+
+    /// Émet la trame 802.11 `frame` (voir [`Transmitter::send`]).
+    ///
+    /// # Errors
+    ///
+    /// Celles de [`Transmitter::send`] ; [`Error::Timeout`] : tous les
+    /// tampons attendent leur rapport, réessayer après une réception.
+    pub fn transmit<D: Host + Dma>(
+        &mut self,
+        dev: &mut D,
+        frame: &[u8],
+        kind: Kind,
+        security: Option<tx::Security>,
+    ) -> Result<(), Error> {
+        self.tx.send(dev, frame, kind, security)
+    }
+
+    /// Tampons d'émission posés pas encore rendus : (données, gestion).
+    #[must_use]
+    pub const fn in_flight(&self) -> (u8, u8) {
+        self.tx.in_flight()
+    }
+
+    /// La bande du canal courant, pour le débit des trames de gestion.
+    pub const fn set_band(&mut self, band: Band) {
+        self.tx.set_band(band);
     }
 
     /// Envoie une commande H2C (`rtw89_h2c_tx`) ; rend son numéro.
@@ -70,6 +105,31 @@ impl Link {
         Ok(seq)
     }
 
+    /// Comme [`Link::send`], l'accusé de réception toujours demandé
+    /// (`rack` de `rtw89_h2c_pkt_set_hdr`, que `rtw89_cam_send_sec_key_cmd`
+    /// pose sans demander la fin).
+    ///
+    /// # Errors
+    ///
+    /// Celles de [`Commands::send`].
+    pub fn send_acked<D: Host + Dma>(
+        &mut self,
+        dev: &mut D,
+        (cat, class, func): (u8, u8, u8),
+        payload: &[u8],
+    ) -> Result<u8, Error> {
+        let (header, seq) = self
+            .seq
+            .header_acked(cat, class, func, true, false, payload.len());
+        let len = payload
+            .len()
+            .checked_add(h2c::HEADER)
+            .ok_or(Error::Corrupt)?;
+        self.commands
+            .send(dev, &[&wd(len, false)?, &header, payload])?;
+        Ok(seq)
+    }
+
     /// Nombre de tampons reçus, par file (RXQ, RPQ).
     #[must_use]
     pub const fn taken(&self) -> [u32; 2] {
@@ -77,7 +137,8 @@ impl Link {
     }
 
     /// Le prochain paquet de la file de réception, lu dans `buffer` ; les
-    /// rapports de libération (RPQ) sont rendus sans être lus.
+    /// rapports de libération (RPQ) rendent leurs tampons à l'émission
+    /// (un rapport illisible est perdu).
     ///
     /// # Errors
     ///
@@ -87,7 +148,9 @@ impl Link {
         dev: &mut D,
         buffer: &'b mut Buffer,
     ) -> Result<Option<Packet<'b>>, Error> {
-        while self.receiver.take(dev, Queue::Rpq, buffer)? {}
+        while self.receiver.take(dev, Queue::Rpq, buffer)? {
+            let _ = self.tx.reclaim(buffer);
+        }
         if !self.receiver.take(dev, Queue::Rxq, buffer)? {
             return Ok(None);
         }

@@ -46,6 +46,7 @@ pub mod inventory;
 pub mod journal;
 pub mod registry;
 pub mod screen;
+pub mod wifi;
 
 /// Les quatre mots d'un message de Basalte.
 pub type Words = [u64; 4];

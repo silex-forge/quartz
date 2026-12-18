@@ -29,6 +29,21 @@ pub const FUNC_MACID_PAUSE: u8 = 0x8;
 pub const FUNC_ADD_SCANOFLD_CH: u8 = 0x16;
 /// `H2C_FUNC_SCANOFLD`.
 pub const FUNC_SCANOFLD: u8 = 0x17;
+/// Catégorie des algorithmes (`H2C_CAT_OUTSRC`).
+pub const CAT_OUTSRC: u8 = 2;
+/// Classe de l'adaptation de débit (`H2C_CL_OUTSRC_RA`).
+pub const CL_OUTSRC_RA: u8 = 1;
+/// `H2C_FUNC_OUTSRC_RA_MACIDCFG`.
+pub const FUNC_RA_MACIDCFG: u8 = 0;
+/// Classe des tables par macid (`H2C_CL_MAC_FR_EXCHG`).
+pub const CL_FR_EXCHG: u8 = 5;
+/// `H2C_FUNC_MAC_CCTLINFO_UD`, la table CMAC de la RTL8851B
+/// (`h2c_cctl_func_id`).
+pub const FUNC_CCTLINFO_UD: u8 = 2;
+/// Classe de la table des clés (`H2C_CL_MAC_SEC_CAM`).
+pub const CL_SEC_CAM: u8 = 0xA;
+/// `H2C_FUNC_MAC_SEC_UPD`.
+pub const FUNC_SEC_UPD: u8 = 1;
 
 /// Le numéro de la prochaine commande et l'en-tête qui va avec.
 #[derive(Debug, Default)]
@@ -47,9 +62,25 @@ impl Sequence {
         done_ack: bool,
         len: usize,
     ) -> ([u8; HEADER], u8) {
+        self.header_acked(cat, class, func, false, done_ack, len)
+    }
+
+    /// Comme [`Sequence::header`], l'accusé de réception demandé si
+    /// `rec_ack` (`rack` de `rtw89_h2c_pkt_set_hdr`), en plus d'une fois
+    /// sur quatre.
+    #[must_use]
+    pub fn header_acked(
+        &mut self,
+        cat: u8,
+        class: u8,
+        func: u8,
+        rec_ack: bool,
+        done_ack: bool,
+        len: usize,
+    ) -> ([u8; HEADER], u8) {
         let seq = self.0;
         self.0 = seq.wrapping_add(1);
-        let rec_ack = seq.is_multiple_of(4);
+        let rec_ack = rec_ack || seq.is_multiple_of(4);
         let hdr0 = u32::from(cat & 0x3)
             | u32::from(class & 0x3F) << 2
             | u32::from(func) << 8

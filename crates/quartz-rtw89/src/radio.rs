@@ -7,14 +7,17 @@
 //! De la fin du téléchargement à une carte qui écoute : MAC, bande de
 //! base et radio réglées dans l'ordre de `rtw89_core_start`, canal 1.
 
-use crate::channel::{self, Band, Channel, Efuse};
+use crate::channel::{Band, Channel, Efuse};
 use crate::elements::{
     self, Pairs, RTW89_FW_ELEMENT_ID_BB_GAIN, RTW89_FW_ELEMENT_ID_BB_REG,
     RTW89_FW_ELEMENT_ID_RADIO_A, RTW89_FW_ELEMENT_ID_RF_NCTL,
 };
+use crate::gain::Gains;
 use crate::h2c;
 use crate::phy::{self, RfPages};
+use crate::sch::{self, Mailbox};
 use crate::station::{Buffer, Link};
+use crate::txpwr::{self, Power, Trim};
 use crate::{Dma, Error, Host, efuse, firmware, mac_init};
 
 /// `H2C_FUNC_OFLD_CFG` (fw.h:4848) et son contenu fixe (fw.c:5717).
@@ -40,11 +43,41 @@ pub struct Failed {
 }
 
 /// Ce que [`start`] laisse savoir d'une ouverture réussie.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Started {
     /// Les calibrations RF de l'initialisation : une erreur dit qu'une
     /// d'elles n'a pas fini à temps, les autres ayant été faites.
     pub calibration: Result<(), Error>,
+    /// Les gains lus dans les tables, que chaque changement de canal
+    /// reprend.
+    pub gains: Gains,
+    /// Les réglages de l'efuse pour la bande de base.
+    pub efuse: Efuse,
+    /// La boîte aux lettres des registres de commande du micrologiciel.
+    pub mailbox: Mailbox,
+}
+
+/// Règle la radio sur `channel`, ordonnanceur d'émission arrêté puis
+/// repris, et la puissance d'émission du canal (`rtw89_set_channel`),
+/// une fois [`start`] réussi.
+///
+/// # Errors
+///
+/// Celles de [`sch::set_channel`].
+pub fn tune<H: Host>(
+    dev: &mut H,
+    started: &mut Started,
+    power: Option<&Power<'_>>,
+    chan: &Channel,
+) -> Result<(), Error> {
+    sch::set_channel(
+        dev,
+        Some(&mut started.mailbox),
+        &started.gains,
+        &started.efuse,
+        power,
+        chan,
+    )
 }
 
 /// Nomme l'étape d'une erreur.
@@ -120,11 +153,31 @@ pub fn start<D: Host + Dma>(
     phy::rfe_gpio(dev, rfe);
     at("nctl", phy::init_nctl(dev, nctl, rfe, cv))?;
     let calibration = crate::rfk::init(dev);
+    at("power control", txpwr::ctrl_init(dev))?;
+    let trim = at("power trim", Trim::read(dev))?;
+    at("power trim", txpwr::power_trim(dev, &trim))?;
     let first = at("channel", Channel::new(FIRST_CHANNEL, Band::Band2G))?;
     phy::cfg_txrx_path(dev, &efuse, first.subband());
 
     at("ppdu status", mac_init::ppdu_status(dev))?;
     at("rx filter", mac_init::rx_filter(dev, false))?;
-    at("channel", channel::set_channel(dev, &gains, &efuse, &first))?;
-    Ok(Started { calibration })
+    let mut mailbox = Mailbox::new();
+    let power = Power::new(file, rfe, info.country).ok();
+    at(
+        "channel",
+        sch::set_channel(
+            dev,
+            Some(&mut mailbox),
+            &gains,
+            &efuse,
+            power.as_ref(),
+            &first,
+        ),
+    )?;
+    Ok(Started {
+        calibration,
+        gains,
+        efuse,
+        mailbox,
+    })
 }

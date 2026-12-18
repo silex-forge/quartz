@@ -27,13 +27,27 @@
 //! - [`rfk`] : calibrations RF de l'initialisation (`rtw8851b_rfk_init`) ;
 //! - [`radio`] : de la fin du téléchargement à une carte qui écoute ;
 //! - [`h2c`], [`rx`], [`station`], [`scan`] : commandes au micrologiciel,
-//!   paquets reçus, rôle de station et balayage délégué.
+//!   paquets reçus, rôle de station et balayage délégué ;
+//! - [`assoc`] : rejoindre un BSS, s'y associer, le quitter, et les clés
+//!   CCMP chiffrées par la carte ;
+//! - [`tx`] : émission par l'hôte (anneaux ACH0 et CH8, rapports de
+//!   libération) ; [`wlan`] : trames 802.11 de connexion et passage
+//!   802.11 ↔ 802.3 ;
+//! - [`sme`] : conduite de l'authentification et de l'association
+//!   (délais et essais de mac80211), écrite pour Silex ;
+//! - [`txpwr`] : puissance d'émission (par débit, limites réglementaires,
+//!   forme du spectre, référence, ajustements d'usine) ;
+//! - [`sch`] : ordonnanceur d'émission arrêté et repris par les registres
+//!   de commande du micrologiciel, réglage complet d'un canal ;
+//! - [`probe`] : requêtes de sonde déposées chez le micrologiciel et liste
+//!   des canaux du balayage actif ([`station::Link::scan_active`]).
 //!
 //! La carte est tenue pour **hostile** : toute attente est bornée, et un
 //! registre tout à un dit qu'il n'y a plus de carte.
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod assoc;
 pub mod channel;
 pub mod efuse;
 pub mod elements;
@@ -49,13 +63,19 @@ pub mod phy;
 pub mod phy_regs;
 pub mod port;
 pub mod power;
+pub mod probe;
 pub mod radio;
 pub mod regs;
 pub mod rfk;
 pub mod rx;
 pub mod scan;
+pub mod sch;
+pub mod sme;
 pub mod station;
 pub mod tables;
+pub mod tx;
+pub mod txpwr;
+pub mod wlan;
 pub mod xtal;
 
 /// Ce que le pilote donne à la logique : les registres de la carte.

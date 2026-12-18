@@ -113,6 +113,79 @@ pub enum Security {
     Rsn,
 }
 
+/// Débits gardés d'un réseau, au plus (éléments 1 et 50).
+pub const RATES_MAX: usize = 16;
+
+/// Ce que dit l'élément RSN d'un réseau.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rsn {
+    /// Clé partagée (AKM 2) : WPA2-Personnel.
+    pub psk: bool,
+    /// SAE (AKM 8) : WPA3-Personnel.
+    pub sae: bool,
+    /// 802.1X (AKM 1) : entreprise.
+    pub eap: bool,
+    /// CCMP-128 pour le groupe et parmi les chiffrements de la paire.
+    pub ccmp: bool,
+}
+
+/// Suite de l'IEEE (00-0F-AC) de type `kind`.
+const fn suite(kind: u8) -> [u8; 4] {
+    [0x00, 0x0f, 0xac, kind]
+}
+
+/// Lit le contenu d'un élément RSN (802.11-2020, 9.4.2.24) ; les champs
+/// absents prennent leur valeur par défaut (CCMP, 802.1X). `None` pour une
+/// version autre que 1 ou une liste tronquée.
+#[must_use]
+pub fn rsn(value: &[u8]) -> Option<Rsn> {
+    let (version, rest) = value.split_first_chunk::<2>()?;
+    if *version != [1, 0] {
+        return None;
+    }
+    let ccmp = suite(4);
+    let (group, rest) = match rest.split_first_chunk::<4>() {
+        Some((group, rest)) => (*group, rest),
+        None if rest.is_empty() => (ccmp, rest),
+        None => return None,
+    };
+    let (pairwise_ccmp, rest) = match list(rest)? {
+        Some((suites, rest)) => (suites.contains(&ccmp), rest),
+        None => (true, rest),
+    };
+    let mut found = Rsn {
+        psk: false,
+        sae: false,
+        eap: false,
+        ccmp: group == ccmp && pairwise_ccmp,
+    };
+    match list(rest)? {
+        Some((suites, _)) => {
+            for akm in suites {
+                found.eap |= *akm == suite(1);
+                found.psk |= *akm == suite(2);
+                found.sae |= *akm == suite(8);
+            }
+        }
+        None => found.eap = true,
+    }
+    Some(found)
+}
+
+/// Une liste de suites (compte sur 2 octets puis 4 octets par suite) :
+/// `Some(None)` si elle est absente, `None` si elle est tronquée.
+#[allow(clippy::type_complexity)]
+fn list(bytes: &[u8]) -> Option<Option<(&[[u8; 4]], &[u8])>> {
+    let Some((count, rest)) = bytes.split_first_chunk::<2>() else {
+        return bytes.is_empty().then_some(None);
+    };
+    let count = usize::from(u16::from_le_bytes(*count));
+    let len = count.checked_mul(4)?;
+    let (suites, rest) = rest.split_at_checked(len)?;
+    let (suites, tail) = suites.as_chunks::<4>();
+    tail.is_empty().then_some(Some((suites, rest)))
+}
+
 /// Un réseau vu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Network {
@@ -128,9 +201,53 @@ pub struct Network {
     pub signal: Option<i8>,
     /// Sécurité.
     pub security: Security,
+    /// L'élément RSN lu, s'il y en a un.
+    pub rsn: Option<Rsn>,
+    /// Débits annoncés (éléments 1 puis 50, bit « de base » compris), sur
+    /// `rates_len` octets.
+    pub rates: [u8; RATES_MAX],
+    /// Nombre de débits.
+    pub rates_len: u8,
+    /// Le point d'accès fait du WMM (élément 221 de Microsoft, type 2).
+    pub wmm: bool,
+    /// Intervalle des balises, en unités de 1 024 µs.
+    pub beacon_int: u16,
+    /// Période DTIM (élément TIM), 1 à défaut.
+    pub dtim_period: u8,
 }
 
 impl Network {
+    /// Un réseau sans rien : base des constructions.
+    pub const EMPTY: Self = Self {
+        bssid: [0; 6],
+        ssid: [0; SSID_MAX],
+        ssid_len: 0,
+        channel: 0,
+        signal: None,
+        security: Security::Open,
+        rsn: None,
+        rates: [0; RATES_MAX],
+        rates_len: 0,
+        wmm: false,
+        beacon_int: 0,
+        dtim_period: 1,
+    };
+
+    /// Les débits annoncés.
+    #[must_use]
+    pub fn rates(&self) -> &[u8] {
+        self.rates.get(..usize::from(self.rates_len)).unwrap_or(&[])
+    }
+
+    fn add_rates(&mut self, rates: &[u8]) {
+        for rate in rates {
+            if let Some(slot) = self.rates.get_mut(usize::from(self.rates_len)) {
+                *slot = *rate;
+                self.rates_len = self.rates_len.saturating_add(1);
+            }
+        }
+    }
+
     /// Le nom.
     #[must_use]
     pub fn ssid(&self) -> &[u8] {
@@ -151,18 +268,18 @@ pub fn network(frame: &[u8], listening: u8) -> Option<Network> {
         return None;
     }
     let bssid: [u8; 6] = frame.get(16..22)?.try_into().ok()?;
+    let beacon_int = u16::from_le_bytes([*frame.get(32)?, *frame.get(33)?]);
     let capabilities = u16::from_le_bytes([*frame.get(34)?, *frame.get(35)?]);
     let mut found = Network {
         bssid,
-        ssid: [0; SSID_MAX],
-        ssid_len: 0,
         channel: listening,
-        signal: None,
         security: if capabilities & 0x10 != 0 {
             Security::Legacy
         } else {
             Security::Open
         },
+        beacon_int,
+        ..Network::EMPTY
     };
     let mut elements = frame.get(36..)?;
     let mut ds = None;
@@ -175,8 +292,22 @@ pub fn network(frame: &[u8], listening: u8) -> Option<Network> {
                 ssid.copy_from_slice(value);
                 found.ssid_len = *len;
             }
+            1 | 50 => found.add_rates(value),
             3 => ds = value.first().copied(),
-            48 if found.security != Security::Open => found.security = Security::Rsn,
+            5 => {
+                if let Some(period) = value.get(1).filter(|period| **period != 0) {
+                    found.dtim_period = *period;
+                }
+            }
+            48 if found.security != Security::Open => {
+                found.security = Security::Rsn;
+                found.rsn = rsn(value);
+            }
+            221 if value.get(..5) == Some(&[0x00, 0x50, 0xf2, 2, 0])
+                || value.get(..5) == Some(&[0x00, 0x50, 0xf2, 2, 1]) =>
+            {
+                found.wmm = true;
+            }
             61 => ht = value.first().copied(),
             _ => {}
         }

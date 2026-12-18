@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Portage de pci.c, core.c et mac.c du pilote rtw89 de Linux
-// (rtw89_pci_rxbd_info, rtw89_core_query_rxdesc, rtw89_mac_c2h_done_ack,
+// (rtw89_pci_rxbd_info, rtw89_core_query_rxdesc, rtw89_core_update_rx_status
+// pour RX_FLAG_DECRYPTED, rtw89_mac_c2h_done_ack,
 // rtw89_mac_c2h_scanofld_rsp, rtw89_core_rx_parse_phy_sts), sous
 // « GPL-2.0 OR BSD-3-Clause », pris ici sous BSD-3-Clause.
 // Copyright(c) 2019-2026 Realtek Corporation
@@ -228,4 +229,22 @@ pub fn signal(report: &[u8], mac_info: bool) -> Option<i8> {
     }
     let rssi = bits(word(report, offset.checked_add(4)?).ok()?, 0xFF);
     i8::try_from(i16::from(rssi >> 1).checked_sub(110)?).ok()
+}
+
+/// La carte a-t-elle déchiffré la trame du tampon `buffer` ? Comme
+/// `rtw89_core_update_rx_status` qui lève `RX_FLAG_DECRYPTED` : `HW_DEC`
+/// levé, ni `SW_DEC` ni `ICV_ERR` (`rtw89_core_query_rxdesc`, dword3).
+/// La trame garde alors son en-tête CCMP et son MIC : Linux ne lève ni
+/// `RX_FLAG_IV_STRIPPED` ni `RX_FLAG_MIC_STRIPPED`, et mac80211 les
+/// retire ([`crate::wlan::to_ethernet`]).
+///
+/// # Errors
+///
+/// [`Error::Corrupt`] si le tampon est trop court pour le descripteur.
+pub fn decrypted(buffer: &[u8]) -> Result<bool, Error> {
+    const SW_DEC: u32 = 1 << 1;
+    const HW_DEC: u32 = 1 << 2;
+    const ICV_ERR: u32 = 1 << 10;
+    let dword3 = word(buffer, RXBD_INFO.checked_add(12).ok_or(Error::Corrupt)?)?;
+    Ok(dword3 & HW_DEC != 0 && dword3 & (SW_DEC | ICV_ERR) == 0)
 }

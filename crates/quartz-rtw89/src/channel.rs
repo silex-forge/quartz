@@ -256,7 +256,7 @@ pub fn set_gain_offset<H: Host>(host: &mut H, efuse: &Efuse, subband: Subband) {
 
 /// `rtw89_mac_check_mac_en_ax` (mac.c:62), CMAC 0 : `Ok(false)` là où
 /// Linux rend `-EFAULT`.
-fn cmac_enabled<H: Host>(host: &mut H) -> Result<bool, Error> {
+pub(crate) fn cmac_enabled<H: Host>(host: &mut H) -> Result<bool, Error> {
     let r_val = host.read32(R_AX_CMAC_FUNC_EN);
     match r_val {
         u32::MAX => Err(Error::Absent),

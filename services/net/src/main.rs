@@ -588,6 +588,8 @@ fn serve(
             }
             frames::done(true)
         }
+        // Une carte Ethernet : le serveur ne rend jamais une action Wi-Fi.
+        _ => frames::status(frames::STATUS_BAD_REQUEST),
     }
 }
 
