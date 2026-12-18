@@ -823,11 +823,14 @@ def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         machine.expect(r"^devmgr: [0-9a-f]{2}:[0-9a-f]{2}\.\d given to mask 00000004, ")
         machine.expect(r"^wifi: card at [0-9a-f]{2}:[0-9a-f]{2}\.\d, 1024 KiB of registers, ")
         found = machine.expect(r"^wifi: RTL8851B, chip version (\d+), analog version (\d+)$")
+        machine.expect(r"^wifi: MAC powered on, chip version \d+$")
+        address = machine.expect(r"^wifi: address ((?:[0-9a-f]{2}:){5}[0-9a-f]{2}), RFE type (\d+)$")
         # Le pilote ne s'arrête qu'après avoir laissé la MAC éteinte.
-        power = machine.expect(r"^wifi: (MAC was on, switched off|MAC already off)$")
+        power = machine.expect(r"^wifi: (MAC was on, switched off)$")
         machine.expect(r"^wifi: driver stopped$")
         print(f"wifi : carte confiée au pilote, puce de version {found.group(1)}, "
-              f"partie analogique {found.group(2)} ; {power.group(1)}")
+              f"partie analogique {found.group(2)} ; MAC allumée, efuse lu (RFE "
+              f"{address.group(2)}) ; {power.group(1)}")
         for line in machine.log().splitlines():
             if line.startswith(("devmgr: ", "wifi: ")):
                 print("  " + line)

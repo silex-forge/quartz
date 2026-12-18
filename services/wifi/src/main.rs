@@ -14,7 +14,8 @@
 //! de la carte, 1 Mio) et une part de l'arène DMA, puis identifie la puce.
 //!
 //! Ce qu'il fait aujourd'hui : il trouve la carte, lit ses registres,
-//! écrit au journal la version de la puce, puis laisse la MAC éteinte
+//! écrit au journal la version de la puce, allume la MAC, lit l'efuse
+//! (adresse MAC, type de façade radio), puis laisse la MAC éteinte
 //! (séquence d'extinction de `rtw89`) et s'arrête. Il n'a pas encore de
 //! protocole : son point de réception ne sert pas.
 //!
@@ -26,7 +27,7 @@ use basalte_manifest::Cap;
 use basalte_sys::{ACCESS_READ, ACCESS_WRITE, handle_close, process_exit, spin_delay};
 use quartz_rt::device::{PAGE, Region};
 use quartz_rt::{Buffer, Line, ScreenLink, place, say};
-use quartz_rtw89::{Chip, Error, Host, identify, power};
+use quartz_rtw89::{Chip, Error, Host, efuse, identify, power};
 use quartz_wire::registry::{self, Claim, What};
 
 /// Classe, sous-classe et interface d'un contrôleur réseau « autre ».
@@ -152,10 +153,11 @@ fn why(error: Error) -> &'static [u8] {
     match error {
         Error::Absent => b"registers all ones",
         Error::Timeout => b"chip silent",
+        Error::Corrupt => b"inconsistent data",
     }
 }
 
-/// Identifie la puce, puis la laisse éteinte : la MAC allumée est éteinte
+/// Identifie la puce, l'allume, lit l'efuse, puis la laisse éteinte : la MAC est éteinte
 /// comme Linux le fait en retirant la carte. Le pilote ne s'arrête
 /// qu'après.
 fn serve(registers: &mut Registers) {
@@ -175,10 +177,62 @@ fn serve(registers: &mut Registers) {
                 .text(why(error))
                 .text(b")")
                 .say();
-            // Version inconnue : l'extinction prend le chemin courant.
-            Chip { cv: 1, acv: 0 }
+            // Version inconnue : rien n'est allumé, l'extinction prend le
+            // chemin courant.
+            shut(registers, Chip { cv: 1, acv: 0 });
+            return;
         }
     };
+    let chip = match power::on(registers, chip) {
+        Ok(chip) => {
+            Line::new()
+                .text(b"wifi: MAC powered on, chip version ")
+                .decimal(u64::from(chip.cv))
+                .say();
+            chip
+        }
+        Err(error) => {
+            Line::new()
+                .text(b"wifi: power on failed (")
+                .text(why(error))
+                .text(b")")
+                .say();
+            chip
+        }
+    };
+    read_efuse(registers);
+    shut(registers, chip);
+}
+
+/// Lit l'efuse et écrit l'adresse MAC et le type de façade radio.
+fn read_efuse(registers: &mut Registers) {
+    let mut physical = [0u8; efuse::PHYSICAL_SIZE];
+    let mut logical = [0xFFu8; efuse::LOGICAL_SIZE];
+    let decoded = efuse::read(registers, 0, &mut physical)
+        .and_then(|()| efuse::logical(&physical, &mut logical));
+    if let Err(error) = decoded {
+        Line::new()
+            .text(b"wifi: efuse not read (")
+            .text(why(error))
+            .text(b")")
+            .say();
+        return;
+    }
+    let info = efuse::info(&logical);
+    let mut line = Line::new().text(b"wifi: address ");
+    for (index, byte) in info.mac.iter().enumerate() {
+        if index > 0 {
+            line = line.text(b":");
+        }
+        line = line.hex(*byte);
+    }
+    line.text(b", RFE type ")
+        .decimal(u64::from(info.rfe_type))
+        .say();
+}
+
+/// Laisse la MAC éteinte, toujours, avant l'arrêt du pilote.
+fn shut(registers: &mut Registers, chip: Chip) {
     match power::shutdown(registers, chip) {
         Ok(true) => say(b"wifi: MAC was on, switched off\n"),
         Ok(false) => say(b"wifi: MAC already off\n"),

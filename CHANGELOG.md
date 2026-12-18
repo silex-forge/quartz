@@ -3,6 +3,24 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.23.0 — 2026-12-18 · « La carte allumée, son adresse lue »
+
+- `quartz-wifid` allume la MAC (`quartz_rtw89::power::on`, séquence de
+  `rtw8851b_pwr_on_func`), lit toute la carte physique de l'efuse (1 216
+  octets, sous l'alimentation de l'efuse), la décode et écrit l'adresse MAC
+  et le type de façade radio, puis éteint la MAC avant de s'arrêter, même
+  si l'allumage ou la lecture échouent.
+- `power::on` rend la puce avec sa vraie version : une puce que `SYS_CFG1`
+  dit de première découpe (CAV) prend celle de l'efuse (octet 0x5EA, bits 4
+  à 7, sauf vierge), comme `rtw8851b_pwr_on_func` ; la suite de l'allumage
+  et l'extinction suivent cette version. Trois essais de plus, un mutant de
+  plus (15, tous tués).
+- Prouvé sur la carte réelle prêtée à QEMU : version relue 1 (Linux dit
+  « CV: 1 »), adresse MAC identique à l'adresse permanente que Linux donne
+  à la carte, type RFE 2 comme Linux ; MAC éteinte par le pilote ; la carte
+  rendue est sondée par Linux sans erreur.
+- Toujours ni micrologiciel ni radio.
+
 ## 0.22.0 — 2026-12-18 · « Une carte Wi-Fi réelle, trouvée et laissée éteinte »
 
 - Nouvelle crate `quartz-rtw89` (**BSD-3-Clause**, `crates/quartz-rtw89/LICENSE`) :

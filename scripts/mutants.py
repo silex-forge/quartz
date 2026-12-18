@@ -379,7 +379,7 @@ MUTANTS = [
     ("quartz-rtw89", "src/xtal.rs", "(mode << 24) & XTAL_SI_MODE_MASK", "(mode << 25) & XTAL_SI_MODE_MASK"),
     ("quartz-rtw89", "src/power.rs", "State::Off => Ok(false),", "State::Off => off(host, chip).map(|()| false),"),
     ("quartz-rtw89", "src/power.rs", "wait_clear(host, SYS_PW_CTRL, APFM_OFFMAC)?;", ""),
-    ("quartz-rtw89", "src/power.rs", "if chip.cv == CHIP_CAV {", "if chip.cv != CHIP_CAV {"),
+    ("quartz-rtw89", "src/power.rs", "if chip.cv == CHIP_CAV {\n        // rtw8851b_patch_swr_pfm2pwm", "if chip.cv != CHIP_CAV {\n        // rtw8851b_patch_swr_pfm2pwm"),
     ("quartz-rtw89", "src/power.rs", "wait_set(host, SYS_PW_CTRL, r::RDY_SYSPWR)?;", ""),
     ("quartz-rtw89", "src/power.rs", "if state(host)? == State::On {", "if false {"),
     ("quartz-rtw89", "src/efuse.rs", "if first == 0xFF || second == 0xFF {", "if first == 0xFF {"),
@@ -387,6 +387,7 @@ MUTANTS = [
     ("quartz-rtw89", "src/efuse.rs", "const MAC_ADDRESS: usize = 0x400;", "const MAC_ADDRESS: usize = 0x408;"),
     ("quartz-rtw89", "src/efuse.rs", "if value & EF_RDY != 0 {", "if true {"),
     ("quartz-rtw89", "src/efuse.rs", "clear32(host, SYS_ISO_CTRL, PWC_EV2EF_B14)?;", ""),
+    ("quartz-rtw89", "src/power.rs", "if ecv != EF_CV_INV {", "if true {"),
 ]
 
 

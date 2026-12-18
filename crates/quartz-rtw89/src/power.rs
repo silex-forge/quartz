@@ -17,7 +17,11 @@ use crate::regs::{
     XTAL_SI_ANAPAR_WL, XTAL_SI_OFF_EI, XTAL_SI_OFF_WEI, XTAL_SI_PON_EI, XTAL_SI_PON_WEI,
     XTAL_SI_RF00, XTAL_SI_RFC2RF, XTAL_SI_SRAM2RFC, XTAL_SI_WL_RFC_S0,
 };
-use crate::{Chip, Error, Host, field, read32, xtal};
+use crate::{Chip, Error, Host, efuse, field, read32, xtal};
+
+/// Octet de la version dans l'efuse, et sa valeur vierge.
+const EF_FV_OFSET: u32 = 0x5EA;
+const EF_CV_INV: u8 = 0xF;
 
 /// Version de la première découpe de la puce (`CHIP_CAV`).
 pub const CHIP_CAV: u8 = 0;
@@ -139,7 +143,7 @@ fn set8<H: Host>(host: &mut H, register: u32, bits: u8) {
 }
 
 /// `rtw8851b_pwr_on_func`, carte PCIe.
-fn on_func<H: Host>(host: &mut H, chip: Chip) -> Result<(), Error> {
+fn on_func<H: Host>(host: &mut H, chip: Chip) -> Result<Chip, Error> {
     use crate::regs as r;
     clear32(host, SYS_PW_CTRL, r::AFSM_WLSUS_EN | r::AFSM_PCIE_SUS_EN)?;
     set32(host, SYS_PW_CTRL, r::DIS_WLBT_PDNSUSEN_SOPC)?;
@@ -183,8 +187,19 @@ fn on_func<H: Host>(host: &mut H, chip: Chip) -> Result<(), Error> {
         r::GPIO0_16_EECS_EESK_LED1_PULL_LOW_EN,
         r::GPIO10_PULL_LOW_EN | r::GPIO16_PULL_LOW_EN_V1,
     )?;
-    // Première découpe : Linux y relit la version dans l'efuse ; le
-    // pilote ne sert que les découpes suivantes.
+    // Première découpe selon SYS_CFG1 : la vraie version est dans l'efuse
+    // (`rtw89_read_efuse_ver`), sauf si l'octet est vierge.
+    let mut chip = chip;
+    if chip.cv == CHIP_CAV {
+        let mut byte = [0u8];
+        if efuse::read(host, EF_FV_OFSET, &mut byte).is_ok() {
+            let [value] = byte;
+            let ecv = value >> 4;
+            if ecv != EF_CV_INV {
+                chip.cv = ecv;
+            }
+        }
+    }
     clear32(host, WLAN_XTAL_SI_CONFIG, XTAL_SI_ADDR_NOT_CHK)?;
     if chip.cv != CHIP_CAV {
         set32(host, SPSLDO_ON_CTRL1, FPWMDELAY)?;
@@ -197,34 +212,36 @@ fn on_func<H: Host>(host: &mut H, chip: Chip) -> Result<(), Error> {
         r::EECS_EESK_FUNC_SEL,
         pins & !r::PINMUX_EESK_FUNC_SEL_MASK | r::PINMUX_EESK_FUNC_SEL_BT_LOG << 4,
     );
-    Ok(())
+    Ok(chip)
 }
 
 /// Allume la MAC (`rtw89_mac_pwr_on`) : une MAC trouvée allumée est
 /// d'abord éteinte, comme Linux le fait quand l'état n'est pas celui
-/// attendu.
+/// attendu. Rend la puce avec sa version vraie (celle de l'efuse pour
+/// une puce que `SYS_CFG1` dit de première découpe).
 ///
 /// # Errors
 ///
 /// [`Error::Timeout`] si une étape ne se fait pas ; [`Error::Absent`] sans
 /// carte.
-pub fn on<H: Host>(host: &mut H, chip: Chip) -> Result<(), Error> {
+pub fn on<H: Host>(host: &mut H, chip: Chip) -> Result<Chip, Error> {
     if state(host)? == State::On {
         off(host, chip)?;
     }
-    if let Err(error) = on_func(host, chip) {
+    let chip = match on_func(host, chip) {
+        Ok(chip) => chip,
         // Linux éteint puis rallume une fois.
-        if error == Error::Absent {
-            return Err(error);
+        Err(Error::Absent) => return Err(Error::Absent),
+        Err(_) => {
+            off(host, chip)?;
+            on_func(host, chip)?
         }
-        off(host, chip)?;
-        on_func(host, chip)?;
-    }
+    };
     host.write8(
         SCOREBOARD.saturating_add(3),
         crate::regs::MAC_AX_NOTIFY_TP_MAJOR,
     );
-    Ok(())
+    Ok(chip)
 }
 
 /// Ce qu'un pilote fait toujours avant de s'arrêter : si la MAC est

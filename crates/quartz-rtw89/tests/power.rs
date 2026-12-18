@@ -106,7 +106,7 @@ fn power_on_follows_rtw8851b_pwr_on_func_and_leaves_the_mac_on() {
     let mut sim = Sim::new();
     sim.xtal[0x90] = 0x10 | 0x80;
     sim.xtal[0xA1] = 0x02;
-    power::on(&mut sim, CBV).unwrap();
+    assert_eq!(power::on(&mut sim, CBV), Ok(CBV));
     assert_eq!(power::state(&mut sim), Ok(State::On));
     // Sur le bus du quartz : isolations et mises sous tension levées,
     // radio et mémoire détachées, sommeil des LDO et latch baissés.
@@ -151,7 +151,7 @@ fn power_on_follows_rtw8851b_pwr_on_func_and_leaves_the_mac_on() {
 #[test]
 fn a_mac_found_on_is_switched_off_then_on_again() {
     let mut sim = powered();
-    power::on(&mut sim, CBV).unwrap();
+    assert_eq!(power::on(&mut sim, CBV), Ok(CBV));
     assert_eq!(power::state(&mut sim), Ok(State::On));
     let off = sim
         .writes
@@ -171,4 +171,25 @@ fn a_chip_without_system_power_times_out() {
     assert_eq!(power::on(&mut sim, CBV), Err(Error::Timeout));
     // Linux réessaie une fois, après une extinction.
     assert!(sim.waited <= 45_000, "{}", sim.waited);
+}
+
+#[test]
+fn a_first_cut_version_is_replaced_by_the_one_in_the_efuse() {
+    let mut sim = Sim::new();
+    sim.efuse[0x5EA] = 0x1F;
+    let chip = power::on(&mut sim, Chip { cv: 0, acv: 0 }).unwrap();
+    assert_eq!(chip, Chip { cv: 1, acv: 0 });
+    // Version relue : le chemin courant des régulateurs.
+    assert_eq!(sim.reg(0x204) & 8, 8);
+    let mut sim = Sim::new();
+    let chip = power::on(&mut sim, Chip { cv: 0, acv: 0 }).unwrap();
+    assert_eq!(chip.cv, 0, "efuse vierge (0xF) : version gardée");
+    assert_eq!(sim.reg(0x204) & 8, 0);
+    let mut sim = Sim::new();
+    sim.efuse[0x5EA] = 0x00;
+    assert_eq!(
+        power::on(&mut sim, CBV).unwrap(),
+        CBV,
+        "l'efuse n'est lu qu'en CAV"
+    );
 }
