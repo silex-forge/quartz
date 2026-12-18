@@ -602,7 +602,7 @@ fn serve(
     window: &mut Option<Window>,
     call: &Call,
     received: Option<u64>,
-) -> quartz_wire::Words {
+) -> Option<quartz_wire::Words> {
     let mut frame = [0_u8; MAX_FRAME as usize];
     let now = now_ms();
     let words = match server.decide(call) {
@@ -696,6 +696,8 @@ fn serve(
             server.set_link(false);
             frames::done(true)
         }
+        // Rien à répondre ici : l'appelant éteint la carte, puis répond.
+        Action::PowerDown => return None,
         Action::Keys { group_index } => {
             let mut keys = [0; 32];
             let read = window
@@ -726,7 +728,17 @@ fn serve(
         }
     };
     tell(card);
-    words
+    Some(words)
+}
+
+/// Éteint la carte servie, s'il y en a une : départ du point d'accès, DMA
+/// arrêté, MAC éteinte ; ensuite « en panne » à tout appel.
+fn power_down(found: &mut Option<(Server, Card<'_, Registers>, Chip)>) {
+    if let Some((_, card, chip)) = found.take() {
+        counters(&card);
+        let mut registers = card.stop();
+        shut(&mut registers, chip);
+    }
 }
 
 /// Une ligne du journal par réseau : nom (octets non imprimables
@@ -903,13 +915,9 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let mut window: Option<Window> = None;
     loop {
         #[cfg(feature = "essai-arret")]
-        if now_ms() > trial_end
-            && let Some((_, card, chip)) = found.take()
-        {
-            counters(&card);
+        if now_ms() > trial_end && found.is_some() {
             say(b"wifi: trial over, card switched off\n");
-            let mut registers = card.stop();
-            shut(&mut registers, chip);
+            power_down(&mut found);
         }
         // Une poignée au plus est acceptée par message : la fenêtre.
         buffer.accept(1);
@@ -941,7 +949,15 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         let call = Call::from_info(message.label, message.info, message.words);
         let received = (call.handles > 0).then(|| buffer.received());
         let words = match found.as_mut() {
-            Some((server, card, _)) => serve(server, card, &mut window, &call, received),
+            Some((server, card, _)) => match serve(server, card, &mut window, &call, received) {
+                Some(words) => words,
+                // Le pilote ne répond qu'une fois la carte éteinte.
+                None => {
+                    say(b"wifi: power down asked, card switched off\n");
+                    power_down(&mut found);
+                    frames::done(true)
+                }
+            },
             None => {
                 if let Some(handle) = received {
                     let _ = handle_close(handle);

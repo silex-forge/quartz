@@ -3,6 +3,19 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.28.0 — 2026-12-18 · « Éteinte avant l'arrêt »
+
+- `quartz-wire` : nouvelle demande Wi-Fi `OP_POWER_DOWN` (13), permise à
+  tout tenant du point d'appel du pilote, pas seulement au client qui tient
+  la carte : le bureau fait éteindre la carte avant d'arrêter la machine.
+  `frames::power_down_request()` en donne les mots ; une carte Ethernet la
+  refuse.
+- `quartz-wifid` : à cette demande, départ du point d'accès, DMA arrêté et
+  MAC éteinte, puis réponse ; ensuite « en panne » à tout appel
+  (`wifi: power down asked, card switched off`). Le pilote livré laisse
+  donc la carte éteinte quand la machine s'arrête, comme l'image d'essai
+  au bout de 40 s.
+
 ## 0.27.0 — 2026-12-18 · « Connectée »
 
 - `quartz-rtw89` : calibrations RF d'un canal, dans l'ordre de Linux

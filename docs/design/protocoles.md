@@ -587,6 +587,7 @@ plus, refusées (`STATUS_BAD_REQUEST`) par une carte Ethernet et
 | état de l'association | `OP_ASSOCIATION` (10), 0, 0, 0 | état, `Association` (0 libre, 1 en cours, 2 associé, 3 échec), 0, 0 |
 | quitter | `OP_DISASSOCIATE` (11), 0, 0, 0 | état |
 | poser les clés | `OP_KEYS` (12), 16, 16, indice du groupe (1 à 3) | état ; clé de la paire puis du groupe à l'octet 0, effacées de la fenêtre par le client |
+| éteindre la carte | `OP_POWER_DOWN` (13), 0, 0, 0 | état, une fois le DMA arrêté et la MAC éteinte ; permise à tout tenant du point d'appel (0.28.0, le bureau avant l'arrêt) ; ensuite `STATUS_DEVICE` à tout appel |
 
 `wifi::Bss` : BSSID (6 octets), longueur du SSID (au plus 32), SSID
 complété de zéros (32), canal (2, petit-boutiste), signal en dBm (1, signé),

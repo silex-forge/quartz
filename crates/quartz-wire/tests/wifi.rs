@@ -12,8 +12,9 @@
 use quartz_essai::campaign;
 use quartz_wire::frames::{
     Action, Client, Error, FLAG_LINK_UP, FLAG_WIFI, LABEL, Link, OP_ASSOCIATE, OP_ASSOCIATION,
-    OP_ATTACH, OP_DISASSOCIATE, OP_INFO, OP_KEYS, OP_SCAN, OP_SCAN_RESULT, OP_SCAN_STATE,
-    STATUS_BAD_REQUEST, STATUS_FULL, STATUS_NO_WINDOW, STATUS_OK, Server, WINDOW_BYTES, status,
+    OP_ATTACH, OP_DISASSOCIATE, OP_INFO, OP_KEYS, OP_POWER_DOWN, OP_SCAN, OP_SCAN_RESULT,
+    OP_SCAN_STATE, STATUS_BAD_REQUEST, STATUS_FULL, STATUS_NO_WINDOW, STATUS_OK, Server,
+    WINDOW_BYTES, status,
 };
 use quartz_wire::wifi::{Association, BSS_BYTES, Bss, Security};
 use quartz_wire::{Call, Words};
@@ -288,4 +289,34 @@ fn an_ethernet_client_does_not_ask_wifi_questions() {
         Err(Error::Invalid(STATUS_BAD_REQUEST))
     );
     assert!(link.asked.is_empty());
+}
+
+#[test]
+fn any_holder_of_the_endpoint_may_power_the_card_down_before_the_machine_stops() {
+    // Le bureau, qui ne tient pas la carte, la fait éteindre avant l'arrêt.
+    let mut server = wifi_owned_by(7);
+    assert_eq!(
+        server.decide(&call(9, [OP_POWER_DOWN, 0, 0, 0], 0)),
+        Action::PowerDown
+    );
+    assert_eq!(
+        server.decide(&call(7, [OP_POWER_DOWN, 0, 0, 0], 0)),
+        Action::PowerDown
+    );
+    // Mots en trop, poignée jointe : refusé.
+    assert_eq!(
+        server.decide(&call(9, [OP_POWER_DOWN, 1, 0, 0], 0)),
+        Action::Reply(status(STATUS_BAD_REQUEST))
+    );
+    // Une carte Ethernet ne connaît pas cette demande.
+    let mut ethernet = Server::new(MAC, true);
+    assert_eq!(
+        ethernet.decide(&call(9, [OP_POWER_DOWN, 0, 0, 0], 0)),
+        Action::Reply(status(STATUS_BAD_REQUEST))
+    );
+    assert_eq!(frames_power_down(), [OP_POWER_DOWN, 0, 0, 0]);
+}
+
+fn frames_power_down() -> Words {
+    quartz_wire::frames::power_down_request()
 }

@@ -32,6 +32,11 @@
 //! | état de l'association | [`OP_ASSOCIATION`], 0, 0, 0 | état, [`crate::wifi::Association`], 0, 0 |
 //! | quitter | [`OP_DISASSOCIATE`], 0, 0, 0 | état |
 //! | poser les clés | [`OP_KEYS`], 16, 16, indice du groupe (1 à 3) | état ; clé de la paire puis du groupe à [`SEND_OFFSET`] |
+//! | éteindre la carte | [`OP_POWER_DOWN`], 0, 0, 0 | état, rendu une fois la carte éteinte |
+//!
+//! Éteindre la carte est permis à **tout** tenant du point d'appel, pas
+//! seulement au client : le bureau la fait éteindre avant d'arrêter la
+//! machine. Ensuite le pilote répond « en panne » à tout appel.
 //!
 //! Un réseau est rendu à [`RECEIVE_OFFSET`] sous la forme de
 //! [`crate::wifi::Bss`]. Les trames d'une carte Wi-Fi restent des trames
@@ -76,6 +81,16 @@ pub const OP_ASSOCIATION: u64 = 10;
 pub const OP_DISASSOCIATE: u64 = 11;
 /// Demande (Wi-Fi) : poser les clés posées dans la fenêtre.
 pub const OP_KEYS: u64 = 12;
+/// Demande (Wi-Fi) : arrêter le DMA et éteindre la carte, avant l'arrêt de
+/// la machine ; permise à tout tenant du point d'appel.
+pub const OP_POWER_DOWN: u64 = 13;
+
+/// Les mots de la demande [`OP_POWER_DOWN`], pour qui ne tient pas la
+/// carte (pas besoin d'un [`Client`] ouvert).
+#[must_use]
+pub const fn power_down_request() -> Words {
+    [OP_POWER_DOWN, 0, 0, 0]
+}
 
 /// État : demande servie.
 pub const STATUS_OK: u64 = 0;
@@ -156,6 +171,9 @@ pub enum Action {
         /// Indice de la clé de groupe, de 1 à 3.
         group_index: u8,
     },
+    /// Arrêter le DMA, éteindre la carte, puis répondre [`done`] ; ensuite
+    /// « en panne » à tout appel.
+    PowerDown,
 }
 
 /// Ce qu'est devenue une trame à émettre.
@@ -260,7 +278,10 @@ impl Server {
                     }
                 }
             },
-            ([OP_SCAN..=OP_KEYS, ..], 0) if !self.wifi => Action::Reply(status(STATUS_BAD_REQUEST)),
+            ([OP_SCAN..=OP_POWER_DOWN, ..], 0) if !self.wifi => {
+                Action::Reply(status(STATUS_BAD_REQUEST))
+            }
+            ([OP_POWER_DOWN, 0, 0, 0], 0) => Action::PowerDown,
             ([OP_SEND | OP_RECEIVE | OP_DETACH | OP_SCAN..=OP_KEYS, ..], 0)
                 if !self.owns(call.caller) =>
             {
