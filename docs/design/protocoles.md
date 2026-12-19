@@ -729,6 +729,8 @@ autrement que le pilote. Le témoin, programme d'essai, n'a pas `log`.
 | virtio-gpu 2D : chaque commande à la place que disent les en-têtes de Linux, réponses vérifiées contre ce qui est attendu (type, longueur, barrière), refus rendus, file cassée au premier mensonge, zones rognées dans l'image, pages regroupées en suites | `crates/quartz-virtio-gpu/tests/gpu.rs` (22 essais, dont trois campagnes) |
 | carte virtio-gpu de QEMU à côté de la carte VGA : le même motif peint par le témoin sur l'écran du micrologiciel et sur l'image de balayage, captures identiques au pixel et à l'image attendue ; tout l'écran transféré une fois, puis les seuls 2 048 pixels du bloc abîmé | `scripts/essai-pilotes.py … gpu-2d`, sous KVM et sans KVM |
 | sans carte virtio-gpu, pilote en vie, « aucune capacité » au témoin | `… gpu-absente` |
+| curseur matériel : la forme que QEMU tient hors de l'image (vue par VNC) est, pixel à pixel, celle du témoin ; déplacé par la souris PS/2, gardé dans l'image ; capture de la carte sans trace du curseur | `… gpu-curseur` (0.31.0), sous KVM et sans KVM |
+| définition changée par la carte (1360 × 768 puis 2560 × 1600, demandée par VNC) : nouvelle image, nouvelle génération, reprise et recomposée à l'échelle 2, curseur gardé, rien de redémarré ; captures identiques à l'image composée | `… gpu-taille` (0.31.0), sous KVM et sans KVM |
 | protocole des trames : un seul tenant, fenêtre d'une page exactement, longueurs bornées, réponses hostiles refusées par le client | `crates/quartz-wire/tests/trames.rs` (10 essais, dont une campagne) |
 | disposition virtio : donnée au seul tenant, refusée hors des registres des deux côtés | `crates/quartz-wire/tests/registre.rs` |
 | virtio-net : configuration, réception et émission face à un périphérique honnête puis hostile (longueurs impossibles, anneaux griffonnés) | `crates/quartz-virtio-net/tests/trames.rs` (13 essais, dont deux campagnes) |
@@ -765,7 +767,8 @@ autrement que le pilote. Le témoin, programme d'essai, n'a pas `log`.
 | lignes des pilotes écrites sous un noyau livré, par la capacité `log`, témoin muet | `scripts/essai-pilotes.py … livre` |
 | morceaux assemblés en lignes de 120 octets, nom retiré du seul début de ligne | `crates/quartz-wire/tests/journal.rs` (9 essais, 1 campagne) |
 
-Non prouvé : le vidage du cache d'un disque sur son support (QEMU ne le
+Non prouvé : la place du curseur vue de l'extérieur (QEMU ne la donne
+pas à VNC : seule la réponse du pilote à chaque mouvement est vue) ; le vidage du cache d'un disque sur son support (QEMU ne le
 laisse pas voir) ; la place rendue par un relais au départ d'un client
 n'est vue par aucun scénario (il faudrait cinq clients distincts), seule
 l'est la fenêtre défaite, et `forget` par son essai sur l'hôte ; le refus

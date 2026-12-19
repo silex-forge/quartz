@@ -45,6 +45,7 @@ import random
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -208,17 +209,20 @@ def expected(width: int, height: int, block: bool, scale: int = 0) -> bytes:
     scale = scale or (2 if width >= 2560 else 1)
     logical = (width // scale, height // scale)
     x0, y0, x1, y1 = (value * scale for value in GPU_BLOCK)
-    rows = []
+    rgb = lambda colour: bytes(((colour >> 16) & 255, (colour >> 8) & 255, colour & 255))
+    block_rgb = rgb(GPU_BLOCK_COLOUR)
+    rows: dict[int, bytes] = {}
+    out = []
     for y in range(height):
-        row = bytearray()
-        for x in range(width):
-            if block and x0 <= x < x1 and y0 <= y < y1:
-                colour = GPU_BLOCK_COLOUR
-            else:
-                colour = pattern(x // scale, y // scale, *logical)
-            row += bytes(((colour >> 16) & 255, (colour >> 8) & 255, colour & 255))
-        rows.append(bytes(row))
-    return b"".join(rows)
+        logical_y = y // scale
+        if logical_y not in rows:
+            pixels = [rgb(pattern(x // scale, logical_y, *logical)) for x in range(width)]
+            rows[logical_y] = b"".join(pixels)
+        row = rows[logical_y]
+        if block and y0 <= y < y1:
+            row = row[:x0 * 3] + block_rgb * (x1 - x0) + row[x1 * 3:]
+        out.append(row)
+    return b"".join(out)
 
 
 def check_screen(machine: Machine, work: pathlib.Path) -> str:
@@ -889,7 +893,155 @@ def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
 
 # --- Carte graphique (virtio-gpu 2D) ---------------------------------------
 
-GPU_VARIANTS = ("gpu-2d", "gpu-absente")
+GPU_VARIANTS = ("gpu-2d", "gpu-absente", "gpu-curseur", "gpu-taille")
+# La flèche du curseur du témoin (`quartz-witness`, `gpu::arrow`) : haute
+# de 24 pixels, pointe (point actif) en (0, 0).
+CURSOR_ARROW = 24
+
+
+# --- Client VNC minimal (affichage de la carte graphique) -------------------
+
+# Encodages RFB : pixels bruts, et pseudo-encodages du curseur et de la
+# taille de l'écran (étendue, celle qui permet de la demander).
+RFB_RAW = 0
+RFB_CURSOR = -239
+RFB_EXTENDED_DESKTOP_SIZE = -308
+
+
+class Vnc:
+    """Juste assez de RFB 3.8 (sans sécurité, sur une prise Unix) pour voir
+    ce que QEMU montre de la carte graphique : la forme du curseur qu'il
+    tient (pseudo-encodage `Cursor` : le curseur n'est pas dans l'image) et
+    demander une autre taille d'écran (`SetDesktopSize`), que QEMU fait
+    suivre à la carte virtio-gpu comme un changement de définition."""
+
+    def __init__(self, path: pathlib.Path):
+        for _ in range(100):
+            if path.exists():
+                break
+            time.sleep(0.1)
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.connect(str(path))
+        self.sock.settimeout(DEADLINE_S)
+        if not self.read(12).startswith(b"RFB 003."):
+            raise SystemExit("VNC : bannière inattendue")
+        self.sock.sendall(b"RFB 003.008\n")
+        types = self.read(self.read(1)[0])
+        if 1 not in types:
+            raise SystemExit(f"VNC : pas de connexion sans sécurité ({list(types)})")
+        self.sock.sendall(b"\x01")
+        if self.read(4) != b"\0\0\0\0":
+            raise SystemExit("VNC : connexion refusée")
+        self.sock.sendall(b"\x01")  # partagée
+        self.width, self.height = struct.unpack(">HH", self.read(4))
+        self.read(16)
+        self.read(struct.unpack(">I", self.read(4))[0])
+        # 32 bits par pixel, petit-boutiste, rouge en 16, vert en 8, bleu en 0.
+        self.sock.sendall(struct.pack(">BxxxBBBBHHHBBBxxx", 0, 32, 24, 0, 1,
+                                      255, 255, 255, 16, 8, 0))
+        encodings = (RFB_RAW, RFB_CURSOR, RFB_EXTENDED_DESKTOP_SIZE)
+        self.sock.sendall(struct.pack(">BxH", 2, len(encodings))
+                          + b"".join(struct.pack(">i", code) for code in encodings))
+        self.cursor: tuple[int, int, int, int, bytes, bytes] | None = None
+
+    def read(self, count: int) -> bytes:
+        data = b""
+        while len(data) < count:
+            chunk = self.sock.recv(count - len(data))
+            if not chunk:
+                raise SystemExit("VNC : connexion fermée par QEMU")
+            data += chunk
+        return data
+
+    def request(self) -> None:
+        """Demande une mise à jour de tout l'écran."""
+        self.sock.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, self.width, self.height))
+
+    def drain(self, seconds: float) -> None:
+        """Lit ce que QEMU envoie pendant `seconds` : taille de l'écran et
+        forme du curseur retenues, pixels ignorés."""
+        end = time.monotonic() + seconds
+        while (left := end - time.monotonic()) > 0:
+            self.sock.settimeout(left)
+            try:
+                kind = self.read(1)[0]
+            except (socket.timeout, TimeoutError):
+                break
+            self.sock.settimeout(DEADLINE_S)
+            if kind == 2:  # sonnerie
+                continue
+            if kind == 1:  # couleurs
+                self.read(3)
+                self.read(6 * struct.unpack(">H", self.read(2))[0])
+                continue
+            if kind == 3:  # presse-papiers
+                self.read(3)
+                self.read(struct.unpack(">I", self.read(4))[0])
+                continue
+            if kind != 0:
+                raise SystemExit(f"VNC : message {kind} inconnu")
+            self.read(1)
+            for _ in range(struct.unpack(">H", self.read(2))[0]):
+                x, y, width, height, encoding = struct.unpack(">HHHHi", self.read(12))
+                if encoding == RFB_RAW:
+                    self.read(width * height * 4)
+                elif encoding == RFB_CURSOR:
+                    pixels = self.read(width * height * 4)
+                    mask = self.read((width + 7) // 8 * height)
+                    self.cursor = (x, y, width, height, pixels, mask)
+                elif encoding == RFB_EXTENDED_DESKTOP_SIZE:
+                    screens = self.read(4)[0]
+                    self.read(16 * screens)
+                    # x : la raison (1 : à la demande de ce client),
+                    # y : le résultat (0 : fait ; 4 : demande transmise,
+                    # ce que fait QEMU pour une carte virtio-gpu).
+                    if x == 1 and y not in (0, 4):
+                        raise SystemExit(f"VNC : taille {width}x{height} refusée ({y})")
+                    self.width, self.height = width, height
+                else:
+                    raise SystemExit(f"VNC : encodage {encoding} inattendu")
+        self.sock.settimeout(DEADLINE_S)
+
+    def resize(self, width: int, height: int) -> None:
+        """Demande un écran de `width` × `height` (`SetDesktopSize`)."""
+        self.sock.sendall(struct.pack(">BxHHBx", 251, width, height, 1)
+                          + struct.pack(">IHHHHI", 0, 0, 0, width, height, 0))
+
+    def close(self) -> None:
+        self.sock.close()
+
+
+def arrow(x: int, y: int) -> int:
+    """Pixel 0xAARRGGBB de la flèche du témoin."""
+    if y >= CURSOR_ARROW or x > y:
+        return 0
+    if x == 0 or x == y or y == CURSOR_ARROW - 1:
+        return 0xFF000000
+    return 0xFFFFFFFF
+
+
+def check_cursor_shape(vnc: "Vnc") -> None:
+    """Le curseur que QEMU montre (pseudo-encodage `Cursor` de VNC, hors
+    de l'image) est la flèche du témoin : point actif, taille, pixels et
+    masque."""
+    vnc.request()
+    vnc.drain(2)
+    if vnc.cursor is None:
+        raise SystemExit("VNC : aucun curseur défini par la carte")
+    hot_x, hot_y, width, height, pixels, mask = vnc.cursor
+    if (hot_x, hot_y, width, height) != (0, 0, 64, 64):
+        raise SystemExit(f"curseur {width}x{height}, point actif {hot_x},{hot_y}")
+    stride = (width + 7) // 8
+    for y in range(height):
+        for x in range(width):
+            want = arrow(x, y)
+            shown = mask[y * stride + x // 8] >> (7 - x % 8) & 1
+            if shown != (want >> 31):
+                raise SystemExit(f"masque du curseur faux en {x},{y}")
+            if shown:
+                seen = int.from_bytes(pixels[(y * width + x) * 4:][:4], "little") & 0xFFFFFF
+                if seen != want & 0xFFFFFF:
+                    raise SystemExit(f"curseur en {x},{y} : {seen:06x}, attendu {want & 0xFFFFFF:06x}")
 
 
 def gpu_machine(esp: pathlib.Path, work: pathlib.Path, width: int, height: int,
@@ -910,7 +1062,14 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     l'écran puis les seuls 2 048 pixels du bloc.
 
     `gpu-absente` : sans carte virtio-gpu, le pilote le dit et reste en vie,
-    le témoin apprend qu'il n'y a rien."""
+    le témoin apprend qu'il n'y a rien.
+
+    `gpu-curseur` et `gpu-taille` : voir `check_gpu_cursor` et
+    `check_gpu_size`."""
+    if variant == "gpu-curseur":
+        return check_gpu_cursor(esp, work)
+    if variant == "gpu-taille":
+        return check_gpu_size(esp, work)
     if variant == "gpu-absente":
         machine = Machine(esp, work, memory="512M")
         try:
@@ -949,6 +1108,115 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         print(f"gpu-2d : capture virtio-gpu {width}x{height} identique au pixel à celle du GOP "
               f"et à l'image attendue (sha256 {digest}) ; transférés : {whole} pixels puis "
               "les seuls 2048 du bloc abîmé")
+        return 0
+    finally:
+        machine.close()
+
+
+def gpu_started(machine: Machine, width: int, height: int) -> None:
+    """Le pilote montre la carte, le témoin la prend, la peint, présente
+    tout puis le bloc abîmé, et montre le curseur au centre."""
+    machine.refused = ["witness: FAILED", "gpu: FAILED", "panic"]
+    machine.expect(rf"^gpu: virtio-gpu at 00:03\.0, display {width}x{height}, screen [A-Z?]{{3}}$")
+    machine.expect(rf"^gpu: scanout {width}x{height} shown, \d+ pages pinned$")
+    machine.expect(rf"^witness: gpu {width}x{height} painted, presented 1 rects {width * height} pixels$")
+    machine.expect(r"^witness: gpu damage, presented 1 rects 2048 pixels$")
+    machine.expect(r"^gpu: cursor 64x64 shown, hot 0,0$")
+    machine.expect(rf"^witness: gpu cursor 64x64 shown at {width // 2},{height // 2}$")
+
+
+def check_gpu_capture(machine: Machine, work: pathlib.Path, name: str,
+                      width: int, height: int, block: bool) -> str:
+    """La capture de la carte est, au pixel, l'image que le témoin a
+    composée : le curseur matériel n'y laisse aucune trace."""
+    card = machine.screen(work / f"{name}.ppm", "gpu0")
+    if card[:2] != (width, height):
+        raise SystemExit(f"capture de {card[0]}x{card[1]}, attendu {width}x{height}")
+    if card[2] != expected(width, height, block):
+        want = expected(width, height, block)
+        differ = sum(1 for at in range(0, len(want), 3) if card[2][at:at + 3] != want[at:at + 3])
+        raise SystemExit(f"capture {name} : {differ} pixels diffèrent de l'image composée")
+    return hashlib.sha256(card[2]).hexdigest()[:16]
+
+
+def check_gpu_cursor(esp: pathlib.Path, work: pathlib.Path) -> int:
+    """`gpu-curseur` : le témoin montre un curseur matériel ; QEMU le
+    montre hors de l'image (VNC le reçoit comme forme de curseur, pixel
+    à pixel la flèche du témoin) ; des mouvements de la souris PS/2 le
+    déplacent (le témoin le dit à chaque pas) ; la capture de la carte
+    reste, au pixel, l'image composée : aucune trace du curseur."""
+    width, height = 1280, 800
+    vnc_path = work / "vnc.sock"
+    work.mkdir(parents=True, exist_ok=True)
+    if vnc_path.exists():
+        vnc_path.unlink()
+    machine = gpu_machine(esp, work, width, height,
+                          extra=("-vnc", f"unix:{vnc_path},display=gpu0"))
+    try:
+        gpu_started(machine, width, height)
+        vnc = Vnc(vnc_path)
+        try:
+            check_cursor_shape(vnc)
+            x, y = width // 2, height // 2
+            for dx, dy in ((40, 30), (-100, 25), (7, -60)):
+                start = machine.mark()
+                machine.events(move("x", dx), move("y", dy))
+                x, y = x + dx, y + dy
+                machine.expect(rf"^witness: gpu cursor at {x},{y}$", start)
+            # Bien au-delà du bord : le curseur reste dans l'image.
+            start = machine.mark()
+            for _ in range(8):
+                machine.events(move("x", -255), move("y", -255))
+            machine.expect(r"^witness: gpu cursor at 0,0$", start)
+            digest = check_gpu_capture(machine, work, "curseur", width, height, block=True)
+            check_cursor_shape(vnc)
+        finally:
+            vnc.close()
+        print(f"gpu-curseur : flèche 64x64 montrée par la carte hors de l'image (forme vue par VNC), "
+              f"déplacée par la souris jusqu'au bord ; capture {width}x{height} sans trace "
+              f"(sha256 {digest})")
+        return 0
+    finally:
+        machine.close()
+
+
+def check_gpu_size(esp: pathlib.Path, work: pathlib.Path) -> int:
+    """`gpu-taille` : la carte démarre en 1360 × 768 ; un client VNC
+    demande 2560 × 1600 (`SetDesktopSize`, que QEMU fait suivre à la carte
+    virtio-gpu) ; le pilote montre une nouvelle image, le témoin la reprend
+    et la recompose à l'échelle 2, sans que rien ne redémarre ; chaque
+    capture est, au pixel, l'image composée."""
+    small, large = (1360, 768), (2560, 1600)
+    vnc_path = work / "vnc.sock"
+    work.mkdir(parents=True, exist_ok=True)
+    if vnc_path.exists():
+        vnc_path.unlink()
+    machine = gpu_machine(esp, work, *small,
+                          extra=("-vnc", f"unix:{vnc_path},display=gpu0"))
+    try:
+        gpu_started(machine, *small)
+        first = check_gpu_capture(machine, work, "petite", *small, block=True)
+        vnc = Vnc(vnc_path)
+        try:
+            start = machine.mark()
+            vnc.resize(*large)
+            vnc.drain(1)
+            machine.expect(r"^gpu: display changed$", start)
+            pixels = large[0] * large[1]
+            machine.expect(rf"^gpu: scanout {large[0]}x{large[1]} shown, \d+ pages pinned$", start)
+            machine.expect(rf"^witness: gpu {large[0]}x{large[1]} taken again, "
+                           rf"presented 1 rects {pixels} pixels$", start)
+            machine.expect(rf"^witness: gpu cursor kept at {small[0] // 2},{small[1] // 2}$", start)
+        finally:
+            vnc.close()
+        second = check_gpu_capture(machine, work, "grande", *large, block=False)
+        log = machine.log()
+        for line in ("init: started", "gpu: virtio-gpu at", "witness: gpu offers"):
+            if log.count(line) != 1:
+                raise SystemExit(f"« {line} » {log.count(line)} fois : quelque chose a redémarré")
+        print(f"gpu-taille : {small[0]}x{small[1]} (sha256 {first}) puis {large[0]}x{large[1]} "
+              f"recomposé à l'échelle 2 (sha256 {second}), {pixels} pixels présentés, "
+              "sans redémarrer ni le pilote ni le témoin")
         return 0
     finally:
         machine.close()

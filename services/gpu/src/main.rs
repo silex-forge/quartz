@@ -673,7 +673,14 @@ impl Driver {
             false,
         )?;
         self.hot = (hot_x, hot_y);
-        self.update_cursor(true)
+        self.update_cursor(true)?;
+        Line::new()
+            .text(b"gpu: cursor 64x64 shown, hot ")
+            .decimal(u64::from(hot_x))
+            .text(b",")
+            .decimal(u64::from(hot_y))
+            .say();
+        Ok(())
     }
 
     fn cursor_move(&mut self, x: i32, y: i32) -> Result<(), Fault> {

@@ -3,6 +3,35 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.31.0 — 2026-12-19 · « Le curseur hors de l'image, la définition qui change »
+
+- Témoin (fonctionnalité `gpu`) : montre un curseur matériel, une flèche
+  de 64 × 64 pixels (point actif à la pointe), au centre de l'écran, et le
+  déplace à chaque mouvement de la souris, gardé dans l'image ; l'image
+  n'est jamais repeinte pour lui. À une nouvelle génération (définition
+  changée), il reprend l'image, la recompose à l'échelle 2 à partir de
+  2560 pixels de large et garde le curseur à sa place.
+- Témoin : défaire la projection de l'image se fait par appels de 512
+  pages au plus (le noyau refuse au-delà) ; une image de 2560 × 1600
+  restait projetée et la reprendre échouait.
+- `quartz-gpud` écrit `gpu: cursor 64x64 shown, hot X,Y` quand le
+  curseur prend une forme.
+- `essai-pilotes.py` : un client VNC minimal (RFB 3.8 sans sécurité, sur
+  une prise Unix) voit la forme du curseur que QEMU tient hors de l'image
+  (pseudo-encodage `Cursor`) et demande une autre taille d'écran
+  (`SetDesktopSize`), que QEMU fait suivre à la carte virtio-gpu.
+- Scénario `gpu-curseur` : forme du curseur vue par VNC, pixel à pixel
+  la flèche du témoin ; trois mouvements de la souris PS/2 suivis au
+  pixel, puis le bord ; capture de la carte identique à l'image composée,
+  sans trace du curseur.
+- Scénario `gpu-taille` : 1360 × 768, puis 2560 × 1600 demandés par VNC ;
+  nouvelle image montrée, reprise et recomposée à l'échelle 2 (4 096 000
+  pixels présentés), curseur gardé ; chaque capture identique à l'image
+  composée ; ni le noyau, ni le pilote, ni le témoin redémarrés.
+- Les deux scénarios sont verts sous KVM et sans KVM.
+- Limite : la place du curseur n'est pas vue de l'extérieur (QEMU ne la
+  donne pas à VNC) ; seule la réponse du pilote à chaque mouvement l'est.
+
 ## 0.30.0 — 2026-12-19 · « La carte montre ce qu'on lui présente »
 
 - Basalte 0.22.0 (`4cc14b6`, `basalte.rev`) : pages épinglées

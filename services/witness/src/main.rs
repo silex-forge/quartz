@@ -380,6 +380,11 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                     Ok(Some(event)) => {
                         events = true;
                         trace(name, event);
+                        #[cfg(feature = "gpu")]
+                        if let (Some(card), Event::Pointer { dx, dy, .. }) = (card.as_mut(), event)
+                        {
+                            card.pointer(link.buffer, dx, dy);
+                        }
                         changed |= matches!(event, Event::Present(_));
                     }
                     Ok(None) => break,
