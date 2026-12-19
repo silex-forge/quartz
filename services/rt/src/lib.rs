@@ -6,6 +6,9 @@
 //!   d'entrée.
 //! - [`device`] : ce qu'un pilote PCI prend à Basalte (tables ACPI,
 //!   fenêtre ECAM, pages de périphérique projetées).
+//! - [`virtio`] : ce que partagent les pilotes virtio sur PCI
+//!   (structures dans les registres, pages DMA partagées, remise à zéro,
+//!   mise en service d'une file).
 //! - [`block`] : le client du protocole des blocs et ce que partagent les
 //!   services qui le servent.
 //! - [`InputLink`], [`ScreenLink`] et [`InventoryLink`] : les appels au
@@ -17,6 +20,7 @@
 
 pub mod block;
 pub mod device;
+pub mod virtio;
 
 use basalte_abi::{BUFFER_HANDLES, BUFFER_RIGHTS};
 use basalte_manifest::start::{START_BYTES, StartBlock, start_block_address};

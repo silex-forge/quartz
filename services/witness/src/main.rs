@@ -25,6 +25,8 @@
 #![no_main]
 
 mod disk;
+#[cfg(feature = "gpu")]
+mod gpu;
 #[cfg(feature = "reseau")]
 mod net;
 #[cfg(feature = "partition")]
@@ -57,6 +59,8 @@ const DISK: u64 = 7;
 const PARTITION: u64 = 8;
 #[cfg(feature = "reseau")]
 const NETWORK: u64 = 8;
+#[cfg(feature = "gpu")]
+const GPU: u64 = 8;
 
 /// Les sources d'entrées : poignée, bit levé par le pilote, nom au
 /// journal.
@@ -64,7 +68,7 @@ const SOURCES: [(u64, u64, &[u8]); 2] = [(INPUT, 1, b""), (USB, 2, b"usb ")];
 /// Lecture sans réveil : délai après lequel un pilote relancé est vu.
 const HEARTBEAT_NS: u64 = 200_000_000;
 /// Où le tampon d'écran est projeté.
-const SCREEN_VA: u64 = 344 << 30;
+pub const SCREEN_VA: u64 = 344 << 30;
 const PAGE: u64 = 4096;
 
 fn fail(why: &[u8]) -> ! {
@@ -74,8 +78,9 @@ fn fail(why: &[u8]) -> ! {
     process_exit(1)
 }
 
-/// Projette tout le tampon, par tranches bornées.
-fn map(handle: u64, bytes: u64) -> Result<(), SysError> {
+/// Projette `bytes` octets de la mémoire `handle` à `va`, par tranches
+/// bornées.
+fn map(handle: u64, va: u64, bytes: u64) -> Result<(), SysError> {
     let pages = bytes.div_ceil(PAGE);
     let mut done = 0;
     while done < pages {
@@ -83,7 +88,7 @@ fn map(handle: u64, bytes: u64) -> Result<(), SysError> {
         memory_map(
             u64::from(INIT_SELF),
             handle,
-            SCREEN_VA.saturating_add(done.saturating_mul(PAGE)),
+            va.saturating_add(done.saturating_mul(PAGE)),
             done,
             count,
             ACCESS_READ | ACCESS_WRITE,
@@ -93,47 +98,106 @@ fn map(handle: u64, bytes: u64) -> Result<(), SysError> {
     Ok(())
 }
 
-/// Peint quatre quarts : rouge et vert en haut, bleu et blanc en bas.
+/// Défait la projection de `bytes` octets à `va`, par appels de
+/// `MAX_MAP_PAGES` pages au plus (le noyau refuse au-delà).
+#[cfg(feature = "gpu")]
+fn unmap(va: u64, bytes: u64) {
+    let pages = bytes.div_ceil(PAGE);
+    let mut done = 0;
+    while done < pages {
+        let count = pages.saturating_sub(done).min(MAX_MAP_PAGES);
+        let _ = basalte_sys::memory_unmap(
+            u64::from(INIT_SELF),
+            va.saturating_add(done.saturating_mul(PAGE)),
+            count,
+        );
+        done = done.saturating_add(count);
+    }
+}
+
+/// Couleur `0xFFRRGGBB` du motif d'essai en `(x, y)` sur un écran de
+/// `width` × `height` : quatre quarts (rouge et vert en haut, bleu et blanc
+/// en bas), assombris une case de 16 pixels sur deux. Le scénario QEMU
+/// calcule le même.
+#[must_use]
+pub fn pattern(x: u32, y: u32, width: u32, height: u32) -> u32 {
+    let quarter = match (x < width / 2, y < height / 2) {
+        (true, true) => 0xFFFF_0000,
+        (false, true) => 0xFF00_FF00,
+        (true, false) => 0xFF00_00FF,
+        (false, false) => 0xFFFF_FFFF,
+    };
+    if ((x >> 4) ^ (y >> 4)) & 1 == 1 {
+        quarter & 0xFF7F_7F7F
+    } else {
+        quarter
+    }
+}
+
+/// Une image projetée : adresse, pas, taille en octets.
+#[derive(Debug, Clone, Copy)]
+pub struct Surface {
+    /// Adresse de la projection.
+    pub va: u64,
+    /// Octets d'une ligne.
+    pub stride: u32,
+    /// Octets projetés.
+    pub bytes: u64,
+}
+
+/// Peint le rectangle `[x0, x1) × [y0, y1)` de `surface`, pixel par pixel
+/// par `colour` (déjà au format de la surface).
 #[allow(unsafe_code)]
-fn paint(geometry: &Geometry) {
-    let (width, height) = (geometry.width(), geometry.height());
-    let format = geometry.format();
-    for y in 0..height {
-        for x in 0..width {
-            let argb = match (x < width / 2, y < height / 2) {
-                (true, true) => 0xFFFF_0000,
-                (false, true) => 0xFF00_FF00,
-                (true, false) => 0xFF00_00FF,
-                (false, false) => 0xFFFF_FFFF,
-            };
+pub fn fill(
+    surface: Surface,
+    (x0, y0, x1, y1): (u32, u32, u32, u32),
+    colour: impl Fn(u32, u32) -> u32,
+) {
+    for y in y0..y1 {
+        for x in x0..x1 {
             let offset = u64::from(y)
-                .saturating_mul(u64::from(geometry.stride()))
+                .saturating_mul(u64::from(surface.stride))
                 .saturating_add(u64::from(x).saturating_mul(4));
-            // Jamais au-delà de ce que la géométrie vérifiée couvre.
-            if offset.saturating_add(4) > u64::from(geometry.bytes()) {
+            // Jamais au-delà de ce qui est projeté.
+            if offset.saturating_add(4) > surface.bytes {
                 continue;
             }
-            let Ok(address) = usize::try_from(SCREEN_VA.saturating_add(offset)) else {
+            let Ok(address) = usize::try_from(surface.va.saturating_add(offset)) else {
                 continue;
             };
             let pixel: *mut u32 = core::ptr::with_exposed_provenance_mut(address);
-            // SAFETY: `map` a projeté en écriture `geometry.bytes()` octets
-            // à `SCREEN_VA`, et `offset + 4` ne les dépasse pas ; l'adresse
-            // est alignée sur 4 (base alignée sur une page, pas et
-            // décalage multiples de 4).
-            unsafe { pixel.write_volatile(format.encode(argb)) };
+            // SAFETY: `surface` décrit une mémoire projetée en écriture de
+            // `bytes` octets à `va`, et `offset + 4` ne les dépasse pas ;
+            // l'adresse est alignée sur 4 (base alignée sur une page, pas
+            // et décalage multiples de 4).
+            unsafe { pixel.write_volatile(colour(x, y)) };
         }
     }
 }
 
-fn screen(buffer: &mut Buffer) {
+/// Peint le motif d'essai sur tout le tampon.
+fn paint(geometry: &Geometry) {
+    let (width, height) = (geometry.width(), geometry.height());
+    let format = geometry.format();
+    let surface = Surface {
+        va: SCREEN_VA,
+        stride: geometry.stride(),
+        bytes: u64::from(geometry.bytes()),
+    };
+    fill(surface, (0, 0, width, height), |x, y| {
+        format.encode(pattern(x, y, width, height))
+    });
+}
+
+/// Prend l'écran du micrologiciel et y peint le motif ; rend sa géométrie.
+fn screen(buffer: &mut Buffer) -> Option<Geometry> {
     let mut link = ScreenLink {
         endpoint: SCREEN,
         buffer,
     };
     match screen::acquire(&mut link) {
         Ok(screen) => {
-            if map(screen.handle, u64::from(screen.geometry.bytes())).is_err() {
+            if map(screen.handle, SCREEN_VA, u64::from(screen.geometry.bytes())).is_err() {
                 fail(b"screen mapping");
             }
             paint(&screen.geometry);
@@ -153,11 +217,15 @@ fn screen(buffer: &mut Buffer) {
                 }
                 Err(_) => fail(b"second screen request"),
             }
+            Some(screen.geometry)
         }
-        Err(screen::Error::Refused(status)) => Line::new()
-            .text(b"witness: screen refused ")
-            .decimal(status)
-            .say(),
+        Err(screen::Error::Refused(status)) => {
+            Line::new()
+                .text(b"witness: screen refused ")
+                .decimal(status)
+                .say();
+            None
+        }
         Err(screen::Error::Link(_)) => fail(b"screen link"),
         Err(screen::Error::Malformed | screen::Error::Geometry(_)) => fail(b"screen reply"),
     }
@@ -276,7 +344,11 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let Some(mut buffer) = (unsafe { Buffer::new(word) }) else {
         fail(b"no message buffer")
     };
-    screen(&mut buffer);
+    let firmware = screen(&mut buffer);
+    #[cfg(feature = "gpu")]
+    let mut card = gpu::Card::start(GPU, &mut buffer, firmware);
+    #[cfg(not(feature = "gpu"))]
+    let _ = firmware;
     list_inventory(INVENTORY, b"");
     registry_bounds(&mut buffer);
     disk::check(DISK, &mut buffer);
@@ -325,6 +397,10 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         // bits levés trahissent un pilote qui ne réveille pas.
         if events && !woken && wait(notification, 0).is_err() {
             fail(b"events without notification");
+        }
+        #[cfg(feature = "gpu")]
+        if let Some(card) = card.as_mut() {
+            card.tick(&mut buffer);
         }
         let Ok(now) = clock_now(0) else {
             fail(b"clock")

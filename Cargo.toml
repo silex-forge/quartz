@@ -16,6 +16,7 @@ members = [
     "crates/quartz-hid",
     "crates/quartz-virtio-input",
     "crates/quartz-virtio-net",
+    "crates/quartz-virtio-gpu",
     "crates/quartz-wire",
     "crates/quartz-usb",
     "crates/quartz-xhci",
@@ -24,7 +25,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.29.0"
+version = "0.30.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/silex-forge/quartz"
@@ -35,6 +36,7 @@ publish = false
 quartz-essai = { path = "crates/quartz-essai" }
 quartz-virtio-input = { path = "crates/quartz-virtio-input" }
 quartz-virtio-net = { path = "crates/quartz-virtio-net" }
+quartz-virtio-gpu = { path = "crates/quartz-virtio-gpu" }
 quartz-hid = { path = "crates/quartz-hid" }
 quartz-virtio-blk = { path = "crates/quartz-virtio-blk" }
 quartz-banc = { path = "crates/quartz-banc" }

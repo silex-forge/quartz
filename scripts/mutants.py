@@ -223,6 +223,22 @@ MUTANTS = [
     ('quartz-xhci', 'src/lib.rs', 'if state == u32::MAX || state & PORT_PED == 0 || state & PORT_CCS == 0 {', 'if state == u32::MAX {'),
     ('quartz-xhci', 'src/lib.rs', 'if capability == u32::MAX || length < 0x20 || length & 3 != 0 {', 'if capability == u32::MAX || length < 0x20 {'),
     ('quartz-xhci', 'src/lib.rs', 'if found.interfaces().next().is_none() {', 'if false {'),
+    # --- quartz-virtio-gpu
+    ("quartz-virtio-gpu", "src/command.rs", "if kind != expect.kind() {", "if false {"),
+    ("quartz-virtio-gpu", "src/command.rs", "(flags & FLAG_FENCE == 0 || fence_id != fence)", "flags & FLAG_FENCE == 0"),
+    ("quartz-virtio-gpu", "src/command.rs", "    if bytes.len() < expect.bytes() {", "    if false {"),
+    ("quartz-virtio-gpu", "src/command.rs", "w.u64(offset);", "w.u64(0);"),
+    ("quartz-virtio-gpu", "src/command.rs", "0x1201 => Some(Refusal::OutOfMemory),", "0x1201 => None,"),
+    ("quartz-virtio-gpu", "src/display.rs", "if word(16) != 0 {", "if true {"),
+    ("quartz-virtio-gpu", "src/display.rs", "if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM {", "if width == 0 || height == 0 {"),
+    ("quartz-virtio-gpu", "src/display.rs", ".fold(0_u8, |sum, byte| sum.wrapping_add(*byte)) != 0", ".fold(0_u8, |sum, byte| sum.wrapping_add(*byte)) == 1"),
+    ("quartz-virtio-gpu", "src/control.rs", "if *count == 0 || u64::from(len) != wanted {", "if *count == 0 {"),
+    ("quartz-virtio-gpu", "src/control.rs", "Some(list) => self.queue.add(ring, &[request, list, response]),", "Some(_) => self.queue.add(ring, &[request, response]),"),
+    ("quartz-virtio-gpu", "src/control.rs", "        self.free &= !1_u32.checked_shl(slot).unwrap_or(0);\n        Ok(true)\n    }\n\n    /// Reprend une commande", "        Ok(true)\n    }\n\n    /// Reprend une commande"),
+    ("quartz-virtio-gpu", "src/control.rs", "Err(Malformed) => Err(self.fail(Error::Device)),", "Err(Malformed) => Ok(None),"),
+    ("quartz-virtio-gpu", "src/control.rs", "            Command::UpdateCursor { .. } | Command::MoveCursor { .. }\n", "            _\n"),
+    ("quartz-virtio-gpu", "src/scanout.rs", ".saturating_add(u64::from(zone.x0()).saturating_mul(4));", ";"),
+    ("quartz-virtio-gpu", "src/scanout.rs", "            && end == page\n", "\n"),
     # --- quartz-virtio-net
     ("quartz-virtio-net", "src/lib.rs", 'if !(HEADER_BYTES..=SLOT_BYTES).contains(&written) {', 'if false {'),
     ("quartz-virtio-net", "src/lib.rs", 'if !(MIN_FRAME..=MAX_FRAME).contains(&len) {\n                self.dropped', 'if false {\n                self.dropped'),
@@ -455,6 +471,17 @@ MUTANTS = [
     ("quartz-rtw89", "src/tssi.rs", "if thermal == 0xff {", "if false {"),
     ("quartz-rtw89", "src/station.rs", "self.released.acked = self.released.acked.wrapping_add(released.acked);", ""),
     ("quartz-wire", "src/frames.rs", "            ([OP_POWER_DOWN, 0, 0, 0], 0) => Action::PowerDown,\n", ""),
+    # quartz-wire : la carte graphique.
+    ("quartz-wire", "src/gpu.rs", "if *self.holder.get_or_insert(call.caller) != call.caller {", "if false {"),
+    ("quartz-wire", "src/gpu.rs", "        if self.held != Some(self.generation) {", "        if false {"),
+    ("quartz-wire", "src/gpu.rs", "if self.holder != Some(call.caller) || self.held.is_none() {", "if self.held.is_none() {"),
+    ("quartz-wire", "src/gpu.rs", "if hot_x >= CURSOR_SIDE || hot_y >= CURSOR_SIDE {", "if false {"),
+    ("quartz-wire", "src/gpu.rs", "        self.generation = self.generation.wrapping_add(1);\n", ""),
+    ("quartz-wire", "src/gpu.rs", "&& granted.bytes >= u64::from(stride).saturating_mul(u64::from(height));", ";"),
+    ("quartz-wire", "src/gpu.rs", "&& Some(stride) == width.checked_mul(4)", ""),
+    ("quartz-wire", "src/gpu.rs", "    if x0 >= x1 || y0 >= y1 {\n        return 0;", "    if false {\n        return 0;"),
+    ("quartz-wire", "src/gpu.rs", "        link.discard(granted.handle);\n        return Err(Error::Malformed);", "        return Err(Error::Malformed);"),
+    ("quartz-wire", "src/gpu.rs", "        if filled == RECTS_PER_CALL || last {", "        if last {"),
 ]
 
 

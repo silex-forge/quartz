@@ -5,6 +5,7 @@ du protocole des entrées (Quartz 0.12.0 : la présence), version 1 de celui
 de l'écran (0.11.0) et de celui de l'inventaire (0.13.0) ; deux sources
 d'entrées depuis 0.14.0 (PS/2 et USB) ; journal de service depuis 0.15.0 ;
 gestionnaire de périphériques, version 1, depuis 0.16.0 ;
+carte graphique, version 1, depuis 0.30.0 ;
 inventaire servi aussi par le pilote xHCI (périphériques USB) et mémoire
 depuis 0.17.0 ; blocs, version 1, depuis 0.18.0 (protocole seul : aucun
 pilote de disque ne le sert encore), servi par le pilote NVMe et son
@@ -623,7 +624,79 @@ Sans carte virtio : `net: no virtio-net card, serving none`, et toute
 demande répond `STATUS_DEVICE`. Une carte cassée finit le processus :
 relancé, le pilote la remet à zéro.
 
-## 8. Journal d'un service (`quartz_wire::journal`)
+## 8. Carte graphique (`quartz_wire::gpu`, étiquette `0x5147_0001`)
+
+Depuis 0.30.0. La carte montre l'image que le compositeur compose et tient
+le curseur ; elle est confiée à **un seul** client, le premier qui prend
+l'image de balayage, reconnu par l'étiquette de sa poignée d'appel. Le
+rendu reste sur processeur : opaque, sans effet, sans animation. C'est la
+[surface de sortie](surface-de-sortie.md) (SJ-1 à SJ-5) servie par
+virtio-gpu.
+
+| Demande | Mots | Poignée | Réponse |
+|---|---|---|---|
+| bonjour | `OP_HELLO` (1), 0, 0, 0 | — | état, définition (largeur en bas, hauteur en haut ; 0 sans carte), capacités (bit 0 `CAP_SCANOUT`, bit 1 `CAP_CURSOR`), génération |
+| prendre l'image | `OP_ACQUIRE` (2), 0, 0, 0 | rendue : l'image (lire, écrire, projeter) | état, définition, pas (largeur × 4) et format (0 : `0xFFRRGGBB`), génération |
+| zones abîmées | `OP_DAMAGE` (3), trois rectangles | — | état |
+| présenter | `OP_PRESENT` (4), trois rectangles | — | état, rectangles transférés, pixels transférés, 0 |
+| image du curseur | `OP_CURSOR_IMAGE` (5), 0, 0, 0 | rendue : 64 × 64 pixels `0xAARRGGBB` | état, côtés (64, 64), pas (256), 0 |
+| forme du curseur | `OP_CURSOR_SET` (6), point actif (colonne en bas, ligne en haut, chacun sous 64), 0, 0 | — | état |
+| place du curseur | `OP_CURSOR_MOVE` (7), colonne et ligne (`i32`), 0, 0 | — | état |
+| cacher le curseur | `OP_CURSOR_HIDE` (8), 0, 0, 0 | — | état |
+
+Un rectangle tient dans un mot : `x0`, `y0`, `x1`, `y1` sur 16 bits
+chacun, demi-ouvert ; 0 : aucun. Le client les ramène à `0..=16 384` et
+omet les vides ; le pilote refuse un rectangle vide ou inversé sur le fil
+(`STATUS_BAD_REQUEST`), puis les rogne à l'écran et les fusionne au-delà
+de seize (`quartz_fb::Damage`) : aucun n'est une erreur. `gpu::present`
+envoie les zones trois par message (`OP_DAMAGE`), le dernier message
+présente ; la réponse vient une fois la copie et l'affichage faits par la
+carte (barrière vérifiée).
+
+Seul le détenteur présente et touche au curseur (`STATUS_NOT_HELD` sinon) ;
+tout autre qui veut l'image reçoit `STATUS_BUSY` ; le détenteur relancé la
+reprend. **La génération** change avec l'image : nouvelle définition
+(`STATUS_STALE` à qui présente sur l'ancienne), ou pilote relancé (il tire
+une génération de son horloge et ne connaît plus personne). Le compositeur
+redemande `OP_HELLO` à chaque battement ; une génération nouvelle : il
+reprend l'image, défait l'ancienne projection, et présente tout.
+
+Le client ne croit rien : définition de 1 à 16 384, pas égal à largeur × 4,
+format connu, mémoire reçue d'au moins pas × hauteur octets (lue au noyau),
+sinon la poignée est rendue ; une poignée jointe à une réponse qui n'en
+porte pas est rendue.
+
+```rust
+let offer = gpu::hello(&mut link)?;                  // définition, capacités
+let scanout = gpu::acquire(&mut link)?;             // la mémoire, à projeter
+compose(&mut image);                                 // sur processeur
+let done = gpu::present(&mut link, &damage)?;        // les seules zones
+gpu::cursor_move(&mut link, x, y)?;                  // ne compose rien
+```
+
+Le pilote, `quartz-gpud` (`services/gpu`, section `[gpu]`,
+`caps = [receive, registry:0x8, log]`, `after = [devmgr]`, quota 24 Mio),
+réclame la première fonction `03.80.00` virtio moderne, en reçoit 46 pages
+de l'arène DMA (deux anneaux, 21 cases de commandes de 2 Kio, la liste des
+pages d'une ressource : 8 192 entrées) et négocie l'EDID seulement. L'image
+de balayage est une mémoire anonyme du pilote, épinglée (`memory_pin`,
+Basalte 0.22.0) : ses pages, éparses, sont données à la carte en suites
+contiguës. Au démarrage :
+
+```text
+devmgr: 00:03.0 given to mask 00000008, msi-x
+gpu: virtio-gpu at 00:03.0, display 1280x800, screen ABC
+gpu: scanout 1280x800 shown, 1000 pages pinned
+```
+
+(`ABC` : le code du fabricant de l'écran, lu dans son EDID.)
+
+Sans carte : `gpu: no virtio-gpu card, serving none`, `OP_HELLO` rend une
+définition nulle et aucune capacité, tout le reste `STATUS_DEVICE`. Une
+carte qui ment (réponse trop courte ou d'un autre type, barrière perdue)
+ou se tait plus d'une seconde finit le processus.
+
+## 9. Journal d'un service (`quartz_wire::journal`)
 
 Ce n'est pas un protocole entre deux processus, mais c'est ce qu'un
 pilote dit à qui lit la machine. Un noyau livré refuse l'appel de
@@ -648,10 +721,14 @@ de coût par ligne ; une ligne refusée est perdue et comptée par le noyau :
 Les lignes sont celles d'avant, au nom près si la section s'appelle
 autrement que le pilote. Le témoin, programme d'essai, n'a pas `log`.
 
-## 9. Preuves
+## 10. Preuves
 
 | Quoi | Où |
 |---|---|
+| protocole de la carte graphique : un seul détenteur, image périmée à chaque génération, zones trois par message, curseur borné, client qui ne croit ni la définition ni la mémoire reçue | `crates/quartz-wire/tests/gpu.rs` (14 essais, dont deux campagnes) |
+| virtio-gpu 2D : chaque commande à la place que disent les en-têtes de Linux, réponses vérifiées contre ce qui est attendu (type, longueur, barrière), refus rendus, file cassée au premier mensonge, zones rognées dans l'image, pages regroupées en suites | `crates/quartz-virtio-gpu/tests/gpu.rs` (22 essais, dont trois campagnes) |
+| carte virtio-gpu de QEMU à côté de la carte VGA : le même motif peint par le témoin sur l'écran du micrologiciel et sur l'image de balayage, captures identiques au pixel et à l'image attendue ; tout l'écran transféré une fois, puis les seuls 2 048 pixels du bloc abîmé | `scripts/essai-pilotes.py … gpu-2d`, sous KVM et sans KVM |
+| sans carte virtio-gpu, pilote en vie, « aucune capacité » au témoin | `… gpu-absente` |
 | protocole des trames : un seul tenant, fenêtre d'une page exactement, longueurs bornées, réponses hostiles refusées par le client | `crates/quartz-wire/tests/trames.rs` (10 essais, dont une campagne) |
 | disposition virtio : donnée au seul tenant, refusée hors des registres des deux côtés | `crates/quartz-wire/tests/registre.rs` |
 | virtio-net : configuration, réception et émission face à un périphérique honnête puis hostile (longueurs impossibles, anneaux griffonnés) | `crates/quartz-virtio-net/tests/trames.rs` (13 essais, dont deux campagnes) |

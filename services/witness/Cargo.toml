@@ -24,6 +24,9 @@ partition = []
 # Pour le scénario de la carte réseau : le témoin tient aussi le point
 # d'appel du pilote virtio-net, et y fait passer une requête ARP.
 reseau = []
+# Pour les scénarios de la carte graphique : le témoin tient aussi le
+# point d'appel du pilote virtio-gpu, y peint le motif d'essai et présente.
+gpu = []
 
 [dependencies]
 basalte-sys = { path = "../../target/basalte/user/sys" }

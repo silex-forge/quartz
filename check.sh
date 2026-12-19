@@ -29,7 +29,7 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 export CARGO_INCREMENTAL=0
 FUZZ_CASES="${FUZZ_CASES:-200000}"
 # Bibliothèques de logique : `no_std`, construites pour la cible nue.
-LIBRARIES=(quartz-ps2 quartz-pci quartz-virtio quartz-fb quartz-virtio-blk quartz-hid quartz-virtio-input quartz-virtio-net quartz-wire quartz-usb quartz-xhci quartz-rtw89)
+LIBRARIES=(quartz-ps2 quartz-pci quartz-virtio quartz-fb quartz-virtio-blk quartz-hid quartz-virtio-input quartz-virtio-net quartz-virtio-gpu quartz-wire quartz-usb quartz-xhci quartz-rtw89)
 
 mode="${1:-all}"
 case "$mode" in
@@ -111,11 +111,11 @@ services() {
     local features
     for features in "" quartz-ps2d/essai-mort quartz-xhcid/essai-mort \
         quartz-nvmed/essai-mort quartz-nvmed/ecriture quartz-witness/ecriture \
-        quartz-witness/partition quartz-witness/reseau \
+        quartz-witness/partition quartz-witness/reseau quartz-witness/gpu \
         "quartz-nvmed/ecriture quartz-nvmed/essai-lent"; do
         CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
             --locked -p quartz-rt -p quartz-ps2d -p quartz-fbd -p quartz-inventory \
-            -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-netd -p quartz-diskd -p quartz-partd -p quartz-witness -p quartz-victim -p quartz-wifid \
+            -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-netd -p quartz-gpud -p quartz-diskd -p quartz-partd -p quartz-witness -p quartz-victim -p quartz-wifid \
             --target x86_64-unknown-none --features "$features" -- -D warnings
     done
 }

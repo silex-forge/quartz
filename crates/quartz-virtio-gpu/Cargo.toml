@@ -1,0 +1,20 @@
+[package]
+name = "quartz-virtio-gpu"
+description = "Logique pure de virtio-gpu 2D : commandes, files de contrôle et du curseur, image de balayage et zones abîmées, face à un périphérique hostile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+quartz-fb.workspace = true
+quartz-virtio.workspace = true
+
+[dev-dependencies]
+quartz-banc.workspace = true
+quartz-essai.workspace = true
+
+[lints]
+workspace = true

@@ -74,7 +74,8 @@ def firmware() -> tuple[str, str]:
 class Machine:
     def __init__(self, esp: pathlib.Path, work: pathlib.Path, machine: str = "q35",
                  devices: tuple[str, ...] = (), drives: tuple[str, ...] = (),
-                 netdevs: tuple[str, ...] = ()):
+                 netdevs: tuple[str, ...] = (), memory: str = "256M",
+                 extra: tuple[str, ...] = ()):
         code, variables = firmware()
         work.mkdir(parents=True, exist_ok=True)
         self.serial = work / "serie.log"
@@ -92,7 +93,7 @@ class Machine:
             # minuterie : la machine reste figée. Mesuré, corrigé ainsi.
             machine += ",kernel-irqchip=split"
         self.qemu = subprocess.Popen([
-            "qemu-system-x86_64", "-machine", machine, *cpu, "-m", "256M",
+            "qemu-system-x86_64", "-machine", machine, *cpu, "-m", memory,
             "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
             "-drive", f"if=pflash,format=raw,file={own_variables}",
             "-drive", f"format=raw,file=fat:rw:{esp}",
@@ -104,6 +105,7 @@ class Machine:
             *(part for netdev in netdevs for part in ("-netdev", netdev)),
             *(part for drive in drives for part in ("-drive", drive)),
             *(part for device in devices for part in ("-device", device)),
+            *extra,
         ])
         for _ in range(100):
             if self.sock_path.exists():
@@ -153,9 +155,13 @@ class Machine:
     def events(self, *events: dict) -> None:
         self.command("input-send-event", events=list(events))
 
-    def screen(self, path: pathlib.Path) -> tuple[int, int, bytes]:
-        """Capture de l'écran : largeur, hauteur, pixels RVB."""
-        self.command("screendump", filename=str(path))
+    def screen(self, path: pathlib.Path, device: str = "") -> tuple[int, int, bytes]:
+        """Capture de l'écran (de l'affichage `device`, sinon du premier) :
+        largeur, hauteur, pixels RVB."""
+        if device:
+            self.command("screendump", filename=str(path), device=device)
+        else:
+            self.command("screendump", filename=str(path))
         data = path.read_bytes()
         magic, size, depth, pixels = data.split(b"\n", 3)
         if magic != b"P6" or depth != b"255":
@@ -180,16 +186,43 @@ def move(axis: str, value: int) -> dict:
     return {"type": "rel", "data": {"axis": axis, "value": value}}
 
 
-QUARTERS = {
-    "haut gauche": ((1, 1), (255, 0, 0)),
-    "haut droite": ((3, 1), (0, 255, 0)),
-    "bas gauche": ((1, 3), (0, 0, 255)),
-    "bas droite": ((3, 3), (255, 255, 255)),
-}
+# Le bloc abîmé du témoin, en pixels logiques, et sa couleur.
+GPU_BLOCK = (100, 50, 164, 82)
+GPU_BLOCK_COLOUR = 0xFF8000
+
+
+def pattern(x: int, y: int, width: int, height: int) -> int:
+    """Le motif d'essai du témoin (`quartz-witness`, `pattern`), en
+    0xRRGGBB : quatre quarts, assombris une case de 16 pixels sur deux."""
+    quarter = {(True, True): 0xFF0000, (False, True): 0x00FF00,
+               (True, False): 0x0000FF, (False, False): 0xFFFFFF}[(x < width // 2,
+                                                                   y < height // 2)]
+    return quarter & 0x7F7F7F if ((x >> 4) ^ (y >> 4)) & 1 else quarter
+
+
+def expected(width: int, height: int, block: bool, scale: int = 0) -> bytes:
+    """L'image que le témoin compose, en RVB : sur la carte graphique à
+    l'échelle de sa définition (× 2 à partir de 2560 pixels de large, si
+    `scale` vaut 0), sur l'écran du micrologiciel à l'échelle 1 ; le bloc
+    abîmé compris si `block`."""
+    scale = scale or (2 if width >= 2560 else 1)
+    logical = (width // scale, height // scale)
+    x0, y0, x1, y1 = (value * scale for value in GPU_BLOCK)
+    rows = []
+    for y in range(height):
+        row = bytearray()
+        for x in range(width):
+            if block and x0 <= x < x1 and y0 <= y < y1:
+                colour = GPU_BLOCK_COLOUR
+            else:
+                colour = pattern(x // scale, y // scale, *logical)
+            row += bytes(((colour >> 16) & 255, (colour >> 8) & 255, colour & 255))
+        rows.append(bytes(row))
+    return b"".join(rows)
 
 
 def check_screen(machine: Machine, work: pathlib.Path) -> str:
-    """L'écran montre les quatre quarts peints par le témoin."""
+    """L'écran montre, au pixel, le motif peint par le témoin."""
     found = machine.expect(r"^fb: screen (\d+)x(\d+) ready$")
     size = (int(found[1]), int(found[2]))
     machine.expect(rf"^witness: screen {size[0]}x{size[1]} painted$")
@@ -197,11 +230,8 @@ def check_screen(machine: Machine, work: pathlib.Path) -> str:
     width, height, pixels = machine.screen(work / "ecran.ppm")
     if (width, height) != size:
         raise SystemExit(f"capture de {width}x{height}, écran annoncé de {size[0]}x{size[1]}")
-    for name, ((column, row), colour) in QUARTERS.items():
-        at = (row * height // 4 * width + column * width // 4) * 3
-        seen = tuple(pixels[at:at + 3])
-        if seen != colour:
-            raise SystemExit(f"quart {name} : {seen}, attendu {colour}")
+    if pixels != expected(width, height, block=False, scale=1):
+        raise SystemExit("la capture de l'écran n'est pas le motif du témoin")
     return f"{width}x{height}"
 
 
@@ -857,16 +887,85 @@ def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         machine.close()
 
 
+# --- Carte graphique (virtio-gpu 2D) ---------------------------------------
+
+GPU_VARIANTS = ("gpu-2d", "gpu-absente")
+
+
+def gpu_machine(esp: pathlib.Path, work: pathlib.Path, width: int, height: int,
+                extra: tuple[str, ...] = ()) -> Machine:
+    """Une machine à deux affichages : la carte VGA de QEMU, dont le
+    micrologiciel cède le tampon (GOP) au pilote de l'écran, et une carte
+    virtio-gpu (`gpu0`, 00:03.0) de définition `width` × `height`."""
+    return Machine(esp, work, memory="512M", extra=extra,
+                   devices=(f"virtio-gpu-pci,id=gpu0,addr=03.0,xres={width},yres={height}",))
+
+
+def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
+    """`gpu-2d` : le témoin, à la place du compositeur, peint le même motif
+    sur l'écran du micrologiciel (GOP) et sur l'image de balayage de la
+    carte virtio-gpu, présente tout, puis abîme un bloc de 64 × 32 pixels
+    sur les deux et ne présente que lui. Les deux captures sont identiques
+    au pixel, et à l'image attendue ; le pilote dit avoir transféré tout
+    l'écran puis les seuls 2 048 pixels du bloc.
+
+    `gpu-absente` : sans carte virtio-gpu, le pilote le dit et reste en vie,
+    le témoin apprend qu'il n'y a rien."""
+    if variant == "gpu-absente":
+        machine = Machine(esp, work, memory="512M")
+        try:
+            machine.refused = ["witness: FAILED", "gpu: FAILED", "panic"]
+            machine.expect(r"^gpu: no virtio-gpu card, serving none$")
+            machine.expect(r"^witness: gpu offers 0x0 caps 0$")
+            machine.expect(r"^witness: registry denies what the mask does not allow$")
+            print("gpu-absente : sans carte, le pilote reste en vie et le dit")
+            return 0
+        finally:
+            machine.close()
+    width, height = 1280, 800
+    machine = gpu_machine(esp, work, width, height)
+    try:
+        machine.refused = ["witness: FAILED", "gpu: FAILED", "panic"]
+        machine.expect(rf"^fb: screen {width}x{height} ready$")
+        machine.expect(r"^devmgr: 00:03\.0 given to mask 00000008, ")
+        machine.expect(rf"^gpu: virtio-gpu at 00:03\.0, display {width}x{height}, screen [A-Z?]{{3}}$")
+        machine.expect(rf"^gpu: scanout {width}x{height} shown, \d+ pages pinned$")
+        machine.expect(rf"^witness: gpu offers {width}x{height} caps 3$")
+        whole = width * height
+        machine.expect(rf"^witness: gpu {width}x{height} painted, presented 1 rects {whole} pixels$")
+        machine.expect(r"^witness: gpu damage, presented 1 rects 2048 pixels$")
+        machine.expect(r"^witness: registry denies what the mask does not allow$")
+        firmware = machine.screen(work / "gop.ppm")
+        card = machine.screen(work / "virtio-gpu.ppm", "gpu0")
+        if firmware[:2] != (width, height) or card[:2] != (width, height):
+            raise SystemExit(f"captures de {firmware[:2]} et {card[:2]}, attendu {width}x{height}")
+        if firmware[2] != card[2]:
+            differ = sum(1 for at in range(0, len(card[2]), 3)
+                         if card[2][at:at + 3] != firmware[2][at:at + 3])
+            raise SystemExit(f"virtio-gpu et GOP diffèrent en {differ} pixels")
+        if card[2] != expected(width, height, block=True):
+            raise SystemExit("la capture n'est pas l'image composée par le témoin")
+        digest = hashlib.sha256(card[2]).hexdigest()[:16]
+        print(f"gpu-2d : capture virtio-gpu {width}x{height} identique au pixel à celle du GOP "
+              f"et à l'image attendue (sha256 {digest}) ; transférés : {whole} pixels puis "
+              "les seuls 2048 du bloc abîmé")
+        return 0
+    finally:
+        machine.close()
+
+
 def main() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "entrees"
     known = ("entrees", "mort", "ecran", "sans-controleur", "livre", "reseau", "wifi",
              "wifi-absente", "wifi-config", *USB_VARIANTS,
-             *DISK_VARIANTS, *PARTITION_VARIANTS)
+             *DISK_VARIANTS, *PARTITION_VARIANTS, *GPU_VARIANTS)
     if variant not in known:
         raise SystemExit(f"variante inconnue : {variant}")
     if variant in USB_VARIANTS:
         return check_usb(pathlib.Path(sys.argv[1]), work, variant)
+    if variant in GPU_VARIANTS:
+        return check_gpu(pathlib.Path(sys.argv[1]), work, variant)
     if variant in DISK_VARIANTS:
         return check_disk(pathlib.Path(sys.argv[1]), work, variant)
     if variant in PARTITION_VARIANTS:

@@ -14,7 +14,7 @@ prouver ailleurs, et ce qu'il exige de Basalte
 | Q.5 | [transport virtio](jalon-q5-virtio-transport.md) | logique faite sur l'hôte (0.6.0) ; négociation sous QEMU à faire |
 | Q.6 | [virtio-blk](jalon-q6-virtio-blk.md) | logique faite sur l'hôte (0.7.0) ; processus, protocole de bloc et mesures à faire |
 | Q.7 | [virtio-input](jalon-q7-virtio-input.md) | logique faite sur l'hôte (0.8.0) ; processus, protocole d'entrée et mesure à faire |
-| Q.8 | [virtio-gpu 2D](jalon-q8-virtio-gpu.md) | à faire |
+| Q.8 | [virtio-gpu 2D](jalon-q8-virtio-gpu.md) | **pilote 2D sous QEMU (0.30.0)** : image de balayage, zones abîmées, curseur ; restent le compositeur comme client, les mesures |
 
 Plus tard, sans plan encore : NVMe, AHCI, USB HID (xHCI). Ils demandent du
 matériel réel ou des émulations que le banc n'a pas.

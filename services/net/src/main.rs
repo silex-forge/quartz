@@ -36,13 +36,13 @@ use basalte_manifest::Cap;
 use basalte_sys::{
     ACCESS_READ, ACCESS_WRITE, Error as SysError, INFO_NOTIFICATION, ObjectType, Rights, clock_now,
     handle_close, handle_duplicate, handle_info, memory_physical, message_info, process_exit,
-    receive, reply, spin_delay,
+    receive, reply,
 };
 use quartz_rt::device::{PAGE, Region};
+use quartz_rt::virtio::{Dma, Mmio, enable, located, reset};
 use quartz_rt::{Buffer, Line, ScreenLink, place, rights, say};
 use quartz_virtio::features::EVENT_IDX;
-use quartz_virtio::transport::{self, Locations, NO_VECTOR, QueueAddresses, Registers, Transport};
-use quartz_virtio::{Fault, Layout, Queue, RingMemory};
+use quartz_virtio::transport::{Registers, Transport};
 use quartz_virtio_net::{CONFIG_BYTES, Config, MAX_FRAME, Receiver, Transmitter, WANTED};
 use quartz_wire::Call;
 use quartz_wire::frames::{self, Action, RECEIVE_OFFSET, SEND_OFFSET, Sent, Server, WINDOW_BYTES};
@@ -71,8 +71,6 @@ const DMA_VA: u64 = REGISTERS_VA + (512 << 20);
 const WINDOW_VA: u64 = 369 << 30;
 /// Pages des registres projetées, au plus.
 const REGISTER_PAGES: u64 = 16;
-/// Attente entre deux lectures pendant la remise à zéro.
-const PAUSE_NS: u64 = 100_000;
 /// Intervalle de la vérification du client : une seconde.
 const SWEEP_NS: u64 = 1_000_000_000;
 /// Code de sortie : carte cassée (le superviseur relance).
@@ -85,100 +83,6 @@ fn fail(why: &[u8], code: u64) -> ! {
     say(why);
     say(b"\n");
     process_exit(code)
-}
-
-/// Une structure virtio dans les registres projetés.
-struct Mmio {
-    region: Region,
-    base: u64,
-    length: u32,
-}
-
-impl Mmio {
-    fn at(&self, offset: u32, len: u32) -> Option<u64> {
-        let end = offset.checked_add(len)?;
-        (end <= self.length).then(|| self.base.saturating_add(u64::from(offset)))
-    }
-}
-
-impl Registers for Mmio {
-    fn read8(&mut self, offset: u32) -> u8 {
-        self.at(offset, 1)
-            .map_or(u8::MAX, |at| self.region.read8_exact(at))
-    }
-
-    fn read16(&mut self, offset: u32) -> u16 {
-        self.at(offset, 2)
-            .map_or(u16::MAX, |at| self.region.read16(at))
-    }
-
-    fn read32(&mut self, offset: u32) -> u32 {
-        self.at(offset, 4)
-            .map_or(u32::MAX, |at| self.region.read32(at))
-    }
-
-    fn write8(&mut self, offset: u32, value: u8) {
-        if let Some(at) = self.at(offset, 1) {
-            self.region.write8(at, value);
-        }
-    }
-
-    fn write16(&mut self, offset: u32, value: u16) {
-        if let Some(at) = self.at(offset, 2) {
-            self.region.write16(at, value);
-        }
-    }
-
-    fn write32(&mut self, offset: u32, value: u32) {
-        if let Some(at) = self.at(offset, 4) {
-            self.region.write32(at, value);
-        }
-    }
-}
-
-/// Des pages DMA vues comme une zone partagée avec la carte.
-struct Dma {
-    region: Region,
-    base: u64,
-    bytes: u64,
-}
-
-impl Dma {
-    fn new(region: Region, first_page: u64, pages: u64) -> Self {
-        Self {
-            region,
-            base: first_page.saturating_mul(PAGE),
-            bytes: pages.saturating_mul(PAGE),
-        }
-    }
-
-    fn at(&self, offset: u32, len: usize) -> Result<u64, Fault> {
-        let end = u64::from(offset).checked_add(len as u64).ok_or(Fault)?;
-        if end > self.bytes {
-            return Err(Fault);
-        }
-        Ok(self.base.saturating_add(u64::from(offset)))
-    }
-}
-
-impl RingMemory for Dma {
-    fn load(&self, offset: u32, bytes: &mut [u8]) -> Result<(), Fault> {
-        let at = self.at(offset, bytes.len())?;
-        if self.region.load(at, bytes) {
-            Ok(())
-        } else {
-            Err(Fault)
-        }
-    }
-
-    fn store(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Fault> {
-        let at = self.at(offset, bytes.len())?;
-        if self.region.store(at, bytes) {
-            Ok(())
-        } else {
-            Err(Fault)
-        }
-    }
 }
 
 /// La carte en service.
@@ -277,63 +181,6 @@ fn claim_virtio(link: &mut ScreenLink<'_>) -> Option<(Claim, VirtioLayout)> {
     None
 }
 
-fn mmio(registers: Region, region: registry::Region) -> Mmio {
-    Mmio {
-        region: registers,
-        base: u64::from(region.offset),
-        length: region.length,
-    }
-}
-
-fn located(layout: &VirtioLayout) -> Locations {
-    let region = |region: registry::Region| transport::Region {
-        bar: 0,
-        offset: region.offset,
-        length: region.length,
-    };
-    Locations {
-        common: region(layout.common),
-        notify: region(layout.notify),
-        notify_multiplier: layout.notify_multiplier,
-        isr: region(layout.isr),
-        device: layout.device.map(region),
-    }
-}
-
-/// La plus grande puissance de deux d'au plus `wanted` et `max`.
-fn queue_size(wanted: usize, max: u16) -> Option<u16> {
-    let limit = u16::try_from(wanted).unwrap_or(u16::MAX).min(max);
-    (limit != 0).then(|| 1_u16 << (15_u32.saturating_sub(limit.leading_zeros())))
-}
-
-/// Met en service une file : anneau dans `ring_page`, rend la file
-/// initialisée et son décalage de notification.
-fn enable<const N: usize>(
-    transport: &mut Transport,
-    common: &mut Mmio,
-    ring: &mut Dma,
-    physical: u64,
-    ring_page: u64,
-    index: u16,
-    event_index: bool,
-) -> Option<(Queue<N>, u32)> {
-    let max = transport.queue_max_size(common, index).ok()?;
-    let size = queue_size(N, max)?;
-    let layout = Layout::new(size).ok()?;
-    let mut queue = Queue::<N>::new(size, event_index).ok()?;
-    queue.initialize(ring).ok()?;
-    let base = physical.saturating_add(ring_page.saturating_mul(PAGE));
-    let addresses = QueueAddresses {
-        descriptors: base.saturating_add(u64::from(layout.descriptors())),
-        driver: base.saturating_add(u64::from(layout.available())),
-        device: base.saturating_add(u64::from(layout.used())),
-    };
-    let notify = transport
-        .enable_queue(common, index, size, addresses, NO_VECTOR)
-        .ok()?;
-    Some((queue, notify))
-}
-
 /// Réclame la carte, la remet à zéro et la met en service. `None`, avec
 /// la raison au journal : pas de carte.
 fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Card, u16)> {
@@ -369,27 +216,13 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Card, u16)> {
     };
     // Les plages viennent du gestionnaire, vérifiées contre les registres
     // annoncés ; la projection en garde au plus `REGISTER_PAGES`.
-    let mut common = mmio(registers, layout.common);
-    let Some(mut device) = layout.device.map(|region| mmio(registers, region)) else {
+    let mut common = Mmio::new(registers, layout.common);
+    let Some(mut device) = layout.device.map(|region| Mmio::new(registers, region)) else {
         refuse(b"no device configuration");
         return None;
     };
     let mut transport = Transport::new(&located(&layout));
-    transport.begin_reset(&mut common);
-    let mut reset = false;
-    for _ in 0..transport::MAX_RESET_POLLS {
-        match transport.poll_reset(&mut common) {
-            Ok(true) => {
-                reset = true;
-                break;
-            }
-            Ok(false) => {
-                let _ = spin_delay(PAUSE_NS);
-            }
-            Err(_) => break,
-        }
-    }
-    if !reset {
+    if !reset(&mut transport, &mut common) {
         refuse(b"does not reset");
         return None;
     }
@@ -455,7 +288,7 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Card, u16)> {
     let mut card = Card {
         transport,
         common,
-        notify: mmio(registers, layout.notify),
+        notify: Mmio::new(registers, layout.notify),
         device,
         receiver,
         rx_ring,

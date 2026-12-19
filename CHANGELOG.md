@@ -3,6 +3,52 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.30.0 — 2026-12-19 · « La carte montre ce qu'on lui présente »
+
+- Basalte 0.22.0 (`4cc14b6`, `basalte.rev`) : pages épinglées
+  (`memory_pin`, `memory_pin_page`).
+- Nouvelle crate `quartz-virtio-gpu` (`no_std`, sans `unsafe`, sans
+  allocation) : commandes 2D et du curseur encodées à la place que disent
+  les en-têtes de Linux ; réponses vérifiées contre ce que chaque commande
+  attend (type, longueur, barrière), refus de la carte rendus sans casser
+  la file ; file de contrôle à plusieurs commandes en vol et file du
+  curseur, cassées au premier mensonge ; configuration, définitions et
+  EDID lus comme hostiles ; image de balayage au format de Jaspe
+  (`0xFFRRGGBB`) dont seules les zones abîmées sont copiées puis affichées ;
+  pages éparses regroupées en suites. 22 essais dont trois campagnes,
+  15 mutants.
+- `quartz-wire` : protocole de la carte graphique (`quartz_wire::gpu`,
+  étiquette `0x5147_0001`) : bonjour, prendre l'image, zones abîmées trois
+  par message, présenter, image, forme, place et masque du curseur ; un
+  seul détenteur ; génération qui change avec la définition ou au
+  redémarrage du pilote ; client qui ne croit ni la définition ni la
+  mémoire reçue. 14 essais dont deux campagnes, 10 mutants.
+- Nouveau service `quartz-gpud` (section `[gpu]`, `registry:0x8`, quota
+  24 Mio) : réclame la première fonction d'affichage virtio, montre une
+  image épinglée qui est une mémoire à lui, la confie au compositeur par
+  une poignée qui ne permet que lire, écrire et projeter, ne transfère que
+  les zones présentées et répond après la barrière de la carte ; curseur
+  matériel ; suit un changement de définition de la carte. Sans carte, il
+  le dit et répond « aucune capacité ».
+- `quartz_rt::virtio` : registres projetés, mémoire des files, remise à
+  zéro et mise en service d'une file, sortis de `quartz-netd` pour être
+  partagés avec `quartz-gpud`.
+- Témoin : motif d'essai à cases (`pattern`) ; construit avec `gpu`, il
+  peint le même motif sur l'écran du micrologiciel et sur la carte, puis
+  abîme un bloc de 64 × 32 pixels sur les deux et ne présente que lui.
+  Dans le manifeste `gpu`, son masque devient multimédia (0x10) pour ne
+  pas pouvoir réclamer la carte graphique.
+- Scénarios `gpu-2d` (sous KVM et sans KVM : captures de la carte
+  virtio-gpu et du GOP identiques au pixel et à l'image attendue, tout
+  l'écran puis les seuls 2 048 pixels transférés) et `gpu-absente`.
+  `Machine` prend la mémoire, des arguments de plus et l'affichage à
+  capturer.
+- Scénario `ecran` : la capture est comparée au motif entier, au pixel,
+  et non plus à quatre sondes.
+- Limites : rien sur une carte réelle ; l'image épinglée n'est pas
+  attachée à la fonction dans l'IOMMU ; temps de présentation non mesuré ;
+  le bureau n'est pas encore client.
+
 ## 0.29.0 — 2026-12-18 · « Chaque carte dans sa mémoire »
 
 - Basalte 0.18.0 (`1dd5c03`, `basalte.rev`) : IOMMU Intel (VT-d) et appel

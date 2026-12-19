@@ -24,6 +24,10 @@
 //!   trames passant par une fenêtre de mémoire du client
 //!   ([`frames::Server`] chez le pilote, [`frames::Client`] chez le
 //!   client) ;
+//! - [`gpu`] : la carte graphique confiée au compositeur seul, l'image
+//!   de balayage qu'il compose, les zones qu'il présente et le curseur
+//!   matériel ([`gpu::Server`] chez le pilote, [`gpu::acquire`] et
+//!   [`gpu::present`] chez le client) ;
 //! - [`journal`] : les lignes qu'un service écrit au journal du noyau
 //!   ([`journal::Journal`]), le seul module qui ne parle pas à un autre
 //!   processus.
@@ -41,6 +45,7 @@
 
 pub mod block;
 pub mod frames;
+pub mod gpu;
 pub mod input;
 pub mod inventory;
 pub mod journal;

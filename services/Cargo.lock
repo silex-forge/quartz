@@ -4,40 +4,40 @@ version = 4
 
 [[package]]
 name = "basalte-abi"
-version = "0.18.0"
+version = "0.22.0"
 
 [[package]]
 name = "basalte-acpi"
-version = "0.18.0"
+version = "0.22.0"
 dependencies = [
  "basalte-arch",
 ]
 
 [[package]]
 name = "basalte-arch"
-version = "0.18.0"
+version = "0.22.0"
 
 [[package]]
 name = "basalte-bootimg"
-version = "0.18.0"
+version = "0.22.0"
 
 [[package]]
 name = "basalte-elf"
-version = "0.18.0"
+version = "0.22.0"
 dependencies = [
  "basalte-arch",
 ]
 
 [[package]]
 name = "basalte-manifest"
-version = "0.18.0"
+version = "0.22.0"
 dependencies = [
  "basalte-abi",
 ]
 
 [[package]]
 name = "basalte-sys"
-version = "0.18.0"
+version = "0.22.0"
 dependencies = [
  "basalte-abi",
 ]
@@ -63,7 +63,7 @@ source = "git+https://github.com/silex-forge/gres?tag=v0.4.1#a01418032cce52f65f5
 
 [[package]]
 name = "quartz-devmgr"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "basalte-acpi",
  "basalte-manifest",
@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "quartz-diskd"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "basalte-manifest",
  "basalte-sys",
@@ -86,11 +86,11 @@ dependencies = [
 
 [[package]]
 name = "quartz-fb"
-version = "0.29.0"
+version = "0.30.0"
 
 [[package]]
 name = "quartz-fbd"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "basalte-sys",
  "quartz-fb",
@@ -99,12 +99,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "quartz-gpud"
+version = "0.30.0"
+dependencies = [
+ "basalte-manifest",
+ "basalte-sys",
+ "quartz-fb",
+ "quartz-rt",
+ "quartz-virtio",
+ "quartz-virtio-gpu",
+ "quartz-wire",
+]
+
+[[package]]
 name = "quartz-hid"
-version = "0.29.0"
+version = "0.30.0"
 
 [[package]]
 name = "quartz-image"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "basalte-bootimg",
  "basalte-elf",
@@ -113,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "quartz-inventory"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "basalte-acpi",
  "basalte-manifest",
@@ -125,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "quartz-netd"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "basalte-manifest",
  "basalte-sys",
@@ -137,11 +150,11 @@ dependencies = [
 
 [[package]]
 name = "quartz-nvme"
-version = "0.29.0"
+version = "0.30.0"
 
 [[package]]
 name = "quartz-nvmed"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "basalte-manifest",
  "basalte-sys",
@@ -152,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "quartz-partd"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "basalte-manifest",
  "basalte-sys",
@@ -163,18 +176,18 @@ dependencies = [
 
 [[package]]
 name = "quartz-pci"
-version = "0.29.0"
+version = "0.30.0"
 
 [[package]]
 name = "quartz-ps2"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "quartz-hid",
 ]
 
 [[package]]
 name = "quartz-ps2d"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "basalte-manifest",
  "basalte-sys",
@@ -185,27 +198,28 @@ dependencies = [
 
 [[package]]
 name = "quartz-rt"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "basalte-abi",
  "basalte-acpi",
  "basalte-manifest",
  "basalte-sys",
  "quartz-pci",
+ "quartz-virtio",
  "quartz-wire",
 ]
 
 [[package]]
 name = "quartz-rtw89"
-version = "0.29.0"
+version = "0.30.0"
 
 [[package]]
 name = "quartz-usb"
-version = "0.29.0"
+version = "0.30.0"
 
 [[package]]
 name = "quartz-victim"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "basalte-sys",
  "quartz-rt",
@@ -214,21 +228,29 @@ dependencies = [
 
 [[package]]
 name = "quartz-virtio"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "quartz-pci",
 ]
 
 [[package]]
+name = "quartz-virtio-gpu"
+version = "0.30.0"
+dependencies = [
+ "quartz-fb",
+ "quartz-virtio",
+]
+
+[[package]]
 name = "quartz-virtio-net"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "quartz-virtio",
 ]
 
 [[package]]
 name = "quartz-wifid"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "basalte-bootimg",
  "basalte-manifest",
@@ -240,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "quartz-wire"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "quartz-fb",
  "quartz-hid",
@@ -248,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "quartz-witness"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "basalte-sys",
  "quartz-fb",
@@ -259,14 +281,14 @@ dependencies = [
 
 [[package]]
 name = "quartz-xhci"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "quartz-usb",
 ]
 
 [[package]]
 name = "quartz-xhcid"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "basalte-manifest",
  "basalte-sys",
