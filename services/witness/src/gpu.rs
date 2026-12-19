@@ -19,7 +19,7 @@
 
 use basalte_sys::handle_close;
 use quartz_fb::{Geometry, RawRect};
-use quartz_rt::{Buffer, Line, ScreenLink};
+use quartz_rt::{Buffer, Line, ScreenLink, say};
 use quartz_wire::gpu::{self, Error, Scanout};
 
 use crate::{SCREEN_VA, Surface, fail, fill, map, pattern, unmap};
@@ -62,8 +62,10 @@ pub struct Card {
     endpoint: u64,
     scanout: Scanout,
     generation: u64,
-    /// Où est le curseur, en pixels de l'image ; `None` : pas montré.
-    pointer: Option<(i32, i32)>,
+    /// Ce qui est composé, à recomposer dans une autre image.
+    composition: Composition,
+    /// Le pilote ne répond plus : l'image n'est plus tenue.
+    lost: bool,
 }
 
 fn rect((x0, y0, x1, y1): (u32, u32, u32, u32)) -> RawRect {
@@ -116,9 +118,24 @@ fn presented(line: Line, done: gpu::Presented) {
         .say();
 }
 
+/// Ce que le témoin garde de sa composition d'une image à l'autre.
+#[derive(Clone, Copy)]
+struct Composition {
+    /// Le bloc a-t-il été abîmé ?
+    damaged: bool,
+    /// Où est le curseur ; `None` : pas encore montré.
+    pointer: Option<(i32, i32)>,
+}
+
+/// L'appel a-t-il trouvé le pilote mort (ou la carte en panne) ? Toute
+/// autre erreur est un défaut du témoin ou du protocole.
+fn lost<E>(error: &Error<E>) -> bool {
+    matches!(error, Error::Link(_) | Error::Refused(gpu::STATUS_DEVICE))
+}
+
 impl Card {
     /// Ce que le pilote offre, puis l'image prise, peinte et présentée,
-    /// puis le bloc abîmé ; `None` sans carte.
+    /// puis le bloc abîmé et le curseur ; `None` sans carte.
     pub fn start(endpoint: u64, buffer: &mut Buffer, firmware: Option<Geometry>) -> Option<Self> {
         let mut link = ScreenLink { endpoint, buffer };
         let Ok(offer) = gpu::hello(&mut link) else {
@@ -135,55 +152,87 @@ impl Card {
         if offer.caps == 0 {
             return None;
         }
-        let mut card = Self::take(endpoint, link.buffer, b"painted");
+        let first = Composition {
+            damaged: false,
+            pointer: None,
+        };
+        let Some(mut card) = Self::take(endpoint, link.buffer, b"painted", first) else {
+            fail(b"gpu first image")
+        };
         card.damage(link.buffer, firmware);
-        if offer.caps & gpu::CAP_CURSOR != 0 {
+        if !card.lost {
             card.show_cursor(link.buffer);
         }
         Some(card)
     }
 
-    /// Prend l'image, la projette, peint tout le motif et présente tout.
-    fn take(endpoint: u64, buffer: &mut Buffer, what: &[u8]) -> Self {
+    /// Prend l'image, la projette, y compose tout (motif, bloc s'il a été
+    /// abîmé) et présente tout ; `None` : le pilote ne la donne pas (mort, ou pas encore relancé).
+    fn take(endpoint: u64, buffer: &mut Buffer, what: &[u8], kept: Composition) -> Option<Self> {
         let mut link = ScreenLink { endpoint, buffer };
         let scanout = match gpu::acquire(&mut link) {
             Ok(scanout) => scanout,
+            Err(error) if lost(&error) => return None,
             Err(_) => fail(b"gpu acquire"),
         };
         if map(scanout.handle, GPU_VA, scanout.bytes).is_err() {
             fail(b"gpu mapping");
         }
         paint(&scanout);
-        let all = rect((0, 0, scanout.width, scanout.height));
-        let Ok(done) = gpu::present(&mut link, &[all]) else {
-            fail(b"gpu present")
+        if kept.damaged {
+            fill(surface(&scanout), block(scanout.width), |_, _| BLOCK_COLOUR);
+        }
+        let card = Self {
+            endpoint,
+            generation: scanout.generation,
+            scanout,
+            composition: kept,
+            lost: false,
+        };
+        let all = rect((0, 0, card.scanout.width, card.scanout.height));
+        let done = match gpu::present(&mut link, &[all]) {
+            Ok(done) => done,
+            Err(error) if lost(&error) => {
+                card.release();
+                return None;
+            }
+            Err(_) => fail(b"gpu present"),
         };
         presented(
             Line::new()
                 .text(b"witness: gpu ")
-                .decimal(u64::from(scanout.width))
+                .decimal(u64::from(card.scanout.width))
                 .text(b"x")
-                .decimal(u64::from(scanout.height))
+                .decimal(u64::from(card.scanout.height))
                 .text(b" ")
                 .text(what),
             done,
         );
-        Self {
-            endpoint,
-            generation: scanout.generation,
-            scanout,
-            pointer: None,
+        Some(card)
+    }
+
+    /// Le pilote ne répond plus : le témoin compose sur l'écran du
+    /// micrologiciel, déjà à jour (il y peint ce qu'il peint sur la carte),
+    /// et reprendra la carte quand le pilote relancé la lui offrira.
+    fn lose(&mut self) {
+        if !self.lost {
+            self.lost = true;
+            self.release();
+            say(b"witness: gpu lost, back to the firmware screen\n");
         }
     }
 
-    /// Peint la flèche dans l'image du curseur, la montre au centre.
+    /// Peint la flèche dans l'image du curseur et la montre : au centre la
+    /// première fois, sinon là où elle était.
     fn show_cursor(&mut self, buffer: &mut Buffer) {
         let mut link = ScreenLink {
             endpoint: self.endpoint,
             buffer,
         };
-        let Ok(image) = gpu::cursor_image(&mut link) else {
-            fail(b"gpu cursor image")
+        let image = match gpu::cursor_image(&mut link) {
+            Ok(image) => image,
+            Err(error) if lost(&error) => return self.lose(),
+            Err(_) => fail(b"gpu cursor image"),
         };
         if map(image.handle, CURSOR_VA, image.bytes).is_err() {
             fail(b"gpu cursor mapping");
@@ -194,42 +243,33 @@ impl Card {
             bytes: image.bytes,
         };
         fill(side, (0, 0, CURSOR_SIDE, CURSOR_SIDE), arrow);
-        // Le pilote a copié l'image à la réponse : plus besoin de la tenir.
-        if gpu::cursor_set(&mut link, 0, 0).is_err() {
-            fail(b"gpu cursor set");
-        }
+        // Le pilote copie l'image avant de répondre : plus besoin de la
+        // tenir ensuite.
+        let set = gpu::cursor_set(&mut link, 0, 0);
         unmap(CURSOR_VA, image.bytes);
         let _ = handle_close(image.handle);
-        let centre = |value: u32| i32::try_from(value / 2).unwrap_or(0);
-        let at = (centre(self.scanout.width), centre(self.scanout.height));
-        self.place(link.buffer, at, b"witness: gpu cursor 64x64 shown at ");
-    }
-
-    fn move_cursor(&mut self, buffer: &mut Buffer, (x, y): (i32, i32), what: &[u8]) {
-        let mut link = ScreenLink {
-            endpoint: self.endpoint,
-            buffer,
-        };
-        if gpu::cursor_move(&mut link, x, y).is_err() {
-            fail(b"gpu cursor move");
+        match set {
+            Ok(()) => {}
+            Err(error) if lost(&error) => return self.lose(),
+            Err(_) => fail(b"gpu cursor set"),
         }
-        // Gardé dans l'image : jamais négatif.
-        let place = |value: i32| u64::try_from(value).unwrap_or(0);
-        Line::new()
-            .text(what)
-            .decimal(place(x))
-            .text(b",")
-            .decimal(place(y))
-            .say();
+        match self.composition.pointer {
+            Some(at) => self.place(link.buffer, at, b"witness: gpu cursor kept at "),
+            None => {
+                let centre = |value: u32| i32::try_from(value / 2).unwrap_or(0);
+                let at = (centre(self.scanout.width), centre(self.scanout.height));
+                self.place(link.buffer, at, b"witness: gpu cursor 64x64 shown at ");
+            }
+        }
     }
 
     /// Un mouvement de la souris (`dy` vers le haut, comme le protocole
     /// des entrées) : le curseur suit, gardé dans l'image.
     pub fn pointer(&mut self, buffer: &mut Buffer, dx: i16, dy: i16) {
-        let Some((x, y)) = self.pointer else {
+        let Some((x, y)) = self.composition.pointer else {
             return;
         };
-        if dx == 0 && dy == 0 {
+        if self.lost || (dx == 0 && dy == 0) {
             return;
         }
         // `dy` compte vers le haut, les lignes de l'image vers le bas.
@@ -249,8 +289,24 @@ impl Card {
             )
         };
         let at = (fit(x, self.scanout.width), fit(y, self.scanout.height));
-        self.pointer = Some(at);
-        self.move_cursor(buffer, at, what);
+        self.composition.pointer = Some(at);
+        let mut link = ScreenLink {
+            endpoint: self.endpoint,
+            buffer,
+        };
+        match gpu::cursor_move(&mut link, at.0, at.1) {
+            Ok(()) => {}
+            Err(error) if lost(&error) => return self.lose(),
+            Err(_) => fail(b"gpu cursor move"),
+        }
+        // Gardé dans l'image : jamais négatif.
+        let place = |value: i32| u64::try_from(value).unwrap_or(0);
+        Line::new()
+            .text(what)
+            .decimal(place(at.0))
+            .text(b",")
+            .decimal(place(at.1))
+            .say();
     }
 
     /// Abîme le bloc, sur la carte et sur l'écran du micrologiciel, et
@@ -258,6 +314,7 @@ impl Card {
     fn damage(&mut self, buffer: &mut Buffer, firmware: Option<Geometry>) {
         let zone = block(self.scanout.width);
         fill(surface(&self.scanout), zone, |_, _| BLOCK_COLOUR);
+        self.composition.damaged = true;
         if let Some(geometry) = firmware {
             let format = geometry.format();
             let screen = Surface {
@@ -271,10 +328,11 @@ impl Card {
             endpoint: self.endpoint,
             buffer,
         };
-        let Ok(done) = gpu::present(&mut link, &[rect(zone)]) else {
-            fail(b"gpu damage present")
-        };
-        presented(Line::new().text(b"witness: gpu damage"), done);
+        match gpu::present(&mut link, &[rect(zone)]) {
+            Ok(done) => presented(Line::new().text(b"witness: gpu damage"), done),
+            Err(error) if lost(&error) => self.lose(),
+            Err(_) => fail(b"gpu damage present"),
+        }
     }
 
     /// Rend l'image tenue : projection défaite, poignée fermée.
@@ -285,26 +343,37 @@ impl Card {
 
     /// Un battement : si la génération a changé (définition changée, ou
     /// pilote relancé, qui en tire une autre), l'image est reprise et
-    /// repeinte.
+    /// recomposée, le curseur remontré à sa place.
     pub fn tick(&mut self, buffer: &mut Buffer) {
         let mut link = ScreenLink {
             endpoint: self.endpoint,
             buffer,
         };
         let stale = match gpu::hello(&mut link) {
-            Ok(offer) => offer.caps != 0 && offer.generation != self.generation,
-            // Pilote en train de mourir : le battement suivant verra.
-            Err(Error::Link(_) | Error::Refused(_)) => false,
-            Err(Error::Malformed) => fail(b"gpu hello reply"),
+            Ok(offer) => offer.caps != 0 && (self.lost || offer.generation != self.generation),
+            Err(error) if lost(&error) => {
+                self.lose();
+                false
+            }
+            Err(_) => fail(b"gpu hello reply"),
         };
-        if stale {
+        if !stale {
+            return;
+        }
+        if !self.lost {
             self.release();
-            let pointer = self.pointer;
-            *self = Self::take(self.endpoint, link.buffer, b"taken again");
-            // Le curseur reste tel que le pilote le tient : seule sa
-            // place est gardée dans la nouvelle image.
-            if let Some(at) = pointer {
-                self.place(link.buffer, at, b"witness: gpu cursor kept at ");
+        }
+        match Self::take(self.endpoint, link.buffer, b"taken again", self.composition) {
+            Some(card) => {
+                *self = card;
+                // Le curseur n'est pas dans l'image : un pilote relancé ne
+                // le connaît plus, une autre définition le garde ; il est
+                // remontré dans les deux cas, à sa place.
+                self.show_cursor(link.buffer);
+            }
+            // Pas encore : le battement suivant réessaiera.
+            None => {
+                self.lost = true;
             }
         }
     }

@@ -26,11 +26,13 @@ transféré une fois, puis les seuls 2 048 pixels d'un bloc abîmé
 (`essai-pilotes.py … gpu-2d`). Sans carte, pilote en vie (`gpu-absente`).
 En 0.31.0 : curseur matériel déplacé par la souris, hors de l'image
 (`gpu-curseur`) ; définition changée sans redémarrer, de 1360 × 768 à
-2560 × 1600, recomposée à l'échelle 2 (`gpu-taille`).
+2560 × 1600, recomposée à l'échelle 2 (`gpu-taille`). En 0.32.0 : pilote
+tué pendant une présentation, client repassé sur l'écran du micrologiciel,
+pilote relancé, image reprise (`gpu-mort`).
 
 Pas encore : les cibles de temps (premier scanout, présentation plein
 écran) ne sont pas mesurées ; une carte qui ment ne fait que finir le
-pilote, sa relance est le scénario `gpu-mort` (0.32.0) ; le compositeur
+pilote, relancé par `init` (scénario `gpu-mort`, 0.32.0) ; le compositeur
 de Jaspe n'est pas encore client.
 
 ## Exigences pour Basalte

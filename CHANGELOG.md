@@ -3,6 +3,28 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.32.0 — 2026-12-19 · « Le pilote meurt, l'écran reste »
+
+- `quartz-gpud` : fonctionnalité `essai-mort` (jamais livrée, marquée
+  `QUARTZ-TEST-BUILD: gpu essai-mort` dans l'image) : au premier
+  lancement, le pilote meurt à la deuxième présentation, sans répondre.
+- Témoin (fonctionnalité `gpu`) : un appel qui trouve le pilote mort ou
+  la carte en panne n'est plus une faute ; il défait l'image tenue, écrit
+  `witness: gpu lost, back to the firmware screen` et compose sur l'écran
+  du micrologiciel (rendu processeur, opaque), qu'il tient à jour comme
+  la carte. À chaque battement il redemande ce que le pilote offre ; le
+  pilote relancé (autre génération), il reprend l'image, y recompose tout,
+  le bloc abîmé compris, et remontre le curseur à sa place. Une image
+  reprise après un changement de définition garde aussi le bloc et le
+  curseur.
+- Scénario `gpu-mort` : pilote tué à la présentation du bloc ; capture de
+  l'écran du micrologiciel identique, au pixel, à l'image composée ;
+  pilote relancé une fois par `init`, carte remise à zéro ; image reprise
+  et recomposée, capture de la carte identique à celle de `gpu-2d` ;
+  curseur remontré. Vert sous KVM et sans KVM ; `gpu-taille` compare
+  désormais la grande image au bloc compris.
+- Porte : clippy de `quartz-gpud` avec `essai-mort`.
+
 ## 0.31.0 — 2026-12-19 · « Le curseur hors de l'image, la définition qui change »
 
 - Témoin (fonctionnalité `gpu`) : montre un curseur matériel, une flèche

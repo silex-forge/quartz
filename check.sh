@@ -111,7 +111,7 @@ services() {
     local features
     for features in "" quartz-ps2d/essai-mort quartz-xhcid/essai-mort \
         quartz-nvmed/essai-mort quartz-nvmed/ecriture quartz-witness/ecriture \
-        quartz-witness/partition quartz-witness/reseau quartz-witness/gpu \
+        quartz-witness/partition quartz-witness/reseau quartz-witness/gpu quartz-gpud/essai-mort \
         "quartz-nvmed/ecriture quartz-nvmed/essai-lent"; do
         CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
             --locked -p quartz-rt -p quartz-ps2d -p quartz-fbd -p quartz-inventory \

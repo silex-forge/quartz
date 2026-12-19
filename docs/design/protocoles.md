@@ -653,6 +653,12 @@ envoie les zones trois par message (`OP_DAMAGE`), le dernier message
 présente ; la réponse vient une fois la copie et l'affichage faits par la
 carte (barrière vérifiée).
 
+Un appel qui échoue sur le lien, ou que le pilote refuse en
+`STATUS_DEVICE`, veut dire pilote mort ou carte en panne : le compositeur
+revient au tampon du micrologiciel (`quartz_wire::screen`) et continue d'y
+composer ; le pilote relancé offre une autre génération, que le
+compositeur reprend (`… gpu-mort`).
+
 Seul le détenteur présente et touche au curseur (`STATUS_NOT_HELD` sinon) ;
 tout autre qui veut l'image reçoit `STATUS_BUSY` ; le détenteur relancé la
 reprend. **La génération** change avec l'image : nouvelle définition
@@ -731,6 +737,7 @@ autrement que le pilote. Le témoin, programme d'essai, n'a pas `log`.
 | sans carte virtio-gpu, pilote en vie, « aucune capacité » au témoin | `… gpu-absente` |
 | curseur matériel : la forme que QEMU tient hors de l'image (vue par VNC) est, pixel à pixel, celle du témoin ; déplacé par la souris PS/2, gardé dans l'image ; capture de la carte sans trace du curseur | `… gpu-curseur` (0.31.0), sous KVM et sans KVM |
 | définition changée par la carte (1360 × 768 puis 2560 × 1600, demandée par VNC) : nouvelle image, nouvelle génération, reprise et recomposée à l'échelle 2, curseur gardé, rien de redémarré ; captures identiques à l'image composée | `… gpu-taille` (0.31.0), sous KVM et sans KVM |
+| pilote tué pendant une présentation : le client le voit, compose sur l'écran du micrologiciel (capture identique à l'image composée) ; pilote relancé, carte remise à zéro, image reprise et recomposée (capture identique à celle de `gpu-2d`), curseur remontré | `… gpu-mort` (0.32.0, pilote construit avec `essai-mort`), sous KVM et sans KVM |
 | protocole des trames : un seul tenant, fenêtre d'une page exactement, longueurs bornées, réponses hostiles refusées par le client | `crates/quartz-wire/tests/trames.rs` (10 essais, dont une campagne) |
 | disposition virtio : donnée au seul tenant, refusée hors des registres des deux côtés | `crates/quartz-wire/tests/registre.rs` |
 | virtio-net : configuration, réception et émission face à un périphérique honnête puis hostile (longueurs impossibles, anneaux griffonnés) | `crates/quartz-virtio-net/tests/trames.rs` (13 essais, dont deux campagnes) |

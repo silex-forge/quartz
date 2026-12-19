@@ -23,5 +23,9 @@ quartz-virtio = { path = "../../crates/quartz-virtio" }
 quartz-virtio-gpu = { path = "../../crates/quartz-virtio-gpu" }
 quartz-wire = { path = "../../crates/quartz-wire" }
 
+[features]
+# Mort sur commande, pour le scénario de relance `gpu-mort` : jamais livré.
+essai-mort = []
+
 [lints]
 workspace = true

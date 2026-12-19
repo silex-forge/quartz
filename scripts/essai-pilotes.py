@@ -893,7 +893,7 @@ def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
 
 # --- Carte graphique (virtio-gpu 2D) ---------------------------------------
 
-GPU_VARIANTS = ("gpu-2d", "gpu-absente", "gpu-curseur", "gpu-taille")
+GPU_VARIANTS = ("gpu-2d", "gpu-absente", "gpu-curseur", "gpu-taille", "gpu-mort")
 # La flèche du curseur du témoin (`quartz-witness`, `gpu::arrow`) : haute
 # de 24 pixels, pointe (point actif) en (0, 0).
 CURSOR_ARROW = 24
@@ -1070,6 +1070,8 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         return check_gpu_cursor(esp, work)
     if variant == "gpu-taille":
         return check_gpu_size(esp, work)
+    if variant == "gpu-mort":
+        return check_gpu_death(esp, work)
     if variant == "gpu-absente":
         machine = Machine(esp, work, memory="512M")
         try:
@@ -1185,7 +1187,8 @@ def check_gpu_size(esp: pathlib.Path, work: pathlib.Path) -> int:
     demande 2560 × 1600 (`SetDesktopSize`, que QEMU fait suivre à la carte
     virtio-gpu) ; le pilote montre une nouvelle image, le témoin la reprend
     et la recompose à l'échelle 2, sans que rien ne redémarre ; chaque
-    capture est, au pixel, l'image composée."""
+    capture est, au pixel, l'image composée (le bloc abîmé compris, à
+    l'échelle)."""
     small, large = (1360, 768), (2560, 1600)
     vnc_path = work / "vnc.sock"
     work.mkdir(parents=True, exist_ok=True)
@@ -1209,7 +1212,7 @@ def check_gpu_size(esp: pathlib.Path, work: pathlib.Path) -> int:
             machine.expect(rf"^witness: gpu cursor kept at {small[0] // 2},{small[1] // 2}$", start)
         finally:
             vnc.close()
-        second = check_gpu_capture(machine, work, "grande", *large, block=False)
+        second = check_gpu_capture(machine, work, "grande", *large, block=True)
         log = machine.log()
         for line in ("init: started", "gpu: virtio-gpu at", "witness: gpu offers"):
             if log.count(line) != 1:
@@ -1217,6 +1220,43 @@ def check_gpu_size(esp: pathlib.Path, work: pathlib.Path) -> int:
         print(f"gpu-taille : {small[0]}x{small[1]} (sha256 {first}) puis {large[0]}x{large[1]} "
               f"recomposé à l'échelle 2 (sha256 {second}), {pixels} pixels présentés, "
               "sans redémarrer ni le pilote ni le témoin")
+        return 0
+    finally:
+        machine.close()
+
+
+def check_gpu_death(esp: pathlib.Path, work: pathlib.Path) -> int:
+    """`gpu-mort` (pilote construit avec `essai-mort`) : le pilote meurt à
+    la deuxième présentation, celle du bloc abîmé, sans répondre. Le
+    témoin le voit et compose sur l'écran du micrologiciel (rendu
+    processeur, opaque) : la capture du GOP est, au pixel, l'image
+    composée. `init` relance le pilote, qui remet la carte à zéro et tire
+    une autre génération ; le témoin reprend l'image, y recompose tout
+    (bloc compris) et remontre le curseur : la capture de la carte est
+    de nouveau, au pixel, l'image composée."""
+    width, height = 1280, 800
+    machine = gpu_machine(esp, work, width, height)
+    try:
+        machine.refused = ["witness: FAILED", "panic"]
+        machine.expect(rf"^witness: gpu {width}x{height} painted, presented 1 rects {width * height} pixels$")
+        died = machine.expect(r"^gpu: FAILED killed by the scenario$").end()
+        machine.expect(r"^witness: gpu lost, back to the firmware screen$", died)
+        firmware = machine.screen(work / "gop.ppm")
+        if firmware[:2] != (width, height) or firmware[2] != expected(width, height, True, scale=1):
+            raise SystemExit("pilote mort : l'écran du micrologiciel n'est pas l'image composée")
+        machine.refused.append("gpu: FAILED")
+        machine.expect(rf"^gpu: virtio-gpu at 00:03\.0, display {width}x{height}, ", died)
+        machine.expect(rf"^gpu: scanout {width}x{height} shown, \d+ pages pinned$", died)
+        machine.expect(rf"^witness: gpu {width}x{height} taken again, presented 1 rects "
+                       rf"{width * height} pixels$", died)
+        machine.expect(r"^gpu: cursor 64x64 shown, hot 0,0$", died)
+        machine.expect(rf"^witness: gpu cursor 64x64 shown at {width // 2},{height // 2}$", died)
+        digest = check_gpu_capture(machine, work, "reprise", width, height, block=True)
+        if machine.log().count("gpu: virtio-gpu at") != 2:
+            raise SystemExit("le pilote n'a pas été relancé une fois exactement")
+        print(f"gpu-mort : pilote tué à la présentation du bloc, témoin repassé sur l'écran du "
+              f"micrologiciel (capture identique à l'image composée), pilote relancé, image "
+              f"reprise et recomposée (sha256 {digest}), curseur remontré")
         return 0
     finally:
         machine.close()

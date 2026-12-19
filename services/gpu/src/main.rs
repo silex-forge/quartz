@@ -119,6 +119,38 @@ fn fail(why: &[u8], code: u64) -> ! {
     process_exit(code)
 }
 
+#[cfg(feature = "essai-mort")]
+mod death {
+    //! Mort sur commande, pour le scénario de relance.
+
+    /// Marque lue dans l'image de démarrage : cette construction n'est pas
+    /// livrable.
+    #[used]
+    static TEST_BUILD: [u8; 34] = *b"QUARTZ-TEST-BUILD: gpu essai-mort\n";
+
+    /// Code de sortie de la mort voulue.
+    const EXIT_KILLED: u64 = 7;
+
+    /// Au premier lancement, meurt à la deuxième présentation, sans
+    /// répondre : le compositeur la voit échouer.
+    pub struct Death {
+        pub restarted: bool,
+        pub presents: u32,
+    }
+
+    impl Death {
+        pub fn check(&mut self, call: &quartz_wire::Call) {
+            if call.words[0] != quartz_wire::gpu::OP_PRESENT {
+                return;
+            }
+            self.presents = self.presents.saturating_add(1);
+            if !self.restarted && self.presents == 2 {
+                super::fail(b"killed by the scenario", EXIT_KILLED);
+            }
+        }
+    }
+}
+
 /// Une mémoire anonyme épinglée pour la carte : l'image de balayage ou
 /// celle du curseur.
 struct Pinned {
@@ -869,6 +901,11 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     )
     .starting_at(clock_now(0).unwrap_or(1));
     let mut next_check = 0_u64;
+    #[cfg(feature = "essai-mort")]
+    let mut death = death::Death {
+        restarted: basalte_manifest::StartWord::decode(word).restarts != 0,
+        presents: 0,
+    };
 
     loop {
         // Aucune poignée n'est acceptée.
@@ -897,6 +934,8 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             Err(_) => fail(b"receive", EXIT_KERNEL),
         };
         let call = Call::from_info(message.label, message.info, message.words);
+        #[cfg(feature = "essai-mort")]
+        death.check(&call);
         let words = match driver.as_mut() {
             Some(driver) => match serve(&mut server, driver, &mut buffer, &call) {
                 Ok(words) => words,

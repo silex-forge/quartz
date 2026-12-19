@@ -7,6 +7,7 @@
 #   scripts/services.sh pilotes quartz-ps2d/essai-mort
 #   scripts/services.sh pilotes quartz-xhcid/essai-mort
 #   scripts/services.sh pilotes quartz-nvmed/essai-mort
+#   scripts/services.sh gpu quartz-witness/gpu quartz-gpud/essai-mort
 #   scripts/services.sh reseau quartz-witness/reseau
 #   scripts/services.sh gpu quartz-witness/gpu
 # Une fonctionnalité se nomme avec son paquet. Résultat :
