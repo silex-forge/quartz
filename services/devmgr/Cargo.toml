@@ -14,6 +14,15 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+# Pour le scénario du gestionnaire muet seulement : après le parcours du
+# PCI, il ne reçoit plus aucun appel. Un service livré répond.
+essai-muet = []
+# Pour le scénario du gestionnaire tué seulement : il sort pour de bon
+# (code 3, jamais relancé) au premier appel reçu, sans y répondre. Un
+# service livré ne meurt pas sur commande.
+essai-mort = []
+
 [dependencies]
 basalte-acpi = { path = "../../target/basalte/lib/acpi" }
 basalte-manifest = { path = "../../target/basalte/lib/manifest" }

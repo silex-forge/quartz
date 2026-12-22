@@ -5,7 +5,7 @@
 //! seule ne diffèrent que par leur [`Disk`].
 
 use basalte_sys::{
-    ACCESS_READ, ACCESS_WRITE, Error, ObjectType, Rights, call, clock_now, handle_close,
+    ACCESS_READ, ACCESS_WRITE, Error, ObjectType, Rights, clock_now, handle_close,
     handle_duplicate, handle_info, message_info,
 };
 use quartz_wire::block::{
@@ -14,7 +14,18 @@ use quartz_wire::block::{
 use quartz_wire::{Call, Words};
 
 use crate::device::{PAGE, Region};
-use crate::{Buffer, Line, rights};
+use crate::{Buffer, Line, rights, unanswered};
+
+/// Délai d'un appel d'un relais à son pilote de disque : dix secondes.
+///
+/// Le pilote NVMe attend une commande cinq secondes au plus
+/// (`quartz_nvme`, 50 000 pauses de 100 µs) puis tient le contrôleur pour
+/// cassé et refuse vite la suite ; un appel du relais, une fenêtre de
+/// 128 Kio, tient en une ou deux commandes. Le pilote qui démarre attend
+/// le gestionnaire cinq secondes au plus (`REGISTRY_TIMEOUT_NS`). Dix
+/// secondes laissent donc répondre un pilote lent ou un disque malade, et
+/// bornent l'attente d'un pilote muet.
+pub const DRIVER_TIMEOUT_NS: u64 = 10_000_000_000;
 
 /// Client du protocole des blocs.
 #[derive(Debug)]
@@ -23,6 +34,9 @@ pub struct BlockLink<'a> {
     pub endpoint: u64,
     /// Tampon de messages du fil.
     pub buffer: &'a mut Buffer,
+    /// Délai de chaque appel, en ns ([`Buffer::call`]) ; `None` : aucun.
+    /// Un service de Quartz en donne toujours un.
+    pub timeout: Option<u64>,
 }
 
 impl block::Link for BlockLink<'_> {
@@ -30,7 +44,14 @@ impl block::Link for BlockLink<'_> {
 
     fn call(&mut self, label: u32, words: Words, window: Option<u64>) -> Result<Words, Error> {
         let Some(window) = window else {
-            return call(self.endpoint, message_info(0, 0, label, false), words)
+            return self
+                .buffer
+                .call(
+                    self.endpoint,
+                    message_info(0, 0, label, false),
+                    words,
+                    self.timeout,
+                )
                 .map(|reply| reply.words);
         };
         // Un double à part : le message l'emporte, le client garde sa
@@ -41,9 +62,16 @@ impl block::Link for BlockLink<'_> {
             .union(Rights::TRANSFER);
         let double = handle_duplicate(window, rights(granted), 0, 0)?;
         self.buffer.attach(double, granted);
-        let reply = call(self.endpoint, message_info(0, 1, label, false), words);
+        let reply = self.buffer.call(
+            self.endpoint,
+            message_info(0, 1, label, false),
+            words,
+            self.timeout,
+        );
         if reply.is_err() {
-            // Tout ou rien : le double n'est pas parti.
+            // Tout ou rien : le double n'est pas parti (un appel livré puis
+            // échu l'a emporté ; la poignée n'est alors plus à ce
+            // processus, et la fermer ne fait rien).
             let _ = handle_close(double);
         }
         reply.map(|reply| reply.words)
@@ -61,9 +89,12 @@ impl quartz_wire::frames::Link for BlockLink<'_> {
 }
 
 /// Le pilote d'un disque, vu d'un relais : son point d'appel, et la
-/// fenêtre que le relais lui confie.
+/// fenêtre que le relais lui confie. Chaque appel au pilote est à
+/// échéance ([`DRIVER_TIMEOUT_NS`]).
 #[derive(Debug)]
 pub struct Upstream {
+    /// Le relais, qui signe ses lignes du journal.
+    pub who: &'static [u8],
     /// Poignée d'appel vers le pilote.
     pub endpoint: u64,
     /// La fenêtre du relais : sa mémoire…
@@ -77,15 +108,29 @@ pub struct Upstream {
 impl Upstream {
     /// Décrit le disque et confie la fenêtre du relais au pilote. `None` :
     /// pas de disque, ou le pilote refuse.
+    ///
+    /// Un pilote muet jusqu'à l'échéance, ou parti pour de bon, est dit au
+    /// journal : `disk: driver does not answer`.
     pub fn connect(&mut self, buffer: &mut Buffer) -> Option<Geometry> {
         self.client = None;
         let mut link = BlockLink {
             endpoint: self.endpoint,
             buffer,
+            timeout: Some(DRIVER_TIMEOUT_NS),
         };
-        let mut client = Client::open(&mut link).ok()?;
+        let who = self.who;
+        let silent = |error: &block::Error<Error>| {
+            if matches!(error, block::Error::Link(error) if unanswered(*error)) {
+                Line::new()
+                    .text(who)
+                    .text(b": driver does not answer")
+                    .say();
+            }
+        };
+        let mut client = Client::open(&mut link).inspect_err(silent).ok()?;
         client
             .attach(&mut link, self.memory, self.own.bytes())
+            .inspect_err(silent)
             .ok()?;
         let geometry = client.geometry();
         self.client = Some(client);
@@ -113,6 +158,7 @@ impl Upstream {
                 let mut link = BlockLink {
                     endpoint: self.endpoint,
                     buffer,
+                    timeout: Some(DRIVER_TIMEOUT_NS),
                 };
                 match operation(client, &mut link, &self.own) {
                     Ok(()) => return true,

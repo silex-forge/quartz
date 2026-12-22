@@ -60,6 +60,10 @@ OVMF = [
 DEADLINE_S = int(os.environ.get("QUARTZ_ESSAI_DELAI", "90"))
 # Borne du journal relu : un service qui écrirait sans fin n'emplit rien.
 LOG_MAX = 1 << 20
+# QUARTZ_IOMMU=1 : scénario joué avec l'IOMMU de QEMU (voir `iommu_checked`).
+IOMMU = os.environ.get("QUARTZ_IOMMU") == "1"
+# Ligne du noyau quand l'unité de QEMU traduit et remappe.
+IOMMU_ON = re.compile(r"^iommu: 1 unit, translation on \(\d levels\)", re.M)
 
 
 def firmware() -> tuple[str, str]:
@@ -93,6 +97,12 @@ class Machine:
             # parfois pas un processeur virtuel endormi à l'échéance de sa
             # minuterie : la machine reste figée. Mesuré, corrigé ainsi.
             machine += ",kernel-irqchip=split"
+        # QUARTZ_IOMMU=1 : l'IOMMU Intel de QEMU, interruptions remappées,
+        # adresses de 39 bits, avant toute autre carte. Chaque fonction
+        # confiée à un pilote n'écrit alors que dans sa part de l'arène.
+        iommu = ["-device", "intel-iommu,intremap=on,aw-bits=39"] if IOMMU else []
+        if IOMMU and not kvm:
+            machine += ",kernel-irqchip=split"
         self.qemu = subprocess.Popen([
             "qemu-system-x86_64", "-machine", machine, *cpu, "-m", memory,
             "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
@@ -100,7 +110,7 @@ class Machine:
             "-drive", f"format=raw,file=fat:rw:{esp}",
             "-serial", f"file:{self.serial}",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
-            "-no-reboot", "-display", "none",
+            "-no-reboot", "-display", "none", *iommu,
             "-netdev", "user,id=net0,restrict=on", "-device", "e1000e,netdev=net0,romfile=",
             "-qmp", f"unix:{self.sock_path},server=on,wait=off",
             *(part for netdev in netdevs for part in ("-netdev", netdev)),
@@ -804,6 +814,82 @@ def check_partition(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     return 0
 
 
+SILENT_VARIANTS = ("gestionnaire-muet", "gestionnaire-mort", "disque-muet")
+
+
+def check_silent(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
+    """Un serveur muet ou tué : ses clients ne l'attendent pas sans fin.
+
+    Variantes `gestionnaire-muet` et `gestionnaire-mort` (manifeste
+    `pilotes`, gestionnaire construit avec `essai-muet` ou `essai-mort`,
+    témoin avec `sans-gestionnaire`) : le gestionnaire de périphériques ne
+    reçoit plus rien après le parcours du PCI, ou sort pour de bon au
+    premier appel (`init` ne le relance pas). L'inventaire, les pilotes
+    xHCI, NVMe et virtio-net et le témoin le disent chacun au journal,
+    après l'échéance de leur appel (5 s) ou dès que le noyau les congédie,
+    et le pilote PS/2, qui ne lui demande rien, sert toujours le témoin.
+
+    Variante `disque-muet` (manifeste `partition`, pilote NVMe construit
+    avec `ecriture` et `essai-muet`) : le pilote décrit le disque puis ne
+    reçoit plus rien. Les deux relais le disent après l'échéance (10 s), ne
+    servent aucun disque, le témoin n'a ni disque ni partition, et l'image
+    du disque ne change pas d'un octet."""
+    disk = variant == "disque-muet"
+    image = partition_image(work, "partition") if disk else None
+    before = image.read_bytes() if image else b""
+    machine = Machine(esp, work,
+                      drives=(f"file={image},if=none,id=disque,format=raw",) if disk else (),
+                      devices=("nvme,serial=quartz,drive=disque",) if disk else ())
+    try:
+        machine.refused = ["witness: FAILED", "panic", "restarting"]
+        if disk:
+            machine.expect(rf"^nvme: {DISK_BLOCKS} blocks of 512 bytes, 8 MiB, writable$")
+            machine.expect(r"^nvme: mute, by the scenario$")
+            lines = (r"^disk: driver does not answer$", r"^partition: driver does not answer$",
+                     r"^partition: nothing granted, no disk yet$", r"^witness: no disk$",
+                     r"^witness: no partition granted$",
+                     r"^witness: disk inventory read, 0 lines$")
+        else:
+            if variant == "gestionnaire-muet":
+                machine.expect(r"^devmgr: mute, by the scenario$")
+            else:
+                machine.expect(r"^devmgr: killed by the scenario$")
+                machine.expect(r"^init: devmgr exited \(3\), not restarted$")
+            lines = (r"^inventory: device manager does not answer$",
+                     r"^xhci: device manager does not answer$",
+                     r"^nvme: device manager does not answer, serving no disk$",
+                     r"^net: device manager does not answer, serving none$",
+                     r"^witness: device manager does not answer$")
+        for line in lines:
+            machine.expect(line)
+        # Les autres services vivent : le clavier et la souris passent.
+        machine.expect(r"^witness: present keyboard pointer$")
+        check_input(machine)
+        log = machine.log()
+        # Gestionnaire muet ou tué : rien n'est confié. Pilote muet : rien
+        # n'est accordé pour l'écriture.
+        refused = ["FAILED", "panic", "restarting",
+                   "granted for writing" if disk else "given to class"]
+        for line in refused:
+            if line in log:
+                raise SystemExit(f"« {line} » dans le journal\n{log[-3000:]}")
+    finally:
+        machine.close()
+    if image and image.read_bytes() != before:
+        raise SystemExit("l'image du disque a changé : quelque chose y a écrit")
+    print(f"essai-pilotes ({variant}) : "
+          + ("pilote NVMe muet, les deux relais le disent à l'échéance et ne servent rien, "
+             "image inchangée" if disk else
+             "gestionnaire " + ("muet" if variant == "gestionnaire-muet" else "tué, non relancé")
+             + ", inventaire, pilotes et témoin le disent sans l'attendre")
+          + " ; clavier et souris servis")
+    for line in log.splitlines():
+        if line.startswith(("devmgr: ", "nvme: ", "disk: ", "partition: ", "net: ", "xhci: ",
+                            "inventory: ", "witness: d", "witness: no", "init: devmgr")):
+            print("  " + line)
+    return 0
+
+
 def check_network(esp: pathlib.Path, work: pathlib.Path) -> int:
     """Une carte virtio-net moderne à côté de l'e1000e de chaque machine :
     le pilote passe l'e1000e, garde la carte virtio, la met en service, et
@@ -815,12 +901,17 @@ def check_network(esp: pathlib.Path, work: pathlib.Path) -> int:
                                "mac=52:54:00:12:34:56",))
     try:
         machine.refused = ["witness: FAILED", "net: FAILED", "panic"]
+        machine.expect(r"^devmgr: chip table read, 2 chip rights$")
         machine.expect(r"^devmgr: [0-9a-f]{2}:[0-9a-f]{2}\.\d given to class 02\.00\.00, ")
+        # Le droit d'une puce Ethernet absente : ni la carte virtio, ni
+        # l'e1000e de la machine, de la même classe.
+        machine.expect(r"^witness: registry gives no card of another maker$")
         machine.expect(r"^net: virtio-net at [0-9a-f]{2}:[0-9a-f]{2}\.\d, "
                        r"address 52:54:00:12:34:56, link up$")
         machine.expect(r"^witness: network card 52:54:00:12:34:56, link up$")
         machine.expect(r"^witness: network ARP answered by 52:55:0a:00:02:02$")
-        print("réseau : carte virtio-net confiée au pilote, ARP aller et retour")
+        print("réseau : carte virtio-net confiée au pilote, ARP aller et retour ; "
+              "aucune carte de la classe confiée au droit d'une autre puce")
         return 0
     finally:
         machine.close()
@@ -1269,12 +1360,43 @@ def check_gpu_death(esp: pathlib.Path, work: pathlib.Path) -> int:
         machine.close()
 
 
+def iommu_checked(work: pathlib.Path, variant: str) -> None:
+    """Après un scénario vert joué avec l'IOMMU : le noyau l'a mise en
+    marche, chaque part de l'arène confiée a été attachée à sa fonction
+    (Basalte 0.33.0 : tables au compte du gestionnaire, qui paie les
+    parts), aucune n'a été refusée, et aucun accès d'un périphérique n'a
+    été bloqué : un pilote mort ou rendu n'a rien laissé écrire après lui.
+    Une fonction confiée sans part (réclamée puis laissée) n'en demande pas."""
+    with open(work / "serie.log", "rb") as file:
+        log = file.read(LOG_MAX).decode("utf-8", "replace").replace("\r", "")
+    if not IOMMU_ON.search(log):
+        raise SystemExit(f"{variant} : l'IOMMU n'est pas en marche\n{log[-3000:]}")
+    # Une fonction réclamée puis laissée (l'e1000e, que le pilote
+    # virtio-net passe) ne prend pas de part : rien à attacher.
+    attached = set(re.findall(r"^devmgr: (\S+) DMA of \d+ pages attached$", log, re.M))
+    for line in ("NOT attached", "iommu: blocked", "iommu: faults lost"):
+        if line in log:
+            raise SystemExit(f"{variant} : « {line} » dans le journal\n{log[-3000:]}")
+    released = re.findall(r"^iommu: domain of \S+ released, \d+ tables returned to its account$",
+                          log, re.M)
+    print(f"  IOMMU : {len(attached)} parts attachées, {len(released)} domaines rendus, "
+          "aucun accès bloqué")
+
+
 def main() -> int:
+    code = run()
+    if code == 0 and IOMMU:
+        variant = sys.argv[3] if len(sys.argv) > 3 else "entrees"
+        iommu_checked(pathlib.Path(sys.argv[2]), variant)
+    return code
+
+
+def run() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "entrees"
     known = ("entrees", "mort", "ecran", "sans-controleur", "livre", "reseau", "wifi",
              "wifi-absente", "wifi-config", *USB_VARIANTS,
-             *DISK_VARIANTS, *PARTITION_VARIANTS, *GPU_VARIANTS)
+             *DISK_VARIANTS, *PARTITION_VARIANTS, *GPU_VARIANTS, *SILENT_VARIANTS)
     if variant not in known:
         raise SystemExit(f"variante inconnue : {variant}")
     if variant in USB_VARIANTS:
@@ -1283,6 +1405,8 @@ def main() -> int:
         return check_gpu(pathlib.Path(sys.argv[1]), work, variant)
     if variant in DISK_VARIANTS:
         return check_disk(pathlib.Path(sys.argv[1]), work, variant)
+    if variant in SILENT_VARIANTS:
+        return check_silent(pathlib.Path(sys.argv[1]), work, variant)
     if variant in PARTITION_VARIANTS:
         return check_partition(pathlib.Path(sys.argv[1]), work, variant)
     if variant in ("wifi", "wifi-absente", "wifi-config"):

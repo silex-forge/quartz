@@ -137,7 +137,11 @@ impl Card {
     /// Ce que le pilote offre, puis l'image prise, peinte et présentée,
     /// puis le bloc abîmé et le curseur ; `None` sans carte.
     pub fn start(endpoint: u64, buffer: &mut Buffer, firmware: Option<Geometry>) -> Option<Self> {
-        let mut link = ScreenLink { endpoint, buffer };
+        let mut link = ScreenLink {
+            endpoint,
+            buffer,
+            timeout: None,
+        };
         let Ok(offer) = gpu::hello(&mut link) else {
             fail(b"gpu hello")
         };
@@ -169,7 +173,11 @@ impl Card {
     /// Prend l'image, la projette, y compose tout (motif, bloc s'il a été
     /// abîmé) et présente tout ; `None` : le pilote ne la donne pas (mort, ou pas encore relancé).
     fn take(endpoint: u64, buffer: &mut Buffer, what: &[u8], kept: Composition) -> Option<Self> {
-        let mut link = ScreenLink { endpoint, buffer };
+        let mut link = ScreenLink {
+            endpoint,
+            buffer,
+            timeout: None,
+        };
         let scanout = match gpu::acquire(&mut link) {
             Ok(scanout) => scanout,
             Err(error) if lost(&error) => return None,
@@ -228,6 +236,7 @@ impl Card {
         let mut link = ScreenLink {
             endpoint: self.endpoint,
             buffer,
+            timeout: None,
         };
         let image = match gpu::cursor_image(&mut link) {
             Ok(image) => image,
@@ -293,6 +302,7 @@ impl Card {
         let mut link = ScreenLink {
             endpoint: self.endpoint,
             buffer,
+            timeout: None,
         };
         match gpu::cursor_move(&mut link, at.0, at.1) {
             Ok(()) => {}
@@ -327,6 +337,7 @@ impl Card {
         let mut link = ScreenLink {
             endpoint: self.endpoint,
             buffer,
+            timeout: None,
         };
         match gpu::present(&mut link, &[rect(zone)]) {
             Ok(done) => presented(Line::new().text(b"witness: gpu damage"), done),
@@ -348,6 +359,7 @@ impl Card {
         let mut link = ScreenLink {
             endpoint: self.endpoint,
             buffer,
+            timeout: None,
         };
         let stale = match gpu::hello(&mut link) {
             Ok(offer) => offer.caps != 0 && (self.lost || offer.generation != self.generation),

@@ -27,6 +27,10 @@ reseau = []
 # Pour les scénarios de la carte graphique : le témoin tient aussi le
 # point d'appel du pilote virtio-gpu, y peint le motif d'essai et présente.
 gpu = []
+# Pour les scénarios du gestionnaire muet ou tué : le témoin vérifie que
+# le gestionnaire ne lui répond pas, au lieu de ses refus, sans attendre
+# plus que l'échéance d'un appel.
+sans-gestionnaire = []
 
 [dependencies]
 basalte-sys = { path = "../../target/basalte/user/sys" }

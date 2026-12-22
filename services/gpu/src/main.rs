@@ -54,7 +54,7 @@ use basalte_sys::{
 use quartz_fb::Damage;
 use quartz_rt::device::{PAGE, Region};
 use quartz_rt::virtio::{Dma, Mmio, enable, located, reset};
-use quartz_rt::{Buffer, Line, ScreenLink, place, rights, say};
+use quartz_rt::{Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, rights, say, unanswered};
 use quartz_virtio::RingMemory;
 use quartz_virtio::features::EVENT_IDX;
 use quartz_virtio::transport::{Registers, Transport};
@@ -430,6 +430,10 @@ fn claim_virtio(link: &mut ScreenLink<'_>) -> Option<(Claim, VirtioLayout)> {
         let claim = match registry::claim(link, CLASS_DISPLAY_OTHER, rank, PAGES) {
             Ok(Some(claim)) => claim,
             Ok(None) => break,
+            Err(registry::Error::Link(error)) if unanswered(error) => {
+                say(b"gpu: device manager does not answer, serving none\n");
+                return None;
+            }
             Err(_) => continue,
         };
         if let Ok(Some(layout)) = registry::virtio(link, &claim) {
@@ -826,6 +830,7 @@ fn start(buffer: &mut Buffer, manager: u64) -> Option<Driver> {
     let (mut card, address, edid) = bring_up(&mut ScreenLink {
         endpoint: manager,
         buffer,
+        timeout: Some(REGISTRY_TIMEOUT_NS),
     })?;
     let line = place(Line::new().text(b"gpu: virtio-gpu at "), address);
     let mode = match card.mode() {

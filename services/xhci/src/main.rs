@@ -43,7 +43,7 @@ use basalte_sys::{
 };
 use quartz_hid::Transition;
 use quartz_rt::device::{PAGE, Region};
-use quartz_rt::{Buffer, Line, ScreenLink, place, say};
+use quartz_rt::{Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, say, unanswered};
 use quartz_wire::Call;
 use quartz_wire::input::{self, Outbox, Presence, Served};
 use quartz_wire::inventory::{self, Catalog, Section};
@@ -388,6 +388,11 @@ fn obtain(link: &mut ScreenLink<'_>, index: u64) -> Result<Option<Given>, ()> {
     let claim = match registry::claim(link, CLASS_XHCI, index, PAGES as u64) {
         Ok(Some(claim)) => claim,
         Ok(None) => return Err(()),
+        // Plus personne à qui demander le suivant.
+        Err(registry::Error::Link(error)) if unanswered(error) => {
+            say(b"xhci: device manager does not answer\n");
+            return Err(());
+        }
         Err(_) => {
             refuse(b"claim");
             return Ok(None);
@@ -486,6 +491,19 @@ fn bring_up<'a>(
     })
 }
 
+/// Arrête et remet à zéro chaque contrôleur avant que le pilote ne
+/// meure : sa mémoire DMA meurt avec lui, et Basalte (0.33.0) retire alors
+/// la fonction de l'IOMMU ; un contrôleur encore en marche y lirait ses
+/// anneaux, un contrôleur seulement arrêté pourrait y achever un
+/// transfert, accès bloqués. Le pilote relancé le remet en marche.
+fn halt_all(units: &mut [Option<Unit<'_>>]) {
+    for unit in units.iter_mut().flatten() {
+        if !unit.controller.halt(&mut unit.hardware) {
+            say(b"xhci: controller did not halt or reset\n");
+        }
+    }
+}
+
 #[cfg(feature = "essai-mort")]
 mod death {
     //! Pour le scénario de relance : le pilote meurt une fois, à la
@@ -496,14 +514,10 @@ mod death {
     #[used]
     static TEST_BUILD: [u8; 35] = *b"QUARTZ-TEST-BUILD: xhci essai-mort\n";
 
-    pub fn check(event: &quartz_xhci::Event, restarts: u64) {
-        if let quartz_xhci::Event::Key(key) = event
-            && restarts == 0
-            && key.usage == 0x45
-            && key.pressed
-        {
-            super::fail(b"killed by the scenario", 7);
-        }
+    /// Vrai si le pilote doit mourir maintenant.
+    pub const fn check(event: &quartz_xhci::Event, restarts: u64) -> bool {
+        matches!(event, quartz_xhci::Event::Key(key)
+            if restarts == 0 && key.usage == 0x45 && key.pressed)
     }
 }
 
@@ -543,6 +557,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         let mut link = ScreenLink {
             endpoint: manager,
             buffer: &mut buffer,
+            timeout: Some(REGISTRY_TIMEOUT_NS),
         };
         for (index, slot) in (0u64..).zip(&mut given) {
             match obtain(&mut link, index) {
@@ -610,11 +625,16 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         let mut busy = false;
         // Vrai quand la liste de ce qui est branché a changé.
         let mut listed = false;
+        // La raison et le code d'une mort à venir : les contrôleurs sont
+        // arrêtés avant (voir `halt_all`).
+        let mut fatal: Option<(&[u8], u64)> = None;
         for unit in units.iter_mut().flatten() {
             let mut events = 0u32;
             let served = unit.controller.poll(&mut unit.hardware, &mut |event| {
                 #[cfg(feature = "essai-mort")]
-                death::check(&event, restarts);
+                if death::check(&event, restarts) {
+                    fatal = Some((b"killed by the scenario", 7));
+                }
                 events = events.saturating_add(1);
                 if let Event::Note(what) = event {
                     listed |= unit.roster.apply(what);
@@ -624,7 +644,10 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 }
             });
             if let Err(error) = served {
-                fail(reason(error), EXIT_CONTROLLER);
+                fatal = Some((reason(error), EXIT_CONTROLLER));
+            }
+            if fatal.is_some() {
+                break;
             }
             busy |= events != 0;
             let found = unit.controller.presence();
@@ -653,6 +676,10 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                     unit.interrupt = None;
                 }
             }
+        }
+        if let Some((why, code)) = fatal {
+            halt_all(&mut units);
+            fail(why, code);
         }
         if lines != 0 && !core::mem::replace(&mut interrupted, true) {
             say(b"xhci: interrupts delivered\n");

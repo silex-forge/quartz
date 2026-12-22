@@ -27,8 +27,9 @@ use basalte_abi::{BUFFER_HANDLES, BUFFER_RIGHTS};
 use basalte_manifest::start::{START_BYTES, StartBlock, start_block_address};
 use basalte_manifest::{Cap, StartWord};
 use basalte_sys::{
-    BUFFER_ACCEPT, Error, ObjectType, Rights, call, debug_write, handle_close, handle_duplicate,
-    handle_info, log_write, message_info,
+    BUFFER_ACCEPT, Error, Message, ObjectType, Rights, call, call_until, clock_now, debug_write,
+    handle_close, handle_duplicate, handle_info, log_write, message_info, notification_create,
+    process_exit, wait,
 };
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use quartz_wire::journal::{Journal, LINE_MAX};
@@ -80,6 +81,35 @@ pub fn say(text: &[u8]) {
     }
     PENDING_LEN.store(rest.len(), Ordering::Relaxed);
     CONTINUED.store(journal.continued(), Ordering::Relaxed);
+}
+
+/// Délai d'un appel au gestionnaire de périphériques : cinq secondes.
+///
+/// Le gestionnaire sert un appel à la fois, chacun en moins d'une
+/// milliseconde (espace de configuration, MSI-X) ; au démarrage, les
+/// pilotes réclament ensemble pendant qu'il parcourt encore le PCI, et
+/// un gestionnaire relancé le parcourt de nouveau. Cinq secondes gardent
+/// cette marge sans KVM, et bornent l'attente d'un gestionnaire muet : le
+/// pilote le dit au journal et sert « rien », au lieu de geler.
+pub const REGISTRY_TIMEOUT_NS: u64 = 5_000_000_000;
+
+/// Vrai si `error` dit que le service appelé n'a pas répondu : muet
+/// jusqu'à l'échéance (`TimedOut`), ou parti pour de bon (`PeerClosed`).
+#[must_use]
+pub fn unanswered(error: Error) -> bool {
+    matches!(error, Error::TimedOut | Error::PeerClosed)
+}
+
+/// Ne répond plus jamais, sans calculer : le fil attend une notification
+/// que rien ne lève. Pour les scénarios d'un service muet seulement ; sans
+/// notification, le service sort avec `code`.
+pub fn mute(code: u64) -> ! {
+    let Ok(notification) = notification_create() else {
+        process_exit(code)
+    };
+    loop {
+        let _ = wait(notification, u64::MAX);
+    }
 }
 
 /// Droits `rights`, comme le noyau les attend dans un registre.
@@ -148,6 +178,33 @@ impl Buffer {
             }
         }
         bytes
+    }
+
+    /// Appelle `endpoint` ; avec `timeout`, à échéance de `timeout` ns à
+    /// partir de maintenant (Basalte 0.30.0) : au-delà, `TimedOut`, et
+    /// l'appel n'a pas eu lieu s'il était encore en file ; livré, le
+    /// service l'a peut-être fait, sa réponse tardive est perdue. Sans
+    /// horloge, l'appel n'est pas fait.
+    ///
+    /// # Errors
+    ///
+    /// Celles de `call` et de `clock_now`, et `TimedOut`.
+    #[allow(unsafe_code)]
+    pub fn call(
+        &mut self,
+        endpoint: u64,
+        info: u64,
+        words: Words,
+        timeout: Option<u64>,
+    ) -> Result<Message, Error> {
+        let Some(timeout) = timeout else {
+            return call(endpoint, info, words);
+        };
+        let deadline = clock_now(0)?.saturating_add(timeout);
+        // SAFETY: `messages` est la page du tampon de ce fil, projetée en
+        // lecture et écriture pour la vie du processus (contrat de `new`) ;
+        // `call_until` n'y écrit que le mot de l'échéance, à l'octet 280.
+        unsafe { call_until(self.messages, endpoint, info, words, deadline) }
     }
 
     /// Nombre de poignées acceptées dans le prochain message reçu (appel
@@ -229,13 +286,18 @@ impl input::Link for InputLink<'_> {
     }
 }
 
-/// Client du protocole de l'écran (`quartz_wire::screen`).
+/// Client du protocole de l'écran (`quartz_wire::screen`), et du
+/// registre des périphériques (`quartz_wire::registry`), qui lui emprunte
+/// ses appels.
 #[derive(Debug)]
 pub struct ScreenLink<'a> {
     /// Poignée d'appel vers le pilote (`endpoint:<pilote>` du manifeste).
     pub endpoint: u64,
     /// Tampon de messages du fil.
     pub buffer: &'a mut Buffer,
+    /// Délai de chaque appel, en ns ([`Buffer::call`]) ; `None` : aucun.
+    /// Un service de Quartz en donne toujours un.
+    pub timeout: Option<u64>,
 }
 
 impl screen::Link for ScreenLink<'_> {
@@ -247,7 +309,12 @@ impl screen::Link for ScreenLink<'_> {
         words: Words,
     ) -> Result<(Words, Option<Granted>), Error> {
         self.buffer.accept(1);
-        let reply = call(self.endpoint, message_info(0, 0, label, false), words);
+        let reply = self.buffer.call(
+            self.endpoint,
+            message_info(0, 0, label, false),
+            words,
+            self.timeout,
+        );
         // Un appel refusé laisse le mot posé.
         self.buffer.accept(0);
         let reply = reply?;

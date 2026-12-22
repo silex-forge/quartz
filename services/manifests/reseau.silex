@@ -43,10 +43,14 @@ restart = 5/30s
 # périphériques, l'arène DMA et la racine des interruptions. Son nom est
 # fixé par Basalte : `registry:<droit>` désigne le service `devmgr`. Le
 # droit est une classe PCI exacte (base, sous-classe, interface), celle
-# du pilote, ou 0x1000000, le droit de lister de l'inventaire.
+# d'un pilote générique ; ou une classe restreinte à des puces (numéro de
+# puce aux bits 24 à 31), celle d'un pilote de puce, dont la liste
+# fabricant:périphérique est dans la table `chip_rights` de l'image
+# (`boot-entry:`, lue au démarrage, `chip_rights.txt`) ; ou 0x1000000, le
+# droit de lister de l'inventaire.
 [devmgr]
 source = boot:quartz-devmgr
-caps = [receive, acpi, device-root, dma, irq-root, log]
+caps = [receive, acpi, device-root, dma, irq-root, log, boot-entry:chip_rights]
 quota = 1M
 priority = service
 restart = 5/30s
@@ -101,13 +105,18 @@ restart = 5/30s
 
 # Le témoin tient la place du compositeur : lui seul peut appeler les
 # pilotes. Son point d'appel vers le gestionnaire porte le droit du
-# pilote Wi-Fi (classe 02.80.00) : il vérifie qu'il n'en obtient ni la
+# pilote Wi-Fi (la puce RTL8851BE, classe 02.80.00) : il vérifie que la
+# puce, absente, n'est pas trouvée, et qu'il n'en obtient ni la
 # carte filaire, ni un contrôleur USB, ni un disque, ni un affichage, ni
 # le pont hôte, ni la liste du matériel. Du disque il ne tient que le relais.
+# Son second point d'appel vers le gestionnaire porte le droit d'une puce
+# Ethernet absente (`0x02020000`, liste `10ec:8168`) : ni la carte
+# virtio-net ni l'e1000e de la machine, d'autres fabricants, ne lui sont
+# confiées.
 [witness]
 source = boot:quartz-witness
 after = [ps2, fb, inventory, devmgr, xhci, disk, net]
-caps = [endpoint:ps2, endpoint:fb, endpoint:inventory, endpoint:xhci, registry:0x028000, endpoint:disk, endpoint:net]
+caps = [endpoint:ps2, endpoint:fb, endpoint:inventory, endpoint:xhci, registry:0x01028000, endpoint:disk, endpoint:net, registry:0x02020000]
 quota = 2M
 priority = session
 restart = never

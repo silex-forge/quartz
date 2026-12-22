@@ -35,7 +35,7 @@ use basalte_sys::{
 use gres_gpt::{
     self as gpt, Error as TableError, Guid, Partition, ReadError, SectorRead, TABLE_BYTES_MAX,
 };
-use quartz_rt::block::{BlockLink, Disk, Upstream, Windows, copy, pieces};
+use quartz_rt::block::{BlockLink, DRIVER_TIMEOUT_NS, Disk, Upstream, Windows, copy, pieces};
 use quartz_rt::device::{PAGE, Region};
 use quartz_rt::{Buffer, Line, say};
 use quartz_wire::Call;
@@ -184,6 +184,7 @@ fn locate(upstream: &mut Upstream, buffer: &mut Buffer) -> Result<Grant, Refusal
         link: BlockLink {
             endpoint: *endpoint,
             buffer,
+            timeout: Some(DRIVER_TIMEOUT_NS),
         },
         own,
     };
@@ -355,6 +356,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         fail(b"window mapping")
     };
     let mut upstream = Upstream {
+        who: b"partition",
         endpoint: driver,
         memory,
         own,

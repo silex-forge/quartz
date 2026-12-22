@@ -50,6 +50,22 @@ fn pointer(dx: i16, dy: i16, wheel: i8, buttons: u8) -> Event {
     })
 }
 
+/// Un pilote qui va mourir arrête d'abord son contrôleur et le remet à
+/// zéro : avec Basalte 0.33.0, la mort de sa mémoire DMA retire la
+/// fonction de l'IOMMU, et un contrôleur encore en marche, ou dont un
+/// emplacement vit encore, y verrait ses accès bloqués.
+#[test]
+fn a_halted_controller_stops_running() {
+    let mut sim = Sim::new();
+    let controller = started(&mut sim);
+    assert!(sim.running());
+    assert!(controller.halt(&mut sim));
+    assert!(!sim.running());
+    // Arrêté puis remis à zéro : plus aucun emplacement ni anneau, rien
+    // qu'un périphérique réveillé puisse faire écrire.
+    assert_eq!(sim.resets(), 2);
+}
+
 #[test]
 fn the_controller_is_reset_configured_and_started() {
     let mut sim = Sim::new();

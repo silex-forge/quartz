@@ -85,6 +85,7 @@ assemble() {
         "quartz-partd=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-partd" \
         "quartz-witness=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-witness" \
         "quartz-victim=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-victim" \
+        "data:chip_rights=services/manifests/chip_rights.txt" \
         ${firmware[@]+"${firmware[@]}"}
 }
 assemble esp target/basalte/target/run/esp target/basalte/target/quartz-out/boot.img

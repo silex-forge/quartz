@@ -4,12 +4,14 @@
 //! donne le droit d'appeler les pilotes, dans cet ordre :
 //!
 //! ```text
-//! caps = [endpoint:ps2, endpoint:fb, endpoint:inventory, endpoint:xhci, registry:0x028000, endpoint:disk]
+//! caps = [endpoint:ps2, endpoint:fb, endpoint:inventory, endpoint:xhci, registry:0x01028000, endpoint:disk]
 //! ```
 //!
-//! `registry:0x028000` est un point d'appel vers le gestionnaire de
-//! périphériques avec le droit du pilote Wi-Fi (la classe 02.80.00, et
-//! elle seule) : le témoin vérifie qu'il n'en obtient ni la carte filaire,
+//! `registry:0x01028000` est un point d'appel vers le gestionnaire de
+//! périphériques avec le droit du pilote Wi-Fi (la puce RTL8851BE de
+//! classe 02.80.00, et elle seule) : le témoin vérifie que ce droit est
+//! servi comme droit par puce (rien de tel sur la machine), puis qu'il
+//! n'en obtient ni la carte filaire,
 //! ni un contrôleur USB, ni un disque, ni rien d'une fonction qu'il ne
 //! tient pas, ni la liste du matériel.
 //! Du disque il ne tient que le relais de lecture seule ([`disk`]).
@@ -40,7 +42,9 @@ use basalte_sys::{
 };
 use quartz_fb::Geometry;
 use quartz_hid::Transition;
-use quartz_rt::{Buffer, InputLink, InventoryLink, Line, ScreenLink, say};
+use quartz_rt::{
+    Buffer, InputLink, InventoryLink, Line, REGISTRY_TIMEOUT_NS, ScreenLink, say, unanswered,
+};
 use quartz_wire::input::{Client, Error, Event};
 use quartz_wire::registry::{self, Claim, Interrupt, What};
 use quartz_wire::{inventory, screen};
@@ -61,6 +65,9 @@ const DISK: u64 = 7;
 const PARTITION: u64 = 8;
 #[cfg(feature = "reseau")]
 const NETWORK: u64 = 8;
+/// Le droit d'une puce Ethernet absente (`registry:0x02020000`).
+#[cfg(feature = "reseau")]
+const FOREIGN: u64 = 9;
 #[cfg(feature = "gpu")]
 const GPU: u64 = 8;
 
@@ -196,6 +203,7 @@ fn screen(buffer: &mut Buffer) -> Option<Geometry> {
     let mut link = ScreenLink {
         endpoint: SCREEN,
         buffer,
+        timeout: None,
     };
     match screen::acquire(&mut link) {
         Ok(screen) => {
@@ -305,13 +313,31 @@ fn list_inventory(endpoint: u64, name: &[u8]) {
 }
 
 /// Le gestionnaire de périphériques ne confie rien hors du droit du
-/// manifeste : ici celui du pilote Wi-Fi (classe 02.80.00), et le témoin
-/// demande la carte filaire, de l'USB, un disque, un affichage.
+/// manifeste : ici celui du pilote Wi-Fi (la puce RTL8851BE, classe
+/// 02.80.00), et le témoin demande la carte filaire, de l'USB, un disque,
+/// un affichage. Construit avec `sans-gestionnaire`, il vérifie seulement
+/// que le gestionnaire ne lui répond pas, dans l'échéance d'un appel.
 fn registry_bounds(buffer: &mut Buffer) {
     let mut link = ScreenLink {
         endpoint: REGISTRY,
         buffer,
+        timeout: Some(REGISTRY_TIMEOUT_NS),
     };
+    if cfg!(feature = "sans-gestionnaire") {
+        match registry::claim(&mut link, 0x02_80_00, 0, 1) {
+            Err(registry::Error::Link(error)) if unanswered(error) => {
+                say(b"witness: device manager does not answer\n");
+            }
+            _ => fail(b"device manager answered"),
+        }
+        return;
+    }
+    // Aucune carte Wi-Fi dans les scénarios : la puce du droit n'est pas
+    // là. Un droit que la table du gestionnaire ne nommerait pas serait
+    // refusé ; celui-ci est servi, et ne trouve rien.
+    if registry::claim(&mut link, 0x02_80_00, 0, 1) != Ok(None) {
+        fail(b"registry: the chip right is not served as such");
+    }
     let denied = registry::Error::Refused(registry::STATUS_DENIED);
     // Une carte Ethernet (celle du pilote filaire, quand le scénario en
     // pose une), un contrôleur xHCI et un contrôleur NVMe, que leurs
@@ -372,6 +398,8 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     disk::check(DISK, &mut buffer);
     #[cfg(feature = "partition")]
     partition::check(PARTITION, &mut buffer);
+    #[cfg(feature = "reseau")]
+    net::foreign_chip(FOREIGN, &mut buffer);
     #[cfg(feature = "reseau")]
     net::check(NETWORK, &mut buffer);
     list_inventory(DISK, b"disk ");

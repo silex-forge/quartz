@@ -16,6 +16,8 @@
 //! - [`registry`] : ce qu'un pilote reçoit du gestionnaire de périphériques
 //!   pour son contrôleur, et rien de plus ([`registry::Registry`] chez le
 //!   gestionnaire, [`registry::claim`] et [`registry::take`] chez le pilote) ;
+//! - [`chips`] : la table des droits par puce que le gestionnaire lit à son
+//!   démarrage ([`chips::Chips::parse`]) ;
 //! - [`block`] : un disque lu et écrit par blocs entiers, dans une fenêtre
 //!   de mémoire du client ([`block::Server`] chez le pilote,
 //!   [`block::Client`] chez le client ; un `Server` en lecture seule dans
@@ -44,6 +46,7 @@
 #![forbid(unsafe_code)]
 
 pub mod block;
+pub mod chips;
 pub mod frames;
 pub mod gpu;
 pub mod input;

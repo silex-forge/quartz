@@ -515,6 +515,27 @@ impl Controller {
         self.ports
     }
 
+    /// Arrête le contrôleur (`R/S` à zéro), attend qu'il se dise arrêté,
+    /// puis le remet à zéro : plus d'anneau ni d'emplacement, rien qu'un
+    /// périphérique réveillé puisse lui faire écrire en mémoire (un
+    /// contrôleur seulement arrêté peut encore achever un transfert). À
+    /// faire avant de rendre sa mémoire DMA, en mourant. Vrai s'il s'est
+    /// arrêté et remis à zéro dans les délais.
+    pub fn halt(&self, host: &mut impl Host) -> bool {
+        let operational = self.operational;
+        let status = operational.saturating_add(USBSTS);
+        let command = host.read(operational);
+        host.write(operational, command & !CMD_RUN);
+        if !wait_for(host, WAIT_HALT, |host| host.read(status) & STS_HALTED != 0) {
+            return false;
+        }
+        host.write(operational, CMD_RESET);
+        host.pause();
+        wait_for(host, WAIT_RESET, |host| {
+            host.read(operational) & CMD_RESET == 0 && host.read(status) & STS_CNR == 0
+        })
+    }
+
     /// Ce que le contrôleur sert en ce moment.
     #[must_use]
     pub fn presence(&self) -> Presence {

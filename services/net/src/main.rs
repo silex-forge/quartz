@@ -40,7 +40,7 @@ use basalte_sys::{
 };
 use quartz_rt::device::{PAGE, Region};
 use quartz_rt::virtio::{Dma, Mmio, enable, located, reset};
-use quartz_rt::{Buffer, Line, ScreenLink, place, rights, say};
+use quartz_rt::{Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, rights, say, unanswered};
 use quartz_virtio::features::EVENT_IDX;
 use quartz_virtio::transport::{Registers, Transport};
 use quartz_virtio_net::{CONFIG_BYTES, Config, MAX_FRAME, Receiver, Transmitter, WANTED};
@@ -171,6 +171,10 @@ fn claim_virtio(link: &mut ScreenLink<'_>) -> Option<(Claim, VirtioLayout)> {
         let claim = match registry::claim(link, CLASS_ETHERNET, rank, PAGES) {
             Ok(Some(claim)) => claim,
             Ok(None) => break,
+            Err(registry::Error::Link(error)) if unanswered(error) => {
+                say(b"net: device manager does not answer, serving none\n");
+                return None;
+            }
             Err(_) => continue,
         };
         if let Ok(Some(layout)) = registry::virtio(link, &claim) {
@@ -455,6 +459,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let mut found = bring_up(&mut ScreenLink {
         endpoint: manager,
         buffer: &mut buffer,
+        timeout: Some(REGISTRY_TIMEOUT_NS),
     })
     .map(|(card, address)| {
         let mac = card.config.mac();

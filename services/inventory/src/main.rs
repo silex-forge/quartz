@@ -15,8 +15,12 @@
 //! Puis il répond à qui a le droit de l'appeler, et ne retient rien de
 //! ses appelants.
 //!
-//! Sans gestionnaire, il attend : `init` relance le gestionnaire, et
-//! l'appel aboutit. Un gestionnaire qui répond hors du protocole l'arrête
+//! Chaque appel au gestionnaire est à échéance (`REGISTRY_TIMEOUT_NS`,
+//! cinq secondes) : un gestionnaire relancé à temps répond, un
+//! gestionnaire muet ou parti pour de bon est dit au journal
+//! (`inventory: device manager does not answer`), une fois, et le
+//! catalogue est servi sans ce qu'il aurait dit. Un gestionnaire qui
+//! répond hors du protocole l'arrête
 //! (`inventory: FAILED registry`), et `init` le relance.
 //!
 //! Les entrées présentes sont dites par les pilotes d'entrées
@@ -27,8 +31,10 @@
 use core::arch::x86_64::__cpuid;
 
 use basalte_manifest::Cap;
-use basalte_sys::{handle_close, message_info, process_exit, receive, reply, system_memory};
-use quartz_rt::{Buffer, Line, ScreenLink, place, say};
+use basalte_sys::{
+    Error as SysError, handle_close, message_info, process_exit, receive, reply, system_memory,
+};
+use quartz_rt::{Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, say, unanswered};
 use quartz_wire::Call;
 use quartz_wire::inventory::{Catalog, LABEL, Section};
 use quartz_wire::registry::{self, FUNCTIONS, Function, TABLES};
@@ -101,16 +107,32 @@ fn processor(catalog: &mut Catalog) {
     }
 }
 
+/// Le gestionnaire s'est tu : la suite du catalogue reste vide.
+#[derive(Debug)]
+struct Silent;
+
+/// Une réponse du gestionnaire : `Err(Silent)`, dit au journal, s'il ne
+/// répond pas (muet jusqu'à l'échéance, ou parti) ; tout autre refus est
+/// une faute.
+fn asked<T>(answer: Result<T, registry::Error<SysError>>, what: &[u8]) -> Result<T, Silent> {
+    match answer {
+        Ok(value) => Ok(value),
+        Err(registry::Error::Link(error)) if unanswered(error) => {
+            say(b"inventory: device manager does not answer\n");
+            Err(Silent)
+        }
+        Err(_) => fail(what),
+    }
+}
+
 /// Les signatures des tables présentes, quinze par ligne. Elles viennent
 /// du micrologiciel : le catalogue remplace ce qui n'est pas imprimable.
-fn tables(catalog: &mut Catalog, link: &mut ScreenLink<'_>) {
+fn tables(catalog: &mut Catalog, link: &mut ScreenLink<'_>) -> Result<(), Silent> {
     let mut line = Line::new();
     let mut held = 0u32;
     for rank in 0..TABLES as u64 {
-        let signature = match registry::table(link, rank) {
-            Ok(Some(signature)) => signature,
-            Ok(None) => break,
-            Err(_) => fail(b"registry (tables)"),
+        let Some(signature) = asked(registry::table(link, rank), b"registry (tables)")? else {
+            break;
         };
         line = line.text(&signature).text(b" ");
         held = held.saturating_add(1);
@@ -123,16 +145,16 @@ fn tables(catalog: &mut Catalog, link: &mut ScreenLink<'_>) {
     if held != 0 {
         catalog.push(Section::Acpi, b"tables", line.bytes().trim_ascii());
     }
+    Ok(())
 }
 
 /// Les fonctions PCI que le gestionnaire a trouvées ; rend leur nombre.
 fn functions(catalog: &mut Catalog, link: &mut ScreenLink<'_>) -> u64 {
     let mut count = 0u64;
     for rank in 0..FUNCTIONS as u64 {
-        match registry::function(link, rank) {
+        match asked(registry::function(link, rank), b"registry (functions)") {
             Ok(Some(found)) => function(catalog, found),
-            Ok(None) => break,
-            Err(_) => fail(b"registry (functions)"),
+            Ok(None) | Err(Silent) => break,
         }
         count = count.saturating_add(1);
     }
@@ -195,17 +217,22 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             let mut link = ScreenLink {
                 endpoint,
                 buffer: &mut buffer,
+                timeout: Some(REGISTRY_TIMEOUT_NS),
             };
-            match registry::processors(&mut link) {
-                Ok(Some(count)) => {
-                    let count = Line::new().decimal(u64::from(count));
-                    catalog.push(Section::Processor, b"threads", count.bytes());
-                }
-                Ok(None) => {}
-                Err(_) => fail(b"registry (processors)"),
+            // Un gestionnaire muet ou parti n'est demandé qu'une fois : le
+            // catalogue est servi sans ce qu'il aurait dit.
+            let answered = asked(registry::processors(&mut link), b"registry (processors)")
+                .map(|count| {
+                    if let Some(count) = count {
+                        let count = Line::new().decimal(u64::from(count));
+                        catalog.push(Section::Processor, b"threads", count.bytes());
+                    }
+                })
+                .and_then(|()| tables(&mut catalog, &mut link));
+            match answered {
+                Ok(()) => functions(&mut catalog, &mut link),
+                Err(Silent) => 0,
             }
-            tables(&mut catalog, &mut link);
-            functions(&mut catalog, &mut link)
         }
         None => {
             say(b"inventory: no registry capability\n");

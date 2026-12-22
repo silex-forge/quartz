@@ -132,6 +132,7 @@ extern "C" fn basalte_main(start: u64, _: u64) -> ! {
         let mut link = BlockLink {
             endpoint: DISK,
             buffer: &mut buffer,
+            timeout: None,
         };
         let mut client = Client::open(&mut link).unwrap_or_else(|_| fail(b"disk description"));
         if client
@@ -148,6 +149,7 @@ extern "C" fn basalte_main(start: u64, _: u64) -> ! {
     let mut link = BlockLink {
         endpoint: PARTITION,
         buffer: &mut buffer,
+        timeout: None,
     };
     let mut client = Client::open(&mut link).unwrap_or_else(|_| fail(b"partition description"));
     if client

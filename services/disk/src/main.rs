@@ -26,10 +26,10 @@
 
 use basalte_manifest::Cap;
 use basalte_sys::{
-    ACCESS_READ, ACCESS_WRITE, Error as SysError, INFO_NOTIFICATION, call, handle_close,
-    memory_create, message_info, process_exit, receive, reply,
+    ACCESS_READ, ACCESS_WRITE, Error as SysError, INFO_NOTIFICATION, handle_close, memory_create,
+    message_info, process_exit, receive, reply,
 };
-use quartz_rt::block::{Disk, Upstream, Windows, copy, pieces};
+use quartz_rt::block::{DRIVER_TIMEOUT_NS, Disk, Upstream, Windows, copy, pieces};
 use quartz_rt::device::{PAGE, Region};
 use quartz_rt::{Buffer, Line, say};
 use quartz_wire::block::{self, CLIENTS, Geometry, Server, Span};
@@ -108,19 +108,22 @@ impl Disk for Relay<'_> {
     }
 }
 
-/// Transmet au pilote une demande d'inventaire ; une demande mal faite ou
-/// un pilote muet : la réponse d'un catalogue vide.
-fn inventory(endpoint: u64, request: &Call) -> Words {
+/// Transmet au pilote une demande d'inventaire, à échéance
+/// ([`DRIVER_TIMEOUT_NS`]) ; une demande mal faite, un pilote muet ou
+/// parti : la réponse d'un catalogue vide.
+fn inventory(endpoint: u64, buffer: &mut Buffer, request: &Call) -> Words {
     let empty = Catalog::new().serve(request);
     if request.handles != 0 || request.bytes != 0 {
         return empty;
     }
-    call(
-        endpoint,
-        message_info(0, 0, inventory::LABEL, false),
-        request.words,
-    )
-    .map_or(empty, |answer| answer.words)
+    buffer
+        .call(
+            endpoint,
+            message_info(0, 0, inventory::LABEL, false),
+            request.words,
+            Some(DRIVER_TIMEOUT_NS),
+        )
+        .map_or(empty, |answer| answer.words)
 }
 
 /// Demande au pilote s'il a un disque : si oui, le serveur du relais naît,
@@ -173,6 +176,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         fail(b"window mapping")
     };
     let mut upstream = Upstream {
+        who: b"disk",
         endpoint: driver,
         memory,
         own,
@@ -212,7 +216,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 if let Some(handle) = received {
                     let _ = handle_close(handle);
                 }
-                (inventory::LABEL, inventory(driver, &request))
+                (inventory::LABEL, inventory(driver, &mut buffer, &request))
             }
             Some((server, geometry)) => {
                 let mut relay = Relay {

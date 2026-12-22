@@ -12,7 +12,7 @@
 # les joue dans un travail à part).
 
 # REQUIRE_MIRI=1 : échec si la chaîne de Miri manque (au lieu de sauter).
-# MIRI_SHARD=k/n : Miri sur la tranche k de n seulement (un crate sur n).
+# MIRI_SHARD=k/n : Miri sur la tranche k de n seulement (scripts/miri-tranches.txt).
 # FUZZ_CASES : cas par campagne du fuzzing court (200 000 par défaut, 0 pour
 # sauter) ; les tests ordinaires en jouent déjà 20 000, Miri 20.
 # CARGO_BUILD_JOBS : tâches de compilation (2 par défaut).
@@ -71,6 +71,9 @@ versions() {
     done
     # Chaque lien relatif des documents mène à un fichier.
     python3 -I scripts/liens.py
+    # Les tranches de Miri : une seule table pour check.sh et la CI.
+    python3 -I scripts/miri-tranches.py essais
+    python3 -I scripts/miri-tranches.py verifie
     echo "version $version partout (manifestes, journal, README, manuel) ; liens des documents résolus"
 }
 
@@ -98,7 +101,7 @@ $found"
 # Services (espace de travail à part, lié au Basalte de `basalte.rev`) :
 # format et lints, si le clone est là (`scripts/basalte.sh`).
 services() {
-    step "services (format, clippy)"
+    step "services (format, clippy, manifestes)"
     if [[ ! -d target/basalte/.git ]]; then
         echo "clone de Basalte absent : étape sautée (scripts/basalte.sh d'abord)"
         return
@@ -108,11 +111,16 @@ services() {
     cargo fmt --manifest-path services/Cargo.toml --all --check
     CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
         --locked -p quartz-image -- -D warnings
+    # Les manifestes du dépôt relus comme `init` les lira (droits, entrées).
+    CARGO_TARGET_DIR="$PWD/target/services" cargo test --manifest-path services/Cargo.toml \
+        --locked -p quartz-image
     local features
     for features in "" quartz-ps2d/essai-mort quartz-xhcid/essai-mort \
         quartz-nvmed/essai-mort quartz-nvmed/ecriture quartz-witness/ecriture \
         quartz-witness/partition quartz-witness/reseau quartz-witness/gpu quartz-gpud/essai-mort \
-        "quartz-nvmed/ecriture quartz-nvmed/essai-lent"; do
+        "quartz-nvmed/ecriture quartz-nvmed/essai-lent" quartz-nvmed/essai-muet \
+        "quartz-devmgr/essai-muet quartz-witness/sans-gestionnaire" \
+        "quartz-devmgr/essai-mort quartz-witness/sans-gestionnaire"; do
         CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
             --locked -p quartz-rt -p quartz-ps2d -p quartz-fbd -p quartz-inventory \
             -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-netd -p quartz-gpud -p quartz-diskd -p quartz-partd -p quartz-witness -p quartz-victim -p quartz-wifid \
@@ -127,25 +135,34 @@ miri() {
         echo "Miri absent ($MIRI_TOOLCHAIN) : étape sautée (REQUIRE_MIRI=1 pour l'exiger)"
         return
     fi
-    # MIRI_SHARD=k/n : la tranche k de n, les crates distribués tour à tour
-    # dans l'ordre de leurs noms (la CI joue les tranches en parallèle).
-    # Sans tranche, tout l'espace de travail.
-    local packages=(--workspace)
-    if [[ -n "${MIRI_SHARD:-}" ]]; then
-        local shard="${MIRI_SHARD%/*}" shards="${MIRI_SHARD#*/}" rank=0 crate
-        [[ "$shard" =~ ^[0-9]+$ && "$shards" =~ ^[0-9]+$ ]] && ((shard >= 1 && shard <= shards)) ||
-            fail "MIRI_SHARD attendu sous la forme k/n, 1 <= k <= n : « $MIRI_SHARD »"
-        packages=()
-        for crate in crates/*/; do
-            ((rank % shards == shard - 1)) && packages+=(-p "$(basename "$crate")")
-            rank=$((rank + 1))
-        done
-        ((${#packages[@]} > 0)) || fail "tranche $MIRI_SHARD vide : plus de tranches que de crates"
-        echo "tranche $MIRI_SHARD : ${packages[*]}"
-    fi
+    # MIRI_SHARD=k/n : la tranche k de la table scripts/miri-tranches.txt
+    # (découpée par durée mesurée, la même que joue la CI), qui doit
+    # compter n tranches ; la tranche échoue au-delà de son plafond local.
+    # Sans tranche, tout l'espace de travail, sans plafond.
     local started=$SECONDS
-    cargo "+$MIRI_TOOLCHAIN" miri test "${packages[@]}" --locked
-    echo "Miri : $((SECONDS - started)) s"
+    if [[ -z "${MIRI_SHARD:-}" ]]; then
+        cargo "+$MIRI_TOOLCHAIN" miri test --workspace --locked
+        echo "Miri : $((SECONDS - started)) s"
+        return
+    fi
+    local shard="${MIRI_SHARD%/*}" shards="${MIRI_SHARD#*/}" ceiling call
+    [[ "$shard" =~ ^[0-9]+$ && "$shards" =~ ^[0-9]+$ ]] && ((shard >= 1 && shard <= shards)) ||
+        fail "MIRI_SHARD attendu sous la forme k/n, 1 <= k <= n : « $MIRI_SHARD »"
+    python3 -I scripts/miri-tranches.py verifie >/dev/null || fail "table des tranches de Miri refusée"
+    [[ "$(python3 -I scripts/miri-tranches.py nombre)" == "$shards" ]] ||
+        fail "MIRI_SHARD=$MIRI_SHARD : la table compte $(python3 -I scripts/miri-tranches.py nombre) tranches"
+    ceiling="$(python3 -I scripts/miri-tranches.py plafond "$shard")"
+    local calls
+    mapfile -t calls < <(python3 -I scripts/miri-tranches.py commandes "$shard")
+    for call in "${calls[@]}"; do
+        echo "tranche $MIRI_SHARD : $call"
+        # shellcheck disable=SC2086 # les mots de la table, un argument chacun
+        cargo "+$MIRI_TOOLCHAIN" miri test $call --locked
+    done
+    local spent=$((SECONDS - started))
+    echo "Miri : $spent s (plafond de la tranche : $ceiling s)"
+    ((spent <= ceiling)) ||
+        fail "tranche $MIRI_SHARD : $spent s, au-delà de son plafond de $ceiling s ; redécouper scripts/miri-tranches.txt"
 }
 
 # Mutants écrits à la main, joués sur une copie des sources : chacun doit

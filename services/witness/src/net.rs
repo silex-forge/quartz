@@ -9,8 +9,9 @@
 use basalte_sys::{ACCESS_READ, ACCESS_WRITE, clock_now, memory_create, notification_create, wait};
 use quartz_rt::block::BlockLink;
 use quartz_rt::device::{PAGE, Region};
-use quartz_rt::{Buffer, Line};
+use quartz_rt::{Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, say};
 use quartz_wire::frames::{Client, RECEIVE_OFFSET, SEND_OFFSET, WINDOW_BYTES};
+use quartz_wire::registry::{self, Claim, Error, Interrupt, STATUS_DENIED, What};
 
 use crate::fail;
 
@@ -66,9 +67,47 @@ fn mac_line(line: Line, mac: [u8; 6]) -> Line {
     })
 }
 
+/// Le droit d'une puce Ethernet absente de la machine (`endpoint`, point
+/// d'appel vers le gestionnaire au droit `registry:0x02020000`, que la
+/// table du gestionnaire restreint à `10ec:8168`) : ni la carte
+/// virtio-net (1af4:1041), ni l'e1000e de la machine (8086:10d3), de la
+/// même classe mais d'autres fabricants, ne lui sont confiées. Elles ne
+/// comptent pas dans ses rangs, et rien ne se prend d'elles.
+pub fn foreign_chip(endpoint: u64, buffer: &mut Buffer) {
+    let mut link = ScreenLink {
+        endpoint,
+        buffer,
+        timeout: Some(REGISTRY_TIMEOUT_NS),
+    };
+    for rank in 0..2 {
+        if registry::claim(&mut link, 0x02_00_00, rank, 1) != Ok(None) {
+            fail(b"registry gave a card of another maker");
+        }
+    }
+    let denied = Err(Error::Refused(STATUS_DENIED));
+    for address in 0..=0xFF {
+        let forged = Claim {
+            address,
+            interrupt: Interrupt::MsiX,
+            registers: 0x4000,
+            dma_pages: 1,
+        };
+        for what in [What::Registers, What::Dma, What::Interrupt] {
+            if registry::take(&mut link, &forged, what).map(|_| ()) != denied {
+                fail(b"registry gave a function of another maker");
+            }
+        }
+    }
+    say(b"witness: registry gives no card of another maker\n");
+}
+
 /// Demande l'adresse de la passerelle à travers la carte de `endpoint`.
 pub fn check(endpoint: u64, buffer: &mut Buffer) {
-    let mut link = BlockLink { endpoint, buffer };
+    let mut link = BlockLink {
+        endpoint,
+        buffer,
+        timeout: None,
+    };
     let Ok(mut client) = Client::open(&mut link) else {
         fail(b"network card not described")
     };

@@ -39,9 +39,10 @@ use basalte_sys::{
     memory_derive, message_info, process_exit, receive, reply,
 };
 use quartz_pci::{Address, Bar, BarKind, ConfigAccess, Function, inspect, scan};
-use quartz_rt::device::{Config, Functions, PAGE, Tables, attach, device, ecam};
+use quartz_rt::device::{Config, Functions, PAGE, Sealed, Tables, attach, device, ecam};
 use quartz_rt::{Buffer, Line, place, rights, say};
 use quartz_virtio::transport::locate;
+use quartz_wire::chips::{self, Chips};
 use quartz_wire::registry::{
     self, Action, FUNCTIONS, Interrupt, LABEL, REGISTERS_MAX, Region, Registry, STATUS_DEVICE,
     VirtioLayout, What, granted, status,
@@ -55,6 +56,8 @@ const VIRTIO_VENDOR: u16 = 0x1AF4;
 const TABLES_VA: u64 = 344 << 30;
 const CONFIG_VA: u64 = 345 << 30;
 const MSIX_VA: u64 = 346 << 30;
+/// Où la table des droits par puce est projetée.
+const CHIPS_VA: u64 = 347 << 30;
 
 /// Code de sortie : appel au noyau refusé (le superviseur relance).
 const EXIT_KERNEL: u64 = 4;
@@ -64,6 +67,40 @@ fn fail(why: &[u8]) -> ! {
     say(why);
     say(b"\n");
     process_exit(EXIT_KERNEL)
+}
+
+#[cfg(any(feature = "essai-muet", feature = "essai-mort"))]
+mod trial {
+    //! Un gestionnaire muet ou tué, pour les scénarios de ses clients.
+
+    use quartz_rt::say;
+
+    /// Marque lue dans l'image de démarrage : cette construction n'est pas
+    /// livrable.
+    #[cfg(feature = "essai-muet")]
+    #[used]
+    static TEST_BUILD: [u8; 37] = *b"QUARTZ-TEST-BUILD: devmgr essai-muet\n";
+    #[cfg(feature = "essai-mort")]
+    #[used]
+    static TEST_BUILD: [u8; 37] = *b"QUARTZ-TEST-BUILD: devmgr essai-mort\n";
+
+    /// Ne reçoit plus aucun appel : ses clients attendent l'échéance. Ne
+    /// rend jamais la main ; le type `()` laisse le code d'après se
+    /// compiler sans avertissement.
+    #[cfg(feature = "essai-muet")]
+    pub fn mute() {
+        say(b"devmgr: mute, by the scenario\n");
+        quartz_rt::mute(super::EXIT_KERNEL)
+    }
+
+    /// Sort pour de bon, l'appel reçu sans réponse : `init` ne relance pas
+    /// un service sorti avec 3, et congédie ses appelants (`PeerClosed`).
+    /// Ne rend jamais la main, comme [`mute`].
+    #[cfg(feature = "essai-mort")]
+    pub fn die() {
+        say(b"devmgr: killed by the scenario\n");
+        basalte_sys::process_exit(3)
+    }
 }
 
 /// Ce que le gestionnaire garde d'une fonction mise en service.
@@ -356,6 +393,29 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let arena_pages = handle_info(roots.arena, 0).map_or(0, |info| info.bytes / PAGE);
 
     let mut registry = Registry::new(u32::try_from(arena_pages).unwrap_or(u32::MAX));
+    // La table des droits par puce, par la seule entrée de l'image que le
+    // manifeste donne (`boot-entry:chip_rights`), lue une fois. Absente,
+    // vide ou refusée : aucun droit par puce n'ouvre rien ; les droits
+    // par classe n'en dépendent pas.
+    let table = block
+        .entry(chips::ENTRY)
+        .and_then(|grant| Sealed::map_entry(u64::from(grant.handle?), CHIPS_VA, grant.bytes));
+    match table.as_ref().map(|table| Chips::parse(table.bytes())) {
+        Some(Ok(table)) => {
+            registry.restrict(table);
+            Line::new()
+                .text(b"devmgr: chip table read, ")
+                .decimal(table.len() as u64)
+                .text(b" chip rights")
+                .say();
+        }
+        Some(Err(malformed)) => Line::new()
+            .text(b"devmgr: chip table refused at line ")
+            .decimal(malformed.line as u64)
+            .text(b", no chip right opens anything")
+            .say(),
+        None => say(b"devmgr: no chip table, no chip right opens anything\n"),
+    }
     let mut devices: [Option<Device>; FUNCTIONS] = [None; FUNCTIONS];
     // Ce que l'inventaire lira : les tables présentes et les processeurs
     // en service. Le registre borne les deux.
@@ -405,6 +465,8 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     if functions.is_none() {
         say(b"devmgr: no PCI configuration window, nothing to give\n");
     }
+    #[cfg(feature = "essai-muet")]
+    trial::mute();
 
     loop {
         let Ok(message) = receive(endpoint, u64::MAX) else {
@@ -414,6 +476,8 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         if call.handles > 0 {
             let _ = handle_close(buffer.received());
         }
+        #[cfg(feature = "essai-mort")]
+        trial::die();
         match registry.decide(&call) {
             Action::Reply(words) => {
                 let _ = answer(0, words);

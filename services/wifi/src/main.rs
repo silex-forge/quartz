@@ -4,14 +4,15 @@
 //! (Realtek, famille `rtw89`), logique portée dans `quartz-rtw89`.
 //!
 //! ```text
-//! caps = [receive, registry:0x028000, log, boot-entry:rtw8851b_fw]
+//! caps = [receive, registry:0x01028000, log, boot-entry:rtw8851b_fw]
 //! ```
 //!
 //! Il ne tient aucune racine du matériel. Il réclame au gestionnaire de
-//! périphériques (`quartz_wire::registry`, le droit du manifeste est
-//! cette classe exacte) les contrôleurs réseau « autres » (classe
-//! `02.80.00`, celle des cartes Wi-Fi ; une carte filaire, `02.00.00`,
-//! lui est refusée), en reçoit les registres (le BAR 2
+//! périphériques (`quartz_wire::registry`, le droit du manifeste est un
+//! droit par puce : la classe `02.80.00`, celle des cartes Wi-Fi,
+//! restreinte au couple `10ec:b851` de la table `chip_rights` ; une carte
+//! Wi-Fi d'un autre fabricant ne lui est pas confiée, une carte filaire,
+//! `02.00.00`, lui est refusée) les contrôleurs de sa puce, en reçoit les registres (le BAR 2
 //! de la carte, 1 Mio) et une part de l'arène DMA, puis identifie la puce.
 //!
 //! Il trouve la carte, lit ses registres, écrit au journal la version de
@@ -44,7 +45,7 @@ use basalte_sys::{
 };
 use card::{Card, News};
 use quartz_rt::device::{PAGE, Region, Sealed};
-use quartz_rt::{Buffer, Line, ScreenLink, place, rights, say};
+use quartz_rt::{Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, rights, say, unanswered};
 use quartz_rtw89::firmware::{self, Image};
 use quartz_rtw89::scan::{Network, Security};
 use quartz_rtw89::sme::Why;
@@ -169,6 +170,10 @@ fn claim(link: &mut ScreenLink<'_>) -> Option<Claim> {
         match registry::claim(link, CLASS_WIRELESS, rank, DMA_PAGES) {
             Ok(Some(claim)) => return Some(claim),
             Ok(None) => break,
+            Err(registry::Error::Link(error)) if unanswered(error) => {
+                say(b"wifi: device manager does not answer, serving none\n");
+                return None;
+            }
             Err(_) => {}
         }
     }
@@ -893,6 +898,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let opened = bring_up(&mut ScreenLink {
         endpoint: manager,
         buffer: &mut buffer,
+        timeout: Some(REGISTRY_TIMEOUT_NS),
     })
     .map(|(registers, _)| open(registers, file));
     let mut found = match opened {

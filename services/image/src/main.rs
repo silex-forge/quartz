@@ -130,13 +130,17 @@ mod entry;
 #[cfg(test)]
 mod tests {
     //! Les manifestes d'essai du dépôt, relus comme `init` les lira : aucun
-    //! service ne tient l'image de démarrage entière, et le pilote Wi-Fi
-    //! ne tient que l'entrée de son micrologiciel.
+    //! service ne tient l'image de démarrage entière, le pilote Wi-Fi ne
+    //! tient que l'entrée de son micrologiciel et le droit de sa puce, le
+    //! gestionnaire seul lit la table des droits par puce, et chaque droit
+    //! du registre est une classe, une puce de la table ou la liste.
 
     use std::fs;
     use std::path::Path;
 
     use basalte_manifest::{Cap, Manifest, entry_tag, text};
+    use quartz_wire::chips::{self, Chips, is_chip_right};
+    use quartz_wire::registry::RIGHT_LIST;
 
     /// Entrée de l'image qui porte le micrologiciel du pilote Wi-Fi.
     const FIRMWARE_ENTRY: &str = "rtw8851b_fw";
@@ -189,5 +193,102 @@ mod tests {
             }
         }
         assert!(seen > 0, "aucun manifeste ne déclare le pilote Wi-Fi");
+    }
+
+    /// La table des droits par puce que `scripts/services.sh` pose dans
+    /// chaque image.
+    fn chip_table() -> Chips {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../manifests/chip_rights.txt");
+        let text = fs::read(path).expect("table des droits par puce");
+        Chips::parse(&text).expect("table des droits par puce bien formée")
+    }
+
+    #[test]
+    fn the_device_manager_alone_holds_the_chip_table() {
+        let table = Cap::BootEntry(entry_tag(chips::ENTRY));
+        for (file, manifest) in manifests() {
+            for service in manifest.services() {
+                assert_eq!(
+                    service.caps().contains(&table),
+                    service.name() == "devmgr",
+                    "{file} : {} et boot-entry:{}",
+                    service.name(),
+                    chips::ENTRY
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_registry_right_is_a_class_a_listed_chip_or_the_list() {
+        let table = chip_table();
+        for (file, manifest) in manifests() {
+            let mut held = Vec::new();
+            for service in manifest.services() {
+                for cap in service.caps() {
+                    let Cap::Registry(_, right) = *cap else {
+                        continue;
+                    };
+                    let sound = right == RIGHT_LIST
+                        || (1..=0xFF_FFFF).contains(&right)
+                        || (is_chip_right(right) && table.holds(right));
+                    assert!(
+                        sound,
+                        "{file} : {} tient registry:{right:#x}",
+                        service.name()
+                    );
+                    // Deux services au même droit seraient le même demandeur.
+                    assert!(
+                        !held.contains(&right),
+                        "{file} : registry:{right:#x} deux fois"
+                    );
+                    held.push(right);
+                }
+            }
+        }
+    }
+
+    /// Le droit `registry:` de `name` dans chaque manifeste qui le déclare.
+    fn rights_of(name: &str) -> Vec<(String, u32)> {
+        let mut rights = Vec::new();
+        for (file, manifest) in manifests() {
+            for service in manifest.services().iter().filter(|s| s.name() == name) {
+                for cap in service.caps() {
+                    if let Cap::Registry(_, right) = *cap {
+                        rights.push((file.clone(), right));
+                    }
+                }
+            }
+        }
+        assert!(!rights.is_empty(), "aucun manifeste ne déclare {name}");
+        rights
+    }
+
+    #[test]
+    fn the_wifi_driver_is_restricted_to_its_chip() {
+        let table = chip_table();
+        for (file, right) in rights_of("wifi") {
+            assert!(is_chip_right(right), "{file} : registry:{right:#x}");
+            assert_eq!(right & 0xFF_FFFF, 0x02_80_00, "{file}");
+            // La RTL8851BE, et aucune autre carte Wi-Fi.
+            assert!(table.allows(right, 0x10EC, 0xB851), "{file}");
+            for (vendor, device) in [(0x8086, 0x2723), (0x10EC, 0xC852), (0x14C3, 0x7961)] {
+                assert!(!table.allows(right, vendor, device), "{file}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_generic_drivers_keep_their_class() {
+        for (name, class) in [
+            ("xhci", 0x0C_03_30),
+            ("nvme", 0x01_08_02),
+            ("net", 0x02_00_00),
+            ("gpu", 0x03_80_00),
+        ] {
+            for (file, right) in rights_of(name) {
+                assert_eq!(right, class, "{file} : {name}");
+            }
+        }
     }
 }

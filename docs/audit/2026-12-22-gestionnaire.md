@@ -59,6 +59,89 @@ désignent plus aucune classe servie : un manifeste resté en arrière
   (`own >> 16 == class >> 16`) est tué sur l'hôte et par le scénario
   `reseau`.
 
+## L3 bis — le droit sur une puce : resserré (0.35.0)
+
+**Limite notée à la 0.33.0.** Le droit est une classe exacte : le pilote
+Wi-Fi (`registry:0x028000`) pouvait réclamer toute carte de classe
+02.80.00, y compris celle d'une autre puce, et deux services à la même
+valeur étaient, pour le registre, le même demandeur.
+
+**Ce que la capacité permet d'exprimer.** `registry:<droit>` est
+`Cap::Registry(u8, u32)` de Basalte : `init` pose **un mot de 32 bits**
+comme étiquette du point d'appel vers le gestionnaire, refuse la valeur
+nulle, et le gestionnaire ne lit rien d'autre de son appelant. La classe
+prend 24 bits, un couple fabricant:périphérique 32 : les deux ne tiennent
+pas ensemble, une liste encore moins. **Le couple ne tient pas dans la
+capacité.** Rien n'est demandé à Basalte.
+
+**Resserrement retenu, le plus petit qui tienne.**
+
+- L'étiquette d'un pilote de puce est `n << 24 | classe` : un numéro de
+  puce `n` de 1 à 255 (bits 24 à 31), choisi par l'assemblage, et la
+  classe exacte (bits 0 à 23). Le droit de lister, `0x1000000` (classe
+  nulle), n'en est pas un. Deux pilotes de même classe et de puces
+  différentes ont deux étiquettes : le registre ne les confond plus.
+- La liste des couples de chaque droit par puce est une **table dans
+  l'image de démarrage**, entrée de données `chip_rights`
+  (`services/manifests/chip_rights.txt`), que le manifeste donne au seul
+  gestionnaire (`boot-entry:chip_rights`, Basalte 0.29.0). Il la lit une
+  fois, à son démarrage (`quartz_wire::chips`, texte ASCII de 4 096
+  octets au plus, 16 droits de 8 puces au plus).
+- Le registre (`quartz_wire::registry`) vérifie la table **au moment de
+  donner la carte** : une fonction hors de la liste n'est pas comptée dans
+  les rangs de ce droit (`STATUS_NONE`), et rien ne s'en prend
+  (`STATUS_DENIED`). Le tenant d'une fonction est l'étiquette qui l'a
+  réclamée : un droit par classe et un droit par puce de la même classe
+  ne prennent rien l'un à l'autre.
+- Un droit par puce que la table ne nomme pas, une table absente, vide,
+  trop longue ou mal formée (une seule ligne fausse suffit) n'ouvre
+  **rien** : `devmgr: chip table refused at line N, no chip right opens
+  anything`, ou `devmgr: no chip table, …`.
+
+**Qui garde le droit par classe, et pourquoi.**
+
+| Pilote | Droit | Justification |
+|---|---|---|
+| xHCI (`quartz-xhcid`) | `0x0c0330` | l'interface 30 de la classe 0c.03 est l'interface de programmation xHCI normalisée : le pilote sert tout contrôleur conforme, quel qu'en soit le fabricant |
+| NVMe (`quartz-nvmed`) | `0x010802` | l'interface 02 de la classe 01.08 est NVM Express, normalisée de même ; le pilote ne parle que le jeu de commandes commun |
+| virtio-net (`quartz-netd`) | `0x020000` | le pilote reconnaît lui-même le fabricant virtio (`1af4`) et la forme moderne, et passe toute autre carte de la classe (l'e1000e de chaque machine d'essai) sans y toucher |
+| virtio-gpu (`quartz-gpud`) | `0x038000` | de même : fabricant virtio vérifié avant toute écriture |
+| Wi-Fi (`quartz-wifid`) | `0x01028000`, liste `10ec:b851` | pilote d'une puce, la RTL8851BE : restreint à elle |
+
+Les deux pilotes virtio gardent la classe entière : la restreindre à
+`1af4:1041` et `1af4:1050` serait juste, mais n'enlève rien que le pilote
+ne refuse déjà, et la limite (une carte réelle de la classe que le pilote
+réclame puis laisse) est dite plus bas.
+
+**Preuves.**
+
+- Essais rouges d'abord (`crates/quartz-wire/tests/puce.rs`, rouges
+  contre une table qui ne lisait rien) :
+  `the_wireless_driver_does_not_get_a_card_of_another_maker` (une carte
+  02.80.00 `8086:2723` : rien à réclamer, rien à prendre ; rouge :
+  `left: Reply([3, 0, 0, 0]) right: Claim { slot: 1, address: 48 }`),
+  `a_chip_right_without_a_list_is_refused_everything`,
+  `an_empty_or_malformed_list_refuses_the_whole_table` (30 tables
+  fausses, ligne fautive rendue), `the_table_is_bounded`, et trois
+  campagnes `fuzz_` (table tirée au hasard relue exactement ; table
+  abîmée refusée ou n'en disant pas plus que son texte ; aucune fonction
+  hors de la liste confiée).
+- `services/image` : chaque droit `registry:` des manifestes est une
+  classe, une puce de la table ou la liste, jamais deux fois ; le
+  gestionnaire seul lit `chip_rights` ; le pilote Wi-Fi n'a que sa puce ;
+  les pilotes génériques gardent leur classe (rouges sur les manifestes
+  de la 0.34.0).
+- Sous QEMU, scénario `reseau` : le témoin tient en plus le droit d'une
+  puce Ethernet absente (`registry:0x02020000`, liste `10ec:8168`) ; ni
+  la carte virtio-net (`1af4:1041`) ni l'e1000e (`8086:10d3`), de la même
+  classe, ne lui sont confiées, rien ne se prend à aucune des 256
+  adresses du bus 0 (`witness: registry gives no card of another
+  maker`). Dans chaque scénario, le droit Wi-Fi du témoin est servi comme
+  droit par puce et ne trouve rien.
+- Mutants : liste ignorée, table jamais lue, tenant non vérifié, numéro
+  de puce ignoré, et les contrôles de l'analyse de la table
+  (`scripts/mutants.py`, `scripts/mutants-services.py`).
+
 ## L4 — l'inventaire lit le matériel : corrigé
 
 **Constat.** `quartz-inventory` tenait `acpi` et `device-root` : il
@@ -162,14 +245,68 @@ en écriture que si la poignée porte `WRITE`. Relu dans les services :
 
 Rien à corriger. Les scénarios ont été rejoués sur ce noyau.
 
+## Basalte 0.30.0 à 0.33.0 (Quartz 0.35.0)
+
+Quartz 0.35.0 épingle Basalte 0.33.0 (`409cf00`). Relu dans les services :
+
+- **Appels à échéance** (`call_until`, 0.30.0). Un service qui en appelle
+  un autre n'attend plus sans fin : pilotes et inventaire vers le
+  gestionnaire (5 s), relais du disque vers le pilote NVMe (10 s). Le
+  noyau congédiait déjà l'appelant d'un serveur mort pendant l'appel ou
+  abandonné (`PeerClosed`) ; seul un serveur **muet** (vivant, qui ne
+  reçoit plus) le bloquait. Scénarios `gestionnaire-muet` et
+  `disque-muet` rouges sans échéance (le témoin et les relais attendent
+  jusqu'à la borne du scénario), verts avec ; `gestionnaire-mort` (le
+  gestionnaire sort pour de bon au premier appel) vert dans les deux cas :
+  il prouve que chaque client le dit et continue.
+- **`log-read` et `stats`** (0.31.0, 0.32.0) : aucun service de Quartz
+  n'en a l'usage.
+- **Tables de l'IOMMU au payeur** (0.33.0, B3). Seul le gestionnaire
+  appelle `memory_attach`, sur la part de l'arène qu'il vient de dériver :
+  l'objet est à son compte, il paie donc les tables de chaque domaine, et
+  chaque fonction n'a qu'un payeur (pas de `Busy`). Les pilotes ne paient
+  aucune table ; l'image épinglée du pilote virtio-gpu n'est pas attachée
+  (limite connue). Mesuré sous QEMU (scénario `usb`, une part de 309
+  pages, unité à 3 niveaux) : 3 tables, rendues à la mort du pilote
+  (`iommu: domain of 00:03.0 released, 3 tables returned to its account`) ;
+  quota minimal du gestionnaire 412 Kio avec ou sans IOMMU (408 Kio avec
+  IOMMU : `DMA of 309 pages NOT attached, refused`). Le quota de 1 Mio des
+  manifestes laisse environ 150 pages, soit des dizaines de parts à 4 ou
+  5 tables (4 niveaux sur une machine réelle, une table de plus par
+  tranche de 2 Mio).
+- **Domaine rendu, plus aucun accès** (0.33.0). La part du pilote meurt
+  avec lui : la fonction sort de l'IOMMU. Le pilote xHCI tué par le
+  scénario laissait son contrôleur en marche, et ses lectures étaient
+  bloquées (`iommu: blocked read by 00:03.0 at 0xa06000`, scénario
+  `usb-mort` avec l'IOMMU), puis, contrôleur seulement arrêté, une
+  écriture (QEMU achève le transfert d'un clavier réveillé). Il arrête et
+  remet à zéro ses contrôleurs avant de mourir de lui-même
+  (`Controller::halt`) ; relancé, il les remet à zéro
+  et le gestionnaire attache une part neuve. Le pilote NVMe tué
+  (`disque-mort`, `partition-mort`) n'avait pas de commande en cours :
+  rien de bloqué. Tous les scénarios sont rejoués avec l'IOMMU de QEMU
+  (`QUARTZ_IOMMU=1`), sous KVM et sans KVM, et exigent : IOMMU en marche,
+  aucune part refusée, aucun accès bloqué.
+- **Génération du mot de porte** (D2, 0.33.0) : interne au noyau,
+  l'interface des interruptions ne change pas ; rien à adapter.
+
 ## Limites
 
-- Le droit est une classe exacte, pas un fabricant : le pilote Wi-Fi peut
-  réclamer une carte Wi-Fi d'une autre puce (il la reconnaît à ses
-  registres et la laisse), le pilote virtio-net toute carte Ethernet.
-- Deux services à la même étiquette sont, pour le registre, le même
-  demandeur : un seul pilote par classe.
-- La mort du gestionnaire pendant la lecture de l'inventaire n'est pas
-  jouée en scénario (l'inventaire s'arrête et `init` le relance).
+- Levée à la 0.35.0 pour le pilote Wi-Fi : il ne voit plus que sa puce
+  (L3 bis). Les pilotes génériques gardent la classe entière : le pilote
+  virtio-net peut réclamer une carte Ethernet réelle, qu'il reconnaît à
+  son fabricant et laisse.
+- Deux services à la même étiquette restent, pour le registre, le même
+  demandeur. Les essais des manifestes refusent deux fois la même
+  étiquette ; l'assemblage doit faire de même, et donner un numéro de
+  puce distinct à chaque pilote de puce.
+- La table des puces est lue une fois : la changer demande une nouvelle
+  image. Un droit par puce que la table ne nomme pas n'ouvre rien, même
+  si sa classe est servie.
+- La mort du gestionnaire est jouée au premier appel reçu
+  (`gestionnaire-mort`), pas au milieu de la lecture de l'inventaire.
+- Un pilote tué par une faute ne peut pas arrêter son contrôleur : ses
+  accès sont alors bloqués par l'IOMMU (et dits par le noyau) jusqu'à sa
+  relance ; sans IOMMU, ils continuent dans sa part de l'arène.
 - Tout est prouvé sur l'hôte et sous QEMU. Rien sur matériel réel ; la
   carte Wi-Fi réelle n'a pas été essayée avec cette version.

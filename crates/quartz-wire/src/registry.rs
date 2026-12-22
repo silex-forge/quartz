@@ -11,22 +11,31 @@
 //! Ce qu'un appelant a le droit de demander est écrit dans le manifeste :
 //! `registry:<droit>` lui donne un point d'appel vers le gestionnaire
 //! dont l'étiquette, posée par `init`, est ce droit. L'appelant ne peut
-//! pas changer son étiquette. Deux sortes de droit, rien d'autre :
+//! pas changer son étiquette. Trois sortes de droit, rien d'autre :
 //!
 //! - une **classe exacte** (base aux bits 16 à 23, sous-classe aux bits 8
 //!   à 15, interface aux bits 0 à 7, valeur de 1 à `0xFF_FFFF`) : le droit
-//!   d'un pilote, qui ne réclame que les fonctions de cette classe-là.
-//!   Le pilote filaire (`registry:0x020000`, Ethernet) et le pilote Wi-Fi
-//!   (`registry:0x028000`, réseau « autre ») ne peuvent donc rien obtenir
-//!   l'un de l'autre, ni la fonction, ni ses registres, ni sa mémoire
-//!   DMA ;
+//!   d'un pilote générique, qui réclame toutes les fonctions de cette
+//!   classe-là, et elles seules. Le pilote filaire (`registry:0x020000`,
+//!   Ethernet) ne peut donc rien obtenir d'une carte Wi-Fi, ni la
+//!   fonction, ni ses registres, ni sa mémoire DMA ;
+//! - une **classe restreinte à des puces** (numéro de puce de 1 à 255 aux
+//!   bits 24 à 31, classe exacte aux bits 0 à 23) : le droit d'un pilote
+//!   de puce, qui ne réclame que les fonctions de cette classe dont le
+//!   couple fabricant:périphérique est dans sa liste, lue par le
+//!   gestionnaire dans sa table ([`chips`](crate::chips)). Le pilote
+//!   Wi-Fi (`registry:0x01028000`, liste `10ec:b851`) ne voit pas une
+//!   carte 02.80.00 d'un autre fabricant ;
 //! - [`RIGHT_LIST`] : le droit de l'inventaire, qui lit la liste des
 //!   fonctions, des tables ACPI et le nombre de processeurs, et ne
 //!   réclame rien.
 //!
-//! Toute autre étiquette n'obtient que [`STATUS_DENIED`]. Deux services
-//! qui tiennent la même étiquette sont, pour le registre, le même
-//! demandeur.
+//! Toute autre étiquette, et un droit par puce que la table ne nomme pas,
+//! n'obtient que [`STATUS_DENIED`]. Une fonction est tenue par
+//! l'étiquette qui l'a réclamée : un autre droit qui la permet aussi (la
+//! classe entière, une autre liste) ne la réclame pas et n'en prend rien.
+//! Deux services qui tiennent la même étiquette sont, pour le registre, le
+//! même demandeur : l'assemblage n'en donne jamais deux pareilles.
 //!
 //! Quatre demandes, étiquette de protocole [`LABEL`], aucun octet ni
 //! poignée joints :
@@ -64,6 +73,7 @@
 //! exactement celle du protocole et ferme une poignée qu'il n'attendait
 //! pas.
 
+use crate::chips::{Chips, is_chip_right};
 pub use crate::screen::{Granted, Link};
 use crate::{Call, Words};
 
@@ -212,16 +222,59 @@ impl Listed {
 enum Right {
     /// Réclamer les fonctions de cette classe exacte.
     Class(u32),
+    /// Réclamer les fonctions de cette classe exacte dont la puce est dans
+    /// la liste de l'étiquette ([`chips`](crate::chips)).
+    Chip {
+        /// L'étiquette : le numéro de la puce, puis la classe.
+        label: u32,
+        /// La classe, ses 24 bits bas.
+        class: u32,
+    },
     /// Lire la liste du matériel.
     List,
 }
 
 impl Right {
-    fn from_label(caller: u64) -> Option<Self> {
+    /// Le droit de l'étiquette `caller` ; un droit par puce que `chips`
+    /// ne nomme pas n'en est pas un.
+    fn from_label(caller: u64, chips: &Chips) -> Option<Self> {
         match u32::try_from(caller) {
             Ok(RIGHT_LIST) => Some(Self::List),
             Ok(class @ 1..=0xFF_FFFF) => Some(Self::Class(class)),
+            Ok(label) if is_chip_right(label) && chips.holds(label) => Some(Self::Chip {
+                label,
+                class: label & 0xFF_FFFF,
+            }),
             _ => None,
+        }
+    }
+
+    /// L'étiquette, qui reconnaît le tenant d'une fonction.
+    const fn label(self) -> u32 {
+        match self {
+            Self::Class(class) => class,
+            Self::Chip { label, .. } => label,
+            Self::List => RIGHT_LIST,
+        }
+    }
+
+    /// Vrai si ce droit permet `function` : sa classe exacte, et sa puce
+    /// pour un droit par puce.
+    fn admits(self, chips: &Chips, function: &Function) -> bool {
+        match self {
+            Self::Class(class) => function.class == class,
+            Self::Chip { label, class } => {
+                function.class == class && chips.allows(label, function.vendor, function.device)
+            }
+            Self::List => false,
+        }
+    }
+
+    /// La classe que ce droit réclame.
+    const fn class(self) -> Option<u32> {
+        match self {
+            Self::Class(class) | Self::Chip { class, .. } => Some(class),
+            Self::List => None,
         }
     }
 }
@@ -316,6 +369,8 @@ pub const fn granted(bytes: u64) -> Words {
 struct Entry {
     function: Function,
     claimed: bool,
+    /// L'étiquette qui l'a réclamée, quand `claimed`.
+    owner: u32,
     first: u32,
     pages: u32,
     registers: u64,
@@ -366,6 +421,7 @@ pub struct Registry {
     tables: [[u8; 4]; TABLES],
     table_count: usize,
     processors: Option<u32>,
+    chips: Chips,
 }
 
 impl Registry {
@@ -380,7 +436,14 @@ impl Registry {
             tables: [[0; 4]; TABLES],
             table_count: 0,
             processors: None,
+            chips: Chips::none(),
         }
+    }
+
+    /// Retient la table des droits par puce, lue au démarrage du
+    /// gestionnaire. Sans elle, aucun droit par puce n'ouvre rien.
+    pub const fn restrict(&mut self, chips: Chips) {
+        self.chips = chips;
     }
 
     /// Inscrit `function`. Faux si le registre est plein, l'adresse déjà
@@ -397,6 +460,7 @@ impl Registry {
                 *slot = Some(Entry {
                     function,
                     claimed: false,
+                    owner: 0,
                     first: 0,
                     pages: 0,
                     registers: 0,
@@ -434,14 +498,14 @@ impl Registry {
     }
 
     /// L'étiquette qui tient la fonction à `address`, s'il y en a une :
-    /// sa classe, puisqu'un droit de pilote est une classe exacte.
+    /// celle qui l'a réclamée.
     #[must_use]
     pub fn owner(&self, address: u16) -> Option<u32> {
         self.entries
             .iter()
             .flatten()
             .find(|entry| entry.function.address == address && entry.claimed)
-            .map(|entry| entry.function.class)
+            .map(|entry| entry.owner)
     }
 
     /// Ce qu'il faut faire de `call`.
@@ -450,9 +514,9 @@ impl Registry {
         if call.label != LABEL || call.bytes != 0 || call.handles != 0 {
             return refuse(STATUS_BAD_REQUEST);
         }
-        // L'étiquette est le droit du manifeste : une classe exacte, ou
-        // le droit de lister.
-        let Some(right) = Right::from_label(call.caller) else {
+        // L'étiquette est le droit du manifeste : une classe exacte, une
+        // classe restreinte à des puces, ou le droit de lister.
+        let Some(right) = Right::from_label(call.caller, &self.chips) else {
             return refuse(STATUS_DENIED);
         };
         match call.words {
@@ -529,13 +593,15 @@ impl Registry {
         })
     }
 
-    /// La fonction à `address`, si elle est de la classe de `right` et en
-    /// service (donc réclamée : seul son droit la réclame). Une fonction inconnue et une fonction d'un
+    /// La fonction à `address`, si `right` la permet, l'a réclamée et
+    /// qu'elle est en service. Une fonction inconnue et une fonction d'un
     /// autre se refusent de la même façon : le registre ne renseigne pas.
     fn held(&self, right: Right, address: u64) -> Option<(usize, Entry)> {
         self.entries.iter().enumerate().find_map(|(slot, entry)| {
             let entry = entry.as_ref()?;
-            let mine = right == Right::Class(entry.function.class) && entry.ready;
+            let mine = entry.ready
+                && entry.owner == right.label()
+                && right.admits(&self.chips, &entry.function);
             (u64::from(entry.function.address) == address && mine).then_some((slot, *entry))
         })
     }
@@ -549,20 +615,28 @@ impl Registry {
             return refuse(STATUS_BAD_REQUEST);
         }
         // La classe du demandeur, exactement, ou rien.
-        if right != Right::Class(class) {
+        if right.class() != Some(class) {
             return refuse(STATUS_DENIED);
         }
+        // Le rang compte les seules fonctions que le droit permet : une
+        // puce hors de la liste n'est pas vue.
+        let chips = self.chips;
         let found = self
             .entries
             .iter_mut()
             .enumerate()
             .filter_map(|(slot, entry)| Some((slot, entry.as_mut()?)))
-            .filter(|(_, entry)| entry.function.class == class)
+            .filter(|(_, entry)| right.admits(&chips, &entry.function))
             .zip(0u64..)
             .find_map(|(found, rank)| (rank == index).then_some(found));
         let Some((slot, entry)) = found else {
             return refuse(STATUS_NONE);
         };
+        // Tenue par un autre droit (la classe entière et une puce de
+        // cette classe) : refusée, comme une fonction d'un autre.
+        if entry.claimed && entry.owner != right.label() {
+            return refuse(STATUS_DENIED);
+        }
         if entry.pages == 0 {
             // Première réclamation : une part neuve de l'arène, qui reste
             // à cette fonction.
@@ -580,6 +654,7 @@ impl Registry {
             return refuse(STATUS_BUSY);
         }
         entry.claimed = true;
+        entry.owner = right.label();
         entry.ready = false;
         Action::Claim {
             slot,

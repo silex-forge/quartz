@@ -53,6 +53,10 @@ OTHER = {
     "partition : réponse perdue sans défaire la fenêtre": "partition-client-mort",
     "relais : client parti jamais cherché au repos": "partition-client-mort",
     "blocs : attente sans échéance, fenêtres tenues ou non": "partition-client-mort",
+    "gestionnaire : carte d'un autre fabricant confiée au droit d'une puce": "reseau",
+    "échéance d'un appel jamais posée": "gestionnaire-muet",
+    "relais : échéance du pilote jamais posée": "disque-muet",
+    "xHCI : contrôleur jamais arrêté avant de mourir": "usb-mort@iommu",
 }
 # Manifeste et fonctionnalités des scénarios qui ne se jouent pas sur la
 # construction ordinaire.
@@ -67,11 +71,21 @@ SETUPS = {
     "partition-chevauche": ("partition", ["quartz-nvmed/ecriture", "quartz-witness/partition"]),
     "partition-client-mort": ("partition-victime", ["quartz-nvmed/ecriture", "quartz-nvmed/essai-lent",
                                                     "quartz-witness/partition"]),
+    "gestionnaire-muet": ("pilotes", ["quartz-devmgr/essai-muet", "quartz-witness/sans-gestionnaire"]),
+    "gestionnaire-mort": ("pilotes", ["quartz-devmgr/essai-mort", "quartz-witness/sans-gestionnaire"]),
+    "disque-muet": ("partition", ["quartz-nvmed/ecriture", "quartz-nvmed/essai-muet",
+                                  "quartz-witness/partition"]),
+    "usb-mort@iommu": ("pilotes", ["quartz-xhcid/essai-mort"]),
 }
 INTACT = ("entrees", "usb", "livre", "reseau", "disque", "disque-mort", "disque-ecrit", "partition",
-          "partition-mort", "partition-autre-type", "partition-chevauche", "partition-client-mort")
+          "partition-mort", "partition-autre-type", "partition-chevauche", "partition-client-mort",
+          "gestionnaire-muet", "gestionnaire-mort", "disque-muet", "usb-mort@iommu")
 # Borne d'un scénario qui échoue par silence, en secondes.
 DEADLINE_S = "40"
+# Scénarios dont l'issue verte passe elle-même par des échéances : le
+# pilote muet coûte 10 s (DRIVER_TIMEOUT_NS) à chaque appel des deux
+# relais, quatre fois de suite avant la dernière ligne du témoin.
+DEADLINES = {"disque-muet": "90"}
 
 # (nom, fichier, texte d'origine, texte du mutant)
 MUTANTS = [
@@ -144,8 +158,10 @@ MUTANTS = [
      "let outbox = Outbox::new();",
      "let mut outbox = Outbox::new();\n    outbox.set_presence(Presence::NONE);"),
     ("gestionnaire : fonction confiée à qui ne la tient pas", REGISTRY,
-     "let mine = right == Right::Class(entry.function.class) && entry.ready;",
-     "let mine = entry.ready;"),
+     """            let mine = entry.ready
+                && entry.owner == right.label()
+                && right.admits(&self.chips, &entry.function);""",
+     "            let mine = entry.ready;"),
     ("gestionnaire : registres d'une autre plage", DEVMGR,
      "registers: (bar.address / PAGE, pages),",
      "registers: (bar.address / PAGE + 16, pages),"),
@@ -153,11 +169,32 @@ MUTANTS = [
      "device.interrupt.take().map(|irq| (irq, Rights::RECEIVE, 0))",
      "device.interrupt.take().map(|irq| (irq, Rights::RECEIVE, 0)).filter(|_| false)"),
     ("gestionnaire : classe hors du droit confiée", REGISTRY,
-     "        if right != Right::Class(class) {\n",
+     "        if right.class() != Some(class) {\n",
      "        if false {\n"),
     ("gestionnaire : carte filaire confiée au droit du Wi-Fi", REGISTRY,
-     "        if right != Right::Class(class) {\n",
-     "        if !matches!(right, Right::Class(own) if own >> 16 == class >> 16) {\n"),
+     "        if right.class() != Some(class) {\n",
+     "        if right.class().map(|own| own >> 16) != Some(class >> 16) {\n"),
+    ("gestionnaire : carte d'un autre fabricant confiée au droit d'une puce", REGISTRY,
+     "function.class == class && chips.allows(label, function.vendor, function.device)",
+     "function.class == class"),
+    ("gestionnaire : table des puces jamais lue", DEVMGR,
+     "            registry.restrict(table);\n",
+     "            let _ = &table;\n"),
+    ("xHCI : contrôleur jamais arrêté avant de mourir", XHCI,
+     "            halt_all(&mut units);\n",
+     ""),
+    ("échéance d'un appel jamais posée", RT,
+     "        let Some(timeout) = timeout else {\n",
+     "        let Some(timeout) = timeout.filter(|_| false) else {\n"),
+    ("relais : échéance du pilote jamais posée", BLOCK,
+     """            buffer,
+            timeout: Some(DRIVER_TIMEOUT_NS),
+        };
+        let who = self.who;""",
+     """            buffer,
+            timeout: None,
+        };
+        let who = self.who;"""),
     ("gestionnaire : liste du matériel lue par un pilote", REGISTRY,
      "                if right != Right::List {\n",
      "                if false {\n"),
@@ -291,9 +328,13 @@ def copy() -> None:
 def scenario(log: pathlib.Path, variant: str) -> bool | None:
     """Construit la copie et joue le scénario ; vrai s'il passe, `None` si
     la copie ne se construit pas."""
-    environment = dict(os.environ, QUARTZ_ESSAI_DELAI=DEADLINE_S)
+    environment = dict(os.environ, QUARTZ_ESSAI_DELAI=DEADLINES.get(variant, DEADLINE_S))
+    manifest, features = SETUPS.get(variant, ("pilotes", []))
+    # `<variante>@iommu` : jouée avec l'IOMMU de QEMU.
+    variant, iommu = variant.removesuffix("@iommu"), variant.endswith("@iommu")
+    if iommu:
+        environment["QUARTZ_IOMMU"] = "1"
     with open(log, "wb") as out:
-        manifest, features = SETUPS.get(variant, ("pilotes", []))
         built = subprocess.run(["scripts/services.sh", manifest, *features], cwd=COPY,
                                stdout=out, stderr=subprocess.STDOUT, check=False)
         if built.returncode != 0:

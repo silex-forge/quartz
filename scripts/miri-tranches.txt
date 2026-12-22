@@ -1,0 +1,49 @@
+# Tranches de Miri, partagées par check.sh (MIRI_SHARD=k/n) et par la CI
+# (.github/workflows/ci.yml, une tâche par tranche). scripts/miri-tranches.py
+# refuse une table qui ne couvre pas chaque cible de chaque crate exactement
+# une fois, ou que la CI ne joue pas avec le même nombre de tranches.
+#
+# Découpage par durée mesurée (0.35.0, porte locale de e56dda4 et d25b306, CI de
+# main) : la tranche la plus longue de l'ancien découpage (crates tour à
+# tour) prenait 1 431 s sur la CI, 80 % de ses 30 minutes, quartz-rtw89
+# seul ou presque. Visée : 60 % au plus du délai de la CI (1 080 s), soit
+# environ 570 s ici (la CI était 1,9 fois plus lente que cette machine).
+#
+# « tranche <k> <plafond local en s> » : la porte échoue si la tranche k
+# dépasse son plafond sur cette machine (il ne se relève pas : on
+# redécoupe).
+# « <k> <crate> » : tout le crate ; « <k> <crate> <cible>… » : les cibles
+# nommées seulement, `lib` (essais unitaires), `doc` (exemples de la
+# documentation) ou le nom d'un fichier de tests/.
+
+tranche 1 570
+1 quartz-xhci
+
+tranche 2 570
+2 quartz-nvme
+2 quartz-virtio
+
+tranche 3 570
+3 quartz-rtw89 fwdl rfk_channel rfk mac_init
+
+tranche 4 570
+4 quartz-wire
+4 quartz-pci
+4 quartz-usb
+4 quartz-hid
+
+tranche 5 570
+5 quartz-rtw89 lib doc assoc chip efuse firmware phy port power scan scan_active sch sme station tssi_efuse tx txpwr wlan
+5 quartz-virtio-gpu
+
+# quartz-virtio-blk seul : un seul fichier de tests, le plus long.
+tranche 6 570
+6 quartz-virtio-blk
+
+tranche 7 570
+7 quartz-fb
+7 quartz-ps2
+7 quartz-virtio-input
+7 quartz-virtio-net
+7 quartz-banc
+7 quartz-essai

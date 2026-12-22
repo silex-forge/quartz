@@ -41,7 +41,7 @@ use basalte_sys::{
 use quartz_nvme::{Controller, Error, Host, Info, PAGE_DATA, PAGES};
 use quartz_rt::block::{Disk, Piece, Windows, copy, pieces};
 use quartz_rt::device::{PAGE, Region};
-use quartz_rt::{Buffer, Line, ScreenLink, place, say};
+use quartz_rt::{Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, say, unanswered};
 use quartz_wire::Call;
 use quartz_wire::block::{self, Geometry, Server, Span};
 use quartz_wire::inventory::{self, Catalog, Section};
@@ -231,6 +231,10 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Nvme, u16)> {
             say(b"nvme: no controller, serving no disk\n");
             return None;
         }
+        Err(registry::Error::Link(error)) if unanswered(error) => {
+            say(b"nvme: device manager does not answer, serving no disk\n");
+            return None;
+        }
         Err(_) => {
             say(b"nvme: controller not given (claim)\n");
             return None;
@@ -376,6 +380,24 @@ mod death {
     }
 }
 
+#[cfg(feature = "essai-muet")]
+mod silence {
+    //! Un pilote muet, pour le scénario de ses relais.
+
+    /// Marque lue dans l'image de démarrage : cette construction n'est pas
+    /// livrable.
+    #[used]
+    static TEST_BUILD: [u8; 35] = *b"QUARTZ-TEST-BUILD: nvme essai-muet\n";
+
+    /// Ne reçoit plus aucun appel : ses relais attendent l'échéance. Ne
+    /// rend jamais la main ; le type `()` laisse le code d'après se
+    /// compiler sans avertissement.
+    pub fn mute() {
+        quartz_rt::say(b"nvme: mute, by the scenario\n");
+        quartz_rt::mute(super::EXIT_KERNEL)
+    }
+}
+
 #[cfg(feature = "essai-lent")]
 mod slow {
     //! Écritures ralenties, pour le scénario du client mort pendant une
@@ -434,6 +456,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let found = bring_up(&mut ScreenLink {
         endpoint: manager,
         buffer: &mut buffer,
+        timeout: Some(REGISTRY_TIMEOUT_NS),
     });
     let mut catalog = Catalog::new();
     let mut disk = found.and_then(|(mut nvme, address)| {
@@ -465,6 +488,8 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         Some((Server::new(geometry, WRITABLE), nvme))
     });
     let mut windows = Windows::new(WINDOWS_VA);
+    #[cfg(feature = "essai-muet")]
+    silence::mute();
 
     loop {
         // Une poignée au plus est acceptée par message : la fenêtre.

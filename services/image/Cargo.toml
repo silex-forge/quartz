@@ -13,5 +13,8 @@ basalte-bootimg = { path = "../../target/basalte/lib/bootimg" }
 basalte-elf = { path = "../../target/basalte/lib/elf" }
 basalte-manifest = { path = "../../target/basalte/lib/manifest" }
 
+[dev-dependencies]
+quartz-wire = { path = "../../crates/quartz-wire" }
+
 [lints]
 workspace = true

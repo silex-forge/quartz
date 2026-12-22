@@ -72,7 +72,11 @@ fn write(client: &mut Client, link: &mut BlockLink<'_>, window: &Region, lba: u6
 /// Les contrôles de la partition. Si le relais n'en accorde pas, une
 /// ligne le dit et rien n'est écrit.
 pub fn check(endpoint: u64, buffer: &mut Buffer) {
-    let mut link = BlockLink { endpoint, buffer };
+    let mut link = BlockLink {
+        endpoint,
+        buffer,
+        timeout: None,
+    };
     let mut client = match Client::open(&mut link) {
         Ok(client) => client,
         Err(Error::Refused(block::STATUS_DEVICE)) => {

@@ -55,9 +55,21 @@ Chaque côté tient l'autre pour hostile :
 Qui peut appeler un pilote est écrit dans le manifeste : `endpoint:<pilote>`
 n'est donné qu'au compositeur.
 
-Limite connue : `call` n'a pas d'échéance. Un pilote qui ne répond plus
-bloque son client jusqu'à ce que le superviseur le relance ou l'abandonne
-(`PeerClosed`).
+Échéances (0.35.0, `call_until` de Basalte 0.30.0). Un service de Quartz
+qui en appelle un autre n'attend plus sans fin un serveur muet :
+
+| Appelant | Appelé | Échéance | Pourquoi cette durée |
+|---|---|---|---|
+| pilotes, inventaire | gestionnaire de périphériques | 5 s (`REGISTRY_TIMEOUT_NS`) | le gestionnaire répond sans attendre aucun matériel : il lit sa table et dérive des poignées ; 5 s couvrent largement une machine chargée sans KVM |
+| relais de lecture seule et relais d'écriture | pilote NVMe | 10 s (`DRIVER_TIMEOUT_NS`) | une commande du pilote est bornée à 5 s (50 000 pauses de 100 µs) avant qu'il ne tienne le contrôleur pour cassé, et le pilote, au démarrage, attend lui-même jusqu'à 5 s le gestionnaire |
+
+À l'échéance, ou quand le noyau congédie l'appelant (serveur mort pendant
+l'appel ou abandonné par `init` : `PeerClosed`), l'appelant le dit au
+journal une fois (`<service>: device manager does not answer`,
+`<relais>: driver does not answer`) et continue sans ce serveur : pas de
+panique, pas de nouvel essai en boucle. Le témoin et le compositeur
+appellent les pilotes sans échéance : un client ordinaire choisit la
+sienne.
 
 ## 2. Entrées (`quartz_wire::input`, étiquette `0x5149_0002`)
 
@@ -318,20 +330,32 @@ Depuis 0.16.0 un pilote PCI ne tient plus aucune racine du matériel.
 Basalte), est le seul à tenir `acpi`, `device-root`, `dma` et `irq-root`.
 Un service déclare `registry:<droit>` : Basalte lui donne un point d'appel
 vers `devmgr` dont le badge est ce droit, posé par `init` et
-infalsifiable. Depuis la 0.33.0 le droit est l'un des deux que voici, et
+infalsifiable. Depuis la 0.35.0 le droit est l'un des trois que voici, et
 toute autre étiquette n'obtient que l'état 3 (refusé) :
 
 | Droit | Valeur | Ce qu'il permet |
 |---|---|---|
 | une classe exacte | `base << 16 \| sous-classe << 8 \| interface`, de 1 à `0xFFFFFF` | réclamer les fonctions de cette classe-là, et prendre ce qu'on a réclamé |
+| une classe restreinte à des puces | `n << 24 \| classe`, numéro de puce `n` de 1 à 255 | de même, pour les seules fonctions dont le couple fabricant:périphérique est dans la liste de ce droit ; les autres ne comptent pas dans les rangs (état 2, rien) |
 | lister (`RIGHT_LIST`) | `0x1000000` | lire la liste du matériel ; ne réclame rien, ne reçoit aucune poignée |
+
+Les listes des droits par puce sont dans une table que le gestionnaire
+lit à son démarrage dans l'image (`boot-entry:chip_rights`,
+`quartz_wire::chips`, `services/manifests/chip_rights.txt`) ; un droit par
+puce que la table ne nomme pas, ou une table absente ou mal formée,
+n'ouvre rien. Une fonction est tenue par l'étiquette qui l'a réclamée : un
+droit par classe et un droit par puce de la même classe ne prennent rien
+l'un à l'autre. Chaque appel au gestionnaire est à échéance de 5 s
+(`quartz_rt::REGISTRY_TIMEOUT_NS`, `call_until` de Basalte 0.30.0) : un
+gestionnaire muet ou parti est dit au journal (`<service>: device manager
+does not answer`), le service continue sans rien de lui.
 
 | Service | Droit | Classe |
 |---|---|---|
 | `quartz-xhcid` | `registry:0x0c0330` | xHCI |
 | `quartz-nvmed` | `registry:0x010802` | NVMe |
 | `quartz-netd` | `registry:0x020000` | Ethernet |
-| `quartz-wifid` | `registry:0x028000` | réseau « autre » (Wi-Fi) |
+| `quartz-wifid` | `registry:0x01028000` | réseau « autre » (Wi-Fi), puce n° 1 : RTL8851BE (`10ec:b851`) seule |
 | `quartz-gpud` | `registry:0x038000` | affichage « autre » |
 | `quartz-inventory` | `registry:0x1000000` | — (lister) |
 

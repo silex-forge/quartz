@@ -52,18 +52,20 @@ jobs:
         run: ./check.sh --mutants-only
 
   miri:
-    name: Miri (tranche ${{ matrix.shard }}/6)
+    name: Miri (tranche ${{ matrix.shard }}/7)
     runs-on: ubuntu-latest
-    # Six tranches en parallèle, les crates distribués tour à tour par
-    # check.sh (MIRI_SHARD) : la plus longue prend ici moins de la moitié
-    # du plafond, sur un hôte plus rapide que l'exécuteur (en quatre
-    # tranches, la première prenait 1 319 s : quartz-nvme et quartz-xhci
-    # ensemble).
+    # Sept tranches en parallèle, celles de scripts/miri-tranches.txt,
+    # découpées par durée mesurée (crates entiers, ou cibles d'un crate) et
+    # jouées par check.sh (MIRI_SHARD) ; check.sh refuse une table dont le
+    # nombre de tranches n'est pas celui de cette matrice. Visée : 60 % au
+    # plus du délai (l'ancien découpage, crates tour à tour, prenait 1 431 s
+    # pour la tranche de quartz-rtw89, 80 %). Le délai ne se relève pas :
+    # on redécoupe.
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v4
       - name: Chaîne nocturne et Miri
@@ -74,5 +76,5 @@ jobs:
       - name: ./check.sh --miri-only
         env:
           REQUIRE_MIRI: "1"
-          MIRI_SHARD: "${{ matrix.shard }}/6"
+          MIRI_SHARD: "${{ matrix.shard }}/7"
         run: ./check.sh --miri-only

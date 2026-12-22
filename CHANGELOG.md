@@ -3,6 +3,98 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.35.0 — 2026-12-22 · « Chacun sa puce »
+
+Basalte 0.33.0 épinglé, appels à échéance entre services, et le droit sur
+une carte resserré à la puce pour le pilote Wi-Fi. **Rupture de
+manifeste** pour l'assemblage (gestionnaire, pilote Wi-Fi, table des
+puces dans l'image).
+
+- **Basalte épinglé à 0.33.0** (409cf00), au lieu de 0.29.0. Aucun
+  changement d'ABI pour les services : `basalte_sys::call_until` (0.30.0)
+  est employé ; `log-read` (0.31.0) et `stats` (0.32.0) ne servent à aucun
+  service de Quartz (le terminal et le moniteur de Jaspe en ont l'usage).
+  0.33.0 : les tables de l'IOMMU d'un domaine sont débitées au compte qui
+  paie la mémoire attachée, un domaine n'a qu'un compte, et une fonction
+  dont le domaine est rendu n'a plus aucun accès DMA. Dans Quartz, le
+  gestionnaire dérive et attache seul chaque part de l'arène : il paie
+  toutes les tables, les pilotes aucune, et chaque fonction n'a qu'un
+  payeur. Mesuré sous QEMU (une part de 309 pages, unité à 3 niveaux) :
+  3 tables, rendues à la mort du pilote ; quota minimal du gestionnaire
+  412 Kio avec ou sans IOMMU, 1 Mio dans les manifestes. Le mot de porte
+  des interruptions (D2) est interne au noyau.
+- **Le pilote xHCI arrête et remet à zéro ses contrôleurs avant de
+  mourir** (`quartz_xhci::Controller::halt`, `halt_all`) : sa mémoire DMA
+  morte, la fonction sort de l'IOMMU ; un contrôleur encore en marche y
+  voyait ses lectures bloquées (rouge d'abord : `iommu: blocked read by
+  00:03.0` dans `usb-mort` avec l'IOMMU), et un contrôleur seulement
+  arrêté achevait encore, sous QEMU, le transfert d'un clavier réveillé
+  (`iommu: blocked write`, une fois sur plusieurs) : il est donc aussi
+  remis à zéro. Essai `a_halted_controller_stops_running`.
+- **Appels à échéance** (`quartz_rt::Buffer::call`, champ `timeout` de
+  `ScreenLink` et `BlockLink`, `quartz_rt::unanswered`) : pilotes et
+  inventaire appellent le gestionnaire à 5 s (`REGISTRY_TIMEOUT_NS`), les
+  deux relais du disque le pilote NVMe à 10 s (`DRIVER_TIMEOUT_NS`, plus
+  que les 5 s d'une commande NVMe et que l'échéance du pilote vers le
+  gestionnaire). Un serveur muet à l'échéance ou parti (`PeerClosed`) est
+  dit une fois au journal (`xhci: device manager does not answer`,
+  `nvme: … serving no disk`, `net: … serving none`, `gpu: …`, `wifi: …`,
+  `inventory: device manager does not answer`, `disk: driver does not
+  answer`, `partition: driver does not answer`) ; le service continue
+  sans lui, sans panique ni nouvel essai en boucle.
+- Scénarios `gestionnaire-muet` (gestionnaire construit avec
+  `essai-muet` : il ne reçoit plus rien après le parcours du PCI),
+  `gestionnaire-mort` (`essai-mort` : il sort pour de bon au premier
+  appel, `init` ne le relance pas) et `disque-muet` (pilote NVMe construit
+  avec `essai-muet`) ; témoin construit avec `sans-gestionnaire`. Rouges
+  d'abord, échéance retirée : le témoin et les relais attendent sans fin
+  (gestionnaire muet, pilote muet).
+- **Le droit par puce** (`quartz_wire::chips`, nouveau). La capacité
+  `registry:` de Basalte est un mot de 32 bits : classe (24 bits) et couple
+  fabricant:périphérique (32 bits) n'y tiennent pas ensemble. Un droit
+  par puce est donc `n << 24 | classe` (numéro de puce de 1 à 255), et la
+  liste de ses couples est dans une table de l'image de démarrage,
+  `chip_rights` (`services/manifests/chip_rights.txt`, posée par
+  `scripts/services.sh`), que le gestionnaire seul lit à son démarrage
+  (`boot-entry:chip_rights`). Le registre ne compte, ne confie et ne
+  laisse prendre à ce droit que les fonctions de la liste ; le tenant
+  d'une fonction est l'étiquette qui l'a réclamée. Table absente, vide,
+  trop longue ou mal formée (une seule ligne fausse) : aucun droit par
+  puce n'ouvre rien.
+- **Le pilote Wi-Fi est restreint à sa puce** : `registry:0x01028000`,
+  liste `10ec:b851` (RTL8851BE). xHCI (`0x0c0330`), NVMe (`0x010802`),
+  virtio-net (`0x020000`) et virtio-gpu (`0x038000`) gardent la classe :
+  interfaces normalisées ou fabricant vérifié par le pilote (justifié dans
+  le rapport d'audit).
+- Essais rouges d'abord (`crates/quartz-wire/tests/puce.rs`) : le pilote
+  Wi-Fi ne reçoit pas une carte 02.80.00 d'un autre fabricant ; un droit
+  sans liste et une table vide ou mal formée (30 formes) refusent tout ;
+  bornes de la table ; trois campagnes `fuzz_`. `services/image` : chaque
+  droit des manifestes est une classe, une puce de la table ou la liste,
+  jamais deux fois ; le gestionnaire seul lit la table ; le pilote Wi-Fi
+  n'a que sa puce (essais joués par `./check.sh`). Scénario `reseau` : un
+  droit de puce Ethernet absente n'obtient ni la carte virtio-net ni
+  l'e1000e de la machine.
+- `scripts/essai-pilotes.py` : `QUARTZ_IOMMU=1` joue un scénario avec
+  l'IOMMU Intel de QEMU (`intel-iommu,intremap=on,aw-bits=39`) et exige
+  l'IOMMU en marche, aucune part refusée, aucun accès bloqué ; tous les
+  scénarios rejoués ainsi, sous KVM et sans KVM.
+- **Tranches de Miri par durée mesurée.** Sur la CI de main, la tranche
+  2/6 (quartz-rtw89, crates distribués tour à tour) prenait 1 431 s,
+  80 % de ses 30 minutes. Le découpage est désormais une table,
+  `scripts/miri-tranches.txt`, sept tranches (crates entiers, ou cibles d'un crate :
+  `lib`, `doc`, fichiers de tests), visant 60 % du délai au plus ;
+  `check.sh` la joue (`MIRI_SHARD=k/n`) et échoue au-delà du plafond local
+  de la tranche (570 s), et `scripts/miri-tranches.py` refuse une table
+  qui ne couvre pas chaque cible exactement une fois ou dont le nombre de
+  tranches n'est pas celui de la CI. Délais de la CI inchangés. Le job
+  `mutants` (1 738 s sur 60 minutes, 48 %) reste tel quel.
+- Mutants : liste ignorée, table jamais lue, tenant non vérifié, échéances
+  retirées, contrôleur xHCI non arrêté, et les contrôles de la table.
+- Rapport d'audit (L3 bis), protocoles, README et manuel à jour.
+- Non prouvé : rien sur matériel réel ; la carte Wi-Fi réelle n'a pas été
+  essayée (le droit par puce n'y est joué que sous QEMU, sans carte).
+
 ## 0.34.0 — 2026-12-22 · « Rien que son entrée »
 
 Le pilote Wi-Fi ne lit plus toute l'image de démarrage (demande de

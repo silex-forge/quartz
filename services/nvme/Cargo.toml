@@ -26,6 +26,9 @@ essai-mort = []
 # écriture attend 100 ms avant ses commandes, de sorte que la mort du
 # client tombe au milieu. Un service livré n'attend pas.
 essai-lent = []
+# Pour le scénario du pilote muet seulement : une fois le disque décrit au
+# journal, le pilote ne reçoit plus aucun appel. Un service livré répond.
+essai-muet = []
 
 [dependencies]
 basalte-manifest = { path = "../../target/basalte/lib/manifest" }

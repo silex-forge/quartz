@@ -142,7 +142,11 @@ fn writing(client: &mut Client, link: &mut BlockLink<'_>, window: &Region, block
 /// Les contrôles du disque. Sans disque, une ligne le dit et rien n'est
 /// vérifié.
 pub fn check(endpoint: u64, buffer: &mut Buffer) {
-    let mut link = BlockLink { endpoint, buffer };
+    let mut link = BlockLink {
+        endpoint,
+        buffer,
+        timeout: None,
+    };
     let mut client = match Client::open(&mut link) {
         Ok(client) => client,
         Err(Error::Refused(block::STATUS_DEVICE)) => {

@@ -1,0 +1,16 @@
+# Droits par puce du gestionnaire de peripheriques (quartz_wire::chips),
+# pose dans l'image comme entree de donnees `chip_rights` et lu par le
+# seul gestionnaire (`boot-entry:chip_rights`), a son demarrage.
+# ASCII seulement, commentaires compris : la table refuse tout autre octet.
+#
+# droit (registry:<droit> du manifeste) = fabricant:peripherique, ...
+# Le droit : numero de puce (1 a 255) aux bits 24 a 31, classe PCI exacte
+# aux bits 0 a 23. Une ligne fausse fait refuser toute la table : aucun
+# droit par puce n'ouvre alors rien.
+
+# Le pilote Wi-Fi : la RTL8851BE, classe 02.80.00.
+0x01028000 = 10ec:b851
+
+# Le temoin du scenario `reseau` seulement : une puce Ethernet absente des
+# machines d'essai. Un assemblage livre ne la reprend pas.
+0x02020000 = 10ec:8168
