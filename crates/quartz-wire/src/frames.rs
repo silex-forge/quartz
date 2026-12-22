@@ -359,9 +359,11 @@ impl Server {
     }
 
     /// La réponse à [`Action::ScanState`] : le nombre de réseaux du
-    /// dernier balayage fini, `None` tant qu'aucun n'est fini.
+    /// dernier balayage fini ([`crate::wifi::NETWORKS_MAX`] au plus, le
+    /// reste n'est pas annoncé), `None` tant qu'aucun n'est fini.
     #[must_use]
     pub fn scan_state(found: Option<usize>) -> Words {
+        let found = found.map(|found| found.min(crate::wifi::NETWORKS_MAX));
         match found.and_then(|found| u64::try_from(found).ok()) {
             Some(found) => [STATUS_OK, 1, found, 0],
             None => status(STATUS_OK),
@@ -611,23 +613,27 @@ impl Client {
         }
     }
 
-    /// Le nombre de réseaux du dernier balayage fini ; `None` tant
-    /// qu'aucun n'est fini.
+    /// Le nombre de réseaux du dernier balayage fini,
+    /// [`crate::wifi::NETWORKS_MAX`] au plus ; `None` tant qu'aucun n'est
+    /// fini.
     ///
     /// # Errors
     ///
-    /// [`Error`].
+    /// [`Error`] ; un nombre au-delà de la borne est [`Error::Malformed`].
     pub fn scan_state<L: Link>(&mut self, link: &mut L) -> Result<Option<usize>, Error<L::Error>> {
         match self.wifi_call(link, [OP_SCAN_STATE, 0, 0, 0])? {
             [STATUS_OK, 0, 0, 0] => Ok(None),
             [STATUS_OK, 1, found, 0] => usize::try_from(found)
+                .ok()
+                .filter(|found| *found <= crate::wifi::NETWORKS_MAX)
                 .map(Some)
-                .map_err(|_| Error::Malformed),
+                .ok_or(Error::Malformed),
             reply => Err(refusal(reply)),
         }
     }
 
-    /// Fait copier le réseau `index` à [`RECEIVE_OFFSET`] ; `false` s'il
+    /// Fait copier le réseau `index` (moins de
+    /// [`crate::wifi::NETWORKS_MAX`]) à [`RECEIVE_OFFSET`] ; `false` s'il
     /// n'existe pas.
     ///
     /// # Errors
@@ -638,7 +644,10 @@ impl Client {
         link: &mut L,
         index: usize,
     ) -> Result<bool, Error<L::Error>> {
-        let index = u64::try_from(index).map_err(|_| Error::Invalid(STATUS_BAD_REQUEST))?;
+        let index = u64::try_from(index)
+            .ok()
+            .filter(|_| index < crate::wifi::NETWORKS_MAX)
+            .ok_or(Error::Invalid(STATUS_BAD_REQUEST))?;
         match self.wifi_call(link, [OP_SCAN_RESULT, index, 0, 0])? {
             [STATUS_OK, 0, 0, 0] => Ok(false),
             [STATUS_OK, bytes, 0, 0] if bytes == crate::wifi::BSS_BYTES as u64 => Ok(true),

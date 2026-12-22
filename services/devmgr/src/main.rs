@@ -5,10 +5,17 @@
 //! device-root, dma, irq-root, log]`, section `[devmgr]` du manifeste).
 //! Il parcourt le PCI par la fenêtre ECAM de la MCFG, puis sert le
 //! protocole `quartz_wire::registry` : à un pilote qui tient
-//! `registry:<masque>`, et pour une fonction que ce masque permet, il
+//! `registry:<classe>`, et pour une fonction de cette classe exacte
+//! (base, sous-classe, interface), il
 //! valide le décodage de la mémoire et la maîtrise du bus, programme une
 //! interruption (MSI-X, sinon MSI, sinon aucune) et confie, par messages,
 //! la mémoire des registres, l'interruption et une part de l'arène DMA.
+//!
+//! À l'inventaire, qui tient `registry:0x1000000` (le droit de lister) et
+//! aucune capacité matérielle, il dit ce qu'il a lu : les fonctions PCI
+//! (adresse, classe, fabricant, périphérique), les signatures des tables
+//! ACPI et le nombre de processeurs logiques de la MADT. Lister ne confie
+//! rien.
 //!
 //! Un pilote ne voit donc ni un espace de configuration PCI, ni les
 //! registres d'un autre contrôleur, ni la mémoire DMA d'un autre pilote,
@@ -24,6 +31,8 @@
 #![no_std]
 #![no_main]
 
+use basalte_acpi::PhysicalMemory;
+use basalte_acpi::enumerate::CopyView;
 use basalte_manifest::Cap;
 use basalte_sys::{
     CACHE_UNCACHED, Rights, handle_close, handle_info, interrupt_create, interrupt_msi_message,
@@ -34,7 +43,7 @@ use quartz_rt::device::{Config, Functions, PAGE, Tables, attach, device, ecam};
 use quartz_rt::{Buffer, Line, place, rights, say};
 use quartz_virtio::transport::locate;
 use quartz_wire::registry::{
-    Action, FUNCTIONS, Interrupt, LABEL, REGISTERS_MAX, Region, Registry, STATUS_DEVICE,
+    self, Action, FUNCTIONS, Interrupt, LABEL, REGISTERS_MAX, Region, Registry, STATUS_DEVICE,
     VirtioLayout, What, granted, status,
 };
 use quartz_wire::{Call, Words};
@@ -269,6 +278,39 @@ fn virtio_layout(config: &mut Config, function: &Function) -> Option<(usize, Vir
     ))
 }
 
+/// Processeurs logiques en service d'après la MADT (ACPI 6.5, 5.2.12 :
+/// 44 octets d'en-tête, puis des entrées « genre, longueur » ; genre 0,
+/// APIC local, drapeaux à 4 ; genre 9, x2APIC local, drapeaux à 8).
+fn threads(view: &mut CopyView<'_>) -> Option<u32> {
+    let madt = view.find(b"APIC")?;
+    let mut at: u64 = 44;
+    let mut count: u32 = 0;
+    // Borné : une entrée fait au moins deux octets.
+    for _ in 0..registry::PROCESSORS_MAX {
+        let mut entry = [0u8; 12];
+        let left = madt.len.checked_sub(at)?;
+        if left < 2 {
+            break;
+        }
+        let take = usize::try_from(left).unwrap_or(usize::MAX).min(entry.len());
+        if !view.read(madt.addr.checked_add(at)?, entry.get_mut(..take)?) {
+            return None;
+        }
+        let [kind, len, _, _, f0, _, _, _, g0, ..] = entry;
+        let enabled = match (kind, len) {
+            (0, 8) => f0 & 1 != 0,
+            (9, 16) => g0 & 1 != 0,
+            _ => false,
+        };
+        count = count.saturating_add(u32::from(enabled));
+        if len < 2 {
+            break;
+        }
+        at = at.checked_add(u64::from(len))?;
+    }
+    Some(count)
+}
+
 fn answer(handles: u64, words: Words) -> bool {
     // Un appelant mort entre-temps n'attend plus de réponse.
     reply(message_info(0, handles, LABEL, false), words).is_ok()
@@ -315,10 +357,20 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
 
     let mut registry = Registry::new(u32::try_from(arena_pages).unwrap_or(u32::MAX));
     let mut devices: [Option<Device>; FUNCTIONS] = [None; FUNCTIONS];
+    // Ce que l'inventaire lira : les tables présentes et les processeurs
+    // en service. Le registre borne les deux.
     let window = Tables::map(acpi, TABLES_VA)
         .as_ref()
         .and_then(Tables::view)
-        .and_then(|mut view| ecam(&mut view));
+        .and_then(|mut view| {
+            for table in view.tables() {
+                let _ = registry.table(table.signature);
+            }
+            if let Some(count) = threads(&mut view) {
+                let _ = registry.processors(count);
+            }
+            ecam(&mut view)
+        });
     let mut functions = window.map(|(ecam, first, last)| {
         let mut functions = Functions::new(roots.device, ecam, CONFIG_VA);
         let mut count = 0u64;
@@ -330,7 +382,13 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             let address = u16::from(found.address.bus()) << 8
                 | u16::from(found.address.device()) << 3
                 | u16::from(found.address.function());
-            if registry.push(address, class) {
+            let function = registry::Function {
+                address,
+                class,
+                vendor: found.header.vendor,
+                device: found.header.device,
+            };
+            if registry.push(function) {
                 count = count.saturating_add(1);
             }
         });
@@ -372,15 +430,16 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                     (Some((device, kind, layout)), Some(kept)) => {
                         *kept = Some(device);
                         let bytes = device.registers.1.saturating_mul(PAGE);
-                        // Le masque du manifeste : les 32 bits bas de
-                        // l'étiquette.
-                        let [.., m3, m2, m1, m0] = call.caller.to_be_bytes();
+                        // Le droit du manifeste : la classe, les 24 bits
+                        // bas de l'étiquette.
+                        let [.., base, sub, interface] = call.caller.to_be_bytes();
                         place(Line::new().text(b"devmgr: "), address)
-                            .text(b" given to mask ")
-                            .hex(m3)
-                            .hex(m2)
-                            .hex(m1)
-                            .hex(m0)
+                            .text(b" given to class ")
+                            .hex(base)
+                            .text(b".")
+                            .hex(sub)
+                            .text(b".")
+                            .hex(interface)
                             .text(match kind {
                                 Interrupt::MsiX => b", msi-x" as &[u8],
                                 Interrupt::Msi => b", msi",

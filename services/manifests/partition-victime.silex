@@ -28,19 +28,23 @@ quota = 1M
 priority = service
 restart = 5/30s
 
-# L'inventaire : son point de réception, la copie des tables ACPI et la
-# racine des périphériques, dont il ne lit que les espaces de configuration
-# PCI.
+# L'inventaire : son point de réception et le droit de lister auprès du
+# gestionnaire (`registry:0x1000000`), qui lui dit les fonctions PCI, les
+# tables ACPI et les processeurs. Aucune capacité matérielle : ni tables
+# ACPI, ni racine des périphériques. Ce droit ne réclame rien.
 [inventory]
 source = boot:quartz-inventory
-caps = [receive, acpi, device-root, log]
+after = [devmgr]
+caps = [receive, registry:0x1000000, log]
 quota = 1M
 priority = service
 restart = 5/30s
 
 # Le gestionnaire de périphériques : le seul à tenir la racine des
 # périphériques, l'arène DMA et la racine des interruptions. Son nom est
-# fixé par Basalte : `registry:<masque>` désigne le service `devmgr`.
+# fixé par Basalte : `registry:<droit>` désigne le service `devmgr`. Le
+# droit est une classe PCI exacte (base, sous-classe, interface), celle
+# du pilote, ou 0x1000000, le droit de lister de l'inventaire.
 [devmgr]
 source = boot:quartz-devmgr
 caps = [receive, acpi, device-root, dma, irq-root, log]
@@ -49,25 +53,25 @@ priority = service
 restart = 5/30s
 
 # Le pilote xHCI : son point de réception et un point d'appel vers le
-# gestionnaire, dont le masque ne permet que la classe de base 0x0c (bus
-# série). Il en reçoit les registres, l'interruption et la part de l'arène
+# gestionnaire, dont le droit ne permet que la classe 0c.03.30 (xHCI).
+# Il en reçoit les registres, l'interruption et la part de l'arène
 # DMA de chaque contrôleur xHCI, rien d'autre.
 [xhci]
 source = boot:quartz-xhcid
 after = [devmgr]
-caps = [receive, registry:0x1000, log]
+caps = [receive, registry:0x0c0330, log]
 quota = 2M
 priority = service
 restart = 5/30s
 
 # Le pilote NVMe : son point de réception et un point d'appel vers le
-# gestionnaire, dont le masque ne permet que la classe de base 0x01
-# (stockage). Son point de réception est le droit d'écrire le disque :
+# gestionnaire, dont le droit ne permet que la classe 01.08.02 (NVMe).
+# Son point de réception est le droit d'écrire le disque :
 # seul le relais en reçoit le point d'appel.
 [nvme]
 source = boot:quartz-nvmed
 after = [devmgr]
-caps = [receive, registry:0x2, log]
+caps = [receive, registry:0x010802, log]
 quota = 1M
 priority = service
 restart = 5/30s
@@ -105,14 +109,15 @@ priority = session
 restart = never
 
 # Le témoin tient la place du compositeur : lui seul peut appeler les
-# pilotes. Son point d'appel vers le gestionnaire ne permet que
-# l'affichage (classe de base 0x03) : il vérifie qu'il n'en obtient ni un
-# contrôleur USB, ni le pont hôte. Du disque il ne tient que les deux
+# pilotes. Son point d'appel vers le gestionnaire porte le droit du
+# pilote Wi-Fi (classe 02.80.00) : il vérifie qu'il n'en obtient ni la
+# carte filaire, ni un contrôleur USB, ni un disque, ni un affichage, ni
+# le pont hôte, ni la liste du matériel. Du disque il ne tient que les deux
 # relais : lire tout le disque, écrire dans la partition d'essai.
 [witness]
 source = boot:quartz-witness
 after = [ps2, fb, inventory, devmgr, xhci, disk, partition]
-caps = [endpoint:ps2, endpoint:fb, endpoint:inventory, endpoint:xhci, registry:0x8, endpoint:disk, endpoint:partition]
+caps = [endpoint:ps2, endpoint:fb, endpoint:inventory, endpoint:xhci, registry:0x028000, endpoint:disk, endpoint:partition]
 quota = 2M
 priority = session
 restart = never

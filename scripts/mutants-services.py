@@ -2,7 +2,8 @@
 """Mutants des services : le scénario QEMU doit devenir rouge quand un
 pilote, le relais du disque ou ce qu'ils partagent est abîmé.
 
-Usage : mutants-services.py   (QUARTZ_MUTANT_PREMIER=n pour reprendre au mutant n)
+Usage : mutants-services.py   (QUARTZ_MUTANT_PREMIER=n pour reprendre au mutant n,
+        QUARTZ_MUTANT_DERNIER=m pour s'arrêter après le mutant m)
 
 Travaille sur une copie du dépôt dans `target/mutants-services/` (le dépôt
 n'est jamais modifié) : la copie intacte doit passer les scénarios
@@ -39,6 +40,10 @@ VARIANTS = {PS2: "entrees", XHCI: "usb", RT: "livre", DEVMGR: "usb", REGISTRY: "
             NVME: "disque", DISK: "disque", BLOCK: "disque", PARTITION: "partition"}
 # Les mutants qu'un autre scénario que celui de leur fichier doit voir.
 OTHER = {
+    "gestionnaire : carte filaire confiée au droit du Wi-Fi": "reseau",
+    "gestionnaire : fabricant d'une fonction faux dans la liste": "entrees",
+    "gestionnaire : tables ACPI jamais inscrites": "entrees",
+    "gestionnaire : processeurs jamais comptés": "entrees",
     "pilote NVMe : morceaux d'une lecture recopiés au même endroit": "disque-ecrit",
     "pilote NVMe : rien n'est pris dans la fenêtre avant d'écrire": "disque-ecrit",
     "relais : pilote relancé jamais retrouvé": "disque-mort",
@@ -53,6 +58,7 @@ OTHER = {
 # construction ordinaire.
 SETUPS = {
     "disque-mort": ("pilotes", ["quartz-nvmed/essai-mort"]),
+    "reseau": ("reseau", ["quartz-witness/reseau"]),
     "disque-ecrit": ("ecriture", ["quartz-nvmed/ecriture", "quartz-witness/ecriture"]),
     "partition": ("partition", ["quartz-nvmed/ecriture", "quartz-witness/partition"]),
     "partition-mort": ("partition", ["quartz-nvmed/ecriture", "quartz-nvmed/essai-mort",
@@ -62,7 +68,7 @@ SETUPS = {
     "partition-client-mort": ("partition-victime", ["quartz-nvmed/ecriture", "quartz-nvmed/essai-lent",
                                                     "quartz-witness/partition"]),
 }
-INTACT = ("entrees", "usb", "livre", "disque", "disque-mort", "disque-ecrit", "partition",
+INTACT = ("entrees", "usb", "livre", "reseau", "disque", "disque-mort", "disque-ecrit", "partition",
           "partition-mort", "partition-autre-type", "partition-chevauche", "partition-client-mort")
 # Borne d'un scénario qui échoue par silence, en secondes.
 DEADLINE_S = "40"
@@ -138,7 +144,7 @@ MUTANTS = [
      "let outbox = Outbox::new();",
      "let mut outbox = Outbox::new();\n    outbox.set_presence(Presence::NONE);"),
     ("gestionnaire : fonction confiée à qui ne la tient pas", REGISTRY,
-     "let mine = entry.owner == Some(mask) && entry.ready;",
+     "let mine = right == Right::Class(entry.function.class) && entry.ready;",
      "let mine = entry.ready;"),
     ("gestionnaire : registres d'une autre plage", DEVMGR,
      "registers: (bar.address / PAGE, pages),",
@@ -146,9 +152,27 @@ MUTANTS = [
     ("gestionnaire : interruption jamais confiée", DEVMGR,
      "device.interrupt.take().map(|irq| (irq, Rights::RECEIVE, 0))",
      "device.interrupt.take().map(|irq| (irq, Rights::RECEIVE, 0)).filter(|_| false)"),
-    ("gestionnaire : classe hors du masque confiée", REGISTRY,
-     "if base >= 32 || mask & 1 << base == 0 {",
-     "if base >= 32 {"),
+    ("gestionnaire : classe hors du droit confiée", REGISTRY,
+     "        if right != Right::Class(class) {\n",
+     "        if false {\n"),
+    ("gestionnaire : carte filaire confiée au droit du Wi-Fi", REGISTRY,
+     "        if right != Right::Class(class) {\n",
+     "        if !matches!(right, Right::Class(own) if own >> 16 == class >> 16) {\n"),
+    ("gestionnaire : liste du matériel lue par un pilote", REGISTRY,
+     "                if right != Right::List {\n",
+     "                if false {\n"),
+    ("gestionnaire : fabricant d'une fonction faux dans la liste", DEVMGR,
+     "vendor: found.header.vendor,",
+     "vendor: found.header.device,"),
+    ("gestionnaire : tables ACPI jamais inscrites", DEVMGR,
+     "let _ = registry.table(table.signature);",
+     "let _ = table.signature;"),
+    ("gestionnaire : processeurs jamais comptés", DEVMGR,
+     "let _ = registry.processors(count);",
+     "let _ = count;"),
+    ("inventaire : fonctions PCI jamais rangées", INVENTORY,
+     "Ok(Some(found)) => function(catalog, found),",
+     "Ok(Some(_)) => {}"),
     ("xHCI : périphériques branchés jamais retenus", XHCI,
      "listed |= unit.roster.apply(what);",
      "let _ = unit.roster.apply(what);"),
@@ -291,6 +315,7 @@ def main() -> int:
             print(f"mutant {rank} ({name}) : texte d'origine trouvé {found} fois")
             return 1
     first = int(os.environ.get("QUARTZ_MUTANT_PREMIER", "1"))
+    last = int(os.environ.get("QUARTZ_MUTANT_DERNIER", str(len(MUTANTS))))
     COPY.mkdir(parents=True, exist_ok=True)
     copy()
     for variant in INTACT:
@@ -300,7 +325,7 @@ def main() -> int:
     print("copie intacte : scénarios verts", flush=True)
     survivors = 0
     for rank, (name, path, original, mutated) in enumerate(MUTANTS, 1):
-        if rank < first:
+        if rank < first or rank > last:
             continue
         source = (ROOT / path).read_text()
         (COPY / path).write_text(source.replace(original, mutated))
@@ -310,7 +335,7 @@ def main() -> int:
         survivors += passed is not False
         verdict = {False: "tué", True: "SURVIVANT", None: "NE SE CONSTRUIT PAS"}[passed]
         print(f"mutant {rank:2} {verdict:9} {name}", flush=True)
-    played = len(MUTANTS) - first + 1
+    played = min(last, len(MUTANTS)) - first + 1
     print(f"{played - survivors} mutants tués sur {played} joués ({len(MUTANTS)} dans la liste)")
     return 1 if survivors else 0
 

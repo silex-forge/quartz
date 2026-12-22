@@ -4,13 +4,14 @@
 //! (Realtek, famille `rtw89`), logique portée dans `quartz-rtw89`.
 //!
 //! ```text
-//! caps = [receive, registry:0x4, log, boot-image]
+//! caps = [receive, registry:0x028000, log, boot-image]
 //! ```
 //!
 //! Il ne tient aucune racine du matériel. Il réclame au gestionnaire de
-//! périphériques (`quartz_wire::registry`, classe de base `0x02` permise
-//! par le masque du manifeste) les contrôleurs réseau « autres » (classe
-//! `02.80.00`, celle des cartes Wi-Fi), en reçoit les registres (le BAR 2
+//! périphériques (`quartz_wire::registry`, le droit du manifeste est
+//! cette classe exacte) les contrôleurs réseau « autres » (classe
+//! `02.80.00`, celle des cartes Wi-Fi ; une carte filaire, `02.00.00`,
+//! lui est refusée), en reçoit les registres (le BAR 2
 //! de la carte, 1 Mio) et une part de l'arène DMA, puis identifie la puce.
 //!
 //! Il trouve la carte, lit ses registres, écrit au journal la version de
@@ -57,6 +58,9 @@ use quartz_wire::frames::{
 };
 use quartz_wire::registry::{self, Claim, What};
 use quartz_wire::wifi::{self as wire, BSS_BYTES};
+
+// Le pilote ne garde pas plus de réseaux que le protocole n'en annonce.
+const _: () = assert!(quartz_rtw89::scan::NETWORKS_MAX <= quartz_wire::wifi::NETWORKS_MAX);
 
 /// Classe, sous-classe et interface d'un contrôleur réseau « autre ».
 const CLASS_WIRELESS: u32 = 0x02_80_00;

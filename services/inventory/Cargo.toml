@@ -1,6 +1,6 @@
 [package]
 name = "quartz-inventory"
-description = "Service de Basalte : inventaire en lecture seule du matériel (processeur, écran, fonctions PCI, tables ACPI)"
+description = "Service de Basalte : inventaire en lecture seule du matériel (processeur, écran, fonctions PCI, tables ACPI), sans capacité matérielle : il interroge le gestionnaire de périphériques"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,10 +15,8 @@ test = false
 bench = false
 
 [dependencies]
-basalte-acpi = { path = "../../target/basalte/lib/acpi" }
 basalte-manifest = { path = "../../target/basalte/lib/manifest" }
 basalte-sys = { path = "../../target/basalte/user/sys" }
-quartz-pci = { path = "../../crates/quartz-pci" }
 quartz-rt = { path = "../rt" }
 quartz-wire = { path = "../../crates/quartz-wire" }
 

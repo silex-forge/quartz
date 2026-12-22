@@ -8,13 +8,27 @@
 //! voit jamais un espace de configuration PCI : le gestionnaire y valide
 //! le décodage, la maîtrise du bus et l'interruption.
 //!
-//! Ce qu'un pilote a le droit de réclamer est écrit dans le manifeste :
-//! `registry:<masque>` lui donne un point d'appel vers le gestionnaire
-//! dont l'étiquette, posée par `init`, est ce masque. Le bit `n` du masque
-//! permet les fonctions PCI de la classe de base `n`. Le pilote ne peut
-//! pas changer son étiquette.
+//! Ce qu'un appelant a le droit de demander est écrit dans le manifeste :
+//! `registry:<droit>` lui donne un point d'appel vers le gestionnaire
+//! dont l'étiquette, posée par `init`, est ce droit. L'appelant ne peut
+//! pas changer son étiquette. Deux sortes de droit, rien d'autre :
 //!
-//! Deux demandes, étiquette de protocole [`LABEL`], aucun octet ni
+//! - une **classe exacte** (base aux bits 16 à 23, sous-classe aux bits 8
+//!   à 15, interface aux bits 0 à 7, valeur de 1 à `0xFF_FFFF`) : le droit
+//!   d'un pilote, qui ne réclame que les fonctions de cette classe-là.
+//!   Le pilote filaire (`registry:0x020000`, Ethernet) et le pilote Wi-Fi
+//!   (`registry:0x028000`, réseau « autre ») ne peuvent donc rien obtenir
+//!   l'un de l'autre, ni la fonction, ni ses registres, ni sa mémoire
+//!   DMA ;
+//! - [`RIGHT_LIST`] : le droit de l'inventaire, qui lit la liste des
+//!   fonctions, des tables ACPI et le nombre de processeurs, et ne
+//!   réclame rien.
+//!
+//! Toute autre étiquette n'obtient que [`STATUS_DENIED`]. Deux services
+//! qui tiennent la même étiquette sont, pour le registre, le même
+//! demandeur.
+//!
+//! Quatre demandes, étiquette de protocole [`LABEL`], aucun octet ni
 //! poignée joints :
 //!
 //! | Demande | Mots | Réponse |
@@ -22,10 +36,11 @@
 //! | réclamer | [`OP_CLAIM`], classe, rang, pages DMA | état, adresse et interruption, octets des registres, pages DMA |
 //! | prendre | [`OP_TAKE`], adresse, quoi, 0 | état, octets, 0, 0 et **une poignée** |
 //! | décrire virtio | [`OP_VIRTIO`], adresse, partie, 0 | état, décalage, longueur, multiplicateur |
+//! | lister | [`OP_LIST`], quoi, rang, 0 | état, puis deux mots selon [`Listed`], 0 |
 //!
 //! « Réclamer » désigne la fonction de rang `rang` parmi celles de la
-//! classe exacte (base, sous-classe, interface) ; le gestionnaire la met
-//! en service et la réserve au masque du demandeur. « Prendre » rend, une
+//! classe du demandeur ; le gestionnaire la met en service et la lui
+//! réserve. « Prendre » rend, une
 //! à la fois, la mémoire des registres ([`What::Registers`]), la part de
 //! l'arène DMA ([`What::Dma`]) ou l'interruption ([`What::Interrupt`]).
 //! Un pilote relancé réclame de nouveau : il retrouve la même part de
@@ -39,9 +54,13 @@
 //! ([`Part`]), leur place dans ces registres : le pilote n'a toujours pas
 //! l'espace de configuration.
 //!
+//! « Lister » ne confie rien : ni poignée, ni mise en service. Celui qui
+//! liste ne tient donc aucune capacité matérielle, et le gestionnaire
+//! reste seul à lire les tables ACPI et les espaces de configuration.
+//!
 //! Chaque côté tient l'autre pour hostile : le gestionnaire ne rend une
-//! [`Action`] que pour une fonction que le masque permet et que le
-//! demandeur tient ; le client refuse une réponse qui n'est pas
+//! [`Action`] que pour une fonction de la classe du demandeur et qu'il
+//! tient ; le client refuse une réponse qui n'est pas
 //! exactement celle du protocole et ferme une poignée qu'il n'attendait
 //! pas.
 
@@ -58,6 +77,13 @@ pub const OP_TAKE: u64 = 2;
 /// fonction réclamée.
 pub const OP_VIRTIO: u64 = 3;
 
+/// Demande : lire une ligne de la liste du matériel ([`Listed`]).
+pub const OP_LIST: u64 = 4;
+
+/// Étiquette du droit de lister, celui de l'inventaire : hors de toute
+/// classe (une classe tient dans 24 bits).
+pub const RIGHT_LIST: u32 = 0x0100_0000;
+
 /// État : demande servie.
 pub const STATUS_OK: u64 = 0;
 /// État : demande qui n'est pas exactement du protocole.
@@ -65,16 +91,20 @@ pub const STATUS_BAD_REQUEST: u64 = 1;
 /// État : pas de fonction de cette classe à ce rang, ou rien de tel à
 /// prendre.
 pub const STATUS_NONE: u64 = 2;
-/// État : le masque du demandeur ne permet pas cette classe, ou il ne
+/// État : le droit du demandeur ne permet pas cette demande, ou il ne
 /// tient pas cette fonction.
 pub const STATUS_DENIED: u64 = 3;
-/// État : fonction tenue par un autre, ou arène DMA épuisée.
+/// État : arène DMA épuisée, ou part déjà fixée à une autre taille.
 pub const STATUS_BUSY: u64 = 4;
 /// État : la fonction n'a pas pu être mise en service.
 pub const STATUS_DEVICE: u64 = 5;
 
 /// Fonctions qu'un registre connaît, au plus.
 pub const FUNCTIONS: usize = 64;
+/// Tables ACPI qu'un registre nomme, au plus.
+pub const TABLES: usize = 64;
+/// Processeurs logiques qu'un registre annonce, au plus.
+pub const PROCESSORS_MAX: u32 = 4096;
 /// Pages DMA d'une fonction, au plus : 2 Mio.
 pub const DMA_PAGES_MAX: u64 = 512;
 /// Octets des registres d'une fonction, au plus : 16 Mio.
@@ -152,6 +182,65 @@ impl Part {
     }
 }
 
+/// Ce qu'une demande [`OP_LIST`] lit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listed {
+    /// La fonction PCI de ce rang : adresse (bits 0 à 15) et classe (bits
+    /// 16 à 39), puis fabricant (bits 0 à 15) et périphérique (bits 16 à
+    /// 31).
+    Function = 1,
+    /// La signature de la table ACPI de ce rang : quatre octets, le
+    /// premier aux bits bas, puis 0.
+    Table = 2,
+    /// Au rang 0, le nombre de processeurs logiques en service, puis 0.
+    Processors = 3,
+}
+
+impl Listed {
+    const fn from_word(word: u64) -> Option<Self> {
+        Some(match word {
+            1 => Self::Function,
+            2 => Self::Table,
+            3 => Self::Processors,
+            _ => return None,
+        })
+    }
+}
+
+/// Ce qu'une étiquette permet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Right {
+    /// Réclamer les fonctions de cette classe exacte.
+    Class(u32),
+    /// Lire la liste du matériel.
+    List,
+}
+
+impl Right {
+    fn from_label(caller: u64) -> Option<Self> {
+        match u32::try_from(caller) {
+            Ok(RIGHT_LIST) => Some(Self::List),
+            Ok(class @ 1..=0xFF_FFFF) => Some(Self::Class(class)),
+            _ => None,
+        }
+    }
+}
+
+/// Une fonction PCI, telle que la liste la donne.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Function {
+    /// Adresse PCI : bus aux bits 8 à 15, périphérique aux bits 3 à 7,
+    /// fonction aux bits 0 à 2.
+    pub address: u16,
+    /// Classe : base aux bits 16 à 23, sous-classe aux bits 8 à 15,
+    /// interface aux bits 0 à 7.
+    pub class: u32,
+    /// Identifiant du fabricant.
+    pub vendor: u16,
+    /// Identifiant du périphérique.
+    pub device: u16,
+}
+
 /// Une plage des registres confiés.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Region {
@@ -225,9 +314,8 @@ pub const fn granted(bytes: u64) -> Words {
 /// Une fonction connue du registre.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Entry {
-    address: u16,
-    class: u32,
-    owner: Option<u32>,
+    function: Function,
+    claimed: bool,
     first: u32,
     pages: u32,
     registers: u64,
@@ -275,6 +363,9 @@ pub struct Registry {
     entries: [Option<Entry>; FUNCTIONS],
     arena: u32,
     next: u32,
+    tables: [[u8; 4]; TABLES],
+    table_count: usize,
+    processors: Option<u32>,
 }
 
 impl Registry {
@@ -286,25 +377,26 @@ impl Registry {
             entries: [None; FUNCTIONS],
             arena: arena_pages,
             next: 0,
+            tables: [[0; 4]; TABLES],
+            table_count: 0,
+            processors: None,
         }
     }
 
-    /// Inscrit la fonction à `address`, de classe `class` (base aux bits
-    /// 16 à 23, sous-classe aux bits 8 à 15, interface aux bits 0 à 7).
-    /// Faux si le registre est plein ou l'adresse déjà inscrite.
-    pub fn push(&mut self, address: u16, class: u32) -> bool {
+    /// Inscrit `function`. Faux si le registre est plein, l'adresse déjà
+    /// inscrite ou la classe hors de 24 bits.
+    pub fn push(&mut self, function: Function) -> bool {
         let known = self
             .entries
             .iter()
             .flatten()
-            .any(|entry| entry.address == address);
+            .any(|entry| entry.function.address == function.address);
         let free = self.entries.iter_mut().find(|entry| entry.is_none());
         match free {
-            Some(slot) if !known && class <= 0xFF_FFFF => {
+            Some(slot) if !known && function.class <= 0xFF_FFFF => {
                 *slot = Some(Entry {
-                    address,
-                    class,
-                    owner: None,
+                    function,
+                    claimed: false,
                     first: 0,
                     pages: 0,
                     registers: 0,
@@ -318,14 +410,38 @@ impl Registry {
         }
     }
 
-    /// Le masque qui tient la fonction à `address`, s'il y en a un.
+    /// Inscrit la signature d'une table ACPI. Faux, sans rien inscrire,
+    /// au-delà de [`TABLES`].
+    pub fn table(&mut self, signature: [u8; 4]) -> bool {
+        match self.tables.get_mut(self.table_count) {
+            Some(slot) => {
+                *slot = signature;
+                self.table_count = self.table_count.saturating_add(1);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Retient le nombre de processeurs logiques en service. Faux, sans
+    /// rien retenir, au-delà de [`PROCESSORS_MAX`].
+    pub const fn processors(&mut self, count: u32) -> bool {
+        let sound = count <= PROCESSORS_MAX;
+        if sound {
+            self.processors = Some(count);
+        }
+        sound
+    }
+
+    /// L'étiquette qui tient la fonction à `address`, s'il y en a une :
+    /// sa classe, puisqu'un droit de pilote est une classe exacte.
     #[must_use]
     pub fn owner(&self, address: u16) -> Option<u32> {
         self.entries
             .iter()
             .flatten()
-            .find(|entry| entry.address == address)
-            .and_then(|entry| entry.owner)
+            .find(|entry| entry.function.address == address && entry.claimed)
+            .map(|entry| entry.function.class)
     }
 
     /// Ce qu'il faut faire de `call`.
@@ -334,17 +450,18 @@ impl Registry {
         if call.label != LABEL || call.bytes != 0 || call.handles != 0 {
             return refuse(STATUS_BAD_REQUEST);
         }
-        // L'étiquette est le masque du manifeste : 32 bits, jamais nul.
-        let Ok(mask) = u32::try_from(call.caller) else {
+        // L'étiquette est le droit du manifeste : une classe exacte, ou
+        // le droit de lister.
+        let Some(right) = Right::from_label(call.caller) else {
             return refuse(STATUS_DENIED);
         };
         match call.words {
-            [OP_CLAIM, class, index, pages] => self.claim(mask, class, index, pages),
+            [OP_CLAIM, class, index, pages] => self.claim(right, class, index, pages),
             [OP_TAKE, address, what, 0] => {
                 let Some(what) = What::from_word(what) else {
                     return refuse(STATUS_BAD_REQUEST);
                 };
-                match self.held(mask, address) {
+                match self.held(right, address) {
                     None => refuse(STATUS_DENIED),
                     Some((_, entry))
                         if what == What::Interrupt && entry.interrupt == Interrupt::Polled =>
@@ -353,7 +470,7 @@ impl Registry {
                     }
                     Some((slot, entry)) => Action::Take {
                         slot,
-                        address: entry.address,
+                        address: entry.function.address,
                         what,
                         first: entry.first,
                         pages: entry.pages,
@@ -364,7 +481,7 @@ impl Registry {
                 let Some(part) = Part::from_word(part) else {
                     return refuse(STATUS_BAD_REQUEST);
                 };
-                match self.held(mask, address) {
+                match self.held(right, address) {
                     None => refuse(STATUS_DENIED),
                     Some((_, entry)) => entry
                         .layout
@@ -372,22 +489,58 @@ impl Registry {
                         .map_or_else(|| refuse(STATUS_NONE), Action::Reply),
                 }
             }
+            [OP_LIST, listed, rank, 0] => {
+                let Some(listed) = Listed::from_word(listed) else {
+                    return refuse(STATUS_BAD_REQUEST);
+                };
+                if right != Right::List {
+                    return refuse(STATUS_DENIED);
+                }
+                Action::Reply(self.listed(listed, rank))
+            }
             _ => refuse(STATUS_BAD_REQUEST),
         }
     }
 
-    /// La fonction à `address`, si `mask` la tient et qu'elle est en
-    /// service. Une fonction inconnue et une fonction d'un autre se
-    /// refusent de la même façon : le registre ne renseigne pas.
-    fn held(&self, mask: u32, address: u64) -> Option<(usize, Entry)> {
-        self.entries.iter().enumerate().find_map(|(slot, entry)| {
-            let entry = entry.as_ref()?;
-            let mine = entry.owner == Some(mask) && entry.ready;
-            (u64::from(entry.address) == address && mine).then_some((slot, *entry))
+    /// La ligne de rang `rank` de la liste `listed`, ou [`STATUS_NONE`]
+    /// au-delà de la dernière.
+    fn listed(&self, listed: Listed, rank: u64) -> Words {
+        let rank = usize::try_from(rank).unwrap_or(usize::MAX);
+        let line = match listed {
+            Listed::Function => self.entries.iter().flatten().nth(rank).map(|entry| {
+                let function = entry.function;
+                (
+                    u64::from(function.address) | u64::from(function.class) << 16,
+                    u64::from(function.vendor) | u64::from(function.device) << 16,
+                )
+            }),
+            Listed::Table => self
+                .tables
+                .get(rank)
+                .filter(|_| rank < self.table_count)
+                .map(|signature| (u64::from(u32::from_le_bytes(*signature)), 0)),
+            Listed::Processors => self
+                .processors
+                .filter(|_| rank == 0)
+                .map(|count| (u64::from(count), 0)),
+        };
+        line.map_or(status(STATUS_NONE), |(first, second)| {
+            [STATUS_OK, first, second, 0]
         })
     }
 
-    fn claim(&mut self, mask: u32, class: u64, index: u64, pages: u64) -> Action {
+    /// La fonction à `address`, si elle est de la classe de `right` et en
+    /// service (donc réclamée : seul son droit la réclame). Une fonction inconnue et une fonction d'un
+    /// autre se refusent de la même façon : le registre ne renseigne pas.
+    fn held(&self, right: Right, address: u64) -> Option<(usize, Entry)> {
+        self.entries.iter().enumerate().find_map(|(slot, entry)| {
+            let entry = entry.as_ref()?;
+            let mine = right == Right::Class(entry.function.class) && entry.ready;
+            (u64::from(entry.function.address) == address && mine).then_some((slot, *entry))
+        })
+    }
+
+    fn claim(&mut self, right: Right, class: u64, index: u64, pages: u64) -> Action {
         let refuse = |refusal| Action::Reply(status(refusal));
         let (Ok(class), Ok(pages)) = (u32::try_from(class), u32::try_from(pages)) else {
             return refuse(STATUS_BAD_REQUEST);
@@ -395,9 +548,8 @@ impl Registry {
         if class > 0xFF_FFFF || pages == 0 || u64::from(pages) > DMA_PAGES_MAX {
             return refuse(STATUS_BAD_REQUEST);
         }
-        // Le bit de la classe de base dans le masque, ou rien.
-        let base = class >> 16;
-        if base >= 32 || mask & 1 << base == 0 {
+        // La classe du demandeur, exactement, ou rien.
+        if right != Right::Class(class) {
             return refuse(STATUS_DENIED);
         }
         let found = self
@@ -405,15 +557,12 @@ impl Registry {
             .iter_mut()
             .enumerate()
             .filter_map(|(slot, entry)| Some((slot, entry.as_mut()?)))
-            .filter(|(_, entry)| entry.class == class)
+            .filter(|(_, entry)| entry.function.class == class)
             .zip(0u64..)
             .find_map(|(found, rank)| (rank == index).then_some(found));
         let Some((slot, entry)) = found else {
             return refuse(STATUS_NONE);
         };
-        if entry.owner.is_some_and(|owner| owner != mask) {
-            return refuse(STATUS_BUSY);
-        }
         if entry.pages == 0 {
             // Première réclamation : une part neuve de l'arène, qui reste
             // à cette fonction.
@@ -430,11 +579,11 @@ impl Registry {
         } else if entry.pages != pages {
             return refuse(STATUS_BUSY);
         }
-        entry.owner = Some(mask);
+        entry.claimed = true;
         entry.ready = false;
         Action::Claim {
             slot,
-            address: entry.address,
+            address: entry.function.address,
         }
     }
 
@@ -472,14 +621,14 @@ impl Registry {
     ) -> Words {
         let sound = registers != 0 && registers.is_multiple_of(PAGE) && registers <= REGISTERS_MAX;
         match self.entries.get_mut(slot) {
-            Some(Some(entry)) if sound && entry.owner.is_some() && !entry.ready => {
+            Some(Some(entry)) if sound && entry.claimed && !entry.ready => {
                 entry.ready = true;
                 entry.interrupt = interrupt;
                 entry.registers = registers;
                 entry.layout = layout;
                 [
                     STATUS_OK,
-                    u64::from(entry.address) | (interrupt as u64) << 16,
+                    u64::from(entry.function.address) | (interrupt as u64) << 16,
                     registers,
                     u64::from(entry.pages),
                 ]
@@ -492,7 +641,7 @@ impl Registry {
     /// la fonction n'est tenue par personne.
     pub fn failed(&mut self, slot: usize) -> Words {
         if let Some(Some(entry)) = self.entries.get_mut(slot) {
-            entry.owner = None;
+            entry.claimed = false;
             entry.ready = false;
         }
         status(STATUS_DEVICE)
@@ -653,4 +802,87 @@ pub fn virtio<L: Link>(
         isr,
         device,
     }))
+}
+
+/// Une demande [`OP_LIST`] : les deux mots de la ligne, `Ok(None)`
+/// au-delà de la dernière.
+fn listed<L: Link>(
+    link: &mut L,
+    listed: Listed,
+    rank: u64,
+) -> Result<Option<(u64, u64)>, Error<L::Error>> {
+    let (reply, handle) = link
+        .call_for_handle(LABEL, [OP_LIST, listed as u64, rank, 0])
+        .map_err(Error::Link)?;
+    if let Some(granted) = handle {
+        link.discard(granted.handle);
+        return Err(Error::Malformed);
+    }
+    match reply {
+        [STATUS_OK, first, second, 0] => Ok(Some((first, second))),
+        [STATUS_NONE, 0, 0, 0] => Ok(None),
+        _ => Err(refusal(reply)),
+    }
+}
+
+/// La fonction PCI de rang `rank` (moins de [`FUNCTIONS`]) dans la liste
+/// du gestionnaire ; `Ok(None)` au-delà de la dernière. Demande le droit
+/// [`RIGHT_LIST`].
+///
+/// # Errors
+///
+/// [`Error`] ; une poignée jointe à la réponse est fermée.
+pub fn function<L: Link>(link: &mut L, rank: u64) -> Result<Option<Function>, Error<L::Error>> {
+    let Some((placed, identity)) = listed(link, Listed::Function, rank)? else {
+        return Ok(None);
+    };
+    let [a0, a1, c0, c1, c2, 0, 0, 0] = placed.to_le_bytes() else {
+        return Err(Error::Malformed);
+    };
+    let [v0, v1, d0, d1, 0, 0, 0, 0] = identity.to_le_bytes() else {
+        return Err(Error::Malformed);
+    };
+    Ok(Some(Function {
+        address: u16::from_le_bytes([a0, a1]),
+        class: u32::from_le_bytes([c0, c1, c2, 0]),
+        vendor: u16::from_le_bytes([v0, v1]),
+        device: u16::from_le_bytes([d0, d1]),
+    }))
+}
+
+/// La signature de la table ACPI de rang `rank` (moins de [`TABLES`]) ;
+/// `Ok(None)` au-delà de la dernière. Les octets viennent du
+/// micrologiciel : à qui les affiche de les tenir pour quelconques.
+/// Demande le droit [`RIGHT_LIST`].
+///
+/// # Errors
+///
+/// [`Error`] ; une poignée jointe à la réponse est fermée.
+pub fn table<L: Link>(link: &mut L, rank: u64) -> Result<Option<[u8; 4]>, Error<L::Error>> {
+    match listed(link, Listed::Table, rank)? {
+        None => Ok(None),
+        Some((signature, 0)) => u32::try_from(signature)
+            .map(|signature| Some(signature.to_le_bytes()))
+            .map_err(|_| Error::Malformed),
+        Some(_) => Err(Error::Malformed),
+    }
+}
+
+/// Le nombre de processeurs logiques en service, [`PROCESSORS_MAX`] au
+/// plus ; `Ok(None)` si le gestionnaire ne le sait pas. Demande le droit
+/// [`RIGHT_LIST`].
+///
+/// # Errors
+///
+/// [`Error`] ; une poignée jointe à la réponse est fermée.
+pub fn processors<L: Link>(link: &mut L) -> Result<Option<u32>, Error<L::Error>> {
+    match listed(link, Listed::Processors, 0)? {
+        None => Ok(None),
+        Some((count, 0)) => u32::try_from(count)
+            .ok()
+            .filter(|count| *count <= PROCESSORS_MAX)
+            .map(Some)
+            .ok_or(Error::Malformed),
+        Some(_) => Err(Error::Malformed),
+    }
 }

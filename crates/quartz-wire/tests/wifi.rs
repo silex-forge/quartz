@@ -320,3 +320,44 @@ fn any_holder_of_the_endpoint_may_power_the_card_down_before_the_machine_stops()
 fn frames_power_down() -> Words {
     quartz_wire::frames::power_down_request()
 }
+
+/// Relecture de la surface cliente (audit du 2026-12-22) : le nombre de
+/// réseaux annoncé par le pilote n'était borné par rien, et un client qui
+/// les lit tous suivait un pilote hostile aussi loin qu'il le disait.
+#[test]
+fn the_number_of_networks_found_is_bounded() {
+    let mut client = wifi_client();
+    let most = quartz_wire::wifi::NETWORKS_MAX;
+    assert_eq!(
+        client.scan_state(&mut answering([STATUS_OK, 1, most as u64, 0])),
+        Ok(Some(most))
+    );
+    for found in [most as u64 + 1, u64::from(u32::MAX), u64::MAX] {
+        assert_eq!(
+            client.scan_state(&mut answering([STATUS_OK, 1, found, 0])),
+            Err(Error::Malformed),
+            "{found}"
+        );
+    }
+    // Le pilote ne l'annonce pas non plus.
+    assert_eq!(
+        Server::scan_state(Some(most)),
+        [STATUS_OK, 1, most as u64, 0]
+    );
+    assert_eq!(
+        Server::scan_state(Some(most + 1)),
+        [STATUS_OK, 1, most as u64, 0]
+    );
+    assert_eq!(
+        Server::scan_state(Some(usize::MAX)),
+        [STATUS_OK, 1, most as u64, 0]
+    );
+    // Le client ne demande pas un rang que le protocole n'a pas.
+    let mut link = answering([STATUS_OK, BSS_BYTES as u64, 0, 0]);
+    assert_eq!(client.scan_result(&mut link, most - 1), Ok(true));
+    assert_eq!(
+        client.scan_result(&mut link, most),
+        Err(Error::Invalid(STATUS_BAD_REQUEST))
+    );
+    assert_eq!(link.asked.len(), 1);
+}

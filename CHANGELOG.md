@@ -3,6 +3,97 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.33.0 — 2026-12-22 · « À chacun sa classe »
+
+Correction des deux constats de l'audit de l'assemblage du 2026-12-19 qui
+relèvent de Quartz (L3 et L4), et relecture de la surface de
+`quartz-wire` exposée aux clients. Rapport :
+`docs/audit/2026-12-22-gestionnaire.md`. **Rupture** : le sens de
+`registry:<valeur>` dans le manifeste change, tout manifeste est à
+reprendre.
+
+- **L3, classe PCI partagée.** `registry:<masque>` donnait un bit par
+  classe de base : le pilote filaire et le pilote Wi-Fi tenaient tous deux
+  `registry:0x4`. Le pilote Wi-Fi pouvait réclamer la carte filaire et
+  l'obtenait (essai écrit d'abord, rouge sur la 0.32.0 :
+  `the_wireless_driver_does_not_get_the_wired_card`), et inversement ;
+  pire, le registre reconnaissant le tenant d'une fonction à son
+  étiquette, chacun pouvait prendre les registres, la mémoire DMA et
+  l'interruption de la carte déjà tenue par l'autre.
+- `quartz_wire::registry` : l'étiquette est désormais **un droit**, l'un
+  de deux. Une **classe PCI exacte** (base, sous-classe, interface, de 1
+  à `0xFFFFFF`) : le pilote ne réclame que les fonctions de cette
+  classe-là, et le gestionnaire refuse le reste (`STATUS_DENIED`). Ou
+  `RIGHT_LIST` (`0x1000000`), le droit de lister. Toute autre étiquette
+  n'obtient rien ; les anciens masques (`0x4`, `0x1000`…) n'ouvrent plus
+  rien, un manifeste resté en arrière échoue au lieu de s'élargir.
+  L'état `STATUS_BUSY` ne dit plus « tenue par un autre » (impossible :
+  une fonction n'a qu'un droit) mais seulement l'arène épuisée ou une
+  part d'une autre taille.
+- Manifestes : `xhci` `registry:0x0c0330`, `nvme` `registry:0x010802`,
+  `net` `registry:0x020000`, `wifi` `registry:0x028000`, `gpu`
+  `registry:0x038000`. Ligne du journal :
+  `devmgr: 00:03.0 given to class 02.00.00, msi-x` (au lieu de
+  `given to mask 00000004`).
+- **L4, l'inventaire lisait le matériel.** `quartz-inventory` tenait
+  `acpi` et `device-root` et parcourait lui-même les tables et l'ECAM. Il
+  ne tient plus **aucune capacité matérielle** :
+  `caps = [receive, registry:0x1000000, log]`, `after = [devmgr]`. Il ne
+  dépend plus de `quartz-pci` ni de `basalte-acpi`.
+- `quartz_wire::registry` : demande `OP_LIST` (4), réservée au droit
+  `RIGHT_LIST` : fonction PCI d'un rang (adresse, classe, fabricant,
+  périphérique ; 64 au plus), signature de la table ACPI d'un rang (64 au
+  plus), nombre de processeurs logiques (4 096 au plus). Elle ne confie
+  aucune poignée et ne met rien en service ; un pilote qui la demande est
+  refusé. Clients `registry::function`, `table`, `processors`, qui
+  refusent un mot hors de sa largeur, un nombre hors borne, un mot de
+  trop, une poignée jointe. `Registry::push` prend une `Function`
+  (adresse, classe, fabricant, périphérique) ; `Registry::table` et
+  `Registry::processors` inscrivent le reste.
+- `quartz-devmgr` inscrit les tables de la copie ACPI et compte les
+  processeurs de la MADT (code repris de l'inventaire) ; il reste le seul
+  à tenir `acpi`, `device-root`, `dma` et `irq-root`.
+- Le catalogue de l'inventaire est le même à l'octet (scénario `entrees` :
+  pont hôte `8086:29c0`, `threads = 1`, table `MCFG`).
+- **Relecture de `quartz-wire`** (tailles reçues bornées, aucune panique
+  sur un message hostile). Un défaut réel :
+  `frames::Client::scan_state` rendait le nombre de réseaux annoncé par le
+  pilote Wi-Fi sans le borner (jusqu'à 2⁶⁴ − 1 ; essai rouge d'abord,
+  `the_number_of_networks_found_is_bounded`). `wifi::NETWORKS_MAX` (64,
+  la borne du pilote) : le client refuse une annonce qui la dépasse
+  (`Malformed`) et ne demande pas un rang au-delà, le serveur n'annonce
+  pas davantage ; le service Wi-Fi vérifie à la compilation que sa table
+  tient dans la borne. Rien d'autre à corriger : détail au rapport.
+- Témoin : il tient le droit du pilote Wi-Fi (`registry:0x028000`) dans
+  tous les manifestes d'essai et vérifie qu'il n'obtient ni la carte
+  filaire, ni xHCI, ni NVMe, ni l'affichage, ni le pont hôte (deux rangs
+  chacun), rien à prendre ni à décrire à aucune des 256 adresses du bus 0,
+  et pas la liste du matériel
+  (`witness: registry denies what the right does not allow`).
+- Essais : `tests/registre.rs` passe de 13 à 19 essais (classe exacte,
+  filaire et Wi-Fi séparés, anciens masques, liste, réponses hostiles à
+  la liste) ; `tests/wifi.rs`, un essai. Mutants de `quartz-wire` : les 9
+  du masque remplacés par 35 (448 joués dans la porte, tous tués). Mutants de
+  services : deux repris, six ajoutés, les dix du gestionnaire rejoués et tués (droit
+  élargi à la classe de base joué sur `reseau`, liste lue par un pilote,
+  fabricant faux, tables et processeurs jamais inscrits, fonctions jamais
+  rangées) ; `QUARTZ_MUTANT_DERNIER` borne la campagne.
+- **Basalte épinglé à 0.28.0** (`b77e720`, audit de l'ABI ; avant :
+  0.22.0, `4cc14b6`). Le noyau refuse désormais une projection lisible,
+  inscriptible et exécutable à la fois, et `memory_attach` n'ouvre la
+  mémoire au périphérique en écriture que si la poignée porte `WRITE`.
+  Relu dans Quartz : aucun service ne projette une mémoire exécutable
+  (toutes les projections sont en lecture et écriture, ou en lecture) ; le
+  seul appel à `memory_attach` est celui du gestionnaire, sur une part de
+  l'arène dérivée avec lire, écrire, projeter et DMA. Rien à corriger ;
+  tous les scénarios rejoués sur ce noyau.
+- **Limites.** Le droit est une classe, pas un fabricant : le pilote
+  Wi-Fi peut encore réclamer une carte Wi-Fi d'une autre puce (il la
+  reconnaît à ses registres et la laisse). Deux services à la même
+  étiquette sont le même demandeur. La mort du gestionnaire pendant la
+  lecture de l'inventaire n'est pas jouée en scénario. Rien sur matériel
+  réel ; la carte Wi-Fi réelle n'a pas été essayée.
+
 ## 0.32.0 — 2026-12-19 · « Le pilote meurt, l'écran reste »
 
 - `quartz-gpud` : fonctionnalité `essai-mort` (jamais livrée, marquée

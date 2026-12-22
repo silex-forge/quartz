@@ -4,12 +4,14 @@
 //! donne le droit d'appeler les pilotes, dans cet ordre :
 //!
 //! ```text
-//! caps = [endpoint:ps2, endpoint:fb, endpoint:inventory, endpoint:xhci, registry:0x8, endpoint:disk]
+//! caps = [endpoint:ps2, endpoint:fb, endpoint:inventory, endpoint:xhci, registry:0x028000, endpoint:disk]
 //! ```
 //!
-//! Le dernier est un point d'appel vers le gestionnaire de périphériques
-//! dont le masque ne permet que l'affichage : le témoin vérifie qu'il n'en
-//! obtient ni un contrôleur USB, ni rien d'une fonction qu'il ne tient pas.
+//! `registry:0x028000` est un point d'appel vers le gestionnaire de
+//! périphériques avec le droit du pilote Wi-Fi (la classe 02.80.00, et
+//! elle seule) : le témoin vérifie qu'il n'en obtient ni la carte filaire,
+//! ni un contrôleur USB, ni un disque, ni rien d'une fonction qu'il ne
+//! tient pas, ni la liste du matériel.
 //! Du disque il ne tient que le relais de lecture seule ([`disk`]).
 //! Construit avec `reseau`, il tient aussi le point d'appel du pilote de
 //! la carte réseau et y fait passer une requête ARP (`net`).
@@ -302,36 +304,52 @@ fn list_inventory(endpoint: u64, name: &[u8]) {
         .say();
 }
 
-/// Le gestionnaire de périphériques ne confie rien hors du masque du
-/// manifeste : ici l'affichage seul, et le témoin demande de l'USB.
+/// Le gestionnaire de périphériques ne confie rien hors du droit du
+/// manifeste : ici celui du pilote Wi-Fi (classe 02.80.00), et le témoin
+/// demande la carte filaire, de l'USB, un disque, un affichage.
 fn registry_bounds(buffer: &mut Buffer) {
     let mut link = ScreenLink {
         endpoint: REGISTRY,
         buffer,
     };
     let denied = registry::Error::Refused(registry::STATUS_DENIED);
-    // Un contrôleur xHCI, que le pilote tient déjà quand il y en a un, et
-    // le pont hôte, que personne ne tient : ni l'un ni l'autre n'est de
-    // l'affichage.
-    for class in [0x0C_03_30, 0x06_00_00] {
-        if registry::claim(&mut link, class, 0, 1) != Err(denied) {
-            fail(b"registry gave a class outside the mask");
+    // Une carte Ethernet (celle du pilote filaire, quand le scénario en
+    // pose une), un contrôleur xHCI et un contrôleur NVMe, que leurs
+    // pilotes tiennent déjà, un affichage, et le pont hôte, que personne
+    // ne tient : rien de cela n'est de sa classe.
+    for class in [0x02_00_00, 0x0C_03_30, 0x01_08_02, 0x03_80_00, 0x06_00_00] {
+        for rank in 0..2 {
+            if registry::claim(&mut link, class, rank, 1) != Err(denied) {
+                fail(b"registry gave a class outside the right");
+            }
         }
     }
-    // Une fonction qu'il n'a pas réclamée, à l'adresse où les scénarios
-    // posent le contrôleur xHCI (00:03.0) : rien à prendre.
-    let forged = Claim {
-        address: 0x0018,
-        interrupt: Interrupt::MsiX,
-        registers: 0x4000,
-        dma_pages: 1,
-    };
-    for what in [What::Registers, What::Dma, What::Interrupt] {
-        if registry::take(&mut link, &forged, what) != Err(denied) {
-            fail(b"registry gave a function to one who does not hold it");
+    // Une fonction qu'il n'a pas réclamée : rien à prendre, à aucune
+    // adresse du bus 0, où les scénarios posent tous leurs contrôleurs.
+    for address in 0..=0xFF {
+        let forged = Claim {
+            address,
+            interrupt: Interrupt::MsiX,
+            registers: 0x4000,
+            dma_pages: 1,
+        };
+        for what in [What::Registers, What::Dma, What::Interrupt] {
+            if registry::take(&mut link, &forged, what) != Err(denied) {
+                fail(b"registry gave a function to one who does not hold it");
+            }
+        }
+        if registry::virtio(&mut link, &forged) != Err(denied) {
+            fail(b"registry described a function to one who does not hold it");
         }
     }
-    say(b"witness: registry denies what the mask does not allow\n");
+    // La liste du matériel est à l'inventaire seul.
+    if registry::function(&mut link, 0) != Err(denied)
+        || registry::table(&mut link, 0) != Err(denied)
+        || registry::processors(&mut link) != Err(denied)
+    {
+        fail(b"registry listed the hardware to a driver");
+    }
+    say(b"witness: registry denies what the right does not allow\n");
 }
 
 // Le point d'entrée que `basalte-sys` appelle doit garder son nom, et le

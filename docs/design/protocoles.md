@@ -239,9 +239,12 @@ refus d'un second client reste prouvé sur l'hôte seulement.
 
 Ce que la machine contient, en lecture seule, pour une application qui
 l'affiche. Le pilote [`quartz-inventory`](../../services/inventory/src/main.rs)
-(`caps = [receive, acpi, device-root]`) dresse son catalogue une fois, au
-démarrage ; le client déclare `endpoint:inventory`. Le pilote ne retient
-rien de ses appelants : plusieurs clients peuvent lire.
+(`caps = [receive, registry:0x1000000, log]`, `after = [devmgr]`) dresse
+son catalogue une fois, au démarrage ; le client déclare
+`endpoint:inventory`. Le pilote ne retient rien de ses appelants :
+plusieurs clients peuvent lire. Depuis la 0.33.0 il ne tient **aucune
+capacité matérielle** : processeurs logiques, tables ACPI et fonctions PCI
+lui sont dits par le gestionnaire de périphériques (§5, « lister »).
 
 | Opération | Mots de la demande | Réponse |
 |---|---|---|
@@ -303,23 +306,62 @@ for index in 0..quartz_wire::inventory::count(&mut link)? {
 **Limites.** Le catalogue est celui du démarrage : un périphérique
 branché ensuite n'y entre pas. Le parcours PCI part du bus 0 du segment 0
 et suit les ponts : les bus d'un second pont hôte ne sont pas vus. Le
-service tient encore `acpi` et `device-root` entières (écart restant, dit
-en §5) ; il n'y lit que des pages ECAM et n'écrit rien.
+gestionnaire nomme 64 fonctions et 64 tables au plus : le reste ne paraît
+pas. Sans la capacité `registry:0x1000000`, le service démarre et le dit
+(`inventory: no registry capability`) : ni processeurs logiques, ni
+tables, ni fonctions PCI dans son catalogue.
 
 ## 5. Gestionnaire de périphériques (`quartz_wire::registry`, étiquette `0x5152_0001`)
 
 Depuis 0.16.0 un pilote PCI ne tient plus aucune racine du matériel.
 `quartz-devmgr`, section **`[devmgr]`** du manifeste (le nom est fixé par
 Basalte), est le seul à tenir `acpi`, `device-root`, `dma` et `irq-root`.
-Un pilote déclare `registry:<masque>` : Basalte lui donne un point d'appel
-vers `devmgr` dont le badge est ce masque, posé par `init` et
-infalsifiable. Le bit *n* du masque permet la classe de base PCI *n*
-(`0x1000` : bus série, donc USB ; `0x2` : stockage).
+Un service déclare `registry:<droit>` : Basalte lui donne un point d'appel
+vers `devmgr` dont le badge est ce droit, posé par `init` et
+infalsifiable. Depuis la 0.33.0 le droit est l'un des deux que voici, et
+toute autre étiquette n'obtient que l'état 3 (refusé) :
+
+| Droit | Valeur | Ce qu'il permet |
+|---|---|---|
+| une classe exacte | `base << 16 \| sous-classe << 8 \| interface`, de 1 à `0xFFFFFF` | réclamer les fonctions de cette classe-là, et prendre ce qu'on a réclamé |
+| lister (`RIGHT_LIST`) | `0x1000000` | lire la liste du matériel ; ne réclame rien, ne reçoit aucune poignée |
+
+| Service | Droit | Classe |
+|---|---|---|
+| `quartz-xhcid` | `registry:0x0c0330` | xHCI |
+| `quartz-nvmed` | `registry:0x010802` | NVMe |
+| `quartz-netd` | `registry:0x020000` | Ethernet |
+| `quartz-wifid` | `registry:0x028000` | réseau « autre » (Wi-Fi) |
+| `quartz-gpud` | `registry:0x038000` | affichage « autre » |
+| `quartz-inventory` | `registry:0x1000000` | — (lister) |
+
+Jusqu'à la 0.32.0 le droit était un masque, un bit par classe de base :
+le pilote filaire et le pilote Wi-Fi tenaient tous deux `0x4`, chacun
+pouvait réclamer la carte de l'autre et, le registre reconnaissant le
+tenant à son étiquette, en prendre les registres et la mémoire DMA
+(constat L3 de l'audit de l'assemblage du 2026-12-19). Un manifeste resté
+aux masques (`0x4`, `0x1000`…) n'ouvre plus rien : ses pilotes disent
+qu'ils n'ont pas de contrôleur.
 
 | Appel | Mots | Réponse |
 |---|---|---|
 | réclamer (1) | `[1, classe sur 24 bits, rang, pages DMA]` | `[0, adresse \| interruption << 16, octets des registres, pages DMA]` ; `[2, 0, 0, 0]` : aucune fonction de cette classe à ce rang |
 | prendre (2) | `[2, adresse, quoi, 0]` | `[0, octets, 0, 0]` et **une** poignée |
+| lister (4) | `[4, quoi, rang, 0]` | `[0, mot, mot, 0]` ; `[2, 0, 0, 0]` au-delà de la dernière ligne |
+
+« Lister » (0.33.0, droit `0x1000000` seulement) lit ce que le
+gestionnaire a trouvé au démarrage, sans rien mettre en service :
+
+| `quoi` | Mots de la réponse |
+|---|---|
+| 1, fonction PCI de ce rang (64 au plus) | `adresse \| classe << 16`, puis `fabricant \| périphérique << 16` |
+| 2, table ACPI de ce rang (64 au plus) | signature, quatre octets, le premier aux bits bas ; puis 0 |
+| 3, processeurs logiques en service (rang 0) | leur nombre d'après la MADT, 4 096 au plus ; puis 0 ; état 2 sans MADT |
+
+Le client (`registry::function`, `table`, `processors`) refuse un mot qui
+dépasse sa largeur, un nombre de processeurs au-delà de la borne, un mot
+de trop et toute poignée jointe. La signature d'une table vient du
+micrologiciel : `quartz-inventory` en remplace les octets non imprimables.
 
 `adresse` est `bus << 8 | périphérique << 3 | fonction` ; `interruption`
 vaut 0 (aucune : le pilote relit à échéance), 1 (MSI) ou 2 (MSI-X) ;
@@ -327,8 +369,9 @@ vaut 0 (aucune : le pilote relit à échéance), 1 (MSI) ou 2 (MSI-X) ;
 droits lire, écrire, projeter), 2 (la part de l'arène DMA, 512 pages au
 plus, droits lire, écrire, projeter, DMA) ou 3 (l'interruption, droit
 recevoir seul : lier et acquitter). États de refus : 1 requête mal formée,
-3 refusé (classe hors du masque, fonction tenue par un autre masque,
-fonction que l'appelant n'a pas réclamée), 4 arène épuisée ou taille
+3 refusé (étiquette qui n'est pas un droit, classe qui n'est pas celle du
+droit, fonction que l'appelant n'a pas réclamée, liste demandée par un
+pilote), 4 arène épuisée ou taille
 différente de celle de la première réclamation, 5 le matériel n'a pas pu
 être confié.
 
@@ -337,9 +380,10 @@ maîtrise du bus de la fonction, coupe sa ligne héritée, crée un vecteur et
 programme la table MSI-X ou la capacité MSI. Le pilote ne voit donc **ni
 un espace de configuration PCI, ni les registres d'une autre fonction, ni
 la mémoire DMA d'un autre pilote, ni le message MSI** ; il ne choisit pas
-son vecteur. Une fonction appartient au premier masque qui la réclame ;
-le même masque peut la réclamer de nouveau (pilote relancé) et retrouve la
-même part de l'arène, avec une interruption neuve.
+son vecteur. Une fonction appartient au droit de sa classe : son pilote
+peut la réclamer de nouveau (pilote relancé) et retrouve la même part de
+l'arène, avec une interruption neuve. Deux services qui tiendraient la
+même étiquette seraient, pour le registre, le même demandeur.
 
 ```rust
 let claim = registry::claim(&mut link, 0x0C_03_30, 0, PAGES)?;   // Ok(None) : aucun
@@ -371,15 +415,16 @@ configuration.
 
 - **Une carte Ethernet qui n'est pas virtio est réclamée quand même** par
   le pilote virtio-net, le temps de savoir qu'elle ne l'est pas : elle
-  reste à son masque, avec sa part de l'arène, et en service.
+  reste à son droit, avec sa part de l'arène, et en service.
 - **IOMMU (QB-7), depuis la 0.29.0.** La part de l'arène confiée à un
   pilote est ouverte à sa seule fonction (`memory_attach` de Basalte
   0.18.0) : avec une IOMMU Intel, la part borne aussi le matériel. Sans
   IOMMU, un contrôleur qui fait de la DMA écrit où il veut.
-- **Masque par classe de base**, pas par fonction : un pilote dont le
-  masque dit « bus série » peut réclamer tout contrôleur de bus série
-  (USB, mais aussi FireWire, SMBus) qu'un autre n'a pas déjà. Un seul
-  pilote par classe de base aujourd'hui.
+- **Droit par classe exacte**, pas par fabricant ni par fonction : le
+  pilote Wi-Fi peut réclamer toute fonction de classe 02.80.00, même
+  d'une puce qu'il ne sait pas servir (il la reconnaît à ses registres et
+  la laisse), et le pilote virtio-net toute carte Ethernet. Un seul
+  pilote par classe.
 - **Registres : le premier BAR entier.** Une table MSI-X logée dans ce
   BAR reste donc inscriptible par le pilote (c'est le cas du contrôleur
   des scénarios) : il peut perdre sa propre interruption ou faire lever à
@@ -387,16 +432,17 @@ configuration.
   contrôleur qui fait de la DMA le peut aussi) ; il ne peut pas recevoir
   l'interruption d'un autre, le noyau ne livrant un vecteur qu'à qui le
   tient.
-- **Rien n'est repris à un pilote mort** : la fonction reste à son masque
+- **Rien n'est repris à un pilote mort** : la fonction reste à son droit
   et l'arène n'est jamais rendue (512 pages par fonction au plus, 64
   fonctions connues au plus).
 - **Si `devmgr` meurt**, `init` le relance avec un registre vide : les
   pilotes en vie gardent ce qu'ils tiennent, et un pilote relancé ensuite
   reçoit la même part de l'arène seulement si les pilotes réclament dans
   le même ordre qu'avant. Non joué en scénario.
-- **`quartz-inventory` tient encore `acpi` et `device-root`** (lecture de
-  l'ECAM seulement, aucune écriture) : il passera par le gestionnaire
-  quand celui-ci servira l'inventaire.
+- **La liste est celle du démarrage du gestionnaire** : si `devmgr`
+  meurt pendant que `quartz-inventory` la lit, l'appel échoue, le service
+  s'arrête (`inventory: FAILED registry`) et `init` le relance. Non joué
+  en scénario.
 - Parcours PCI du démarrage : pas de branchement à chaud, segment 0 et
   bus du premier pont hôte.
 
@@ -531,7 +577,7 @@ description ne porte pas le drapeau. `link` réalise `block::Link`
 son propre `basalte-sys`.
 
 **Le pilote NVMe** (`quartz-nvmed`, section `[nvme]`,
-`caps = [receive, registry:0x2, log]`, `after = [devmgr]`) réclame au
+`caps = [receive, registry:0x010802, log]`, `after = [devmgr]`) réclame au
 gestionnaire le premier contrôleur de classe `01.08.02`, le met en service
 sans interruption (une commande à la fois, attendue en relisant la file
 des réponses), et sert l'espace de noms 1 : blocs de 512 à 4 096 octets
@@ -608,7 +654,7 @@ while let Some((len, _more)) = client.receive(&mut link)? {
 ```
 
 Le pilote, `quartz-netd` (`services/net`, section `[net]`,
-`caps = [receive, registry:0x4, log]`, `after = [devmgr]`), réclame les
+`caps = [receive, registry:0x020000, log]`, `after = [devmgr]`), réclame les
 cartes de classe `02.00.00` dans l'ordre et garde la première qui est
 virtio moderne. Il négocie l'adresse et l'état du lien (`VIRTIO_NET_F_MAC`,
 `VIRTIO_NET_F_STATUS`) et rien d'autre : ni sommes de contrôle déléguées,
@@ -616,7 +662,7 @@ ni segmentation, ni tampons fusionnés. Il offre 32 tampons de réception et
 16 cases d'émission de 1 536 octets (`quartz-virtio-net`). Au démarrage :
 
 ```text
-devmgr: 00:03.0 given to mask 00000004, msi-x
+devmgr: 00:03.0 given to class 02.00.00, msi-x
 net: virtio-net at 00:03.0, address 52:54:00:12:34:56, link up
 ```
 
@@ -681,7 +727,7 @@ gpu::cursor_move(&mut link, x, y)?;                  // ne compose rien
 ```
 
 Le pilote, `quartz-gpud` (`services/gpu`, section `[gpu]`,
-`caps = [receive, registry:0x8, log]`, `after = [devmgr]`, quota 24 Mio),
+`caps = [receive, registry:0x038000, log]`, `after = [devmgr]`, quota 24 Mio),
 réclame la première fonction `03.80.00` virtio moderne, en reçoit 46 pages
 de l'arène DMA (deux anneaux, 21 cases de commandes de 2 Kio, la liste des
 pages d'une ressource : 8 192 entrées) et négocie l'EDID seulement. L'image
@@ -690,7 +736,7 @@ Basalte 0.22.0) : ses pages, éparses, sont données à la carte en suites
 contiguës. Au démarrage :
 
 ```text
-devmgr: 00:03.0 given to mask 00000008, msi-x
+devmgr: 00:03.0 given to class 03.80.00, msi-x
 gpu: virtio-gpu at 00:03.0, display 1280x800, screen ABC
 gpu: scanout 1280x800 shown, 1000 pages pinned
 ```
@@ -755,8 +801,8 @@ autrement que le pilote. Le témoin, programme d'essai, n'a pas `log`.
 | client tué pendant qu'il fait écrire 1 Mio : écriture menée à son terme et retrouvée dans l'image, réponse sans destinataire, fenêtres défaites par les deux relais, les autres clients servis | `… partition-client-mort` (manifeste `partition-victime`, pilote construit aussi avec `essai-lent`) |
 | identité d'un périphérique USB lue dans 18 octets hostiles ; liste de ce qui est branché, une entrée par port | `crates/quartz-usb/tests/usb.rs`, `crates/quartz-xhci/tests/branches.rs` (6 essais, 1 campagne), `tests/xhci.rs` (nom dit avant le sort, descripteur court) |
 | périphériques USB nommés au journal et servis à l'inventaire, liste à jour au débranchement ; mémoire de la machine | `scripts/essai-pilotes.py … usb` (`xhci: port 5: device 0627:0001 class 00 at 00:03.0`, `witness: usb inventory …`), `… entrees` (`witness: inventory 2 total = 251 MiB`) |
-| registre du gestionnaire : masque, propriété, parts de l'arène, requêtes hostiles | `crates/quartz-wire/tests/registre.rs` (10 essais, 1 campagne) |
-| contrôleur xHCI confié au seul pilote dont le masque le permet ; refusé à un autre masque (« affichage » depuis 0.19.0) ; rien à prendre pour qui ne tient pas la fonction | `scripts/essai-pilotes.py … usb` (lignes `devmgr: … given to mask 00001000` et `witness: registry denies what the mask does not allow`) |
+| registre du gestionnaire : droit par classe exacte, pilote filaire et pilote Wi-Fi séparés, anciens masques sans effet, liste réservée à l'inventaire, parts de l'arène, requêtes et réponses hostiles | `crates/quartz-wire/tests/registre.rs` (18 essais, 1 campagne) |
+| contrôleur xHCI confié au seul pilote dont le droit est sa classe ; refusé au témoin, qui tient le droit du pilote Wi-Fi (0.33.0), comme la carte filaire (`… reseau`), le disque, l'affichage et la liste du matériel ; rien à prendre à aucune adresse du bus 0 pour qui ne tient pas la fonction | `scripts/essai-pilotes.py … usb` (lignes `devmgr: … given to class 0c.03.30` et `witness: registry denies what the right does not allow`) |
 | aucune présence USB annoncée avant la fin de la première passe | `scripts/essai-pilotes.py … usb` (refuse `witness: usb present nothing`) |
 | format des événements, file bornée, abonné unique, présence annoncée, demandes refusées, client sous un pilote hostile, modèle de la file sous appelants hostiles | `crates/quartz-wire/tests/entrees.rs` (26 essais, 3 campagnes) |
 | pilote en vie sans contrôleur, « rien de présent » reçu | `scripts/essai-pilotes.py … sans-controleur` |

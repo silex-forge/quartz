@@ -3,12 +3,12 @@
 //! (`quartz_wire::gpu`).
 //!
 //! ```text
-//! caps = [receive, registry:0x8, log]
+//! caps = [receive, registry:0x038000, log]
 //! ```
 //!
 //! Il ne tient aucune racine du matériel. Il réclame au gestionnaire de
-//! périphériques (classe de base `0x03` permise par le masque du
-//! manifeste) la première fonction d'affichage `03.80.00` qui est virtio
+//! périphériques (le droit du manifeste est cette classe exacte) la
+//! première fonction d'affichage `03.80.00` qui est virtio
 //! moderne, en reçoit le BAR de ses structures et [`PAGES`] pages de
 //! l'arène DMA : les deux anneaux, les cases des commandes, la liste des
 //! pages des ressources. Il ne prend pas d'interruption : il attend la

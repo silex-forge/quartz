@@ -2,12 +2,12 @@
 //! protocole de démarrage, sur les ports racine.
 //!
 //! ```text
-//! caps = [receive, registry:0x1000, log]
+//! caps = [receive, registry:0x0c0330, log]
 //! ```
 //!
 //! Il ne tient aucune racine du matériel. Il réclame au gestionnaire de
-//! périphériques (`quartz_wire::registry`, classe de base `0x0c` permise
-//! par le masque du manifeste) les contrôleurs xHCI (classe `0c.03.30`),
+//! périphériques (`quartz_wire::registry`, le droit du manifeste est
+//! cette classe exacte) les contrôleurs xHCI (classe `0c.03.30`),
 //! [`CONTROLLERS`] au plus, et reçoit pour chacun la mémoire de ses
 //! registres, [`PAGES`] pages de l'arène DMA et une interruption déjà
 //! programmée (MSI-X, sinon MSI ; sans interruption il relit le contrôleur

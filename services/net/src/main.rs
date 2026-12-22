@@ -3,12 +3,12 @@
 //! (`quartz_wire::frames`).
 //!
 //! ```text
-//! caps = [receive, registry:0x4, log]
+//! caps = [receive, registry:0x020000, log]
 //! ```
 //!
 //! Il ne tient aucune racine du matériel. Il réclame au gestionnaire de
-//! périphériques (`quartz_wire::registry`, classe de base `0x02` permise
-//! par le masque du manifeste) les cartes Ethernet (classe `02.00.00`)
+//! périphériques (`quartz_wire::registry`, le droit du manifeste est
+//! cette classe exacte) les cartes Ethernet (classe `02.00.00`)
 //! dans l'ordre, et garde la première qui est virtio moderne : le
 //! gestionnaire lui donne alors le BAR de ses structures et leur place.
 //! Il en reçoit aussi [`PAGES`] pages de l'arène DMA : les deux anneaux et

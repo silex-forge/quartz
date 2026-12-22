@@ -2,12 +2,12 @@
 //! NVMe, servi par le protocole des blocs (`quartz_wire::block`).
 //!
 //! ```text
-//! caps = [receive, registry:0x2, log]
+//! caps = [receive, registry:0x010802, log]
 //! ```
 //!
 //! Il ne tient aucune racine du matériel. Il réclame au gestionnaire de
-//! périphériques (`quartz_wire::registry`, classe de base `0x01` permise
-//! par le masque du manifeste) le premier contrôleur NVMe (classe
+//! périphériques (`quartz_wire::registry`, le droit du manifeste est
+//! cette classe exacte) le premier contrôleur NVMe (classe
 //! `01.08.02`) et en reçoit la mémoire de ses registres et [`PAGES`] pages
 //! de l'arène DMA. Il ne prend pas d'interruption : `quartz-nvme` attend
 //! chaque commande en relisant la file des réponses.

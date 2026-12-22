@@ -20,6 +20,9 @@
 
 /// Octets d'un réseau dans la fenêtre.
 pub const BSS_BYTES: usize = 48;
+/// Réseaux d'un balayage, au plus : un pilote n'en annonce pas davantage,
+/// un client refuse une annonce qui dépasse.
+pub const NETWORKS_MAX: usize = 64;
 /// Octets d'un SSID au plus.
 pub const SSID_MAX: usize = 32;
 /// Octets d'une clé CCMP (clé temporelle de la paire ou du groupe).

@@ -401,10 +401,11 @@ def check_usb(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         machine.expect(r"^witness: usb state lost$")
         machine.expect(r"^witness: usb present keyboard pointer$")
         machine.expect(r"^witness: inventory read, \d+ lines$")
-        # Le gestionnaire a confié le contrôleur au pilote dont le masque
-        # le permet, et l'a refusé au témoin, dont le masque dit stockage.
-        machine.expect(r"^devmgr: [0-9a-f]{2}:[0-9a-f]{2}\.\d given to mask 00001000, ")
-        machine.expect(r"^witness: registry denies what the mask does not allow$")
+        # Le gestionnaire a confié le contrôleur au pilote dont le droit
+        # est sa classe, et l'a refusé au témoin, qui tient le droit du
+        # pilote Wi-Fi.
+        machine.expect(r"^devmgr: [0-9a-f]{2}:[0-9a-f]{2}\.\d given to class 0c\.03\.30, ")
+        machine.expect(r"^witness: registry denies what the right does not allow$")
         check_input(machine, "usb ")
         if interrupt != "polled":
             machine.expect(r"^xhci: interrupts delivered$")
@@ -533,7 +534,7 @@ def check_disk(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
                       devices=("nvme,serial=quartz,drive=disque" + properties,))
     try:
         machine.refused = ["witness: FAILED", "disk: FAILED", "panic"]
-        machine.expect(r"^devmgr: [0-9a-f]{2}:[0-9a-f]{2}\.\d given to mask 00000002, ")
+        machine.expect(r"^devmgr: [0-9a-f]{2}:[0-9a-f]{2}\.\d given to class 01\.08\.02, ")
         # Ce que le pilote dit du disque sans rien de son contenu : c'est
         # ce qu'on lira sur une machine réelle.
         machine.expect(r"^nvme: controller at [0-9a-f]{2}:[0-9a-f]{2}\.\d, QEMU NVMe Ctrl$")
@@ -814,7 +815,7 @@ def check_network(esp: pathlib.Path, work: pathlib.Path) -> int:
                                "mac=52:54:00:12:34:56",))
     try:
         machine.refused = ["witness: FAILED", "net: FAILED", "panic"]
-        machine.expect(r"^devmgr: [0-9a-f]{2}:[0-9a-f]{2}\.\d given to mask 00000004, ")
+        machine.expect(r"^devmgr: [0-9a-f]{2}:[0-9a-f]{2}\.\d given to class 02\.00\.00, ")
         machine.expect(r"^net: virtio-net at [0-9a-f]{2}:[0-9a-f]{2}\.\d, "
                        r"address 52:54:00:12:34:56, link up$")
         machine.expect(r"^witness: network card 52:54:00:12:34:56, link up$")
@@ -858,7 +859,7 @@ def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
             machine.expect(r"^wifi: no wireless card, serving none$")
             print(f"wifi-absente : {firmware.group(1)} ; pas de carte, le pilote le dit et ne sert rien")
             return 0
-        machine.expect(r"^devmgr: [0-9a-f]{2}:[0-9a-f]{2}\.\d given to mask 00000004, ")
+        machine.expect(r"^devmgr: [0-9a-f]{2}:[0-9a-f]{2}\.\d given to class 02\.80\.00, ")
         machine.expect(r"^wifi: card at [0-9a-f]{2}:[0-9a-f]{2}\.\d, 1024 KiB of registers, ")
         found = machine.expect(r"^wifi: RTL8851B, chip version (\d+), analog version (\d+)$")
         machine.expect(r"^wifi: MAC powered on, chip version \d+$")
@@ -1078,7 +1079,7 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
             machine.refused = ["witness: FAILED", "gpu: FAILED", "panic"]
             machine.expect(r"^gpu: no virtio-gpu card, serving none$")
             machine.expect(r"^witness: gpu offers 0x0 caps 0$")
-            machine.expect(r"^witness: registry denies what the mask does not allow$")
+            machine.expect(r"^witness: registry denies what the right does not allow$")
             print("gpu-absente : sans carte, le pilote reste en vie et le dit")
             return 0
         finally:
@@ -1088,14 +1089,14 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     try:
         machine.refused = ["witness: FAILED", "gpu: FAILED", "panic"]
         machine.expect(rf"^fb: screen {width}x{height} ready$")
-        machine.expect(r"^devmgr: 00:03\.0 given to mask 00000008, ")
+        machine.expect(r"^devmgr: 00:03\.0 given to class 03\.80\.00, ")
         machine.expect(rf"^gpu: virtio-gpu at 00:03\.0, display {width}x{height}, screen [A-Z?]{{3}}$")
         machine.expect(rf"^gpu: scanout {width}x{height} shown, \d+ pages pinned$")
         machine.expect(rf"^witness: gpu offers {width}x{height} caps 3$")
         whole = width * height
         machine.expect(rf"^witness: gpu {width}x{height} painted, presented 1 rects {whole} pixels$")
         machine.expect(r"^witness: gpu damage, presented 1 rects 2048 pixels$")
-        machine.expect(r"^witness: registry denies what the mask does not allow$")
+        machine.expect(r"^witness: registry denies what the right does not allow$")
         firmware = machine.screen(work / "gop.ppm")
         card = machine.screen(work / "virtio-gpu.ppm", "gpu0")
         if firmware[:2] != (width, height) or card[:2] != (width, height):
