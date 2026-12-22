@@ -292,6 +292,21 @@ impl Sealed {
         Some(Self { va, bytes })
     }
 
+    /// Projette à `va` l'entrée de l'image de démarrage que donne
+    /// `boot-entry:` : `bytes` octets exactement (la longueur du bloc de
+    /// départ), sur les seules pages de cette entrée. `None` si `bytes`
+    /// est nul, si la mémoire est plus courte, ou si le noyau refuse.
+    #[must_use]
+    pub fn map_entry(handle: u64, va: u64, bytes: u32) -> Option<Self> {
+        let info = handle_info(handle, 0).ok()?;
+        let pages = crate::entry::pages(u64::from(bytes), info.bytes)?;
+        Region::map(handle, va, pages, ACCESS_READ).ok()?;
+        Some(Self {
+            va,
+            bytes: usize::try_from(bytes).ok()?,
+        })
+    }
+
     /// Les octets projetés.
     #[allow(unsafe_code)]
     #[must_use]

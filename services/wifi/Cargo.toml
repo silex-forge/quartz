@@ -21,7 +21,6 @@ bench = false
 essai-arret = []
 
 [dependencies]
-basalte-bootimg = { path = "../../target/basalte/lib/bootimg" }
 basalte-manifest = { path = "../../target/basalte/lib/manifest" }
 basalte-sys = { path = "../../target/basalte/user/sys" }
 quartz-rt = { path = "../rt" }

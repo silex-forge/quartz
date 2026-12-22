@@ -857,6 +857,12 @@ def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         firmware = machine.expect(r"^wifi: (firmware file, \d+ bytes|no firmware in the boot image)$")
         if variant == "wifi-absente":
             machine.expect(r"^wifi: no wireless card, serving none$")
+            # Fichier d'essai de longueur connue (QUARTZ_WIFI_FW_OCTETS) : la
+            # fenêtre de `boot-entry:` donne sa longueur exacte, pas celle de
+            # ses pages ni de l'image.
+            expected = os.environ.get("QUARTZ_WIFI_FW_OCTETS")
+            if expected and firmware.group(1) != f"firmware file, {expected} bytes":
+                raise SystemExit(f"wifi-absente : « {firmware.group(1)} », attendu {expected} octets")
             print(f"wifi-absente : {firmware.group(1)} ; pas de carte, le pilote le dit et ne sert rien")
             return 0
         machine.expect(r"^devmgr: [0-9a-f]{2}:[0-9a-f]{2}\.\d given to class 02\.80\.00, ")

@@ -7,8 +7,9 @@
 //! ```
 //!
 //! Une entrée `data:` est posée telle quelle, sans être un programme : un
-//! service qui tient la capacité `boot-image` la lit (le micrologiciel du
-//! Wi-Fi, lu à l'exécution et jamais copié dans un dépôt). Aucun service
+//! service qui tient la capacité `boot-entry:<nom>` la lit, et elle seule
+//! (le micrologiciel du Wi-Fi, lu à l'exécution et jamais copié dans un
+//! dépôt). Aucun service
 //! ne peut la prendre pour source.
 //!
 //! Le manifeste est validé contre les programmes donnés (une source absente
@@ -116,5 +117,77 @@ fn main() -> ExitCode {
             eprintln!("quartz-image : {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Le calcul des pages d'une entrée de l'image, tel que `quartz-rt` s'en
+/// sert : ses essais ne tournent que sur l'hôte, donc ici.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../rt/src/entry.rs"]
+mod entry;
+
+#[cfg(test)]
+mod tests {
+    //! Les manifestes d'essai du dépôt, relus comme `init` les lira : aucun
+    //! service ne tient l'image de démarrage entière, et le pilote Wi-Fi
+    //! ne tient que l'entrée de son micrologiciel.
+
+    use std::fs;
+    use std::path::Path;
+
+    use basalte_manifest::{Cap, Manifest, entry_tag, text};
+
+    /// Entrée de l'image qui porte le micrologiciel du pilote Wi-Fi.
+    const FIRMWARE_ENTRY: &str = "rtw8851b_fw";
+
+    /// Chaque manifeste de `services/manifests/`, avec son nom.
+    fn manifests() -> Vec<(String, Manifest)> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../manifests");
+        let mut found = Vec::new();
+        for file in fs::read_dir(&dir).expect("répertoire des manifestes") {
+            let path = file.expect("entrée").path();
+            if path.extension().is_some_and(|ext| ext == "silex") {
+                let source = fs::read_to_string(&path).expect("manifeste lisible");
+                let parsed = text::parse(&source).expect("manifeste valide");
+                found.push((path.display().to_string(), parsed));
+            }
+        }
+        assert!(!found.is_empty(), "aucun manifeste trouvé");
+        found
+    }
+
+    #[test]
+    fn no_service_holds_the_whole_boot_image() {
+        for (file, manifest) in manifests() {
+            for service in manifest.services() {
+                assert!(
+                    !service.caps().contains(&Cap::BootImage),
+                    "{file} : le service {} tient boot-image",
+                    service.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_wifi_driver_holds_only_its_firmware_entry() {
+        let mut seen = 0;
+        for (file, manifest) in manifests() {
+            for service in manifest.services().iter().filter(|s| s.name() == "wifi") {
+                seen += 1;
+                let entries: Vec<_> = service
+                    .caps()
+                    .iter()
+                    .filter(|cap| matches!(cap, Cap::BootImage | Cap::BootEntry(_)))
+                    .collect();
+                assert_eq!(
+                    entries,
+                    [&Cap::BootEntry(entry_tag(FIRMWARE_ENTRY))],
+                    "{file} : le pilote Wi-Fi doit tenir boot-entry:{FIRMWARE_ENTRY} et rien d'autre de l'image"
+                );
+            }
+        }
+        assert!(seen > 0, "aucun manifeste ne déclare le pilote Wi-Fi");
     }
 }

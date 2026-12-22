@@ -20,6 +20,7 @@
 
 pub mod block;
 pub mod device;
+mod entry;
 pub mod virtio;
 
 use basalte_abi::{BUFFER_HANDLES, BUFFER_RIGHTS};

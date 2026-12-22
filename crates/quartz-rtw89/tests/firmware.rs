@@ -265,6 +265,28 @@ fn fuzz_parsing_never_panics_and_stays_inside_the_file() {
 }
 
 #[test]
+fn a_truncated_file_never_panics_at_any_length() {
+    // L'entrée de l'image peut être coupée n'importe où : chaque préfixe
+    // d'un fichier valide est refusé ou reste dans ses octets, y compris
+    // le fichier vide.
+    let good = image(&[sec(2, 40), sec(1, 20), sec(9, 8)], 16);
+    let file = multi(&[entry(1, 5, good.clone()), entry(0, 1, good)]);
+    for len in 0..=file.len() {
+        let prefix = &file[..len];
+        let _ = firmware::elements_start(prefix);
+        let Ok(suit) = firmware::select(prefix, 1) else {
+            continue;
+        };
+        assert!(suit.len() <= len);
+        if let Ok(parsed) = Image::parse(suit) {
+            for section in parsed.sections() {
+                assert!(parsed.data(section).len() <= suit.len());
+            }
+        }
+    }
+}
+
+#[test]
 fn elements_start_after_the_last_entry_aligned_on_sixteen() {
     // Table de 16 + 2 × 16 octets, puis 10 et 7 octets : fin à 65, 80.
     let file = multi(&[entry(1, 5, vec![1; 10]), entry(0, 1, vec![2; 7])]);

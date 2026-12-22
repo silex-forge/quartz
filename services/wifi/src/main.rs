@@ -4,7 +4,7 @@
 //! (Realtek, famille `rtw89`), logique portée dans `quartz-rtw89`.
 //!
 //! ```text
-//! caps = [receive, registry:0x028000, log, boot-image]
+//! caps = [receive, registry:0x028000, log, boot-entry:rtw8851b_fw]
 //! ```
 //!
 //! Il ne tient aucune racine du matériel. Il réclame au gestionnaire de
@@ -16,8 +16,8 @@
 //!
 //! Il trouve la carte, lit ses registres, écrit au journal la version de
 //! la puce, allume la MAC, lit l'efuse (adresse MAC, type de façade radio,
-//! réglage du quartz), démarre le micrologiciel lu dans l'image de
-//! démarrage, ouvre la radio (tables BB et RF, calibrations de
+//! réglage du quartz), démarre le micrologiciel lu dans son entrée de
+//! l'image de démarrage, ouvre la radio (tables BB et RF, calibrations de
 //! l'initialisation, canal 1) et déclare une station sans lien. Il sert
 //! ensuite la carte à un seul client par le protocole des trames
 //! (`quartz_wire::frames`, drapeau Wi-Fi) : balayage délégué au
@@ -75,9 +75,10 @@ const DMA_VA: u64 = 376 << 30;
 const REGISTER_PAGES: u64 = 256;
 /// Adresse des registres projetés.
 const REGISTERS_VA: u64 = 372 << 30;
-/// Adresse de l'image de démarrage projetée.
+/// Adresse de l'entrée du micrologiciel projetée.
 const IMAGE_VA: u64 = 380 << 30;
-/// Entrée de l'image qui porte le micrologiciel (`rtw8851b_fw-1.bin`).
+/// Entrée de l'image qui porte le micrologiciel (`rtw8851b_fw-1.bin`) :
+/// le nom que le manifeste donne à `boot-entry:`.
 const FIRMWARE_ENTRY: &str = "rtw8851b_fw";
 /// Code de sortie : appel au noyau refusé.
 const EXIT_KERNEL: u64 = 4;
@@ -870,16 +871,14 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let Some(manager) = manager else {
         fail(b"no registry capability", EXIT_KERNEL)
     };
-    // Le micrologiciel, lu dans l'image de démarrage : jamais copié.
+    // Le micrologiciel, par la seule entrée que le manifeste donne
+    // (`boot-entry:`) : une fenêtre en lecture seule sur ses pages, de sa
+    // longueur exacte, jamais copiée. Aucune autre partie de l'image n'est
+    // demandée ni lue. Entrée absente ou vide : pas de micrologiciel.
     let image = block
-        .handle(Cap::BootImage)
-        .and_then(|handle| Sealed::map(u64::from(handle), IMAGE_VA));
-    let file = image.as_ref().and_then(|image| {
-        let parsed = basalte_bootimg::Image::parse(image.bytes()).ok()?;
-        parsed
-            .find(FIRMWARE_ENTRY)
-            .map(|entry| parsed.bytes(&entry))
-    });
+        .entry(FIRMWARE_ENTRY)
+        .and_then(|grant| Sealed::map_entry(u64::from(grant.handle?), IMAGE_VA, grant.bytes));
+    let file = image.as_ref().map(Sealed::bytes);
     match file {
         Some(file) => Line::new()
             .text(b"wifi: firmware file, ")

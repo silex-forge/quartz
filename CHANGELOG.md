@@ -3,6 +3,36 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.34.0 — 2026-12-22 · « Rien que son entrée »
+
+Le pilote Wi-Fi ne lit plus toute l'image de démarrage (demande de
+l'audit de l'assemblage : l'image peut aussi porter un réseau enregistré
+avec sa phrase de passe). **Rupture de manifeste** pour l'assemblage.
+
+- Basalte épinglé à 0.29.0 (a204be8) : `boot-entry:<entrée>` donne au
+  service une fenêtre en lecture seule sur les seules pages de cette
+  entrée, avec sa longueur exacte dans le bloc de départ.
+- `quartz-wifid` : `caps = [receive, registry:0x028000, log,
+  boot-entry:rtw8851b_fw]` à la place de `boot-image` ; il retrouve la
+  capacité par son entrée (`StartBlock::entry`), jamais par son rang, et
+  lit exactement les octets du fichier (`Sealed::map_entry`, nouvelle,
+  `quartz-rt`). Entrée absente ou vide : « wifi: no firmware in the boot
+  image », arrêt propre comme avant.
+- `scripts/services.sh` : sans `QUARTZ_WIFI_FW`, l'entrée n'existe pas et
+  l'assemblage refuse une capacité sans entrée ; la capacité est retirée
+  d'une copie du manifeste. `QUARTZ_WIFI_FW_OCTETS` : le scénario
+  `wifi-absente` exige alors la longueur exacte dans le journal.
+- Essais (rouges d'abord) : aucun manifeste du dépôt ne donne
+  `boot-image` à un service, et le pilote Wi-Fi ne tient que
+  `boot-entry:rtw8851b_fw` de l'image (`quartz-image`) ; calcul des pages
+  d'une entrée (vide, plus longue que sa mémoire, hors-mesure) ; chaque
+  préfixe d'un fichier de micrologiciel valide est refusé ou reste dans
+  ses octets (`quartz-rtw89`). Aucun autre service ne tenait
+  `boot-image`.
+- Non prouvé sur matériel réel : la carte n'a pas été prêtée ; le
+  chargement du micrologiciel par la nouvelle fenêtre n'est joué que sous
+  QEMU, sans carte, avec un fichier d'essai.
+
 ## 0.33.0 — 2026-12-22 · « À chacun sa classe »
 
 Correction des deux constats de l'audit de l'assemblage du 2026-12-19 qui

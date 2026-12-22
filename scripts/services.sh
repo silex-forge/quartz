@@ -16,7 +16,11 @@
 #
 # QUARTZ_WIFI_FW=<fichier> pose le micrologiciel du Wi-Fi (rtw8851b_fw-1.bin,
 # décompressé, ou .zst décompressé ici par zstd) comme entrée de données
-# `rtw8851b_fw` de l'image. Il n'est jamais copié dans le dépôt.
+# `rtw8851b_fw` de l'image, que le pilote lit par sa capacité
+# `boot-entry:rtw8851b_fw` (Basalte 0.29.0). Il n'est jamais copié dans le
+# dépôt. Sans lui, l'entrée n'existe pas : l'assemblage refuserait la
+# capacité, elle est donc retirée d'une copie du manifeste, et le pilote
+# écrit « no firmware in the boot image ».
 #
 # Commande lourde : sur une machine partagée, à lancer sous un plafond de
 # mémoire.
@@ -54,6 +58,10 @@ if [[ -n "${QUARTZ_WIFI_FW:-}" ]]; then
         ;;
     *) firmware=("data:rtw8851b_fw=$QUARTZ_WIFI_FW") ;;
     esac
+fi
+if [[ ${#firmware[@]} -eq 0 ]]; then
+    sed 's/, boot-entry:rtw8851b_fw\]/]/' "$manifest" >"$work/manifeste.silex"
+    manifest="$work/manifeste.silex"
 fi
 # Deux partitions : `esp`, noyau d'essai (appel de développement permis),
 # et `esp-livre`, noyau livré de `cargo xtask dist`, où un service n'écrit
