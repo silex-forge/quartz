@@ -1,0 +1,173 @@
+//! Les attentes des pilotes : actives pour les microsecondes, en dormant
+//! au-delà, jamais plus de 2 ms d'attente active d'un coup (relecture de
+//! la 0.37.0, M1 : `spin_delay` refuse au-delà, sans attendre).
+#![allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
+
+use quartz_wire::delay::{Clock, Error, PAUSE_MAX_NS, SLEEP_FROM_NS, SPIN_MAX_NS, pause};
+
+/// L'horloge de Basalte, réduite à ce qui compte : `spin_delay` refuse
+/// au-delà de 2 ms sans attendre, un sommeil peut finir tôt.
+struct Basalte {
+    now: u64,
+    spun: u64,
+    slept: u64,
+    longest_spin: u64,
+    /// Un sommeil sur deux finit à mi-chemin (réveil tôt).
+    early: bool,
+    turn: bool,
+    broken: bool,
+}
+
+impl Basalte {
+    fn new() -> Self {
+        Self {
+            now: 1_000,
+            spun: 0,
+            slept: 0,
+            longest_spin: 0,
+            early: false,
+            turn: false,
+            broken: false,
+        }
+    }
+}
+
+impl Clock for Basalte {
+    type Error = &'static str;
+    fn now(&mut self) -> Result<u64, Self::Error> {
+        if self.broken {
+            Err("horloge")
+        } else {
+            Ok(self.now)
+        }
+    }
+    fn spin(&mut self, ns: u64) -> Result<(), Self::Error> {
+        if ns > SPIN_MAX_NS {
+            return Err("refusé sans attendre");
+        }
+        self.now += ns;
+        self.spun += ns;
+        self.longest_spin = self.longest_spin.max(ns);
+        Ok(())
+    }
+    fn sleep_until(&mut self, deadline: u64) -> Result<(), Self::Error> {
+        let target = if self.early && {
+            self.turn = !self.turn;
+            self.turn
+        } {
+            self.now + (deadline.saturating_sub(self.now)) / 2
+        } else {
+            deadline
+        };
+        self.slept += target.saturating_sub(self.now);
+        self.now = self.now.max(target);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_short_pause_spins_for_its_whole_length() {
+    let mut clock = Basalte::new();
+    assert_eq!(pause(&mut clock, 10_000), Ok(10_000));
+    assert_eq!((clock.spun, clock.slept, clock.now), (10_000, 0, 11_000));
+}
+
+#[test]
+fn a_long_pause_lasts_its_length_and_sleeps_instead_of_spinning() {
+    // Le repos de 25 ms entre deux réveils de la carte Intel.
+    let mut clock = Basalte::new();
+    assert_eq!(pause(&mut clock, 25_000_000), Ok(25_000_000));
+    assert!(clock.now - 1_000 >= 25_000_000, "{} ns", clock.now - 1_000);
+    assert_eq!(clock.spun, 0);
+    assert!(clock.longest_spin <= SPIN_MAX_NS);
+    // Les 50 ms d'une attente du pilote Realtek.
+    let mut clock = Basalte::new();
+    pause(&mut clock, 50_000_000).unwrap();
+    assert!(clock.now - 1_000 >= 50_000_000);
+    assert_eq!(clock.spun, 0);
+}
+
+#[test]
+fn a_sleep_that_ends_early_is_finished_without_spinning_long() {
+    let mut clock = Basalte::new();
+    clock.early = true;
+    pause(&mut clock, 25_000_000).unwrap();
+    assert!(clock.now - 1_000 >= 25_000_000);
+    // Le reste sous le seuil se finit en attente active, jamais au-delà.
+    assert!(clock.spun <= SLEEP_FROM_NS, "{} ns actifs", clock.spun);
+    assert!(clock.longest_spin <= SPIN_MAX_NS);
+}
+
+#[test]
+fn every_length_is_waited_at_least_and_never_spins_more_than_the_kernel_allows() {
+    for ns in [
+        0,
+        1,
+        999,
+        SLEEP_FROM_NS - 1,
+        SLEEP_FROM_NS,
+        SLEEP_FROM_NS + 1,
+        SPIN_MAX_NS,
+        SPIN_MAX_NS + 1,
+        3_000_000,
+        150_000_000,
+        2_200_000_000,
+    ] {
+        for early in [false, true] {
+            let mut clock = Basalte::new();
+            clock.early = early;
+            let waited = pause(&mut clock, ns).unwrap();
+            assert!(clock.now - 1_000 >= ns, "{ns} ns");
+            assert_eq!(waited, clock.now - 1_000, "{ns} ns : durée rendue");
+            assert!(clock.longest_spin <= SPIN_MAX_NS, "{ns} ns");
+            assert!(
+                clock.spun <= SLEEP_FROM_NS.max(ns.min(SLEEP_FROM_NS)),
+                "{ns} ns : {} actifs",
+                clock.spun
+            );
+        }
+    }
+}
+
+#[test]
+fn a_sleep_that_ends_late_says_how_long_it_really_took() {
+    // L'horloge à 1 000 Hz : le sommeil finit à la milliseconde suivante.
+    struct Ticks(u64);
+    impl Clock for Ticks {
+        type Error = ();
+        fn now(&mut self) -> Result<u64, ()> {
+            Ok(self.0)
+        }
+        fn spin(&mut self, ns: u64) -> Result<(), ()> {
+            self.0 += ns;
+            Ok(())
+        }
+        fn sleep_until(&mut self, deadline: u64) -> Result<(), ()> {
+            self.0 = deadline.div_ceil(1_000_000) * 1_000_000 + 1_000_000;
+            Ok(())
+        }
+    }
+    let mut clock = Ticks(300_000);
+    assert_eq!(pause(&mut clock, 1_000_000), Ok(2_700_000));
+}
+
+#[test]
+fn a_clock_error_is_returned_not_swallowed() {
+    let mut clock = Basalte::new();
+    clock.broken = true;
+    assert_eq!(pause(&mut clock, 25_000_000), Err(Error::Clock("horloge")));
+}
+
+#[test]
+fn a_pause_beyond_a_minute_is_refused_without_waiting() {
+    // Relecture du correctif : une durée proche de `u64::MAX` saturait
+    // l'échéance en « aucune échéance ».
+    for ns in [PAUSE_MAX_NS + 1, u64::MAX - 1, u64::MAX] {
+        let mut clock = Basalte::new();
+        assert_eq!(pause(&mut clock, ns), Err(Error::TooLong), "{ns} ns");
+        assert_eq!(clock.now, 1_000, "{ns} ns : rien attendu");
+    }
+    let mut clock = Basalte::new();
+    assert_eq!(pause(&mut clock, PAUSE_MAX_NS), Ok(PAUSE_MAX_NS));
+    assert_eq!(PAUSE_MAX_NS, 60_000_000_000);
+}

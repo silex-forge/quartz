@@ -149,7 +149,11 @@ pub fn reset(transport: &mut Transport, common: &mut Mmio) -> bool {
         match transport.poll_reset(common) {
             Ok(true) => return true,
             Ok(false) => {
-                let _ = spin_delay(PAUSE_NS);
+                // Une attente refusée raccourcirait le délai : pas de
+                // remise à zéro conclue trop tôt.
+                if spin_delay(PAUSE_NS).is_err() {
+                    return false;
+                }
             }
             Err(_) => return false,
         }

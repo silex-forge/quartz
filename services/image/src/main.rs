@@ -275,7 +275,7 @@ mod tests {
     #[test]
     fn the_chip_table_is_exactly_the_policy() {
         // Toute la table, droit par droit et couple par couple : la puce du
-        // pilote Wi-Fi, et la carte Ethernet que le témoin du scénario
+        // pilote Wi-Fi, celle du pilote Wi-Fi d'Intel, et la carte Ethernet que le témoin du scénario
         // reseau réclame sous un droit par puce pour s'en voir refuser une
         // autre.
         let table = chip_table();
@@ -294,6 +294,7 @@ mod tests {
                         device: 0x8168
                     }]
                 ),
+                (INTEL_WIFI_RIGHT, vec![AX211]),
             ]
         );
     }
@@ -347,6 +348,42 @@ mod tests {
             1,
             "un manifeste déclare le pilote Wi-Fi"
         );
+    }
+
+    /// Le droit du pilote Wi-Fi d'Intel : la puce 3 de la classe 02.80.00.
+    const INTEL_WIFI_RIGHT: u32 = 0x0302_8000;
+    /// L'AX211 CNVi.
+    const AX211: Chip = Chip {
+        vendor: 0x8086,
+        device: 0x7E40,
+    };
+
+    #[test]
+    fn the_intel_wifi_driver_is_restricted_to_its_chip() {
+        let table = chip_table();
+        for (file, right) in rights_of("iwl") {
+            assert_eq!(right, INTEL_WIFI_RIGHT, "{file}");
+        }
+        assert_eq!(table.list(INTEL_WIFI_RIGHT), Some(&[AX211][..]));
+        // Le seul droit qui ouvre l'AX211 est le sien, et il n'ouvre pas la
+        // RTL8851BE.
+        let openers: Vec<u32> = table
+            .rights()
+            .filter(|right| table.allows(*right, AX211.vendor, AX211.device))
+            .collect();
+        assert_eq!(openers, vec![INTEL_WIFI_RIGHT]);
+        assert!(!table.allows(INTEL_WIFI_RIGHT, RTL8851BE.vendor, RTL8851BE.device));
+        // Aucun autre service ne tient ce droit.
+        for (file, manifest) in manifests() {
+            for service in manifest.services() {
+                let holds = service.caps().iter().any(
+                    |cap| matches!(*cap, Cap::Registry(_, right) if right == INTEL_WIFI_RIGHT),
+                );
+                if holds {
+                    assert_eq!(service.name(), "iwl", "{file}");
+                }
+            }
+        }
     }
 
     #[test]

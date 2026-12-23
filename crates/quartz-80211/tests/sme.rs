@@ -1,8 +1,9 @@
+// SPDX-License-Identifier: BSD-3-Clause
 //! La conduite de l'association : authentification ouverte puis
 //! association, avec les délais et les essais de mac80211.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
-use quartz_rtw89::sme::{
+use quartz_80211::sme::{
     ASSOC_TIMEOUT_MS, AUTH_TIMEOUT_MS, MAX_TRIES, Sme, State, Step, Target, Why,
 };
 

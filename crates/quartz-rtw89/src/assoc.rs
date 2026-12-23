@@ -40,6 +40,24 @@ use crate::port::{self, NetType};
 use crate::station::{self, Buffer, Link};
 use crate::{Dma, Error, Host};
 
+/// Capacités HT d'une station 1x1 en 20 MHz : `rtw89_init_ht_cap` pour
+/// un flux (LDPC, SGI 20, STBC en émission et sur un flux en réception,
+/// A-MSDU de 7935 octets, DSSS/CCK 40, A-MPDU de 64 Kio sans densité,
+/// MCS 0-7 et 32, 150 Mbit/s), que mac80211 réduit à 20 MHz (sans
+/// `SUP_WIDTH_20_40` ni `SGI_40`) avec le SMPS désactivé
+/// (`ieee80211_add_ht_ie`). Donné à [`quartz_80211::wlan::assoc_request`].
+pub const HT_CAP: [u8; 28] = [
+    45, 26, // élément 45, 26 octets
+    0xAD, 0x19, // capacités 0x19AD
+    0x03, // facteur A-MPDU 3 (64 Kio), densité 0
+    0xFF, 0, 0, 0, 0x01, 0, 0, 0, 0, 0, // masque MCS en réception
+    150, 0, // 150 Mbit/s au plus
+    0x01, 0, 0, 0, // MCS d'émission définis
+    0, 0, // capacités étendues
+    0, 0, 0, 0, // formation de faisceau
+    0, // sélection d'antenne
+];
+
 /// Le macid de la station, le seul de ce pilote.
 pub const MACID: u8 = 0;
 /// `RTW89_SEC_KEY_TYPE_CCMP128`, à mettre dans `SEC_TYPE` du descripteur

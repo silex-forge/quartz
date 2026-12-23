@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (C) 2005-2015, 2018-2026 Intel Corporation
+// Copyright (C) 2013-2015 Intel Mobile Communications GmbH
+// Copyright (C) 2015-2017 Intel Deutschland GmbH
+// Portage en Rust de parties du pilote iwlwifi de Linux
+// (drivers/net/wireless/intel/iwlwifi, Linux v7.4, commit
+// 87b69755cfd30f028f8f8822a7f1ea88036f7d88), fichiers sous
+// « GPL-2.0 OR BSD-3-Clause », pris ici sous BSD-3-Clause.
+//! Logique pure du pilote Wi-Fi de la carte Intel AX211 (CNVi, PCI
+//! `8086:7e40`) : MAC « ma » intégrée au PCH, radio compagnon « gf ».
+//!
+//! La crate ne touche à rien : le pilote lui donne un [`Host`], qui lit et
+//! écrit les registres du BAR 0 et attend. Elle se teste sur l'hôte,
+//! contre une carte simulée.
+//!
+//! Ce qu'elle sait faire (jalon J1) :
+//! - [`ident`] : prendre la carte à la plateforme, réveiller la MAC, lire
+//!   la MAC, la radio et le CRF, et nommer le micrologiciel qui leur va
+//!   (`iwl_pci_probe`, `iwl_drv_get_fwname_pre`).
+//!
+//! La carte est tenue pour **hostile** : toute attente est bornée, et un
+//! registre tout à un dit qu'il n'y a plus de carte.
+#![no_std]
+#![forbid(unsafe_code)]
+
+pub mod csr;
+pub mod ident;
+
+/// Fabricant Intel.
+pub const VENDOR_INTEL: u16 = 0x8086;
+/// La carte AX211 CNVi des PCH récents (`IWL_PCI_DEVICE(0x7E40, …)`).
+pub const DEVICE_AX211: u16 = 0x7E40;
+
+/// Ce que le pilote donne à la logique : les registres du BAR 0 et le
+/// temps.
+pub trait Host {
+    /// Registre de 32 bits à `offset` (aligné sur 4) ; tout à un hors du BAR.
+    fn read32(&mut self, offset: u32) -> u32;
+    /// Écrit le registre de 32 bits à `offset` ; rien hors du BAR.
+    fn write32(&mut self, offset: u32, value: u32);
+    /// Attend au moins `microseconds` microsecondes, et rend la durée
+    /// réellement attendue, en µs : un sommeil finit après son échéance.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Clock`] si l'attente n'a pas pu se faire : l'identification
+    /// s'arrête, plutôt que de conclure trop tôt à un délai dépassé.
+    fn pause(&mut self, microseconds: u32) -> Result<u32, Error>;
+}
+
+/// Pourquoi la carte ne sert pas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// Registres tout à un : pas de carte derrière ce BAR.
+    Absent,
+    /// La carte n'a pas répondu dans le temps permis.
+    Timeout,
+    /// Une MAC, une radio ou un CRF que ce pilote ne sert pas.
+    Unsupported,
+    /// Le système a refusé une attente.
+    Clock,
+}

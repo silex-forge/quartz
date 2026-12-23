@@ -33,10 +33,8 @@
 //! - [`assoc`] : rejoindre un BSS, s'y associer, le quitter, et les clés
 //!   CCMP chiffrées par la carte ;
 //! - [`tx`] : émission par l'hôte (anneaux ACH0 et CH8, rapports de
-//!   libération) ; [`wlan`] : trames 802.11 de connexion et passage
-//!   802.11 ↔ 802.3 ;
-//! - [`sme`] : conduite de l'authentification et de l'association
-//!   (délais et essais de mac80211), écrite pour Silex ;
+//!   libération) ; les trames 802.11, les balises et la conduite de
+//!   l'association, communes aux pilotes, sont dans `quartz-80211` ;
 //! - [`txpwr`] : puissance d'émission (par débit, limites réglementaires,
 //!   forme du spectre, référence, ajustements d'usine) ;
 //! - [`sch`] : ordonnanceur d'émission arrêté et repris par les registres
@@ -76,13 +74,11 @@ mod rfk_tables;
 pub mod rx;
 pub mod scan;
 pub mod sch;
-pub mod sme;
 pub mod station;
 pub mod tables;
 pub mod tssi;
 pub mod tx;
 pub mod txpwr;
-pub mod wlan;
 pub mod xtal;
 
 /// Ce que le pilote donne à la logique : les registres de la carte.
@@ -119,6 +115,15 @@ pub enum Error {
     /// Le micrologiciel téléchargé a été refusé par la puce, avec l'état
     /// qu'elle donne (2 : somme de contrôle, 3 : sécurité, 4 : version).
     Rejected(u8),
+}
+
+impl From<quartz_80211::Error> for Error {
+    fn from(error: quartz_80211::Error) -> Self {
+        match error {
+            quartz_80211::Error::Corrupt => Self::Corrupt,
+            quartz_80211::Error::Unsupported => Self::Unsupported,
+        }
+    }
 }
 
 /// La mémoire DMA que le pilote donne à la logique : contiguë, vue par la

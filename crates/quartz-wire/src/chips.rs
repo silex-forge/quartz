@@ -235,6 +235,25 @@ impl Chips {
         self.list(right).is_some()
     }
 
+    /// Vrai si un droit par puce de la classe `class` nomme la puce
+    /// `vendor:device` : la carte lui est réservée, le droit de la classe
+    /// nue ne la reçoit pas (relecture de la 0.37.0).
+    #[must_use]
+    pub fn reserves(&self, class: u32, vendor: u16, device: u16) -> bool {
+        let chip = Chip { vendor, device };
+        self.entries
+            .get(..self.count)
+            .unwrap_or(&[])
+            .iter()
+            .filter(|entry| entry.right & 0xFF_FFFF == class)
+            .any(|entry| {
+                entry
+                    .chips
+                    .get(..entry.count)
+                    .is_some_and(|list| list.contains(&chip))
+            })
+    }
+
     /// Vrai si la liste du droit `right` nomme la puce `vendor:device`.
     #[must_use]
     pub fn allows(&self, right: u32, vendor: u16, device: u16) -> bool {

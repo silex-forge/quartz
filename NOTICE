@@ -3,8 +3,8 @@ Copyright (c) les auteurs de Quartz — MIT OR Apache-2.0
 (voir LICENSE-MIT et LICENSE-APACHE)
 
 Quartz est le projet des pilotes en espace utilisateur du système Silex. Hors
-de la crate quartz-rtw89 et du service quartz-wifid (ci-dessous), il
-ne copie aucun code tiers et n'a aucune dépendance tierce. Le contrôle
+des crates quartz-rtw89, quartz-80211 et quartz-iwlwifi et des services
+quartz-wifid et quartz-iwld (ci-dessous), il ne copie aucun code tiers et n'a aucune dépendance tierce. Le contrôle
 « aucun code C » (scripts/aucun-c.py) est repris d'Onyx (même organisation,
 même licence). Le générateur xorshift64* du banc d'essai suit la publication
 de Vigna (« An experimental exploration of Marsaglia's xorshift generators,
@@ -12,9 +12,10 @@ scrambled », 2016). Les normes citées (PCI Local Bus 3.0, PCI Express Base,
 virtio 1.2 d'OASIS, les codes du jeu 2 du clavier IBM PS/2, les usages du
 clavier de l'USB HID) le sont par référence, sans copie.
 
-quartz-rtw89 et quartz-wifid (pilote Wi-Fi RTL8851BE)
+quartz-rtw89, quartz-80211 et quartz-wifid (pilote Wi-Fi RTL8851BE, et la
+partie 802.11 commune aux pilotes Wi-Fi, tirée de quartz-rtw89 à la 0.37.0)
 Copyright(c) 2019-2026 Realtek Corporation — BSD-3-Clause
-(voir crates/quartz-rtw89/LICENSE)
+(voir crates/quartz-rtw89/LICENSE et crates/quartz-80211/LICENSE)
 
 Portage en Rust de parties du pilote rtw89 de Linux
 (drivers/net/wireless/realtek/rtw89 : reg.h, mac.h, mac.c, efuse.c,
@@ -22,3 +23,20 @@ rtw8851b.c, rtw8851b.h, core.c), dont chaque fichier porte
 « SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause » ; ces parties sont
 prises sous BSD-3-Clause. Le micrologiciel binaire de Realtek n'est pas
 distribué par Quartz : il est lu à l'exécution.
+La révision de Linux d'où rtw89 a été porté n'a pas été notée et ne se
+retrouve pas avec certitude ; elle n'est donc pas déclarée.
+
+quartz-iwlwifi et quartz-iwld (pilote Wi-Fi Intel AX211)
+Copyright (C) 2005-2015, 2018-2026 Intel Corporation
+Copyright (C) 2013-2015 Intel Mobile Communications GmbH
+Copyright (C) 2015-2017 Intel Deutschland GmbH — BSD-3-Clause
+(voir crates/quartz-iwlwifi/LICENSE)
+
+Portage en Rust de parties du pilote iwlwifi de Linux v7.4 (commit
+87b69755cfd30f028f8f8822a7f1ea88036f7d88, déclaré dans dependances.toml) :
+drivers/net/wireless/intel/iwlwifi, fichiers iwl-csr.h, iwl-prph.h,
+iwl-config.h, iwl-drv.c, cfg/ax210.c, pcie/trans.c et pcie/drv.c, dont
+chacun porte « SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause » ; ces
+parties sont prises sous BSD-3-Clause. Aucun fichier GPL-2.0 seul n'est lu.
+Les micrologiciels d'Intel (licence binaire d'Intel, linux-firmware) ne sont
+pas distribués par Quartz.

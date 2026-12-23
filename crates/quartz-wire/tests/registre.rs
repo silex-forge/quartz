@@ -177,7 +177,6 @@ fn a_request_that_is_not_exactly_one_of_the_protocol_is_refused() {
         [OP_LIST, 1, 0, 1],
         [OP_CLAIM, 0x100_0000, 0, 8],
         [OP_CLAIM, u64::MAX, 0, 8],
-        [OP_CLAIM, u64::from(XHCI), 0, 0],
         [OP_CLAIM, u64::from(XHCI), 0, DMA_PAGES_MAX + 1],
         [OP_CLAIM, u64::from(XHCI), 0, u64::MAX],
         [OP_TAKE, 0x0018, 0, 0],
@@ -508,6 +507,49 @@ fn a_function_keeps_its_share_of_the_arena() {
 }
 
 #[test]
+fn a_driver_that_needs_no_dma_claims_no_page_of_the_arena() {
+    // Relecture de la 0.37.0 : le pilote Intel, qui n'a pas encore de
+    // micrologiciel à charger, réclame sa carte sans page DMA.
+    let mut registry = machine();
+    assert_eq!(
+        registry.decide(&call(SERIAL, [OP_CLAIM, u64::from(XHCI), 0, 0])),
+        Action::Claim {
+            slot: 0,
+            address: 0x0018
+        }
+    );
+    registry.claimed(0, Interrupt::Msi, 0x1000);
+    // Aucune mémoire DMA à prendre : rien à donner.
+    assert_eq!(
+        registry.decide(&call(SERIAL, [OP_TAKE, 0x0018, What::Dma as u64, 0])),
+        refused(STATUS_NONE)
+    );
+    assert!(matches!(
+        registry.decide(&call(SERIAL, [OP_TAKE, 0x0018, What::Registers as u64, 0])),
+        Action::Take { .. }
+    ));
+    // La même réclamation passe encore ; une part demandée ensuite ne
+    // s'ajoute pas : la taille de la première tient.
+    assert!(matches!(
+        registry.decide(&call(SERIAL, [OP_CLAIM, u64::from(XHCI), 0, 0])),
+        Action::Claim { slot: 0, .. }
+    ));
+    assert_eq!(
+        registry.decide(&call(SERIAL, [OP_CLAIM, u64::from(XHCI), 0, 1])),
+        refused(STATUS_BUSY)
+    );
+    // L'arène entière reste aux autres : 1 000 pages, 512 puis 488.
+    assert!(matches!(
+        registry.decide(&call(SERIAL, [OP_CLAIM, u64::from(XHCI), 1, 512])),
+        Action::Claim { slot: 2, .. }
+    ));
+    assert!(matches!(
+        registry.decide(&call(STORAGE, [OP_CLAIM, u64::from(NVME), 0, 488])),
+        Action::Claim { slot: 1, .. }
+    ));
+}
+
+#[test]
 fn a_function_that_fails_to_start_is_held_by_no_one() {
     let mut registry = machine();
     registry.decide(&call(SERIAL, [OP_CLAIM, u64::from(XHCI), 0, 309]));
@@ -690,8 +732,14 @@ fn a_driver_claims_and_takes_through_its_link() {
         claim(&mut link, NVME, 0, 8),
         Err(Error::Refused(STATUS_DENIED))
     );
+    // Une taille autre que celle de la première réclamation (zéro page
+    // compris) : la fonction est déjà placée.
     assert_eq!(
         claim(&mut link, XHCI, 0, 0),
+        Err(Error::Refused(STATUS_BUSY))
+    );
+    assert_eq!(
+        claim(&mut link, XHCI, 0, DMA_PAGES_MAX + 1),
         Err(Error::Refused(STATUS_BAD_REQUEST))
     );
     // Le noyau ne dit pas la taille annoncée : poignée fermée, rien rendu.
@@ -1396,6 +1444,34 @@ fn beyond_the_budget_the_count_stops_and_says_beyond() {
     // Le pire cas d'une épingle de Basalte : 8 192 pages éparses.
     assert_eq!(tables((0..PIN_PAGES_MAX).map(|i| i * GIB512)), BEYOND);
     assert_eq!(tables((0..PIN_PAGES_MAX).map(|i| i * MIB2)), BEYOND);
+}
+
+#[test]
+fn the_largest_pin_accepted_costs_exactly_the_budget() {
+    // La frontière voulue : « au plus PIN_TABLES_MAX tables », racine
+    // comprise. 61 tranches de 2 Mio, une de 1 Gio, une de 512 Gio : 63
+    // tranches et la racine, 64 tables, acceptées ; une tranche de plus,
+    // 65, refusées. Même frontière par un autre chemin : 31 tranches de
+    // 1 Gio (chacune avec sa table de 2 Mio) et une de 512 Gio : 63.
+    let largest = tables((0..61).map(|i| i * MIB2));
+    assert_eq!(largest, PIN_TABLES_MAX);
+    assert!(pin_fits(0, largest));
+    assert!(!pin_fits(1, largest));
+    let one_more = tables((0..62).map(|i| i * MIB2));
+    assert_eq!(one_more, PIN_TABLES_MAX + 1);
+    assert!(!pin_fits(0, one_more));
+    assert_eq!(tables((0..31).map(|i| i * GIB1)), PIN_TABLES_MAX);
+    assert_eq!(tables((0..32).map(|i| i * GIB1)), PIN_TABLES_MAX + 1);
+    // Une trame de plus dans une tranche déjà vue, à la frontière, ne
+    // coûte rien ; une trame illisible après la frontière refuse encore.
+    assert_eq!(
+        tables((0..61).map(|i| i * MIB2).chain([60 * MIB2 + KIB4])),
+        PIN_TABLES_MAX
+    );
+    assert_eq!(
+        pin_tables((0..62).map(|i| Ok::<u64, ()>(i * MIB2)).chain([Err(())])),
+        None
+    );
 }
 
 #[test]

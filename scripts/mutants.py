@@ -15,7 +15,7 @@ Ce que cela vaut : les contrôles listés ici sont tenus par un test. Ce que
 cela ne vaut pas : la liste est écrite à la main, ce n'est pas une mutation
 systématique de tout le code.
 
-Usage : mutants.py [crate…]   (toutes les crates sans argument)
+Usage : mutants.py [crate | crate/fichier…]   (toutes les crates sans argument)
 
 Mémoire : les tests d'un mutant tournent avec un plafond d'espace
 d'adressage (un mutant qui retire une borne doit échouer vite, pas remplir
@@ -323,10 +323,11 @@ MUTANTS = [
     # --- quartz-wire, épingles bornées (relecture de la 0.36.0, M1)
     ("quartz-wire", "src/registry.rs", ".filter(|_| pins)", ""),
     ("quartz-wire", "src/registry.rs", "PIN_CLASSES.contains(&class)", "class != 0"),
-    ("quartz-wire", "src/registry.rs", "(true, count) => (count as u64).saturating_add(1),", "(true, count) => count as u64,"),
-    ("quartz-wire", "src/registry.rs", "is_some_and(|known| known.contains(&slice))", "is_some_and(|known| known.last() == Some(&slice))"),
+    ("quartz-wire", "src/registry.rs", "        (count as u64).saturating_add(1)\n    } else {", "        count as u64\n    } else {"),
+    ("quartz-wire", "src/registry.rs", "            if known.contains(&slice) {", "            if known.last() == Some(&slice) {"),
     ("quartz-wire", "src/registry.rs", "        let frame = frame.ok()?;", "        let Ok(frame) = frame else { continue };"),
-    ("quartz-wire", "src/registry.rs", "            if count.saturating_add(1) >= CAP {", "            if count.saturating_add(1) > CAP {"),
+    ("quartz-wire", "src/registry.rs", "                *free = slice;\n                count = count.saturating_add(1);", "                *free = slice;\n                count = count.saturating_add(2);"),
+    ("quartz-wire", "src/registry.rs", "    Some(if any {", "    Some(if true {"),
     ("quartz-wire", "src/registry.rs", "const SHIFTS: [u32; 3] = [21, 30, 39];", "const SHIFTS: [u32; 3] = [22, 30, 39];"),
     ("quartz-wire", "src/registry.rs", "Some(total) => total <= PIN_TABLES_MAX,", "Some(total) => total < PIN_TABLES_MAX,"),
     ("quartz-wire", "src/registry.rs", "            None => false,\n        }", "            None => true,\n        }"),
@@ -375,12 +376,11 @@ MUTANTS = [
     ("quartz-wire", "src/chips.rs", "label >> 24 != 0 && label & 0xFF_FFFF != 0", "label & 0xFF_FFFF != 0"),
     ("quartz-wire", "src/chips.rs", "if digits.is_empty() || digits.len() > 8 {", "if digits.is_empty() {"),
     ("quartz-wire", "src/chips.rs", 'let right = hex(trim(right).strip_prefix(b"0x")?)?;', 'let right = hex(trim(right).strip_prefix(b"0x").or_else(|| trim(right).strip_prefix(b"0X"))?)?;'),
-    ("quartz-wire", "src/chips.rs", "            .get(..self.count)\n            .unwrap_or(&[])", "            .get(..self.count.min(1))\n            .unwrap_or(&[])"),
+    ("quartz-wire", "src/chips.rs", "            .get(..self.count)\n            .unwrap_or(&[])\n            .iter()\n            .map(|entry| entry.right)", "            .get(..self.count.min(1))\n            .unwrap_or(&[])\n            .iter()\n            .map(|entry| entry.right)"),
     ("quartz-wire", "src/chips.rs", "let entry = entries.iter().find(|entry| entry.right == right)?;", "let entry = entries.first()?;"),
     ("quartz-wire", "src/chips.rs", "*chips.entries.get_mut(chips.count).ok_or(bad)? = entry;", "let _ = (&entry, bad);"),
     ("quartz-wire", "src/chips.rs", "let line = line.split(|byte| *byte == b'#').next().unwrap_or(&[]);", "let line = line.split(|byte| *byte == b'!').next().unwrap_or(&[]);"),
-    ("quartz-wire", "src/registry.rs", "if class > 0xFF_FFFF || pages == 0 || u64::from(pages) > DMA_PAGES_MAX {", "if class > 0xFF_FFFF || pages == 0 {"),
-    ("quartz-wire", "src/registry.rs", "if class > 0xFF_FFFF || pages == 0 || u64::from(pages) > DMA_PAGES_MAX {", "if class > 0xFF_FFFF || u64::from(pages) > DMA_PAGES_MAX {"),
+    ("quartz-wire", "src/registry.rs", "if class > 0xFF_FFFF || u64::from(pages) > DMA_PAGES_MAX {", "if class > 0xFF_FFFF {"),
     ("quartz-wire", "src/registry.rs", "            Ok(class @ 1..=0xFF_FFFF) => Some(Self::Class(class)),", "            Ok(class) => Some(Self::Class(class & 0xFF_FFFF)),"),
     ("quartz-wire", "src/registry.rs", "        match u32::try_from(caller) {\n            Ok(RIGHT_LIST)", "        match u32::try_from(caller & 0xFFFF_FFFF) {\n            Ok(RIGHT_LIST)"),
     ("quartz-wire", "src/registry.rs", "            Ok(RIGHT_LIST) => Some(Self::List),\n", ""),
@@ -414,7 +414,7 @@ MUTANTS = [
     ("quartz-wire", "src/registry.rs", "let sound = registers != 0 && registers.is_multiple_of(PAGE) && registers <= REGISTERS_MAX;", "let sound = registers != 0 && registers <= REGISTERS_MAX;"),
     ("quartz-wire", "src/registry.rs", "let sound = registers != 0 && registers.is_multiple_of(PAGE) && registers <= REGISTERS_MAX;", "let sound = registers != 0 && registers.is_multiple_of(PAGE);"),
     ("quartz-wire", "src/registry.rs", "Some(Some(entry)) if sound && entry.claimed && !entry.ready => {", "Some(Some(entry)) if sound && entry.claimed => {"),
-    ("quartz-wire", "src/registry.rs", "if what == What::Interrupt && entry.interrupt == Interrupt::Polled =>", "if what == What::Interrupt && false =>"),
+    ("quartz-wire", "src/registry.rs", "if what == What::Interrupt && entry.interrupt == Interrupt::Polled\n", "if what == What::Interrupt && false\n"),
     ("quartz-wire", "src/registry.rs", "Some(slot) if !known && function.class <= 0xFF_FFFF => {", "Some(slot) if function.class <= 0xFF_FFFF => {"),
     ("quartz-wire", "src/registry.rs", "if bytes == expected && granted.bytes == expected =>", "if bytes == expected =>"),
     ("quartz-wire", "src/registry.rs", "if bytes == expected && granted.bytes == expected =>", "if granted.bytes == expected =>"),
@@ -511,9 +511,9 @@ MUTANTS = [
     ("quartz-rtw89", "src/rx.rs", "3 => Event::EnterChannel(bits(w2, 0xFF)),", "4 => Event::EnterChannel(bits(w2, 0xFF)),"),
     ("quartz-rtw89", "src/rx.rs", "i8::try_from(i16::from(rssi >> 1).checked_sub(110)?).ok()", "i8::try_from(i16::from(rssi).checked_sub(110)?).ok()"),
     ("quartz-rtw89", "src/h2c.rs", "let rec_ack = rec_ack || seq.is_multiple_of(4);", "let rec_ack = rec_ack;"),
-    ("quartz-rtw89", "src/scan.rs", "48 if found.security != Security::Open => {", "48 => {"),
-    ("quartz-rtw89", "src/scan.rs", "if kind != 0 || !(subtype == 8 || subtype == 5) {", "if kind != 0 {"),
-    ("quartz-rtw89", "src/scan.rs", "if network.signal > known.signal {", "if true {"),
+    ("quartz-80211", "src/networks.rs", "48 if found.security != Security::Open => {", "48 => {"),
+    ("quartz-80211", "src/networks.rs", "if kind != 0 || !(subtype == 8 || subtype == 5) {", "if kind != 0 {"),
+    ("quartz-80211", "src/networks.rs", "if network.signal > known.signal {", "if true {"),
     ("quartz-rtw89", "src/scan.rs", "let w1 = 1 | u32::from(PKT_NONE) << 24;", "let w1 = u32::from(PKT_NONE) << 24;"),
     ("quartz-rtw89", "src/scan.rs", "| u32::from(dfs) << 24;", ";"),
     ("quartz-rtw89", "src/station.rs", "done_seq == seq", "true"),
@@ -538,13 +538,18 @@ MUTANTS = [
     ("quartz-rtw89", "src/mac.rs", "host.write32(HCI_FC_CTRL, control & !FC_EN | FC_CH12_EN);", "host.write32(HCI_FC_CTRL, control & !FC_EN);"),
     # Wi-Fi servi (0.26.0) : conduite de l'association, trames, émission,
     # balises, protocole.
-    ("quartz-rtw89", "src/sme.rs", "if self.tries >= MAX_TRIES {", "if false {"),
-    ("quartz-rtw89", "src/sme.rs", "if aid == 0 || aid > MAX_AID {", "if aid == 0 {"),
-    ("quartz-rtw89", "src/sme.rs", "if now < self.deadline {", "if false {"),
+    ("quartz-80211", "src/sme.rs", "if self.tries >= MAX_TRIES {", "if false {"),
+    ("quartz-80211", "src/sme.rs", "if aid == 0 || aid > MAX_AID {", "if aid == 0 {"),
+    ("quartz-80211", "src/sme.rs", "if now < self.deadline {", "if false {"),
     ("quartz-rtw89", "src/tx.rs", "if fc & 0xC != 0 || security.is_some() {", "if fc & 0xC != 0 {"),
-    ("quartz-rtw89", "src/scan.rs", "if *version != [1, 0] {", "if false {"),
-    ("quartz-rtw89", "src/wlan.rs", "        if !decrypted {", "        if false {"),
-    ("quartz-rtw89", "src/wlan.rs", "if request.rsne.is_some() {", "if false {"),
+    ("quartz-80211", "src/networks.rs", "if *version != [1, 0] {", "if false {"),
+    ("quartz-80211", "src/wlan.rs", "        if !decrypted {", "        if false {"),
+    ("quartz-80211", "src/wlan.rs", "if request.rsne.is_some() {", "if false {"),
+    # Capacités HT de la carte : refusées si mal formées, recopiées sinon.
+    ("quartz-80211", "src/wlan.rs", "if !request.ht.is_empty() && !is_ht_element(request.ht) {", "if false {"),
+    ("quartz-80211", "src/wlan.rs", "if body.len() == usize::from(HT_CAP_LEN))", ")"),
+    ("quartz-80211", "src/wlan.rs", "        writer.put(request.ht)?;\n", ""),
+    ("quartz-80211", "src/wlan.rs", "(false, true, true) => 30,", "(false, true, true) => 26,"),
     ("quartz-wire", "src/wifi.rs", "            || padding.iter().any(|byte| *byte != 0)\n", ""),
     ("quartz-wire", "src/frames.rs", "                    index @ 1..=3,", "                    index @ 0..=3,"),
     ("quartz-wire", "src/frames.rs", "([OP_SCAN..=OP_POWER_DOWN, ..], 0) if !self.wifi => {", "([OP_SCAN..=OP_POWER_DOWN, ..], 0) if false => {"),
@@ -567,6 +572,40 @@ MUTANTS = [
     ("quartz-wire", "src/gpu.rs", "    if x0 >= x1 || y0 >= y1 {\n        return 0;", "    if false {\n        return 0;"),
     ("quartz-wire", "src/gpu.rs", "        link.discard(granted.handle);\n        return Err(Error::Malformed);", "        return Err(Error::Malformed);"),
     ("quartz-wire", "src/gpu.rs", "        if filled == RECTS_PER_CALL || last {", "        if last {"),
+    # Identification de l'AX211 (0.37.0).
+    ("quartz-iwlwifi", "src/ident.rs", 'if hw_rev == u32::MAX {', 'if false {'),
+    ("quartz-iwlwifi", "src/ident.rs", '        set_bits(host, CSR_MBOX_SET_REG, MBOX_SET_OS_ALIVE);\n', ''),
+    ("quartz-iwlwifi", "src/ident.rs", '            release(host);\n            Err(Error::Timeout)', '            Err(Error::Timeout)'),
+    ("quartz-iwlwifi", "src/ident.rs", '    let (crf_id, cnv_id, wfpm_id) = crf(host);\n    release(host);', '    let (crf_id, cnv_id, wfpm_id) = crf(host);'),
+    ("quartz-iwlwifi", "src/ident.rs", '        control | WFPM_AUX_CTL_AUX_IF_MAC_OWNER,', '        control,'),
+    ("quartz-iwlwifi", "src/ident.rs", '        if waited >= timeout {', '        if waited >= timeout.saturating_mul(4) {'),
+    ("quartz-iwlwifi", "src/ident.rs", '            && self.mac_step() == STEP_B\n', ''),
+    ("quartz-iwlwifi", "src/ident.rs", '            && !self.cdb()\n', ''),
+    ("quartz-iwlwifi", "src/ident.rs", '    if cdb || slave {', '    if slave {'),
+    ("quartz-iwlwifi", "src/ident.rs", '0x410 => RF_TYPE_GF,', '0x411 => RF_TYPE_GF,'),
+    ("quartz-iwlwifi", "src/ident.rs", 'let step = (crf_id & 0x0F00_0000) >> 24;', 'let step = 0;'),
+    ("quartz-iwlwifi", "src/ident.rs", '    if (hw_rf_id & 0x00FF_F000) >> 12 == 0 {', '    if false {'),
+    ("quartz-iwlwifi", "src/ident.rs", '    for _ in 0..PREPARE_TRIES {', '    for _ in 0..1 {'),
+    ("quartz-iwlwifi", "src/ident.rs", '    grab(host)?;\n', '    let _ = grab(host);\n'),
+    # Suites de la relecture de la 0.37.0 : attentes, masques, départ.
+    ("quartz-iwlwifi", "src/ident.rs", '(self.hw_rev & 0x0000_FFF0) >> 4', '(self.hw_rev & 0x000F_FFF0) >> 4'),
+    ("quartz-iwlwifi", "src/ident.rs", '        (self.hw_rf_id & 0x00FF_F000) >> 12\n', '        (self.hw_rf_id & 0x0FFF_F000) >> 12\n'),
+    ("quartz-iwlwifi", "src/ident.rs", 'waited = waited.saturating_add(host.pause(PREPARE_STEP_US)?);', 'host.pause(PREPARE_STEP_US)?; waited = waited.saturating_add(200);'),
+    ("quartz-iwlwifi", "src/ident.rs", '        host.pause(PREPARE_REST_US)?;', '        let _ = host.pause(PREPARE_REST_US);'),
+    ("quartz-iwlwifi", "src/ident.rs", '        let _left = leave(host);', ''),
+    ("quartz-iwlwifi", "src/ident.rs", '    set_bits(host, CSR_RESET, RESET_SW_RESET);\n', ''),
+    ("quartz-iwlwifi", "src/ident.rs", '    clear_bits(host, CSR_GP_CNTRL, GP_CNTRL_INIT_DONE);\n    Ok(())', '    Ok(())'),
+    ("quartz-iwlwifi", "src/ident.rs", '    clear_bits(host, CSR_DBG_LINK_PWR_MGMT_REG, LINK_PWR_MGMT_DISABLED);\n    host.pause(LEAVE_SETTLE_US)?;', '    host.pause(LEAVE_SETTLE_US)?;'),
+    ("quartz-wire", "src/delay.rs", '    if ns <= SLEEP_FROM_NS {', '    if ns <= SPIN_MAX_NS {'),
+    ("quartz-wire", "src/delay.rs", '    if ns > PAUSE_MAX_NS {', '    if false {'),
+    ("quartz-iwlwifi", "src/ident.rs", '    let identity = prepare(host).and_then(|()| read_identity(host, hw_rev));', '    prepare(host)?;\n    let identity = read_identity(host, hw_rev);'),
+    ("quartz-wire", "src/delay.rs", '            Some(left) if left > SLEEP_FROM_NS => clock.sleep_until(deadline)?,', '            Some(left) if left > SPIN_MAX_NS * 2 => clock.sleep_until(deadline)?,'),
+    ("quartz-wire", "src/delay.rs", '                return Ok(deadline.saturating_sub(start));', '                return Ok(ns / 2);'),
+    ("quartz-wire", "src/delay.rs", '            _ => return Ok(now.saturating_sub(start)),', '            _ => return Ok(ns),'),
+    ("quartz-wire", "src/registry.rs", '                function.class == class && !chips.reserves(class, function.vendor, function.device)', '                function.class == class'),
+    ("quartz-wire", "src/chips.rs", '            .filter(|entry| entry.right & 0xFF_FFFF == class)\n', ''),
+    ("quartz-wire", "src/registry.rs", '                            || what == What::Dma && entry.pages == 0 =>', ' =>'),
+    ("quartz-wire", "src/registry.rs", '        if !entry.placed {', '        if entry.pages == 0 {'),
 ]
 
 
@@ -612,7 +651,10 @@ def main() -> int:
     played = 0
     killed_count = 0
     for crate, relative, old, new in MUTANTS:
-        if only and crate not in only:
+        # Filtre : une crate (« quartz-wire ») ou un fichier d'une crate
+        # (« quartz-wire/src/registry.rs ») ; les mutants des lignes
+        # touchées par un correctif se jouent ainsi avant de pousser.
+        if only and crate not in only and f"{crate}/{relative}" not in only:
             continue
         label = f"{crate} {relative} : {old.strip().splitlines()[0][:60]}"
         path = TREE / "crates" / crate / relative

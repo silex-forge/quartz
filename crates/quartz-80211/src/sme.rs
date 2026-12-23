@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Tiré de quartz-rtw89, sous BSD-3-Clause comme lui ; écrit pour Silex
+// d'après la norme 802.11 et ce que fait mac80211 (net/mac80211/mlme.c).
 //! Conduite de l'association d'une station : authentification ouverte,
 //! puis association, comme mac80211 la mène pour un pilote dont le
 //! micrologiciel ne s'en charge pas (`net/mac80211/mlme.c`).

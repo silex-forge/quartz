@@ -28,10 +28,11 @@ use basalte_manifest::start::{START_BYTES, StartBlock, start_block_address};
 use basalte_manifest::{Cap, StartWord};
 use basalte_sys::{
     BUFFER_ACCEPT, Error, Message, ObjectType, Rights, call, call_until, clock_now, debug_write,
-    handle_close, handle_duplicate, handle_info, log_write, message_info, notification_create,
-    process_exit, wait,
+    futex_wait, handle_close, handle_duplicate, handle_info, log_write, message_info,
+    notification_create, process_exit, spin_delay, wait,
 };
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use quartz_wire::delay::{self, Clock};
 use quartz_wire::journal::{Journal, LINE_MAX};
 use quartz_wire::screen::Granted;
 use quartz_wire::{Call, Words, input, inventory, registry, screen};
@@ -92,6 +93,49 @@ pub fn say(text: &[u8]) {
 /// cette marge sans KVM, et bornent l'attente d'un gestionnaire muet : le
 /// pilote le dit au journal et sert « rien », au lieu de geler.
 pub const REGISTRY_TIMEOUT_NS: u64 = 5_000_000_000;
+
+/// L'horloge de Basalte pour [`pause`] : `clock_now`, `spin_delay`, et le
+/// sommeil d'un `futex_wait` sur un mot que personne ne réveille.
+struct Kernel;
+
+/// Le mot sur lequel [`pause`] dort : toujours à 0, jamais réveillé.
+static ASLEEP: AtomicU32 = AtomicU32::new(0);
+
+impl Clock for Kernel {
+    type Error = Error;
+
+    fn now(&mut self) -> Result<u64, Error> {
+        clock_now(0)
+    }
+
+    fn spin(&mut self, ns: u64) -> Result<(), Error> {
+        spin_delay(ns)
+    }
+
+    fn sleep_until(&mut self, deadline: u64) -> Result<(), Error> {
+        match futex_wait(&ASLEEP, 0, deadline) {
+            // L'échéance (`TimedOut`) ou une échéance déjà passée
+            // (`WouldBlock`) : l'attente reprend dans `delay::pause`.
+            Ok(()) | Err(Error::TimedOut | Error::WouldBlock) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Attend au moins `ns` nanosecondes : activement jusqu'à 0,5 ms, en
+/// rendant le processeur au-delà (`quartz_wire::delay`) ; rend la durée
+/// attendue.
+///
+/// # Errors
+///
+/// Ce que l'horloge, `spin_delay` ou `futex_wait` refusent ;
+/// `InvalidArgument` au-delà d'une minute (`delay::PAUSE_MAX_NS`).
+pub fn pause(ns: u64) -> Result<u64, Error> {
+    delay::pause(&mut Kernel, ns).map_err(|error| match error {
+        delay::Error::TooLong => Error::InvalidArgument,
+        delay::Error::Clock(error) => error,
+    })
+}
 
 /// Vrai si `error` dit que le service appelé n'a pas répondu : muet
 /// jusqu'à l'échéance (`TimedOut`), ou parti pour de bon (`PeerClosed`).

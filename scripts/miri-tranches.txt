@@ -39,7 +39,7 @@ tranche 4 570 1080
 4 quartz-hid
 
 tranche 5 570 1080
-5 quartz-rtw89 lib doc assoc chip efuse firmware phy port power scan scan_active sch sme station tssi_efuse tx txpwr wlan
+5 quartz-rtw89 lib doc assoc chip efuse firmware phy port power scan scan_active sch station tssi_efuse tx txpwr
 5 quartz-virtio-gpu
 
 # quartz-virtio-blk seul : un seul fichier de tests. Son banc remplissait
@@ -49,6 +49,11 @@ tranche 5 570 1080
 # passe de 506 s à 45 s.
 tranche 6 570 1080
 6 quartz-virtio-blk
+# quartz-80211 (0.37.0) : sme et wlan, sortis de la tranche 5, plus les
+# balises, et quartz-iwlwifi (identification) ; la tranche 6 était la
+# plus courte (54 s).
+6 quartz-80211
+6 quartz-iwlwifi
 
 tranche 7 570 1080
 7 quartz-fb

@@ -8,10 +8,8 @@
     clippy::cast_possible_truncation
 )]
 
-use quartz_rtw89::Error;
-use quartz_rtw89::channel::Band;
-use quartz_rtw89::rx;
-use quartz_rtw89::wlan::{self, AssocRequest, Ccmp, DataHeader, Leave, Left, Received};
+use quartz_80211::wlan::{self, AssocRequest, Ccmp, DataHeader, Leave, Left, Received};
+use quartz_80211::{Band, Error};
 
 const AP: [u8; 6] = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
 const STA: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
@@ -80,6 +78,7 @@ fn an_association_request_on_2_4_ghz_with_wmm_and_rsn() {
         listen_interval: 5,
         rsne: Some(&RSNE),
         wmm: true,
+        ht: &HT_CAP,
     };
     let mut out = [0u8; 256];
     let len = wlan::assoc_request(&mut out, &request).unwrap();
@@ -113,6 +112,7 @@ fn without_wmm_no_ht_and_5_ghz_has_only_ofdm_rates() {
         listen_interval: 5,
         rsne: None,
         wmm: false,
+        ht: &HT_CAP,
     };
     let mut out = [0u8; 256];
     let len = wlan::assoc_request(&mut out, &request).unwrap();
@@ -136,6 +136,7 @@ fn rates_the_ap_does_not_share_fall_back_to_the_whole_band() {
         listen_interval: 5,
         rsne: None,
         wmm: false,
+        ht: &HT_CAP,
     };
     let mut out = [0u8; 256];
     let len = wlan::assoc_request(&mut out, &request).unwrap();
@@ -158,6 +159,7 @@ fn a_request_that_does_not_fit_is_refused() {
         listen_interval: 5,
         rsne: None,
         wmm: false,
+        ht: &HT_CAP,
     };
     let mut out = [0u8; 256];
     assert_eq!(
@@ -178,6 +180,72 @@ fn a_request_that_does_not_fit_is_refused() {
         ..request
     };
     assert_eq!(wlan::assoc_request(&mut out, &request), Err(Error::Corrupt));
+}
+
+#[test]
+fn the_ht_element_of_the_card_is_copied_whole_or_refused() {
+    let base = AssocRequest {
+        sta: STA,
+        bssid: AP,
+        seq: 0,
+        band: Band::Band5G,
+        ssid: b"ok",
+        rates: &[],
+        listen_interval: 5,
+        rsne: None,
+        wmm: true,
+        ht: &HT_CAP,
+    };
+    let mut out = [0u8; 256];
+    let with = wlan::assoc_request(&mut out, &base).unwrap();
+    assert_eq!(
+        &out[with - HT_CAP.len() - WMM_INFO.len()..with - WMM_INFO.len()],
+        &HT_CAP
+    );
+    // Vide : aucune capacité HT, l'information WMM reste.
+    let none = AssocRequest { ht: &[], ..base };
+    let without = wlan::assoc_request(&mut out, &none).unwrap();
+    assert_eq!(without, with - HT_CAP.len());
+    assert_eq!(&out[without - WMM_INFO.len()..without], &WMM_INFO);
+    // Tout ce qui n'est pas un élément 45 de 26 octets est refusé.
+    let mut other_id = HT_CAP;
+    other_id[0] = 61;
+    let mut short_len = HT_CAP;
+    short_len[1] = 25;
+    for ht in [
+        &other_id[..],
+        &short_len[..],
+        &HT_CAP[..27],
+        &[45, 26][..],
+        &[45][..],
+    ] {
+        let request = AssocRequest { ht, ..base };
+        assert_eq!(
+            wlan::assoc_request(&mut out, &request),
+            Err(Error::Corrupt),
+            "{ht:?}"
+        );
+    }
+    let mut longer = HT_CAP.to_vec();
+    longer.push(0);
+    let request = AssocRequest {
+        ht: &longer,
+        ..base
+    };
+    assert_eq!(wlan::assoc_request(&mut out, &request), Err(Error::Corrupt));
+}
+
+#[test]
+fn the_80211_header_length_follows_the_frame_control() {
+    // Données simples, quatre adresses, QoS, QoS avec l'ordre (contrôle HT).
+    assert_eq!(wlan::header_len(0x0008), 24);
+    assert_eq!(wlan::header_len(0x0308), 30);
+    assert_eq!(wlan::header_len(0x0088), 26);
+    assert_eq!(wlan::header_len(0x8088), 30);
+    assert_eq!(wlan::header_len(0x0388), 32);
+    assert_eq!(wlan::header_len(0x8388), 36);
+    // L'ordre sans QoS ne compte pas.
+    assert_eq!(wlan::header_len(0x8008), 24);
 }
 
 #[test]
@@ -459,26 +527,6 @@ fn ethernet_that_cannot_be_framed_is_refused() {
         wlan::from_ethernet(&eth, &bad_tid, &mut out),
         Err(Error::Unsupported)
     );
-}
-
-#[test]
-fn the_rx_descriptor_says_whether_the_card_decrypted() {
-    // Tampon : mot de tête, descripteur court (dword3 : bit 2 HW_DEC,
-    // bit 1 SW_DEC, bit 10 ICV_ERR), une trame de 8 octets.
-    let buffer = |dword3: u32| {
-        let mut out = Vec::new();
-        out.extend_from_slice(&(0xC000u32 | 28).to_le_bytes());
-        out.extend_from_slice(&8u32.to_le_bytes());
-        out.extend_from_slice(&[0; 8]);
-        out.extend_from_slice(&dword3.to_le_bytes());
-        out.extend_from_slice(&[0; 8]);
-        out
-    };
-    assert_eq!(rx::decrypted(&buffer(1 << 2)), Ok(true));
-    assert_eq!(rx::decrypted(&buffer(0)), Ok(false));
-    assert_eq!(rx::decrypted(&buffer(1 << 2 | 1 << 1)), Ok(false));
-    assert_eq!(rx::decrypted(&buffer(1 << 2 | 1 << 10)), Ok(false));
-    assert_eq!(rx::decrypted(&[0; 10]), Err(Error::Corrupt));
 }
 
 #[test]

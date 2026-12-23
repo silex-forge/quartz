@@ -1,0 +1,30 @@
+# La carte Wi-Fi Intel AX211 : le gestionnaire de périphériques et le
+# pilote Wi-Fi d'Intel, rien d'autre (jalon J1 : identification).
+#
+# L'ordre de `caps` fixe les poignées de chaque service (à partir de 2).
+# Le nom d'une section signe les lignes que le service écrit par sa
+# capacité `log` : elle porte donc le nom court du pilote.
+[system]
+reserve = 12M
+
+# Le gestionnaire de périphériques, comme dans `wifi.silex`.
+[devmgr]
+source = boot:quartz-devmgr
+caps = [receive, acpi, device-root, dma, irq-root, log, boot-entry:chip_rights]
+quota = 1M
+priority = service
+restart = 5/30s
+
+# Le pilote Wi-Fi d'Intel : un point d'appel vers le gestionnaire, dont le
+# droit ne permet que l'AX211 (`registry:0x03028000` : puce n° 3, classe
+# 02.80.00 ; liste `8086:7e40` dans la table du gestionnaire). Une carte
+# Wi-Fi d'un autre fabricant, la RTL8851BE comprise, ne lui est pas
+# confiée. Il n'en reçoit que les registres (BAR 0) ; il ne tient encore
+# aucun micrologiciel (jalon J2).
+[iwl]
+source = boot:quartz-iwld
+after = [devmgr]
+caps = [receive, registry:0x03028000, log]
+quota = 512K
+priority = service
+restart = never

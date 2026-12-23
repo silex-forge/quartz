@@ -18,9 +18,10 @@ use crate::h2c::{self, Sequence};
 use crate::mac_init;
 use crate::pci::{Commands, Queue, RX_BUFFER_BYTES, Receiver};
 use crate::rx::{self, Event, Packet};
-use crate::scan::{self, CHANNEL_ENTRY, CHANNELS, Network};
+use crate::scan::{self, CHANNEL_ENTRY, CHANNELS};
 use crate::tx::{self, Kind, Transmitter};
 use crate::{Dma, Error, Host};
+use quartz_80211::networks::{self, Network};
 
 /// Attente d'une réponse du micrologiciel : 1 s par pas de 100 µs
 /// (Linux : `RTW89_C2H_TIMEOUT`, 1 s).
@@ -386,7 +387,7 @@ impl<F: FnMut(Network)> Scan<F> {
         match packet {
             Packet::Frame { frame, ppdu } => {
                 self.heard.frames = self.heard.frames.saturating_add(1);
-                let Some(network) = scan::network(frame, self.listening) else {
+                let Some(network) = networks::network(frame, self.listening) else {
                     return;
                 };
                 if let Some(older) = self

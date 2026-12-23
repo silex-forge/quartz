@@ -510,7 +510,7 @@ impl Card {
                         }
                     }
                     count(Wake::Poll);
-                    let _ = spin_delay(POLL_NS);
+                    spin_delay(POLL_NS).map_err(|_| Fault::Broken)?;
                 }
                 Err(_) => return Err(Fault::Broken),
             }

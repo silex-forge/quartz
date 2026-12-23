@@ -54,7 +54,8 @@
 //! à la fois, la mémoire des registres ([`What::Registers`]), la part de
 //! l'arène DMA ([`What::Dma`]) ou l'interruption ([`What::Interrupt`]).
 //! Un pilote relancé réclame de nouveau : il retrouve la même part de
-//! l'arène.
+//! l'arène. Une réclamation de zéro page (0.37.0) sert un pilote sans
+//! DMA : sa part est vide, « prendre » la part DMA rend [`STATUS_NONE`].
 //!
 //! « Épingler » (0.36.0) ouvre à la fonction une mémoire du pilote hors de
 //! sa part : l'image de balayage d'une carte graphique. Le pilote joint sa
@@ -137,47 +138,45 @@ pub const PIN_TABLES_MAX: u64 = 64;
 /// carte étant l'adresse physique (Basalte) : la racine, puis une table
 /// par tranche **distincte** de 2 Mio (table de pages), de 1 Gio
 /// (répertoire) et de 512 Gio (répertoire de répertoires) ; un domaine à
-/// trois niveaux en demande moins. Le compte est exact jusqu'à
-/// [`PIN_TABLES_MAX`] et s'arrête au-delà : il rend alors
-/// `PIN_TABLES_MAX + 1`, sans mémoire au-delà de la borne. Une trame
-/// illisible fait refuser l'épingle : `None` (relecture du correctif,
-/// m-A).
+/// trois niveaux en demande moins. La frontière : au plus
+/// [`PIN_TABLES_MAX`] tables, racine comprise, soit 63 tranches
+/// distinctes ; le compte est exact jusque-là et s'arrête à la tranche
+/// suivante : il rend alors `PIN_TABLES_MAX + 1`, sans mémoire au-delà de
+/// la borne. Une trame illisible fait refuser l'épingle : `None`
+/// (relecture du correctif, m-A).
 pub fn pin_tables<E, I: IntoIterator<Item = Result<u64, E>>>(frames: I) -> Option<u64> {
     const SHIFTS: [u32; 3] = [21, 30, 39];
-    // La borne tient dans un `usize` (vérifié à la compilation).
-    const CAP: usize = 64;
-    const _: () = assert!(CAP as u64 == PIN_TABLES_MAX);
+    // Une place par tranche permise et une de plus, celle qui dit « au-delà » :
+    // la place manquante arrête le compte, sans comparaison à la borne
+    // (la comparaison d'avant avait un mutant équivalent, 0.36.0).
+    const SLOTS: usize = 64;
+    const _: () = assert!(SLOTS as u64 == PIN_TABLES_MAX);
     // Les tranches vues, niveau et numéro ; la racine en plus.
-    let mut seen = [(0_u32, 0_u64); CAP];
+    let mut seen = [(0_u32, 0_u64); SLOTS];
     let mut count = 0_usize;
     let mut any = false;
     for frame in frames {
+        // Chaque trame est lue, même au-delà : une illisible refuse.
         let frame = frame.ok()?;
         any = true;
         for shift in SHIFTS {
             let slice = (shift, frame >> shift);
-            if seen
-                .get(..count)
-                .is_some_and(|known| known.contains(&slice))
-            {
-                continue;
-            }
-            // La racine compte aussi : au-delà de la borne, on s'arrête,
-            // mais chaque trame est encore lue (une illisible refuse).
-            if count.saturating_add(1) >= CAP {
-                count = CAP;
+            let known = seen.get(..count).unwrap_or(&seen);
+            if known.contains(&slice) {
                 continue;
             }
             if let Some(free) = seen.get_mut(count) {
                 *free = slice;
+                count = count.saturating_add(1);
             }
-            count = count.saturating_add(1);
         }
     }
-    Some(match (any, count) {
-        (false, _) => 0,
-        (true, CAP) => PIN_TABLES_MAX.saturating_add(1),
-        (true, count) => (count as u64).saturating_add(1),
+    // `count` va de 0 à 64 : avec la racine, de 1 à 65 tables, 65 disant
+    // « au-delà ».
+    Some(if any {
+        (count as u64).saturating_add(1)
+    } else {
+        0
     })
 }
 
@@ -360,10 +359,13 @@ impl Right {
     }
 
     /// Vrai si ce droit permet `function` : sa classe exacte, et sa puce
-    /// pour un droit par puce.
+    /// pour un droit par puce ; le droit de la classe nue ne reçoit pas une
+    /// puce qu'un droit par puce de sa classe nomme.
     fn admits(self, chips: &Chips, function: &Function) -> bool {
         match self {
-            Self::Class(class) => function.class == class,
+            Self::Class(class) => {
+                function.class == class && !chips.reserves(class, function.vendor, function.device)
+            }
             Self::Chip { label, class } => {
                 function.class == class && chips.allows(label, function.vendor, function.device)
             }
@@ -472,6 +474,9 @@ struct Entry {
     claimed: bool,
     /// L'étiquette qui l'a réclamée, quand `claimed`.
     owner: u32,
+    /// Vrai dès la première réclamation : la part de l'arène, peut-être
+    /// vide, est fixée.
+    placed: bool,
     first: u32,
     pages: u32,
     registers: u64,
@@ -574,6 +579,7 @@ impl Registry {
                     function,
                     claimed: false,
                     owner: 0,
+                    placed: false,
                     first: 0,
                     pages: 0,
                     registers: 0,
@@ -643,7 +649,8 @@ impl Registry {
                 match self.held(right, address) {
                     None => refuse(STATUS_DENIED),
                     Some((_, entry))
-                        if what == What::Interrupt && entry.interrupt == Interrupt::Polled =>
+                        if what == What::Interrupt && entry.interrupt == Interrupt::Polled
+                            || what == What::Dma && entry.pages == 0 =>
                     {
                         refuse(STATUS_NONE)
                     }
@@ -742,7 +749,8 @@ impl Registry {
         let (Ok(class), Ok(pages)) = (u32::try_from(class), u32::try_from(pages)) else {
             return refuse(STATUS_BAD_REQUEST);
         };
-        if class > 0xFF_FFFF || pages == 0 || u64::from(pages) > DMA_PAGES_MAX {
+        // Zéro page : un pilote sans mémoire DMA (relecture de la 0.37.0).
+        if class > 0xFF_FFFF || u64::from(pages) > DMA_PAGES_MAX {
             return refuse(STATUS_BAD_REQUEST);
         }
         // La classe du demandeur, exactement, ou rien.
@@ -768,9 +776,9 @@ impl Registry {
         if entry.claimed && entry.owner != right.label() {
             return refuse(STATUS_DENIED);
         }
-        if entry.pages == 0 {
+        if !entry.placed {
             // Première réclamation : une part neuve de l'arène, qui reste
-            // à cette fonction.
+            // à cette fonction, vide pour un pilote sans DMA.
             let Some(end) = self
                 .next
                 .checked_add(pages)
@@ -778,6 +786,7 @@ impl Registry {
             else {
                 return refuse(STATUS_BUSY);
             };
+            entry.placed = true;
             entry.first = self.next;
             entry.pages = pages;
             self.next = end;

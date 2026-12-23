@@ -26,15 +26,9 @@ use crate::phy::{
 use crate::phy_regs::*;
 use crate::{Error, Host, io};
 
-/// Bande de fréquences (`enum rtw89_band`, core.h:340) ; la RTL8851B n'a
-/// pas de 6 GHz.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Band {
-    /// 2,4 GHz (`RTW89_BAND_2G`).
-    Band2G,
-    /// 5 GHz (`RTW89_BAND_5G`).
-    Band5G,
-}
+/// Bande de fréquences (`enum rtw89_band`, core.h:340), commune aux
+/// pilotes ; la RTL8851B n'a pas de 6 GHz.
+pub use quartz_80211::Band;
 
 /// Sous-bande (`enum rtw89_subband`, core.h:108).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

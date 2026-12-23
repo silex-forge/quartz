@@ -14,8 +14,9 @@
 //! (`H2C_FUNC_PACKET_OFLD`), et les éléments de la liste des canaux qui
 //! les désignent.
 
+use crate::channel::Band;
 use crate::rx::C2h;
-use crate::scan::{Band, CHANNEL_ENTRY, CHANNELS};
+use crate::scan::{CHANNEL_ENTRY, CHANNELS};
 use crate::{Error, h2c};
 
 /// `H2C_FUNC_PACKET_OFLD` (fw.h:4843), classe `H2C_CL_MAC_FW_OFLD`.
@@ -117,13 +118,13 @@ pub fn probe_request(mac: [u8; 6], band: Band) -> Frame {
     frame.push(&[0x00, 0x00]);
     frame.push(&[0, 0]);
     match band {
-        Band::Ghz2 => {
+        Band::Band2G => {
             frame.push(&[1, 8]);
             frame.push(&RATES_2G);
             frame.push(&[50, 4]);
             frame.push(&EXT_RATES_2G);
         }
-        Band::Ghz5 => {
+        Band::Band5G => {
             frame.push(&[1, 8]);
             frame.push(&RATES_5G);
         }
@@ -201,7 +202,7 @@ pub fn active_entry(channel: u8, probe: u8) -> [u8; CHANNEL_ENTRY] {
         | 1 << 8 // num_pkt
         | 1 << 12 // tx_pkt
         | 1 << 13 // pause_data
-        | u32::from(matches!(band, Band::Ghz5)) << 14
+        | u32::from(matches!(band, Band::Band5G)) << 14
         | PKT_NONE << 16 // probe_id
         | u32::from(dfs(channel)) << 24;
     let w2 = u32::from(probe);
@@ -216,8 +217,8 @@ pub fn active_entry(channel: u8, probe: u8) -> [u8; CHANNEL_ENTRY] {
 #[must_use]
 pub const fn probe_id(channel: u8) -> u8 {
     match Band::of(channel) {
-        Band::Ghz2 => PROBE_ID_2G,
-        Band::Ghz5 => PROBE_ID_5G,
+        Band::Band2G => PROBE_ID_2G,
+        Band::Band5G => PROBE_ID_5G,
     }
 }
 

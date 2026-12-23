@@ -10,6 +10,7 @@
 #   scripts/services.sh gpu quartz-witness/gpu quartz-gpud/essai-mort
 #   scripts/services.sh reseau quartz-witness/reseau
 #   scripts/services.sh gpu quartz-witness/gpu
+#   scripts/services.sh wifi-intel
 # Une fonctionnalité se nomme avec son paquet. Résultat :
 # target/essai/<manifeste>/esp (chargeur, noyau d'essai, image) et
 # target/essai/<manifeste>/esp-livre (chargeur et noyau livrés, image).
@@ -44,7 +45,7 @@ export CARGO_TARGET_DIR="$PWD/target/services"
 sep=$'\x1f'
 CARGO_ENCODED_RUSTFLAGS="-C${sep}relocation-model=pie${sep}-C${sep}link-arg=-zseparate-loadable-segments" \
     cargo build --manifest-path services/Cargo.toml --locked --release \
-    --target x86_64-unknown-none -p quartz-ps2d -p quartz-fbd -p quartz-inventory -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-netd -p quartz-gpud -p quartz-wifid -p quartz-diskd -p quartz-partd -p quartz-witness -p quartz-victim \
+    --target x86_64-unknown-none -p quartz-ps2d -p quartz-fbd -p quartz-inventory -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-netd -p quartz-gpud -p quartz-wifid -p quartz-iwld -p quartz-diskd -p quartz-partd -p quartz-witness -p quartz-victim \
     ${features:+--features "$features"}
 
 work="target/essai/$name"
@@ -81,6 +82,7 @@ assemble() {
         "quartz-netd=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-netd" \
         "quartz-gpud=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-gpud" \
         "quartz-wifid=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-wifid" \
+        "quartz-iwld=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-iwld" \
         "quartz-diskd=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-diskd" \
         "quartz-partd=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-partd" \
         "quartz-witness=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-witness" \

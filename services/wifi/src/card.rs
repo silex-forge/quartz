@@ -5,19 +5,19 @@
 //! conduite de l'association, tables) et se teste sur l'hôte ; ce module
 //! ne fait que relier ces pièces aux registres et au temps.
 
+use quartz_80211::networks::{self, Network, Networks};
+use quartz_80211::sme::{Sme, State, Step, Target, Why};
+use quartz_80211::wlan::{self, AssocRequest, Ccmp, DataHeader, Leave};
 use quartz_rtw89::assoc::{self, Peer, Session, TxKey};
 use quartz_rtw89::channel::{Band, Channel};
 use quartz_rtw89::efuse::Tssi;
 use quartz_rtw89::radio::{self, Started};
 use quartz_rtw89::rfk;
 use quartz_rtw89::rx::{self, Packet};
-use quartz_rtw89::scan::{self, Network, Networks};
-use quartz_rtw89::sme::{Sme, State, Step, Target, Why};
 use quartz_rtw89::station::{Buffer, Heard, Link};
 use quartz_rtw89::tssi::Track;
 use quartz_rtw89::tx::{self, Cipher, Kind, Security};
 use quartz_rtw89::txpwr::Power;
-use quartz_rtw89::wlan::{self, AssocRequest, Ccmp, DataHeader, Leave};
 use quartz_rtw89::{Dma, Error, Host, pci};
 use quartz_wire::frames::Sent;
 use quartz_wire::wifi::{self as wire, Association};
@@ -187,13 +187,6 @@ fn rssi_units(dbm: i8) -> u8 {
     u8::try_from(i16::from(dbm).saturating_add(110).saturating_mul(2)).unwrap_or(0)
 }
 
-fn band(channel: u8) -> Band {
-    match scan::Band::of(channel) {
-        scan::Band::Ghz2 => Band::Band2G,
-        scan::Band::Ghz5 => Band::Band5G,
-    }
-}
-
 impl<'f, D: Host + Dma> Card<'f, D> {
     /// La carte dont la radio écoute et dont la station est déclarée.
     pub fn new(
@@ -313,7 +306,7 @@ impl<'f, D: Host + Dma> Card<'f, D> {
             .iter()
             .find(|network| network.bssid == wanted.bssid)
             .ok_or(Error::Unsupported)?;
-        let band = band(network.channel);
+        let band = Band::of(network.channel);
         let channel = Channel::new(network.channel, band)?;
         radio::tune(
             &mut self.dev,
@@ -600,7 +593,7 @@ impl<'f, D: Host + Dma> Card<'f, D> {
         let Some(target) = self.target else {
             return;
         };
-        let band = band(target.channel);
+        let band = Band::of(target.channel);
         let peer = Peer {
             aid,
             rates: assoc::rate_mask(band, target.rates()),
@@ -639,12 +632,13 @@ impl<'f, D: Host + Dma> Card<'f, D> {
                         sta: self.mac,
                         bssid: target.bssid,
                         seq,
-                        band: band(target.channel),
+                        band: Band::of(target.channel),
                         ssid: target.ssid(),
                         rates: target.rates(),
                         listen_interval: LISTEN_INTERVAL,
                         rsne,
                         wmm: target.wmm,
+                        ht: &assoc::HT_CAP,
                     },
                 )
             }
@@ -663,7 +657,9 @@ impl<'f, D: Host + Dma> Card<'f, D> {
                 return;
             }
         };
-        let sent = built.and_then(|len| self.transmit_mgmt(frame.get(..len).unwrap_or(&[])));
+        let sent = built
+            .map_err(Error::from)
+            .and_then(|len| self.transmit_mgmt(frame.get(..len).unwrap_or(&[])));
         if let Err(error) = sent {
             self.news = Some(News::Broken("send", error));
         }
@@ -712,9 +708,9 @@ fn eapol_line(what: &[u8], frame: &[u8], eth: &[u8]) {
 /// Un réseau vu, sous la forme du protocole des trames.
 fn wire_bss(network: &Network) -> wire::Bss {
     let security = match network.security {
-        scan::Security::Open => wire::Security::Open,
-        scan::Security::Legacy => wire::Security::Wep,
-        scan::Security::Rsn => match network.rsn {
+        networks::Security::Open => wire::Security::Open,
+        networks::Security::Legacy => wire::Security::Wep,
+        networks::Security::Rsn => match network.rsn {
             Some(rsn) if rsn.psk && rsn.ccmp => wire::Security::Wpa2Personal,
             Some(rsn) if rsn.sae => wire::Security::Wpa3Personal,
             _ => wire::Security::Enterprise,

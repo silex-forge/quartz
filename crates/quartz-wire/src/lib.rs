@@ -47,6 +47,7 @@
 
 pub mod block;
 pub mod chips;
+pub mod delay;
 pub mod frames;
 pub mod gpu;
 pub mod input;

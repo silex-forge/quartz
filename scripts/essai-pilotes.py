@@ -947,7 +947,7 @@ def check_network(esp: pathlib.Path, work: pathlib.Path) -> int:
                                "mac=52:54:00:12:34:56",))
     try:
         machine.refused = ["witness: FAILED", "net: FAILED", "panic"]
-        machine.expect(r"^devmgr: chip table read, 2 chip rights$")
+        machine.expect(r"^devmgr: chip table read, 3 chip rights$")
         machine.expect(r"^devmgr: [0-9a-f]{2}:[0-9a-f]{2}\.\d given to class 02\.00\.00, ")
         # Le droit d'une puce Ethernet absente : ni la carte virtio, ni
         # l'e1000e de la machine, de la même classe.
@@ -985,6 +985,27 @@ def check_network_death(esp: pathlib.Path, work: pathlib.Path) -> int:
             raise SystemExit(f"reseau-mort : une mort et deux lancements attendus\n{log[-3000:]}")
         print("reseau-mort : pilote tué à la première trame, relancé, carte réclamée de nouveau ; "
               "le témoin rouvre la carte et reçoit la réponse ARP")
+        return 0
+    finally:
+        machine.close()
+
+
+def check_intel_wifi(esp: pathlib.Path, work: pathlib.Path) -> int:
+    """`wifi-intel-absente` (manifeste `wifi-intel`) : sans AX211, le pilote
+    Wi-Fi d'Intel ne reçoit aucune carte, et surtout pas la carte de classe
+    02.80.00 d'un autre fabricant que porte la machine (un commutateur
+    `rocker`, 1b36:0006) : son droit par puce n'ouvre que 8086:7e40. Il le
+    dit et ne sert rien. L'AX211 réelle n'est jamais prêtée ici."""
+    machine = Machine(esp, work, devices=("rocker,name=leurre",))
+    try:
+        machine.refused = ["iwl: FAILED", "devmgr: FAILED", "panic", "given to class 02.80.00"]
+        machine.expect(r"^devmgr: chip table read, 3 chip rights$")
+        machine.expect(r"^iwl: no AX211 card, serving none$")
+        log = machine.log()
+        if "iwl: card at" in log or "iwl: hw rev" in log:
+            raise SystemExit(f"wifi-intel-absente : une carte confiée au pilote\n{log[-3000:]}")
+        print("wifi-intel-absente : table de 3 droits lue, leurre rocker de classe 02.80.00 "
+              "refusé au droit de l'AX211, le pilote le dit et ne sert rien")
         return 0
     finally:
         machine.close()
@@ -1556,7 +1577,7 @@ IOMMU_DMA = {
     **{variant: (0, 0) for variant in (
         "ecran", "entrees", "gestionnaire-mort", "gestionnaire-muet", "gestionnaire-muet-gpu",
         "gestionnaire-muet-wifi", "gpu-absente",
-        "mort", "sans-controleur", "wifi-absente")},
+        "mort", "sans-controleur", "wifi-absente", "wifi-intel-absente")},
     **{variant: (1, 0) for variant in (
         "disque", "disque-4k", "disque-ecrit", "disque-muet", "gpu-2d", "gpu-curseur",
         "gpu-repos", "gpu-tables", "gpu-taille", "livre", "partition", "partition-autre-type", "partition-chevauche",
@@ -1659,7 +1680,7 @@ def run() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "entrees"
     known = ("entrees", "mort", "ecran", "sans-controleur", "livre", "reseau", "reseau-mort", "wifi",
-             "wifi-absente", "wifi-config", *USB_VARIANTS,
+             "wifi-absente", "wifi-config", "wifi-intel-absente", *USB_VARIANTS,
              *DISK_VARIANTS, *PARTITION_VARIANTS, *GPU_VARIANTS, *SILENT_VARIANTS)
     if variant not in known:
         raise SystemExit(f"variante inconnue : {variant}")
@@ -1673,6 +1694,8 @@ def run() -> int:
         return check_silent(pathlib.Path(sys.argv[1]), work, variant)
     if variant in PARTITION_VARIANTS:
         return check_partition(pathlib.Path(sys.argv[1]), work, variant)
+    if variant == "wifi-intel-absente":
+        return check_intel_wifi(pathlib.Path(sys.argv[1]), work)
     if variant in ("wifi", "wifi-absente", "wifi-config"):
         return check_wifi(pathlib.Path(sys.argv[1]), work, variant)
     if variant == "reseau":

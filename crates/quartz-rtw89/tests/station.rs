@@ -10,8 +10,8 @@
 
 mod sim;
 
+use quartz_80211::networks::{Network, Security};
 use quartz_rtw89::pci::{self, Commands};
-use quartz_rtw89::scan::{Network, Security};
 use quartz_rtw89::station::{Buffer, Heard, Link};
 use quartz_rtw89::tx;
 use quartz_rtw89::{Error, Host};

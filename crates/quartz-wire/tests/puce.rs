@@ -138,7 +138,9 @@ fn the_wireless_driver_gets_its_chip_keeps_it_and_claims_it_again() {
         }
     ));
     // Le droit de la classe entière n'est pas le même demandeur : il ne
-    // prend rien de la puce tenue, et ne la réclame pas.
+    // prend rien de la puce tenue, et ne la voit même pas (elle est
+    // réservée à son droit par puce) : son rang 0 est l'autre carte, il
+    // n'a pas de rang 1.
     assert_eq!(
         registry.decide(&call(
             WIRELESS,
@@ -148,7 +150,7 @@ fn the_wireless_driver_gets_its_chip_keeps_it_and_claims_it_again() {
     );
     assert_eq!(
         claim(&mut registry, WIRELESS, WIRELESS, 1),
-        refused(STATUS_DENIED)
+        refused(STATUS_NONE)
     );
     assert_eq!(registry.owner(0x0030), Some(WIFI_RIGHT));
     // La même étiquette réclame de nouveau la carte qu'elle tient, et
@@ -159,6 +161,110 @@ fn the_wireless_driver_gets_its_chip_keeps_it_and_claims_it_again() {
     assert!(matches!(
         claim(&mut registry, WIFI_RIGHT, WIRELESS, 0),
         Action::Claim { slot: 1, .. }
+    ));
+}
+
+/// La carte Intel AX211 et le droit de son pilote (puce n° 3).
+const AX211: Chip = Chip {
+    vendor: 0x8086,
+    device: 0x7E40,
+};
+const IWL_RIGHT: u32 = 0x0302_8000;
+
+#[test]
+fn a_bare_class_right_never_gets_a_chip_that_has_its_own_right() {
+    // Relecture de la 0.37.0 : un manifeste qui tiendrait
+    // `registry:0x028000` ne doit recevoir ni la RTL8851BE ni l'AX211,
+    // que leurs pilotes restreints soient là ou non ; une carte que la
+    // table ne nomme pas lui reste ouverte.
+    let table = b"0x01028000 = 10ec:b851\n0x03028000 = 8086:7e40\n";
+    let mut registry = Registry::new(1000);
+    assert!(registry.push(card(0x0028, WIRELESS, AX211)));
+    assert!(registry.push(card(0x0030, WIRELESS, RTL8851BE)));
+    assert!(registry.push(card(0x0038, WIRELESS, OTHER_MAKER)));
+    registry.restrict(Chips::parse(table).unwrap());
+    assert_eq!(
+        claim(&mut registry, WIRELESS, WIRELESS, 0),
+        Action::Claim {
+            slot: 2,
+            address: 0x0038
+        }
+    );
+    assert_eq!(
+        claim(&mut registry, WIRELESS, WIRELESS, 1),
+        refused(STATUS_NONE)
+    );
+    for address in [0x0028_u16, 0x0030] {
+        for what in [What::Registers, What::Dma, What::Interrupt] {
+            assert_eq!(
+                registry.decide(&call(
+                    WIRELESS,
+                    [OP_TAKE, u64::from(address), what as u64, 0]
+                )),
+                refused(STATUS_DENIED),
+                "{address:#x}"
+            );
+        }
+        assert_eq!(registry.owner(address), None);
+    }
+    // Chaque pilote restreint garde sa puce.
+    assert_eq!(
+        claim(&mut registry, IWL_RIGHT, WIRELESS, 0),
+        Action::Claim {
+            slot: 0,
+            address: 0x0028
+        }
+    );
+    assert_eq!(
+        claim(&mut registry, WIFI_RIGHT, WIRELESS, 0),
+        Action::Claim {
+            slot: 1,
+            address: 0x0030
+        }
+    );
+    // Une puce nommée sous une autre classe ne réserve pas celle-ci.
+    let mut other = Registry::new(1000);
+    assert!(other.push(card(0x0028, ETHERNET, RTL8851BE)));
+    other.restrict(Chips::parse(table).unwrap());
+    assert!(matches!(
+        claim(&mut other, ETHERNET, ETHERNET, 0),
+        Action::Claim { slot: 0, .. }
+    ));
+}
+
+#[test]
+fn two_chip_rights_listing_one_chip_never_share_it() {
+    // Depuis que la classe nue ne voit plus les puces réservées, deux
+    // droits par puce qui nomment la même puce sont le seul cas où deux
+    // étiquettes voient une même fonction : la première qui la réclame la
+    // tient, l'autre n'en prend rien.
+    let table = b"0x01028000 = 10ec:b851\n0x02028000 = 10ec:b851\n";
+    let other = 0x0202_8000;
+    let mut registry = Registry::new(1000);
+    assert!(registry.push(card(0x0030, WIRELESS, RTL8851BE)));
+    registry.restrict(Chips::parse(table).unwrap());
+    assert!(matches!(
+        claim(&mut registry, WIFI_RIGHT, WIRELESS, 0),
+        Action::Claim { slot: 0, .. }
+    ));
+    registry.claimed(0, Interrupt::Msi, 0x1000);
+    assert_eq!(
+        claim(&mut registry, other, WIRELESS, 0),
+        refused(STATUS_DENIED)
+    );
+    for what in [What::Registers, What::Dma, What::Interrupt] {
+        assert_eq!(
+            registry.decide(&call(other, [OP_TAKE, 0x0030, what as u64, 0])),
+            refused(STATUS_DENIED)
+        );
+    }
+    assert_eq!(registry.owner(0x0030), Some(WIFI_RIGHT));
+    assert!(matches!(
+        registry.decide(&call(
+            WIFI_RIGHT,
+            [OP_TAKE, 0x0030, What::Registers as u64, 0]
+        )),
+        Action::Take { .. }
     ));
 }
 
@@ -564,7 +670,10 @@ fn fuzz_no_chip_right_gets_a_function_outside_its_list() {
         registry.restrict(chips);
         for _ in 0..24 {
             let caller = match model.get(rng.index(model.len() + 1)) {
-                Some((right, _)) => *right,
+                // Le droit par puce, ou le droit de la classe nue de la
+                // même classe.
+                Some((right, _)) if rng.chance(2, 3) => *right,
+                Some((right, _)) => right & 0xFF_FFFF,
                 None => rng.next_u32(),
             };
             let class = if rng.chance(3, 4) {
@@ -591,6 +700,16 @@ fn fuzz_no_chip_right_gets_a_function_outside_its_list() {
                 assert!(list.contains(&Chip {
                     vendor: function.vendor,
                     device: function.device
+                }));
+            } else {
+                // Une classe nue ne reçoit aucune puce réservée à sa
+                // classe.
+                let chip = Chip {
+                    vendor: function.vendor,
+                    device: function.device,
+                };
+                assert!(!model.iter().any(|(right, list)| {
+                    right & 0xFF_FFFF == function.class && list.contains(&chip)
                 }));
             }
             if let Action::Claim { slot, .. } = action {

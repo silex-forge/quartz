@@ -361,6 +361,7 @@ continue sans rien de lui.
 | `quartz-nvmed` | `registry:0x010802` | NVMe |
 | `quartz-netd` | `registry:0x020000` | Ethernet |
 | `quartz-wifid` | `registry:0x01028000` | réseau « autre » (Wi-Fi), puce n° 1 : RTL8851BE (`10ec:b851`) seule |
+| `quartz-iwld` | `registry:0x03028000` | réseau « autre » (Wi-Fi), puce n° 3 : AX211 (`8086:7e40`) seule |
 | `quartz-gpud` | `registry:0x038000` | affichage « autre » |
 | `quartz-inventory` | `registry:0x1000000` | — (lister) |
 
@@ -416,7 +417,9 @@ micrologiciel : `quartz-inventory` en remplace les octets non imprimables.
 vaut 0 (aucune : le pilote relit à échéance), 1 (MSI) ou 2 (MSI-X) ;
 `quoi` vaut 1 (registres : le premier BAR de mémoire, 16 Mio au plus,
 droits lire, écrire, projeter), 2 (la part de l'arène DMA, 512 pages au
-plus, droits lire, écrire, projeter, DMA) ou 3 (l'interruption, droit
+plus, droits lire, écrire, projeter, DMA ; une réclamation de zéro page,
+depuis la 0.37.0, sert un pilote sans DMA : sa part est vide et la prendre
+rend l'état 2) ou 3 (l'interruption, droit
 recevoir seul : lier et acquitter). États de refus : 1 requête mal formée,
 3 refusé (étiquette qui n'est pas un droit, classe qui n'est pas celle du
 droit, fonction que l'appelant n'a pas réclamée, liste demandée par un
@@ -432,7 +435,9 @@ la mémoire DMA d'un autre pilote, ni le message MSI** ; il ne choisit pas
 son vecteur. Une fonction appartient au droit de sa classe : son pilote
 peut la réclamer de nouveau (pilote relancé) et retrouve la même part de
 l'arène, avec une interruption neuve. Deux services qui tiendraient la
-même étiquette seraient, pour le registre, le même demandeur.
+même étiquette seraient, pour le registre, le même demandeur. Une puce
+qu'un droit par puce nomme est réservée à ce droit : le droit de la classe
+nue ne la compte ni ne la prend (0.37.0).
 
 ```rust
 let claim = registry::claim(&mut link, 0x0C_03_30, 0, PAGES)?;   // Ok(None) : aucun

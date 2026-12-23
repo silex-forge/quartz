@@ -1,0 +1,18 @@
+[package]
+name = "quartz-iwlwifi"
+description = "Logique pure du pilote Wi-Fi Intel AX211 (CNVi, MAC « ma », radio « gf »), portée du pilote iwlwifi de Linux : identification"
+version.workspace = true
+edition.workspace = true
+# Portée de fichiers d'iwlwifi sous « GPL-2.0 OR BSD-3-Clause », prise sous
+# BSD-3-Clause (voir NOTICE).
+license = "BSD-3-Clause"
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+quartz-essai.workspace = true
+quartz-wire.workspace = true
+
+[lints]
+workspace = true

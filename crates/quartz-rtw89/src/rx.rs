@@ -236,7 +236,7 @@ pub fn signal(report: &[u8], mac_info: bool) -> Option<i8> {
 /// levé, ni `SW_DEC` ni `ICV_ERR` (`rtw89_core_query_rxdesc`, dword3).
 /// La trame garde alors son en-tête CCMP et son MIC : Linux ne lève ni
 /// `RX_FLAG_IV_STRIPPED` ni `RX_FLAG_MIC_STRIPPED`, et mac80211 les
-/// retire ([`crate::wlan::to_ethernet`]).
+/// retire ([`quartz_80211::wlan::to_ethernet`]).
 ///
 /// # Errors
 ///

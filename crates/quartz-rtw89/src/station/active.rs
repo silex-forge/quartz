@@ -10,13 +10,15 @@
 //! micrologiciel, qui l'émet lui-même sur chaque canal, puis retirée.
 
 use super::{Buffer, Heard, Link, POLL_US, REPLY_POLLS, SCAN_POLLS, Scan, accepted};
+use crate::channel::Band;
 use crate::fwdl::wd;
 use crate::h2c;
 use crate::mac_init;
 use crate::probe::{self, PKT_OFLD_OP_ADD, PKT_OFLD_OP_DEL, PROBE_MAX};
 use crate::rx::{self, Event, Packet};
-use crate::scan::{self, Band, Network};
+use crate::scan;
 use crate::{Dma, Error, Host};
+use quartz_80211::networks::Network;
 
 /// Bit `rack` du second mot d'en-tête (`H2C_HDR_REC_ACK`), octet 5.
 const REC_ACK: u8 = 0x40;
@@ -186,8 +188,8 @@ impl Link {
         F: FnMut(Network),
     {
         let probes: [(u8, probe::Frame); 2] = [
-            (probe::PROBE_ID_2G, probe::probe_request(mac, Band::Ghz2)),
-            (probe::PROBE_ID_5G, probe::probe_request(mac, Band::Ghz5)),
+            (probe::PROBE_ID_2G, probe::probe_request(mac, Band::Band2G)),
+            (probe::PROBE_ID_5G, probe::probe_request(mac, Band::Band5G)),
         ];
         let mut added = [false; 2];
         let mut offloaded = Ok(());

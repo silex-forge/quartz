@@ -25,3 +25,15 @@ chemins = ["basalte.rev"]
 # services/wifi, n'a pas d'entrée : la révision de Linux d'où il a été porté
 # n'a pas été notée au portage et ne se retrouve pas avec certitude (voir
 # NOTICE). Une origine inconnue ne se déclare pas.
+
+# Le pilote iwlwifi de Linux (Intel AX211), porté dans crates/quartz-iwlwifi
+# et services/iwl, à partir de Linux v7.4 : seuls les fichiers sous
+# « GPL-2.0 OR BSD-3-Clause » sont lus, pris sous BSD-3-Clause.
+[[dependance]]
+nom = "linux"
+url = "https://github.com/torvalds/linux"
+sha = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
+version = "v7.4"
+licence = "GPL-2.0 OR BSD-3-Clause"
+nature = "porte"
+chemins = ["crates/quartz-iwlwifi", "services/iwl"]

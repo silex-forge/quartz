@@ -77,9 +77,9 @@ impl Port for Ports {
     }
 
     fn pause(&mut self) {
-        // Un refus ne ferait que raccourcir l'attente : le nombre d'essais
-        // reste borné.
-        let _ = spin_delay(PAUSE_NS);
+        // Une attente refusée raccourcirait chaque essai : le service
+        // s'arrête plutôt que de conclure trop tôt à un silence.
+        kernel(spin_delay(PAUSE_NS), b"delay");
     }
 }
 

@@ -93,6 +93,15 @@ capacité.** Rien n'est demandé à Basalte.
   (`STATUS_DENIED`). Le tenant d'une fonction est l'étiquette qui l'a
   réclamée : un droit par classe et un droit par puce de la même classe
   ne prennent rien l'un à l'autre.
+- **Une puce nommée est réservée** (0.37.0, relecture indépendante) :
+  le droit de la classe nue (`registry:0x028000`) ne compte ni ne prend
+  une fonction dont le couple est dans la liste d'un droit par puce de la
+  même classe (`Chips::reserves`) ; il garde les autres cartes de la
+  classe. Avant, un manifeste au droit de la classe nue recevait la
+  RTL8851BE ou l'AX211 si leur pilote ne l'avait pas encore réclamée.
+  Essai `a_bare_class_right_never_gets_a_chip_that_has_its_own_right`,
+  rouge d'abord ; fuzz `wire-puces-registre` étendu aux droits de classe
+  nue (rouge en retirant la réserve).
 - Un droit par puce que la table ne nomme pas, une table absente, vide,
   trop longue ou mal formée (une seule ligne fausse suffit) n'ouvre
   **rien** : `devmgr: chip table refused at line N, no chip right opens
@@ -107,6 +116,7 @@ capacité.** Rien n'est demandé à Basalte.
 | virtio-net (`quartz-netd`) | `0x020000` | le pilote reconnaît lui-même le fabricant virtio (`1af4`) et la forme moderne, et passe toute autre carte de la classe (l'e1000e de chaque machine d'essai) sans y toucher |
 | virtio-gpu (`quartz-gpud`) | `0x038000` | de même : fabricant virtio vérifié avant toute écriture |
 | Wi-Fi (`quartz-wifid`) | `0x01028000`, liste `10ec:b851` | pilote d'une puce, la RTL8851BE : restreint à elle |
+| Wi-Fi Intel (`quartz-iwld`, 0.37.0) | `0x03028000`, liste `8086:7e40` | pilote d'une puce, l'AX211 : restreint à elle ; réclame zéro page DMA |
 
 Les deux pilotes virtio gardent la classe entière : la restreindre à
 `1af4:1041` et `1af4:1050` serait juste, mais n'enlève rien que le pilote
@@ -352,7 +362,8 @@ possible.
 ## Limites
 
 - Levée à la 0.35.0 pour le pilote Wi-Fi : il ne voit plus que sa puce
-  (L3 bis). Les pilotes génériques gardent la classe entière : le pilote
+  (L3 bis) ; depuis la 0.37.0, une puce nommée dans la table n'est plus
+  donnée au droit de la classe nue. Les pilotes génériques gardent la classe entière : le pilote
   virtio-net peut réclamer une carte Ethernet réelle, qu'il reconnaît à
   son fabricant et laisse.
 - Deux services à la même étiquette restent, pour le registre, le même

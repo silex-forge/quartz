@@ -1,0 +1,17 @@
+[package]
+name = "quartz-80211"
+description = "Logique pure 802.11 d'une station, commune aux pilotes Wi-Fi : trames de connexion, passage 802.11 ↔ 802.3, balises et RSN, conduite de l'association"
+version.workspace = true
+edition.workspace = true
+# Fichiers tirés de quartz-rtw89, eux-mêmes portés de fichiers de rtw89
+# sous « GPL-2.0 OR BSD-3-Clause », pris sous BSD-3-Clause (voir NOTICE).
+license = "BSD-3-Clause"
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+quartz-essai.workspace = true
+
+[lints]
+workspace = true

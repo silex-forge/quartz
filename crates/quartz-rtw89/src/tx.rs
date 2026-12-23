@@ -31,6 +31,7 @@
 use crate::channel::Band;
 use crate::pci::{self, RING_BYTES, TX_BUFFERS, TX_DESCRIPTORS, TX_RINGS};
 use crate::{Dma, Error, Host};
+use quartz_80211::wlan::header_len;
 
 /// Tampons de l'anneau de données ACH0 (Linux : 512 pages WD par anneau).
 pub const DATA_SLOTS: u8 = 16;
@@ -456,24 +457,6 @@ impl Transmitter {
             }
         }
         Ok(released)
-    }
-}
-
-/// Longueur de l'en-tête 802.11 d'une trame de données
-/// (`ieee80211_hdrlen`) : 24 octets, 30 à quatre adresses, plus le
-/// contrôle QoS et, s'il y a l'ordre, le contrôle HT.
-#[must_use]
-pub(crate) const fn header_len(fc: u16) -> usize {
-    let a4 = fc & 0x0300 == 0x0300;
-    let qos = fc & 0x0080 != 0;
-    let order = fc & 0x8000 != 0;
-    match (a4, qos, order) {
-        (false, false, _) => 24,
-        (true, false, _) => 30,
-        (false, true, false) => 26,
-        (false, true, true) => 30,
-        (true, true, false) => 32,
-        (true, true, true) => 36,
     }
 }
 

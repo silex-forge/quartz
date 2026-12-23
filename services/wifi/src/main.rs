@@ -23,7 +23,7 @@
 //! ensuite la carte à un seul client par le protocole des trames
 //! (`quartz_wire::frames`, drapeau Wi-Fi) : balayage délégué au
 //! micrologiciel, association (authentification ouverte puis demande
-//! d'association, menées par `quartz_rtw89::sme`), clés CCMP posées dans
+//! d'association, menées par `quartz_80211::sme`), clés CCMP posées dans
 //! la carte, trames Ethernet converties en 802.11 et retour.
 //!
 //! Sans carte ou sans micrologiciel, il le dit et répond « en panne » à
@@ -41,16 +41,16 @@ mod card;
 use basalte_sys::{
     ACCESS_READ, ACCESS_WRITE, Error as SysError, INFO_NOTIFICATION, ObjectType, Rights, clock_now,
     handle_close, handle_duplicate, handle_info, memory_physical, message_info, process_exit,
-    receive, reply, spin_delay,
+    receive, reply,
 };
 use card::{Card, News};
+use quartz_80211::networks::{Network, Security};
+use quartz_80211::sme::Why;
 use quartz_rt::device::{PAGE, Region, Sealed};
 use quartz_rt::{
     Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, rights, say, unanswered, unanswered_line,
 };
 use quartz_rtw89::firmware::{self, Image};
-use quartz_rtw89::scan::{Network, Security};
-use quartz_rtw89::sme::Why;
 use quartz_rtw89::station::{self, Heard, Link};
 use quartz_rtw89::tssi::Track;
 use quartz_rtw89::txpwr::Power;
@@ -63,7 +63,7 @@ use quartz_wire::registry::{self, Claim, What};
 use quartz_wire::wifi::{self as wire, BSS_BYTES};
 
 // Le pilote ne garde pas plus de réseaux que le protocole n'en annonce.
-const _: () = assert!(quartz_rtw89::scan::NETWORKS_MAX <= quartz_wire::wifi::NETWORKS_MAX);
+const _: () = assert!(quartz_80211::networks::NETWORKS_MAX <= quartz_wire::wifi::NETWORKS_MAX);
 
 /// Classe, sous-classe et interface d'un contrôleur réseau « autre ».
 const CLASS_WIRELESS: u32 = 0x02_80_00;
@@ -144,7 +144,12 @@ impl Host for Registers {
     }
 
     fn pause(&mut self, microseconds: u32) {
-        let _ = spin_delay(u64::from(microseconds).saturating_mul(1000));
+        // Les attentes de rtw89 vont jusqu'à 50 ms : en dormant au-delà
+        // d'une demi-milliseconde (`quartz_rt::pause`) ; une attente refusée
+        // n'est pas faite, la carte n'est plus pilotée.
+        if quartz_rt::pause(u64::from(microseconds).saturating_mul(1000)).is_err() {
+            fail(b"wait refused", EXIT_KERNEL);
+        }
     }
 }
 

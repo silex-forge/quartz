@@ -14,3 +14,6 @@
 # Le temoin du scenario `reseau` seulement : une puce Ethernet absente des
 # machines d'essai. Un assemblage livre ne la reprend pas.
 0x02020000 = 10ec:8168
+
+# Le pilote Wi-Fi d'Intel : l'AX211 CNVi, classe 02.80.00.
+0x03028000 = 8086:7e40

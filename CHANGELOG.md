@@ -3,6 +3,143 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.37.0 — 2026-12-23 · « Une seconde carte Wi-Fi se présente »
+
+Premier jalon (J1) du pilote de la carte Wi-Fi Intel AX211 CNVi
+(`8086:7e40`), demandé par l'utilisateur, et sortie de la partie 802.11
+que ce pilote partagera avec celui de la RTL8851BE.
+
+La 0.36.0 n'a pas été étiquetée : un mutant de frontière survivait dans
+la CI (`pin_tables`, `count.saturating_add(1) >= CAP` changé en `> CAP`).
+Pas de 0.36.1 : le correctif est plié dans cette version, la version
+étiquetée.
+
+- **Frontière du compte des tables d'une épingle** : la borne voulue est
+  « au plus `PIN_TABLES_MAX` tables, racine comprise », soit 63 tranches
+  distinctes ; la 64e fait refuser. Le code la tenait déjà : le mutant
+  était équivalent (la 64e tranche entrait dans la dernière place et
+  rendait le même « au-delà »). La boucle est récrite sans comparaison à
+  la borne : 64 places, la place manquante arrête le compte, le résultat
+  est le compte plus la racine (65 disant « au-delà »). Essai
+  `the_largest_pin_accepted_costs_exactly_the_budget` : le plus grand
+  ensemble accepté rend exactement `PIN_TABLES_MAX` (par des tranches de
+  2 Mio comme de 1 Gio), une tranche de plus rend `PIN_TABLES_MAX + 1`,
+  `pin_fits` tranche en conséquence, une trame déjà vue à la frontière ne
+  coûte rien, une trame illisible après la frontière refuse encore.
+  `scripts/mutants.py` prend aussi un fichier (`crate/src/fichier.rs`) :
+  les mutants des lignes touchées par un correctif se jouent avant de
+  pousser.
+
+- Nouvelle crate `quartz-80211` (no_std, sans `unsafe`, BSD-3-Clause,
+  copyright de Realtek gardé sur les parties portées) : `sme` (conduite de
+  l'association, écrite pour Silex) et `wlan` (trames de connexion, passage
+  802.11 ↔ 802.3, en-tête CCMP) sortis de `quartz-rtw89`, ainsi que la
+  lecture des balises et du RSN (`networks`, tirée de `scan`), une seule
+  `Band` (celle de `channel` ; le `scan::Band` en double est retiré) et
+  `wlan::header_len` (tiré de `tx`). Les capacités HT, propres à la puce,
+  ne sont plus dans `wlan` : le pilote les donne (`AssocRequest::ht`, un
+  élément 45 de 26 octets entier, ou rien ; toute autre forme est refusée,
+  `Error::Corrupt`). `quartz-rtw89` garde `HT_CAP` (`assoc`), l'ordre de
+  balayage délégué et convertit l'erreur commune (`From`). Comportement du
+  pilote RTL8851BE inchangé : mêmes trames, mêmes essais, déplacés.
+- Nouvelle crate `quartz-iwlwifi` (no_std, sans `unsafe`, BSD-3-Clause,
+  copyright d'Intel), portée d'`iwlwifi` de Linux v7.4 (commit
+  `87b69755cfd3`, fichiers sous « GPL-2.0 OR BSD-3-Clause » seulement) :
+  `ident` prend la carte à la plateforme (`iwl_pcie_prepare_card_hw`),
+  réveille la MAC (`iwl_pcie_activate_nic`), demande et rend l'accès à la
+  MAC, lit `CSR_HW_REV`, `CSR_HW_RF_ID`, le CRF, le CNVi et le WFPM par le
+  bus périphérique (`get_crf_id` ; `map_crf_id` quand l'OTP est vierge) et
+  nomme le micrologiciel (`iwlwifi-ma-b0-gf-a0`, seule paire servie).
+  Attentes bornées comme Linux (2,2 s au plus en tout) ; registres tout à
+  un : carte absente, rien écrit. Écarts dits : carte qui ne se laisse pas
+  prendre refusée, CSME non interrogé, espace de configuration PCI non
+  touché.
+- Nouveau service `quartz-iwld` (`services/iwl`, manifeste
+  `services/manifests/wifi-intel.silex`) : droit par puce
+  `registry:0x03028000`, ligne `0x03028000 = 8086:7e40` de la table des
+  droits par puce ; BAR 0 projeté, identification écrite au journal, aucun
+  micrologiciel, aucune mémoire DMA prise, « en panne » à tout appel.
+- Linux v7.4 déclaré dans `dependances.toml` (nature `porte`), NOTICE et
+  LICENSE des deux nouvelles crates.
+- Essais : rouges d'abord. `quartz-iwlwifi` contre une carte simulée
+  (identification, prise et accès rendus, carte absente, prise tardive,
+  jamais prise, horloge et accès refusés, OTP vierge, seule paire servie,
+  fuzz « iwl-ident ») ; `quartz-80211` (élément HT entier ou refusé, longueur
+  d'en-tête, fuzz « networks » des balises hostiles) ; l'image exige la
+  table égale à la politique (trois droits) et l'AX211 ouverte par le seul
+  droit du pilote d'Intel. Scénario `wifi-intel-absente` (QEMU, KVM) : la
+  table de trois droits est lue, le leurre `rocker` de classe 02.80.00 n'est
+  pas confié au pilote d'Intel, qui le dit ; vu rouge avec un droit par
+  classe (`registry:0x028000` : le leurre lui est confié). Scénario
+  `reseau` : trois droits par puce attendus.
+- Mutants : 27 nouveaux ou déplacés (`quartz-80211`, `quartz-iwlwifi`),
+  27 tués.
+- Miri : `quartz-80211` et `quartz-iwlwifi` dans la tranche 6.
+
+Suites de la relecture indépendante (un moyen, des mineurs), dans la même
+version :
+
+- **Attentes longues (moyen)** : `basalte_sys::spin_delay` refuse
+  au-delà de 2 ms sans attendre, et le pilote Intel ignorait l'erreur : le
+  repos de 25 ms entre deux réveils de la carte durait zéro. Nouveau
+  `quartz_wire::delay::pause` (et `quartz_rt::pause` sur l'horloge de
+  Basalte) : attente active jusqu'à 0,5 ms, sommeil au-delà, refus sans
+  attendre au-delà d'une minute (`delay::Error::TooLong` : une durée proche
+  de `u64::MAX` aurait fait « aucune échéance »)
+  (`futex_wait` à échéance sur un mot que personne ne réveille, le cœur
+  est rendu), fin en attente active si le réveil vient tôt, jamais plus de
+  2 ms actives d'un coup, toute erreur rendue ; la durée réellement
+  attendue est rendue (l'horloge du noyau bat à 1 000 Hz). `Host::pause`
+  de `quartz-iwlwifi` rend cette durée ou `Error::Clock` : les essais de
+  150 ms comptent le temps passé, le pas entre deux prises est la borne
+  haute de Linux (`usleep_range(200, 1000)` : 1 ms, en dormant), une
+  attente refusée arrête l'identification au lieu de conclure à un délai
+  dépassé. Même motif dans le pilote Realtek (attentes de 50 ms de
+  `rtw89`) : `quartz_rt::pause`, arrêt du pilote si l'attente est refusée ;
+  les attentes courtes (ps2, remise à zéro virtio, file de la carte
+  graphique) ne sont plus ignorées en cas de refus. Essais : la carte
+  simulée reçoit le temps que `delay::pause` attend vraiment, sur une
+  horloge qui refuse comme Basalte (jamais prise : 1,751 s au moins, moins
+  de 0,1 s actives) ; vu rouge en comptant le temps demandé.
+- **Masques** alignés sur Linux : type de MAC `0x000FFF0` (bits 4 à 15),
+  type de radio `0x0FFF000` (bits 12 à 23), essai avec les bits au-dessus
+  levés (vu rouge avec les anciens masques).
+- **Droit de la classe nue** : `registry:0x028000` ne reçoit plus une
+  puce qu'un droit par puce de sa classe nomme (RTL8851BE, AX211),
+  `Chips::reserves` ; il garde les autres cartes de la classe. Essai rouge
+  d'abord, fuzz « wire-puces-registre » étendu aux droits de classe nue.
+  Deux droits par puce qui nomment la même puce restent le seul cas de
+  deux étiquettes devant une même fonction : essai qui fixe que la
+  première tient la carte et que l'autre n'en prend rien (il tue les deux
+  mutants que la réserve avait rendus sans essai).
+- **Zéro page DMA** : le gestionnaire accepte une réclamation de zéro
+  page (part vide, « prendre » la part DMA rend `STATUS_NONE`, une autre
+  taille ensuite rend `STATUS_BUSY`) ; `quartz-iwld` n'en réclame plus.
+- **Carte rendue** : `ident::leave` porte `iwl_pcie_gen2_apm_stop(trans,
+  true)` (moteur de gestion prévenu, maîtrise du bus arrêtée, remise à
+  zéro, MAC ramenée à D0U) ; appelée après l'identification par le pilote,
+  et par `identify` sur tout échec, celui de la prise compris. Restent, comme sous
+  Linux, `PCI_OWN_SET`, `WAKE_ME` et `OS_ALIVE` (manuel). L'essai « carte
+  absente » prouve qu'aucun registre n'est écrit.
+- **Licences** : « Copyright (C) 2015-2017 Intel Deutschland GmbH »
+  (union des fichiers portés, `cfg/ax210.c` compris) dans les en-têtes,
+  `LICENSE` et `NOTICE` ; en-têtes SPDX de `sme.rs` et de son essai.
+- `check.sh` passe aussi clippy sur `quartz-iwld`.
+
+Où la porte courte a tourné : ici, cœurs 9 à 15, fmt, clippy `-D warnings`
+(crates et services, `quartz-iwld` compris), 771 essais de l'hôte de
+l'espace de travail et ceux des manifestes, verts ; sous KVM, une
+résolution, `entrees`, `reseau`, `gpu-2d`, `wifi-absente` et
+`wifi-intel-absente` verts, puis `gpu-2d` et `gpu-taille` avec IOMMU sur l'arbre final ; mutants des fichiers touchés par les
+correctifs (`registry.rs`, `chips.rs`, `delay.rs`, `doorbell.rs`,
+`ident.rs`) joués avant de commiter, 117 joués, 117 tués ; seconde machine,
+Miri de `quartz-wire` et `quartz-iwlwifi` sur l'arbre final, sans défaut. Laissés à la CI
+et à la nuit : le reste des mutants, ceux des services, sans KVM, seconde
+résolution, reste de Miri. Rien sur une vraie carte : le banc VFIO de
+l'AX211 est préparé hors dépôt, pas lancé ; le chemin « zéro page DMA » et
+le départ de la carte ne sont joués que sur l'hôte, aucune AX211 n'étant
+sous QEMU.
+
 ## 0.36.0 — 2026-12-23 · « La carte se tait quand rien ne change »
 
 Première étape, côté pilote, du rendu par carte graphique (note de

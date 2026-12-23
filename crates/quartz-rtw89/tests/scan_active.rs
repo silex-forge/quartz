@@ -11,10 +11,12 @@
 
 mod sim;
 
+use quartz_80211::networks::Network;
 use quartz_rtw89::Error;
+use quartz_rtw89::channel::Band;
 use quartz_rtw89::pci::{self, Commands};
 use quartz_rtw89::probe;
-use quartz_rtw89::scan::{self, Band, Network};
+use quartz_rtw89::scan;
 use quartz_rtw89::station::{Buffer, Heard, Link};
 use sim::{Sim, c2h_buffer, rx_buffer};
 
@@ -57,12 +59,12 @@ fn probe_requests_are_wildcard_with_rates_and_ht() {
     g2.extend_from_slice(&[1, 8, 0x02, 0x04, 0x0B, 0x16, 0x0C, 0x12, 0x18, 0x24]);
     g2.extend_from_slice(&[50, 4, 0x30, 0x48, 0x60, 0x6C]);
     g2.extend_from_slice(&HT);
-    assert_eq!(probe::probe_request(MAC, Band::Ghz2).as_bytes(), g2);
+    assert_eq!(probe::probe_request(MAC, Band::Band2G).as_bytes(), g2);
 
     let mut g5 = header();
     g5.extend_from_slice(&[1, 8, 0x0C, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6C]);
     g5.extend_from_slice(&HT);
-    assert_eq!(probe::probe_request(MAC, Band::Ghz5).as_bytes(), g5);
+    assert_eq!(probe::probe_request(MAC, Band::Band5G).as_bytes(), g5);
 }
 
 #[test]
@@ -140,8 +142,8 @@ fn an_active_scan_offloads_probes_and_removes_them() {
     // Accusés de réception et de fin demandés partout (rack, dack).
     assert!(sim.h2c_hdr1.iter().all(|h| h & 3 << 14 == 3 << 14));
     // Ajouts : numéro, opération 0, longueur, puis la trame.
-    let g2 = probe::probe_request(MAC, Band::Ghz2);
-    let g5 = probe::probe_request(MAC, Band::Ghz5);
+    let g2 = probe::probe_request(MAC, Band::Band2G);
+    let g5 = probe::probe_request(MAC, Band::Band5G);
     assert_eq!(word(&sim.h2c[0].3, 0), (g2.as_bytes().len() as u32) << 16);
     assert_eq!(&sim.h2c[0].3[4..], g2.as_bytes());
     assert_eq!(

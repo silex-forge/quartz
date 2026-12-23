@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Portage de core.c du pilote rtw89 de Linux (rtw89_init_ht_cap, pour les
-// capacités HT annoncées), sous « GPL-2.0 OR BSD-3-Clause », pris ici sous
-// BSD-3-Clause ; les trames suivent ce qu'émet et lit mac80211
+// Tiré de quartz-rtw89, sous BSD-3-Clause comme lui ; les capacités HT
+// portées de rtw89 (rtw89_init_ht_cap) y sont restées, la carte les donne
+// ici en paramètre. Les trames suivent ce qu'émet et lit mac80211
 // (ieee80211_send_auth, ieee80211_send_assoc, ieee80211_add_ht_ie,
 // ieee80211_send_deauth_disassoc, ieee80211_data_to_8023_exthdr,
 // ieee80211_subif_start_xmit, ieee80211_crypto_ccmp_decrypt), refaites
@@ -13,13 +13,11 @@
 //!
 //! Tout est pur : les trames sont écrites dans le tampon donné et lues
 //! dans des tranches, sans somme de contrôle (la carte l'ajoute à
-//! l'émission, [`crate::rx::parse`] la retire à la réception). La durée
+//! l'émission, le pilote la retire à la réception). La durée
 //! des en-têtes reste nulle : mac80211 ne la calcule pas pour une carte
 //! qui choisit ses débits (`HAS_RATE_CONTROL`).
 
-use crate::Error;
-use crate::channel::Band;
-use crate::tx::header_len;
+use crate::{Band, Error};
 
 /// En-tête de gestion : contrôle, durée, trois adresses, séquence.
 const MGMT_HEADER: usize = 24;
@@ -64,23 +62,17 @@ const RATES_PER_ELEMENT: usize = 8;
 const RATES_2G: [u8; 12] = [2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108];
 const RATES_5G: [u8; 8] = [12, 18, 24, 36, 48, 72, 96, 108];
 
-/// Capacités HT d'une station 1x1 en 20 MHz : `rtw89_init_ht_cap` pour
-/// un flux (LDPC, SGI 20, STBC en émission et sur un flux en réception,
-/// A-MSDU de 7935 octets, DSSS/CCK 40, A-MPDU de 64 Kio sans densité,
-/// MCS 0-7 et 32, 150 Mbit/s), que mac80211 réduit à 20 MHz (sans
-/// `SUP_WIDTH_20_40` ni `SGI_40`) avec le SMPS désactivé
-/// (`ieee80211_add_ht_ie`).
-const HT_CAP: [u8; 28] = [
-    45, 26, // élément 45, 26 octets
-    0xAD, 0x19, // capacités 0x19AD
-    0x03, // facteur A-MPDU 3 (64 Kio), densité 0
-    0xFF, 0, 0, 0, 0x01, 0, 0, 0, 0, 0, // masque MCS en réception
-    150, 0, // 150 Mbit/s au plus
-    0x01, 0, 0, 0, // MCS d'émission définis
-    0, 0, // capacités étendues
-    0, 0, 0, 0, // formation de faisceau
-    0, // sélection d'antenne
-];
+/// Identifiant et longueur de l'élément des capacités HT (802.11-2020,
+/// 9.4.2.55).
+const EID_HT_CAP: u8 = 45;
+const HT_CAP_LEN: u8 = 26;
+
+/// Vrai si `ht` est un élément des capacités HT entier : son en-tête,
+/// puis exactement ses 26 octets.
+fn is_ht_element(ht: &[u8]) -> bool {
+    matches!(ht, [EID_HT_CAP, HT_CAP_LEN, body @ ..] if body.len() == usize::from(HT_CAP_LEN))
+}
+
 /// Élément d'information WMM d'une station sans U-APSD
 /// (`ieee80211_add_wmm_info_ie`).
 const WMM_INFO: [u8; 9] = [0xDD, 7, 0x00, 0x50, 0xF2, 2, 0, 1, 0];
@@ -205,6 +197,10 @@ pub struct AssocRequest<'a> {
     /// Le point d'accès fait du WMM : capacités HT et information WMM sont
     /// annoncées (sans WMM, mac80211 n'associe pas en HT).
     pub wmm: bool,
+    /// Élément des capacités HT de la carte, complet (identifiant 45 et
+    /// longueur 26 compris), annoncé avec WMM ; vide pour n'en annoncer
+    /// aucune. Il est propre à la puce (flux, largeurs, A-MPDU).
+    pub ht: &'a [u8],
 }
 
 /// Écrit dans `out` une demande d'association telle que mac80211 la fait
@@ -220,7 +216,8 @@ pub struct AssocRequest<'a> {
 ///
 /// [`Error::Unsupported`] pour un nom de plus de 32 octets ou un `out`
 /// trop petit ; [`Error::Corrupt`] si la longueur de l'élément RSN ne
-/// correspond pas à ses octets.
+/// correspond pas à ses octets, ou si l'élément HT donné n'est pas un
+/// élément 45 de 26 octets.
 pub fn assoc_request(out: &mut [u8], request: &AssocRequest<'_>) -> Result<usize, Error> {
     if request.ssid.len() > SSID_MAX {
         return Err(Error::Unsupported);
@@ -230,6 +227,9 @@ pub fn assoc_request(out: &mut [u8], request: &AssocRequest<'_>) -> Result<usize
         if rsne.first() != Some(&EID_RSN) || declared != Some(rsne.len()) {
             return Err(Error::Corrupt);
         }
+    }
+    if !request.ht.is_empty() && !is_ht_element(request.ht) {
+        return Err(Error::Corrupt);
     }
     let band: &[u8] = match request.band {
         Band::Band2G => &RATES_2G,
@@ -273,7 +273,7 @@ pub fn assoc_request(out: &mut [u8], request: &AssocRequest<'_>) -> Result<usize
         writer.put(rsne)?;
     }
     if request.wmm {
-        writer.put(&HT_CAP)?;
+        writer.put(request.ht)?;
         writer.put(&WMM_INFO)?;
     }
     Ok(writer.len)
@@ -425,8 +425,8 @@ pub struct Received {
 /// (`ieee80211_data_to_8023_exthdr`). EAPOL (0x888E) passe comme le
 /// reste.
 ///
-/// Une trame protégée n'est livrée que si `decrypted` (voir
-/// [`crate::rx::decrypted`]) : la carte y a laissé l'en-tête CCMP, dont le
+/// Une trame protégée n'est livrée que si `decrypted` (ce que dit le
+/// descripteur de réception de la carte) : la carte y a laissé l'en-tête CCMP, dont le
 /// numéro de paquet est rendu, et le MIC, retirés ici
 /// (`ieee80211_crypto_ccmp_decrypt`).
 ///
@@ -598,4 +598,22 @@ pub fn from_ethernet(eth: &[u8], header: &DataHeader, out: &mut [u8]) -> Result<
     writer.put(&ethertype.to_be_bytes())?;
     writer.put(payload)?;
     Ok(writer.len)
+}
+
+/// Longueur de l'en-tête 802.11 d'une trame de données
+/// (`ieee80211_hdrlen`) : 24 octets, 30 à quatre adresses, plus le
+/// contrôle QoS et, s'il y a l'ordre, le contrôle HT.
+#[must_use]
+pub const fn header_len(fc: u16) -> usize {
+    let a4 = fc & 0x0300 == 0x0300;
+    let qos = fc & 0x0080 != 0;
+    let order = fc & 0x8000 != 0;
+    match (a4, qos, order) {
+        (false, false, _) => 24,
+        (true, false, _) => 30,
+        (false, true, false) => 26,
+        (false, true, true) => 30,
+        (true, true, false) => 32,
+        (true, true, true) => 36,
+    }
 }
