@@ -22,15 +22,25 @@
 # nommées seulement, `lib` (essais unitaires), `doc` (exemples de la
 # documentation) ou le nom d'un fichier de tests/.
 
+# Redécoupe de la 0.38.1, d'après deux runs de la CI, en temps réel de
+# Miri par tranche : 66abee0 (run 51375627436) et d3cdda9 (run
+# 51387479942). La plus longue y a pris 800 s puis 838 s (74 % et 78 %
+# du plafond) quand la porte prévoyait 59 % : d'un run à l'autre, la même
+# tranche varie de 25 à 37 % (tranche 3 : 446 s puis 611 s ; tranche 1 :
+# 673 s puis 502 s). Visée : 55 % au plus (594 s) au PIRE des deux runs.
+# Estimations par fichier, au prorata de l'horloge de Miri dans le temps
+# réel de sa tranche : xhci.rs ~575 s, branches.rs ~100, nvme ~390, le
+# reste de quartz-virtio ~190, fwdl.rs ~285, rfk_channel.rs, rfk.rs et
+# mac_init.rs ~330 ensemble, virtio-gpu ~470, le reste de rtw89 ~370,
+# registre.rs ~60 après allègement (tranche 7).
 tranche 1 570 1080
-1 quartz-xhci
+1 quartz-xhci xhci
 
 tranche 2 570 1080
 2 quartz-nvme
-2 quartz-virtio
 
 tranche 3 570 1080
-3 quartz-rtw89 fwdl rfk_channel rfk mac_init
+3 quartz-rtw89 fwdl
 
 # quartz-wire coupé en deux (0.37.1) : la CI de a70bcc0 a joué la
 # tranche 4 en 1 143 s, au-delà de son plafond de 1 080 s, aucun essai en
@@ -46,7 +56,6 @@ tranche 4 570 1080
 
 tranche 5 570 1080
 5 quartz-rtw89 lib doc assoc chip efuse firmware phy port power scan scan_active sch station tssi_efuse tx txpwr
-5 quartz-virtio-gpu
 
 # quartz-virtio-blk seul : un seul fichier de tests. Son banc remplissait
 # 96 Kio octet par octet, près de 20 s de l'horloge de Miri à chaque banc
@@ -58,6 +67,9 @@ tranche 6 570 1080
 # quartz-80211 (0.37.0) : sme et wlan, sortis de la tranche 5, plus les
 # balises ; la tranche 6 était la plus courte (54 s).
 6 quartz-80211
+# Les autres cibles de quartz-xhci et quartz-virtio (0.38.1).
+6 quartz-xhci lib doc branches
+6 quartz-virtio
 
 tranche 7 570 1080
 7 quartz-fb
@@ -66,13 +78,23 @@ tranche 7 570 1080
 7 quartz-virtio-net
 7 quartz-banc
 7 quartz-essai
+# registre.rs (0.38.1) : seul en tranche 8 depuis la 0.37.1 (642 s dans la
+# CI de 66abee0), dont près de 500 s de l'horloge de Miri pour un essai,
+# 8 192 trames comptées une à une ; allégé sous Miri (WORST_PAGES, raison
+# dans l'essai), 783 s puis 118 s de l'horloge de Miri ici : il rejoint la
+# tranche 7.
+7 quartz-wire registre
 
-# registre.rs seul (0.37.1) : 608 s dans la CI de a70bcc0, 56 % du plafond.
+# quartz-virtio-gpu seul (0.38.1) : 554 s de l'horloge de Miri dans la
+# tranche 5 de 66abee0 comme de d3cdda9 (800 s et 838 s en tout).
 tranche 8 570 1080
-8 quartz-wire registre
+8 quartz-virtio-gpu
 
 # quartz-iwlwifi seul (0.38.0) : le chargement du micrologiciel (ucode,
 # boot) a porté la tranche 6 à 764 s sur la seconde machine, au-dessus de
 # son plafond local ; le fichier modèle se construisait octet par octet.
+# CI de d3cdda9 : 174 s. Rejoint par trois fichiers de rtw89 sortis de la
+# tranche 3 (0.38.1).
 tranche 9 570 1080
 9 quartz-iwlwifi
+9 quartz-rtw89 rfk_channel rfk mac_init

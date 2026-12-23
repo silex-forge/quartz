@@ -3,6 +3,37 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.38.1 — 2026-12-23 · « Miri à 55 % au pire »
+
+Aucun changement de code ni de comportement : le découpage de Miri et un
+essai allégé sous Miri seulement.
+
+- **Pourquoi** : la plus longue tranche de Miri a pris 800 s sur la CI de
+  66abee0 (0.37.1) puis 838 s sur celle de d3cdda9 (0.38.0), 74 % et 78 %
+  du plafond de 1 080 s, quand la porte locale en prévoyait 59 %. D'un run
+  à l'autre, la même tranche varie de 25 à 37 % (tranche 3 : 446 s puis
+  611 s ; tranche 1 : 673 s puis 502 s), variabilité notée en tête de
+  `scripts/miri-tranches.txt`.
+- **Redécoupe** (`scripts/miri-tranches.txt`, toujours neuf tranches,
+  `ci.yml` et `check.sh` inchangés) : visée 55 % du plafond (594 s) au
+  pire des deux runs, estimée par fichier au prorata de l'horloge de Miri.
+  `xhci.rs` seul en tranche 1 (~575 s) ; `quartz-nvme` seul en tranche 2
+  (~390) ; `fwdl.rs` seul en tranche 3 (~285) ; `rfk_channel.rs`, `rfk.rs`
+  et `mac_init.rs` rejoignent `quartz-iwlwifi` en tranche 9 (~500) ; le
+  reste de `quartz-rtw89` en tranche 5 (~370) ; `quartz-virtio-gpu` seul
+  en tranche 8 (~470) ; les autres cibles de `quartz-xhci` et
+  `quartz-virtio` en tranche 6 (~360) ; `registre.rs` en tranche 7
+  (~440 avec elle).
+- **`registre.rs` allégé sous Miri seulement** : un essai comptait les
+  tables de 8 192 trames éparses une à une, 486 s de l'horloge de Miri à
+  lui seul. Sous `cfg(miri)`, 256 trames (`WORST_PAGES`, raison écrite à
+  côté) : le compte s'arrête « au-delà » dès ses 64 places prises, la suite
+  relit chaque trame par le même chemin. Hors Miri, toujours 8 192.
+  Mesuré en local : 783 s puis 118 s de l'horloge de Miri pour le fichier.
+- Essais des scripts : `miri-tranches.py verifie` et `essais` verts ;
+  essais de `registre.rs` sur l'hôte et sous Miri verts. Les durées sur
+  la CI restent des estimations jusqu'au run de cette version.
+
 ## 0.38.0 — 2026-12-23 · « Le micrologiciel d'Intel jusqu'à son ALIVE »
 
 Deuxième jalon (J2) du pilote de la carte Wi-Fi Intel AX211 CNVi

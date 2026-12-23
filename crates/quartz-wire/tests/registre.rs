@@ -1400,6 +1400,15 @@ fn tables<I: IntoIterator<Item = u64>>(frames: I) -> u64 {
 /// Au-delà de la borne : la valeur exacte n'importe plus.
 const BEYOND: u64 = PIN_TABLES_MAX + 1;
 
+/// Le pire cas d'une épingle : PIN_PAGES_MAX trames éparses hors Miri.
+/// Sous Miri, 256 : le compte s'arrête « au-delà » dès que ses 64 places
+/// sont prises (au plus 64 trames, une tranche nouvelle au moins par
+/// trame dans ces essais), et la suite ne fait que relire des trames par
+/// le même chemin (lecture de chaque trame, place manquante) ; les
+/// 8 192 trames prenaient près de 500 s de l'horloge de Miri pour un seul
+/// essai (0.39.0).
+const WORST_PAGES: u64 = if cfg!(miri) { 256 } else { PIN_PAGES_MAX };
+
 #[test]
 fn the_tables_of_a_pin_are_counted_level_by_level() {
     // Rien épinglé : aucune table.
@@ -1442,8 +1451,8 @@ fn beyond_the_budget_the_count_stops_and_says_beyond() {
     assert_eq!(tables((0..62).map(|i| i * MIB2)), BEYOND);
     assert_eq!(tables((0..100).map(|i| i * MIB2)), BEYOND);
     // Le pire cas d'une épingle de Basalte : 8 192 pages éparses.
-    assert_eq!(tables((0..PIN_PAGES_MAX).map(|i| i * GIB512)), BEYOND);
-    assert_eq!(tables((0..PIN_PAGES_MAX).map(|i| i * MIB2)), BEYOND);
+    assert_eq!(tables((0..WORST_PAGES).map(|i| i * GIB512)), BEYOND);
+    assert_eq!(tables((0..WORST_PAGES).map(|i| i * MIB2)), BEYOND);
 }
 
 #[test]
@@ -1499,6 +1508,6 @@ fn pins_fit_in_one_budget_of_tables_for_the_whole_manager() {
     assert!(pin_fits(image, cursor));
     assert!(pin_fits(image + cursor, 3 + 40));
     // Le pire cas d'une seule épingle ne tient jamais.
-    assert!(!pin_fits(0, tables((0..PIN_PAGES_MAX).map(|i| i * MIB2))));
+    assert!(!pin_fits(0, tables((0..WORST_PAGES).map(|i| i * MIB2))));
     assert!(!pin_fits(0, BEYOND));
 }
