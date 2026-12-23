@@ -3,6 +3,29 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.38.3 — 2026-12-23 · « ALIVE sur la vraie carte »
+
+Version de documentation, sans changement de code.
+
+- **Mesuré** : au banc VFIO du 2026-12-23 à 21:41 (images de fadd0e9),
+  J1 et J2 ont réussi sur une vraie AX211 :
+  - `iwl: card at 00:02.0, 469 DMA pages` ;
+  - `iwl: firmware ALIVE, LMAC 89.2792367026, image loader not seen` ;
+  - carte rendue, puis reprise par l'hôte.
+
+  C'est le premier micrologiciel chargé par un pilote Silex sur du
+  matériel réel. La version annoncée à ALIVE (`0xa67023b2`) est
+  l'étiquette de construction du fichier.
+- **Ce que ça ne prouve pas** :
+  - rien au-delà d'ALIVE ;
+  - rien sous l'IOMMU de Basalte : sous VFIO, c'est l'IOMMU de l'hôte ;
+  - rien sur Silex nu.
+- **« image loader not seen »** : le bit de fin du chargeur d'image n'a
+  pas été vu dans les 100 ms de scrutation. Ce n'est pas un échec, ni
+  pour ce pilote ni pour Linux. Cause probable, non vérifiée : pas de
+  mode MSI-X.
+- README (page d'état) et rapport d'audit à jour.
+
 ## 0.38.2 — 2026-12-23 · « La part DMA de sa vraie taille »
 
 Suites du premier banc VFIO sur la vraie AX211 (images de 0.38.0). Sujet

@@ -398,6 +398,29 @@ Sujet sensible (DMA). Le banc VFIO de la seconde machine a prêté la carte
 | Ce que prouvait `wifi-intel-absente` | le leurre y est REFUSÉ au droit de l'AX211 : le scénario ne passait jamais par la réclamation, il prouvait seulement le refus d'une autre puce et le compte des pages du fichier | inchangé, complété par `wifi-intel-leurre` ; il vérifie aussi l'arrêt du service sans carte (`iwl: no AX211 card, stopping`, `init: iwl ended`) |
 | `vfio_container_dma_map(…, 0x380000000000, 0x2000, …) = -22` | l'invité prenait la largeur physique de l'hôte (46 bits) et OVMF plaçait la fenêtre PCI 64 bits (BAR de la carte) à 0x380000000000, au-delà des 42 bits que l'IOMMU de l'hôte traduit (MGAW de `dmar0`). Sans effet sur le DMA de la carte vers la part (mémoire basse de l'invité), seulement sur un accès pair-à-pair vers ce BAR, que rien ne fait | banc : `-cpu host,…,host-phys-bits=on,host-phys-bits-limit=39` |
 
+## Second banc sur la vraie AX211 (2026-12-23, 21:41, images de `fadd0e9`, Quartz 0.38.2)
+
+Sujet sensible (DMA). J1 et J2 réussis :
+- `iwl: card at 00:02.0, 469 DMA pages`, puis `iwl: firmware ALIVE, LMAC 89.2792367026, image loader not seen` ;
+- carte rendue, QEMU arrêté sur marqueur (5 s par jalon), réseau revenu en 5 s, aucun avertissement `vfio_container_dma_map`, pas de redémarrage.
+
+La version lue à ALIVE (`0xa67023b2`) est l'étiquette de construction du fichier : la carte a lu la part que le gestionnaire avait attachée, à l'adresse que le pilote lui avait donnée.
+
+Les points de la section « Ce que seule la vraie carte tranchera » :
+
+| Point | Ce que le banc a montré |
+|---|---|
+| Causes lues avec tout masqué | ALIVE vu ; la fin de l'IML ne l'a pas été (voir plus bas) |
+| Réglages du contexte de démarrage | acceptés par la ROM réelle |
+| Adresse de bus de la part | juste sous VFIO, où l'adresse de bus vaut l'adresse physique de l'invité. Pas éprouvé sous l'IOMMU de Basalte |
+
+« image loader not seen » : le bit IML des causes MSI-X n'a pas été vu dans les 100 ms où le pilote le scrute. Linux ne s'y arrête pas non plus. ALIVE prouve que l'IML a chargé le micrologiciel. Cause probable, non vérifiée : la fonction n'est pas en mode MSI-X.
+
+Ce banc ne prouve pas :
+- les commandes d'hôte ni la radio (J3 et suite) ;
+- Silex nu ;
+- des départs répétés.
+
 ## Limites
 
 - Levée à la 0.35.0 pour le pilote Wi-Fi : il ne voit plus que sa puce
