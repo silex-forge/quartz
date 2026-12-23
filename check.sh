@@ -242,6 +242,8 @@ if [[ "$mode" != --miri-only ]]; then
     # la politique et pour ce que le contrôle ne voit pas.
     step "aucun code C (scripts/aucun-c.py)"
     python3 -I scripts/aucun-c.py
+    step "lignes du journal d'iwl (scripts/lignes-iwl.py)"
+    python3 -I scripts/lignes-iwl.py
 
     step "rien de personnel"
     nothing_personal

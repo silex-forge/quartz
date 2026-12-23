@@ -33,7 +33,7 @@ use crate::csr::{
 use crate::{Error, Host};
 
 /// Pas d'une attente de registre (`IWL_POLL_INTERVAL`), en µs.
-const POLL_INTERVAL_US: u32 = 10;
+pub(crate) const POLL_INTERVAL_US: u32 = 10;
 /// Attente de `PCI_OWN_SET` à chaque prise (`HW_READY_TIMEOUT`), en µs.
 const HW_READY_TIMEOUT_US: u32 = 50;
 /// Essais de reprise d'une carte qui ne se laisse pas prendre, chacun de
@@ -135,7 +135,7 @@ impl Identity {
 
 /// Attend que les bits `mask` de `offset` vaillent ceux de `bits`, au plus
 /// `timeout` µs (`iwl_trans_pcie_poll_bits_mask`).
-fn poll(
+pub(crate) fn poll(
     host: &mut impl Host,
     offset: u32,
     bits: u32,
@@ -154,12 +154,12 @@ fn poll(
     }
 }
 
-fn set_bits(host: &mut impl Host, offset: u32, bits: u32) {
+pub(crate) fn set_bits(host: &mut impl Host, offset: u32, bits: u32) {
     let value = host.read32(offset);
     host.write32(offset, value | bits);
 }
 
-fn clear_bits(host: &mut impl Host, offset: u32, bits: u32) {
+pub(crate) fn clear_bits(host: &mut impl Host, offset: u32, bits: u32) {
     let value = host.read32(offset);
     host.write32(offset, value & !bits);
 }
@@ -182,7 +182,7 @@ fn set_hw_ready(host: &mut impl Host) -> Result<bool, Error> {
 }
 
 /// Prend la carte, en la réveillant au besoin (`iwl_pcie_prepare_card_hw`).
-fn prepare(host: &mut impl Host) -> Result<(), Error> {
+pub(crate) fn prepare(host: &mut impl Host) -> Result<(), Error> {
     if set_hw_ready(host)? {
         return Ok(());
     }
@@ -204,7 +204,7 @@ fn prepare(host: &mut impl Host) -> Result<(), Error> {
 
 /// Fait passer la MAC de D0U à D0A et attend son horloge
 /// (`iwl_pcie_activate_nic`, sans `bisr_workaround` pour « ma »).
-fn activate(host: &mut impl Host) -> Result<(), Error> {
+pub(crate) fn activate(host: &mut impl Host) -> Result<(), Error> {
     set_bits(host, CSR_GP_CNTRL, GP_CNTRL_INIT_DONE);
     if poll(
         host,
@@ -222,7 +222,7 @@ fn activate(host: &mut impl Host) -> Result<(), Error> {
 /// Demande l'accès à la MAC (`_iwl_trans_pcie_grab_nic_access`) : la
 /// demande est retirée si l'accès ne vient pas (Linux force alors une NMI
 /// de la carte ; ici rien de plus n'est écrit).
-fn grab(host: &mut impl Host) -> Result<(), Error> {
+pub(crate) fn grab(host: &mut impl Host) -> Result<(), Error> {
     set_bits(host, CSR_GP_CNTRL, GP_CNTRL_MAC_ACCESS_REQ);
     let granted = host.pause(2).and_then(|_| {
         poll(
@@ -247,7 +247,7 @@ fn grab(host: &mut impl Host) -> Result<(), Error> {
 }
 
 /// Rend l'accès à la MAC (`iwl_trans_pcie_release_nic_access`).
-fn release(host: &mut impl Host) {
+pub(crate) fn release(host: &mut impl Host) {
     clear_bits(host, CSR_GP_CNTRL, GP_CNTRL_MAC_ACCESS_REQ);
 }
 
@@ -258,7 +258,7 @@ fn read_prph(host: &mut impl Host, address: u32) -> u32 {
 }
 
 /// Écrit `value` au registre `address` du bus périphérique.
-fn write_prph(host: &mut impl Host, address: u32, value: u32) {
+pub(crate) fn write_prph(host: &mut impl Host, address: u32, value: u32) {
     host.write32(HBUS_TARG_PRPH_WADDR, address & PRPH_MASK | PRPH_DWORD);
     host.write32(HBUS_TARG_PRPH_WDAT, value);
 }
@@ -386,5 +386,26 @@ pub fn leave(host: &mut impl Host) -> Result<(), Error> {
     set_bits(host, CSR_RESET, RESET_SW_RESET);
     host.pause(RESET_US)?;
     clear_bits(host, CSR_GP_CNTRL, GP_CNTRL_INIT_DONE);
+    Ok(())
+}
+
+/// Arrête à l'aveugle une carte qui lit tout à un : lancée, elle peut
+/// encore écrire en mémoire. Arrêt de la maîtrise du bus puis remise à
+/// zéro, écrits sans lire (un lire-modifier-écrire poserait tous les bits) ;
+/// rien d'autre n'est sûr sur une carte qu'on ne lit plus.
+///
+/// # Errors
+///
+/// [`Error::Absent`] si elle lit encore tout à un ensuite : rien ne dit
+/// qu'elle s'est arrêtée, elle n'est pas rendue. [`Error::Clock`] si une
+/// attente est refusée.
+pub fn halt(host: &mut impl Host) -> Result<(), Error> {
+    host.write32(CSR_RESET, RESET_STOP_MASTER);
+    host.pause(STOP_MASTER_TIMEOUT_US)?;
+    host.write32(CSR_RESET, RESET_SW_RESET);
+    host.pause(RESET_US)?;
+    if host.read32(CSR_RESET) == u32::MAX {
+        return Err(Error::Absent);
+    }
     Ok(())
 }

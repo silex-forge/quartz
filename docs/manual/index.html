@@ -15,7 +15,7 @@
     <p class="brand">
       <a href="index.html">Quartz</a>
       <span class="sub">Manuel</span>
-      <span class="version">0.37.1</span>
+      <span class="version">0.38.0</span>
     </p>
     <nav class="site-nav" aria-label="Pages du manuel">
       <ul>
@@ -74,7 +74,7 @@
             <tr><td><code>quartz-virtio-input</code></td><td>Entrée virtio : file des événements, touches, boutons, mouvements</td><td><span class="state done">testé sur l'hôte</span></td></tr>
             <tr><td><code>quartz-rtw89</code></td><td>Puce Wi-Fi RTL8851B, portée de <code>rtw89</code> (BSD-3-Clause) : version, alimentation, efuse, fichier du micrologiciel, anneaux DMA, téléchargement, radio, calibrations RF, balayage</td><td><span class="state">carte réelle prêtée à QEMU : balayage des 38 canaux, réseaux au journal, puce éteinte</span></td></tr>
             <tr><td><code>quartz-80211</code></td><td>Partie 802.11 commune aux pilotes Wi-Fi (0.37.0, BSD-3-Clause) : trames de connexion, passage 802.11 ↔ 802.3, balises et RSN, conduite de l'association</td><td><span class="state">essais de l'hôte, utilisée par le pilote RTL8851BE</span></td></tr>
-            <tr><td><code>quartz-iwlwifi</code></td><td>Carte Wi-Fi Intel AX211, portée d'<code>iwlwifi</code> de Linux v7.4 (BSD-3-Clause) : identification (prise de la carte, réveil de la MAC, MAC, radio, CRF, nom du micrologiciel)</td><td><span class="state">essais de l'hôte contre une carte simulée ; jamais sur la carte réelle</span></td></tr>
+            <tr><td><code>quartz-iwlwifi</code></td><td>Carte Wi-Fi Intel AX211, portée d'<code>iwlwifi</code> de Linux v7.4 (BSD-3-Clause) : identification (prise de la carte, réveil de la MAC, MAC, radio, CRF, nom du micrologiciel), puis micrologiciel vérifié comme une donnée hostile et démarré jusqu'à ALIVE (contexte v2 en mémoire DMA, 0.38.0)</td><td><span class="state">essais de l'hôte contre une carte simulée ; jamais sur la carte réelle</span></td></tr>
             <tr><td><code>quartz-virtio-gpu</code></td><td>Carte graphique virtio en 2D : commandes, files de contrôle et du curseur, image de balayage dont seules les zones abîmées sont copiées, en double tampon sans déchirure (0.36.0)</td><td><span class="state done">sous QEMU</span></td></tr>
             <tr><td><code>quartz-virtio-net</code></td><td>Réseau virtio : files de réception et d'émission de trames Ethernet</td><td><span class="state done">sous QEMU</span></td></tr>
             <tr><td><code>quartz-hid</code></td><td>Vocabulaire des pilotes d'entrée : touches (usage USB HID), transitions</td><td><span class="state done">testé sur l'hôte</span></td></tr>

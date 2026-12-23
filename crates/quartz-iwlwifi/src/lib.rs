@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-// Copyright (C) 2005-2015, 2018-2026 Intel Corporation
+// Copyright (C) 2003-2015, 2018-2026 Intel Corporation
 // Copyright (C) 2013-2015 Intel Mobile Communications GmbH
 // Copyright (C) 2015-2017 Intel Deutschland GmbH
 // Portage en Rust de parties du pilote iwlwifi de Linux
@@ -13,18 +13,26 @@
 //! écrit les registres du BAR 0 et attend. Elle se teste sur l'hôte,
 //! contre une carte simulée.
 //!
-//! Ce qu'elle sait faire (jalon J1) :
-//! - [`ident`] : prendre la carte à la plateforme, réveiller la MAC, lire
-//!   la MAC, la radio et le CRF, et nommer le micrologiciel qui leur va
-//!   (`iwl_pci_probe`, `iwl_drv_get_fwname_pre`).
+//! Ce qu'elle sait faire :
+//! - [`ident`] (jalon J1) : prendre la carte à la plateforme, réveiller la
+//!   MAC, lire la MAC, la radio et le CRF, et nommer le micrologiciel qui
+//!   leur va (`iwl_pci_probe`, `iwl_drv_get_fwname_pre`) ;
+//! - [`ucode`] (jalon J2) : vérifier le fichier `.ucode`, tenu pour
+//!   hostile, et en tirer l'IML et les sections ;
+//! - [`boot`] (jalon J2) : poser en mémoire DMA le contexte de démarrage,
+//!   l'IML et les sections, lancer la carte et attendre son ALIVE
+//!   (`iwl_trans_pcie_gen2_start_fw`, contexte v2).
 //!
-//! La carte est tenue pour **hostile** : toute attente est bornée, et un
-//! registre tout à un dit qu'il n'y a plus de carte.
+//! La carte est tenue pour **hostile** : toute attente est bornée, un
+//! registre tout à un dit qu'il n'y a plus de carte, et ce qu'elle écrit
+//! en mémoire DMA est relu borné.
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod boot;
 pub mod csr;
 pub mod ident;
+pub mod ucode;
 
 /// Fabricant Intel.
 pub const VENDOR_INTEL: u16 = 0x8086;
@@ -48,6 +56,20 @@ pub trait Host {
     fn pause(&mut self, microseconds: u32) -> Result<u32, Error>;
 }
 
+/// La part de mémoire DMA du pilote : un seul bloc contigu, que la carte
+/// voit à [`Dma::address`] (adresse de bus).
+pub trait Dma {
+    /// Adresse, pour la carte, du premier octet.
+    fn address(&self) -> u64;
+    /// Octets de la part.
+    fn size(&self) -> usize;
+    /// Écrit `bytes` à `offset` ; faux, sans rien écrire, hors de la part.
+    fn store(&mut self, offset: usize, bytes: &[u8]) -> bool;
+    /// Lit `bytes.len()` octets à `offset` ; faux, sans rien lire, hors de
+    /// la part.
+    fn load(&mut self, offset: usize, bytes: &mut [u8]) -> bool;
+}
+
 /// Pourquoi la carte ne sert pas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -59,4 +81,9 @@ pub enum Error {
     Unsupported,
     /// Le système a refusé une attente.
     Clock,
+    /// La part DMA est trop petite pour le micrologiciel, franchit une
+    /// frontière de 4 Gio, ou a refusé une écriture.
+    Memory,
+    /// La carte a rendu un ALIVE mal formé, ou autre chose qu'un ALIVE.
+    Firmware,
 }

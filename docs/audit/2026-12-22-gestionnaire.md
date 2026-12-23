@@ -116,7 +116,7 @@ capacité.** Rien n'est demandé à Basalte.
 | virtio-net (`quartz-netd`) | `0x020000` | le pilote reconnaît lui-même le fabricant virtio (`1af4`) et la forme moderne, et passe toute autre carte de la classe (l'e1000e de chaque machine d'essai) sans y toucher |
 | virtio-gpu (`quartz-gpud`) | `0x038000` | de même : fabricant virtio vérifié avant toute écriture |
 | Wi-Fi (`quartz-wifid`) | `0x01028000`, liste `10ec:b851` | pilote d'une puce, la RTL8851BE : restreint à elle |
-| Wi-Fi Intel (`quartz-iwld`, 0.37.0) | `0x03028000`, liste `8086:7e40` | pilote d'une puce, l'AX211 : restreint à elle ; réclame zéro page DMA |
+| Wi-Fi Intel (`quartz-iwld`, 0.37.0) | `0x03028000`, liste `8086:7e40` | pilote d'une puce, l'AX211 : restreint à elle ; réclame zéro page DMA sans micrologiciel, et depuis la 0.38.0, avec, les pages que demande le fichier (469 pour `iwlwifi-ma-b0-gf-a0-89.ucode`), sous la borne commune de 512 : ni épingle (`OP_PIN`), ni part propre à la puce, ni classe entière |
 
 Les deux pilotes virtio gardent la classe entière : la restreindre à
 `1af4:1041` et `1af4:1050` serait juste, mais n'enlève rien que le pilote
@@ -358,6 +358,32 @@ possible.
 | m3. Essai du lot refusé trop faible | exact | présentation réussie avant, deux après ; essai « copie refusée, bascule faite » ; rouges sur `whole = 0`, `whole = 1` et `unsure = false` ; campagne avec refus au milieu d'un lot |
 | m4. Fenêtre instable de `gpu-repos` | exact | fenêtres additionnées jusqu'à la première après la composition |
 | m5. Acquittement après la notification | faux : une interruption reçue avant l'acquittement met la porte « en attente » (`GATE_PENDING`, `basalte_msg`), que `Gates::ack` signale aussitôt ; rien n'est perdu | dit en commentaire dans le pilote |
+
+## Relecture indépendante de `6be514f` (Quartz 0.38.0, jalon J2 d'iwl)
+
+Aucun constat grave ni moyen ; quatre mineurs, corrigés dans la 0.38.0,
+essai rouge d'abord quand c'était possible.
+
+| Constat | Verdict | Ce qui change |
+|---|---|---|
+| m1. Carte lue tout à un après son lancement : pas d'arrêt tenté, alors qu'elle peut continuer son DMA | exact | `ident::halt` : arrêt de la maîtrise du bus puis remise à zéro écrits à l'aveugle (sans lire-modifier-écrire), relus ensuite ; `boot::start` le joue sur `Absent`, `leave` sur toute autre erreur. Essai : carte qui disparaît après son lancement, les deux écritures exigées, « NOT given back » rendu |
+| m2. Départ manqué sur un chemin d'erreur, jamais dit | exact | `boot::start` rend `Failed { cause, left }` ; le service écrit `iwl: card NOT given back, <raison>` à part de `firmware not started` ; le banc VFIO en fait un verdict à part, « CARTE NON RENDUE ». Essais : attente refusée (départ manqué), part refusée (carte non touchée, `left` vide) |
+| m3. Refus « needs more than 512 DMA pages » au-delà de 120 octets, fin perdue | exact (141 octets saut compris, aux valeurs maximales) | deux lignes ; `scripts/lignes-iwl.py` (porte) compose chaque ligne du service à ses valeurs maximales, refuse une ligne de plus de `LINE_MAX` octets et une liste qui ne couvre pas chaque endroit qui écrit. Les autres services n'y sont pas : leurs lignes se composent par morceaux à travers des fonctions, une liste à la main ne suivrait pas |
+| m4. Part DMA non remise à zéro avant usage | exact pour une part reprise | l'arène est mise à zéro une fois par le noyau au démarrage (Basalte v0.33.0, `kernel/src/frames.rs:114`, `write_bytes(…, 0, DMA_ARENA_BYTES)`), mais le gestionnaire n'efface pas une part rendue : elle reste à sa fonction (`Registry::claim`, `entry.placed`, `quartz-wire/src/registry.rs`), et un pilote relancé la retrouve telle que l'instance précédente l'a laissée. Le pilote Intel efface donc sa part toute entière avant d'y poser quoi que ce soit (`boot::wipe`, essai : page hors du plan relue à zéro) ; il en répond, pas le gestionnaire. Pour les autres pilotes à DMA, une part reprise garde aussi ce que l'instance précédente du même pilote y a laissé (jamais celle d'un autre pilote : la part reste à sa fonction) ; ce qu'ils en relisent n'a pas été relu ici |
+
+Ce que seule la vraie carte tranchera (pilote Intel, jalon J2) :
+- les causes d'interruption lues avec tout masqué : le pilote masque
+  toutes les interruptions et scrute `CSR_INT` et les causes MSI-X ; que
+  l'AX211 y pose ALIVE et la fin de l'IML ainsi masquées n'est prouvé que
+  sur la carte simulée ;
+- les réglages du contexte de démarrage (contexte v2, réglages de la
+  périphérie, tailles des anneaux, drapeaux `RB_SIZE_4K`, `MTR_MODE`,
+  `MTR_FORMAT_256B`) : relus contre Linux v7.4, jamais acceptés par une
+  ROM réelle ;
+- l'adresse de bus de la part DMA : le pilote donne à la carte l'adresse
+  physique de sa part, l'IOMMU étant supposée en identité pour le domaine
+  du pilote ; une traduction autre ferait lire à la carte une autre
+  mémoire, refusée par l'IOMMU au mieux.
 
 ## Limites
 

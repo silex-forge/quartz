@@ -56,10 +56,8 @@ tranche 5 570 1080
 tranche 6 570 1080
 6 quartz-virtio-blk
 # quartz-80211 (0.37.0) : sme et wlan, sortis de la tranche 5, plus les
-# balises, et quartz-iwlwifi (identification) ; la tranche 6 était la
-# plus courte (54 s).
+# balises ; la tranche 6 était la plus courte (54 s).
 6 quartz-80211
-6 quartz-iwlwifi
 
 tranche 7 570 1080
 7 quartz-fb
@@ -72,3 +70,9 @@ tranche 7 570 1080
 # registre.rs seul (0.37.1) : 608 s dans la CI de a70bcc0, 56 % du plafond.
 tranche 8 570 1080
 8 quartz-wire registre
+
+# quartz-iwlwifi seul (0.38.0) : le chargement du micrologiciel (ucode,
+# boot) a porté la tranche 6 à 764 s sur la seconde machine, au-dessus de
+# son plafond local ; le fichier modèle se construisait octet par octet.
+tranche 9 570 1080
+9 quartz-iwlwifi

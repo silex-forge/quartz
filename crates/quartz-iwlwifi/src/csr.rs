@@ -80,3 +80,75 @@ pub const WFPM_OTP_CFG1_ADDR: u32 = 0x00A0_3098;
 pub const SD_REG_VER_GEN2: u32 = 0x00A2_B800;
 /// Identité du CNVi (`CNVI_AUX_MISC_CHIP`).
 pub const CNVI_AUX_MISC_CHIP: u32 = 0x00A2_00B0;
+
+// Registres et bits du démarrage du micrologiciel (jalon J2), d'iwl-csr.h,
+// d'iwl-fh.h, d'iwl-prph.h et de fw/api/ctxt-info-v2.h.
+
+/// Contrôle du démarrage par contexte (`CSR_CTXT_INFO_BOOT_CTRL`) : le
+/// même registre que `CSR_HW_IF_CONFIG_REG`.
+pub const CSR_CTXT_INFO_BOOT_CTRL: u32 = 0x000;
+/// Démarrage autonome de la carte (`CSR_AUTO_FUNC_BOOT_ENA`).
+pub const AUTO_FUNC_BOOT_ENA: u32 = 1 << 1;
+/// Regroupement des interruptions, octet bas (`CSR_INT_COALESCING`).
+pub const CSR_INT_COALESCING: u32 = 0x004;
+/// Délai par défaut du regroupement (`IWL_HOST_INT_TIMEOUT_DEF`).
+pub const HOST_INT_TIMEOUT_DEF: u32 = 0x40;
+/// Causes d'interruption, acquittées en écrivant un (`CSR_INT`).
+pub const CSR_INT: u32 = 0x008;
+/// Interruptions permises (`CSR_INT_MASK`).
+pub const CSR_INT_MASK: u32 = 0x00C;
+/// Causes du moteur DMA (`CSR_FH_INT_STATUS`).
+pub const CSR_FH_INT_STATUS: u32 = 0x010;
+/// Le micrologiciel est en vie (`CSR_INT_BIT_ALIVE`).
+pub const INT_BIT_ALIVE: u32 = 1 << 0;
+/// Réglages du lien (`CSR_GIO_REG`).
+pub const CSR_GIO_REG: u32 = 0x03C;
+/// L0s coupé (`CSR_GIO_REG_VAL_L0S_DISABLED`).
+pub const GIO_REG_VAL_L0S_DISABLED: u32 = 0x0000_0002;
+/// Bits de l'échange avec le micrologiciel, effacés en écrivant un
+/// (`CSR_UCODE_DRV_GP1_CLR`).
+pub const CSR_UCODE_DRV_GP1_CLR: u32 = 0x05C;
+/// Coupure radio logicielle (`CSR_UCODE_SW_BIT_RFKILL`).
+pub const UCODE_SW_BIT_RFKILL: u32 = 0x0000_0002;
+/// Commandes bloquées (`CSR_UCODE_DRV_GP1_BIT_CMD_BLOCKED`).
+pub const UCODE_DRV_GP1_BIT_CMD_BLOCKED: u32 = 0x0000_0004;
+/// Registres fantômes (`CSR_MAC_SHADOW_REG_CTRL`).
+pub const CSR_MAC_SHADOW_REG_CTRL: u32 = 0x0A8;
+/// Valeur qui ouvre les registres fantômes (`iwl_pcie_gen2_nic_init`).
+pub const MAC_SHADOW_REG_CTRL_ENABLE: u32 = 0x800F_FFFF;
+/// Dernier message de latence (`CSR_LTR_LAST_MSG`), lu pour tenir la
+/// carte occupée pendant le chargeur d'image.
+pub const CSR_LTR_LAST_MSG: u32 = 0x0DC;
+/// Adresse du contexte de démarrage, 64 bits (`CSR_CTXT_INFO_ADDR`).
+pub const CSR_CTXT_INFO_ADDR: u32 = 0x118;
+/// Adresse de l'IML, 64 bits (`CSR_IML_DATA_ADDR`).
+pub const CSR_IML_DATA_ADDR: u32 = 0x120;
+/// Longueur de l'IML (`CSR_IML_SIZE_ADDR`).
+pub const CSR_IML_SIZE_ADDR: u32 = 0x128;
+/// Bits d'ajustement du lien (`CSR_GIO_CHICKEN_BITS`).
+pub const CSR_GIO_CHICKEN_BITS: u32 = 0x100;
+/// L1a sans L0s en réception (`CSR_GIO_CHICKEN_BITS_REG_BIT_L1A_NO_L0S_RX`).
+pub const GIO_CHICKEN_BITS_L1A_NO_L0S_RX: u32 = 0x0080_0000;
+/// Seuil d'attente du moteur DMA (`CSR_DBG_HPET_MEM_REG`).
+pub const CSR_DBG_HPET_MEM_REG: u32 = 0x240;
+/// Seuil au plus haut (`CSR_DBG_HPET_MEM_REG_VAL`).
+pub const DBG_HPET_MEM_REG_VAL: u32 = 0xFFFF_0000;
+/// Réveil du lien par le bus de gestion (`CSR_HW_IF_CONFIG_REG_HAP_WAKE`).
+pub const HW_IF_CONFIG_HAP_WAKE: u32 = 0x0008_0000;
+/// Causes MSI-X du moteur DMA (`CSR_MSIX_FH_INT_CAUSES_AD`).
+pub const CSR_MSIX_FH_INT_CAUSES_AD: u32 = 0x2800;
+/// Masque MSI-X du moteur DMA, un bit levé masque (`CSR_MSIX_FH_INT_MASK_AD`).
+pub const CSR_MSIX_FH_INT_MASK_AD: u32 = 0x2804;
+/// Causes MSI-X de la carte (`CSR_MSIX_HW_INT_CAUSES_AD`).
+pub const CSR_MSIX_HW_INT_CAUSES_AD: u32 = 0x2808;
+/// Masque MSI-X de la carte (`CSR_MSIX_HW_INT_MASK_AD`).
+pub const CSR_MSIX_HW_INT_MASK_AD: u32 = 0x280C;
+/// Cause MSI-X : le micrologiciel est en vie (`MSIX_HW_INT_CAUSES_REG_ALIVE`).
+pub const MSIX_HW_INT_ALIVE: u32 = 1 << 0;
+/// Cause MSI-X : le chargeur d'image a fini (`MSIX_HW_INT_CAUSES_REG_IML`).
+pub const MSIX_HW_INT_IML: u32 = 1 << 1;
+/// Indice d'écriture de la file de réception 0
+/// (`RFH_Q0_FRBDCB_WIDX_TRG`, familles à files multiples avant BZ).
+pub const RFH_Q0_FRBDCB_WIDX_TRG: u32 = 0x1C80;
+/// Lancement du processeur, côté UMAC (`UREG_CPU_INIT_RUN`).
+pub const UREG_CPU_INIT_RUN: u32 = 0x00A0_5C44;

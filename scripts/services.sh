@@ -23,6 +23,12 @@
 # capacité, elle est donc retirée d'une copie du manifeste, et le pilote
 # écrit « no firmware in the boot image ».
 #
+# QUARTZ_IWL_FW=<fichier> pose de même le micrologiciel de l'AX211
+# (iwlwifi-ma-b0-gf-a0-89.ucode, décompressé, ou .zst) comme entrée
+# `iwl_ucode`, lue par `boot-entry:iwl_ucode` ; sans lui, la capacité est
+# retirée de la copie du manifeste et le pilote écrit « no firmware in the
+# boot image ».
+#
 # Commande lourde : sur une machine partagée, à lancer sous un plafond de
 # mémoire.
 set -euo pipefail
@@ -60,8 +66,21 @@ if [[ -n "${QUARTZ_WIFI_FW:-}" ]]; then
     *) firmware=("data:rtw8851b_fw=$QUARTZ_WIFI_FW") ;;
     esac
 fi
-if [[ ${#firmware[@]} -eq 0 ]]; then
-    sed 's/, boot-entry:rtw8851b_fw\]/]/' "$manifest" >"$work/manifeste.silex"
+if [[ -n "${QUARTZ_IWL_FW:-}" ]]; then
+    case "$QUARTZ_IWL_FW" in
+    *.zst)
+        zstd -dqf "$QUARTZ_IWL_FW" -o "$work/iwl_ucode.bin"
+        firmware+=("data:iwl_ucode=$work/iwl_ucode.bin")
+        ;;
+    *) firmware+=("data:iwl_ucode=$QUARTZ_IWL_FW") ;;
+    esac
+fi
+# Chaque capacité `boot-entry:` d'un micrologiciel absent est retirée.
+drop=()
+[[ -n "${QUARTZ_WIFI_FW:-}" ]] || drop+=(-e 's/, boot-entry:rtw8851b_fw\]/]/')
+[[ -n "${QUARTZ_IWL_FW:-}" ]] || drop+=(-e 's/, boot-entry:iwl_ucode\]/]/')
+if [[ ${#drop[@]} -gt 0 ]]; then
+    sed "${drop[@]}" "$manifest" >"$work/manifeste.silex"
     manifest="$work/manifeste.silex"
 fi
 # Deux partitions : `esp`, noyau d'essai (appel de développement permis),

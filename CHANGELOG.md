@@ -3,6 +3,157 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.38.0 — 2026-12-23 · « Le micrologiciel d'Intel jusqu'à son ALIVE »
+
+Deuxième jalon (J2) du pilote de la carte Wi-Fi Intel AX211 CNVi
+(`8086:7e40`) : charger le micrologiciel jusqu'à ce qu'il se dise en vie.
+Rien n'a tourné sur la vraie carte : la séquence est jouée sur l'hôte
+contre une AX211 simulée, et le banc VFIO (hors dépôt, lancé par le
+coordinateur seul) joue J1 puis J2.
+
+- **Le fichier `.ucode`, donnée hostile** (`quartz_iwlwifi::ucode`, porté
+  d'`iwl_parse_tlv_firmware`, `iwl_store_ucode_sec`, `fw/file.h`,
+  `fw/img.h`) : en-tête de 88 octets (mot nul, signature `IWL\n`), TLV
+  bornés par ce qui reste du fichier et complétés à 4 octets, même le
+  dernier, aucun octet après ; sections `SEC_RT` (adresse sur 32 bits puis
+  octets, jamais vides) réparties entre LMAC, UMAC et pagination par leurs
+  deux séparateurs, dans cet ordre seulement ; 64 sections au plus par
+  part ; IML (`IWL_UCODE_TLV_IML`) unique et non vide ; taille de
+  pagination unique, de 4 octets, multiple de 4 Kio et d'au plus 1 Mio,
+  comme Linux. Rien n'est copié : les sections sont des tranches du
+  fichier. Écarts à Linux, tous plus stricts : TLV répété, séparateur hors
+  de place, section vide, fichier sans IML, LMAC ou UMAC refusés. Essais
+  rouges : chaque coupe à l'intérieur d'un TLV (`Truncated`), longueurs
+  menteuses jusqu'à `u32::MAX`, complément manquant, octets en trop,
+  signature fausse, sections trop courtes, séparateurs déplacés ou en
+  trop, 65 sections, IML ou pagination répétés (un IML vide compte),
+  pagination mal formée ; campagne de fuzz `iwl-ucode` (octets, longueurs,
+  coupes, TLV répétés ou déplacés : jamais de panique, aucune section hors
+  du fichier).
+- **Le démarrage jusqu'à ALIVE** (`quartz_iwlwifi::boot`, porté
+  d'`iwl_trans_pcie_gen2_start_fw`, `iwl_pcie_gen2_nic_init`,
+  `iwl_pcie_gen2_apm_init`, `iwl_pcie_ctxt_info_v2_alloc` et `_kick`,
+  `iwl_pcie_init_fw_sec`, `iwl_pcie_set_ltr`, `iwl_pcie_spin_for_iml`,
+  `iwl_pcie_rxmq_restock`, `iwl_pcie_rx_handle`, délai d'ALIVE de
+  `mvm/fw.c`) : un trait `Dma` (bloc contigu, adresse de bus) ; un plan
+  page par page (`Layout`) : contexte v2, réglages de la périphérie
+  (`iwl_prph_scratch`, 1 724 octets, 1 660 annoncés), état et indices
+  factices de queue, `rb_stts`, anneaux de réception (64 places, 32
+  tampons de 4 Kio), file de commandes de 128 TFD vide, IML, puis chaque
+  section à sa page ; part refusée avant toute écriture si elle est trop
+  petite ou franchit une frontière de 4 Gio. Séquence : prise de la carte,
+  interruptions masquées, échange de coupure radio effacé, APM (L0s
+  coupé, `HAP_WAKE`, seuil HPET), MAC réveillée, regroupement des
+  interruptions, registres fantômes, structures écrites, adresses du
+  contexte et de l'IML, démarrage autonome, `UREG_CPU_INIT_RUN` côté UMAC
+  sous l'accès à la MAC, carte tenue occupée pendant l'IML (100 ms au
+  plus, sans dormir, comme Linux), cause ALIVE scrutée dans `CSR_INT` ou
+  dans les causes MSI-X (2 s, en dormant), acquittée, tampons donnés
+  (indice d'écriture par 8), notification lue bornée : compte des tampons
+  rendus modulo l'anneau, identifiant de tampon de 1 à 32, longueur d'au
+  moins l'en-tête et tenant dans 4 Kio, commande 1 du groupe 0, 12 octets
+  au moins ; état `0xCAFE` et version de la LMAC rendus, un autre état dit
+  tel quel. Tout échec rend la carte (`ident::leave`), sauf carte
+  disparue. Écarts dits : aucune interruption (causes scrutées), anneau de
+  64 places au lieu de 4 096 et plus, ni PNVM ni débogage (J3).
+- **Une AX211 simulée** (`tests/boot.rs`, carte commune dans
+  `tests/common`) : elle ne lance son processeur que si tout est à sa
+  place — démarrage autonome, APM, masques, registres fantômes,
+  regroupement, contexte (adresses, tailles d'anneaux, longueur des
+  réglages), réglages (`mac_id`, taille en mots, drapeaux `RB_SIZE_4K |
+  MTR_MODE | MTR_FORMAT_256B`, anneau libre), IML relu, chaque section
+  relue octet pour octet à l'adresse de sa table, alignée, aucune entrée
+  en trop, structures à zéro sur une mémoire remplie de `0xA5`, aucune
+  plage qui en chevauche une autre, processeur lancé sous l'accès à la
+  MAC ; elle refuse des tampons donnés avant la cause ALIVE ou par un
+  indice autre que 32. Essais : ALIVE comme Linux ; cause dans un seul des
+  deux registres ; jamais d'ALIVE (délai, carte rendue, 2 à 2,2 s) ; cause
+  sans notification ; IML muet (100 ms de scrutation active, puis la
+  suite) ; état autre que `0xCAFE` ; notifications d'autres commandes,
+  d'un autre groupe ou invalides avant l'ALIVE ; compte de 64 lu comme
+  zéro ; identifiants 0, 33 et 65 535 ; longueurs 0, 3, 4 093, 16 383 et
+  ALIVE de 8 octets refusés, 4 092 accepté ; part trop petite ou à cheval
+  sur 4 Gio refusée sans écrire ; carte disparue ; attente refusée ;
+  campagne de fuzz `iwl-boot` (registres et mémoire DMA griffonnés : ni
+  panique, ni plus de 6 s). Avec `QUARTZ_IWL_UCODE=<fichier>`, le vrai
+  fichier (jamais dans le dépôt) est analysé et démarré sur la carte
+  simulée, qui relit ses 58 sections en place.
+- **Pic mesuré** : `iwlwifi-ma-b0-gf-a0-89.ucode` (1 753 076 octets,
+  version 89, IML de 13 944 octets, sections 15 / 17 / 26) demande
+  **469 pages** DMA : 14 fixes, 4 d'IML, 32 tampons, 419 de sections. La
+  part DMA du pilote suffit (512 au plus) : ni épingle (`OP_PIN`), ni
+  taille de part propre à la puce, ni classe entière.
+- **Service `quartz-iwld`** : `boot-entry:iwl_ucode` (manifeste
+  `wifi-intel.silex`) ; le micrologiciel est lu, vérifié et compté avant
+  la réclamation ; la carte est réclamée avec ce nombre de pages (zéro
+  sans micrologiciel), identifiée, rendue, puis, pour la paire « ma » B0 /
+  « gf » A0, démarrée jusqu'à ALIVE et rendue. Nouvelles lignes du journal
+  (`iwl: firmware file, …, N DMA pages`, `… refused (…)`, `iwl: card at …,
+  N DMA pages`, `iwl: firmware ALIVE, LMAC M.m, image loader done`,
+  `iwl: firmware not started, …`, `iwl: firmware loaded up to ALIVE (J2),
+  serving none`). `scripts/services.sh` prend `QUARTZ_IWL_FW` (entrée
+  `iwl_ucode`, `.zst` décompressé ; sans lui, la capacité est retirée de la
+  copie du manifeste) ; le scénario `wifi-intel-absente` exige la ligne du
+  micrologiciel (absent dans la CI, vérifié dans Basalte quand il est
+  donné).
+- `scripts/mutants.py` : 63 mutants de `ucode.rs`, `boot.rs` et `ident.rs` (halt), joués avant
+  le commit. Trois survivants de la première passe sont levés : deux
+  vérifications redondantes réécrites (la prise des données d'un TLV ne
+  peut plus manquer après celle de son complément ; l'IML vide est compté
+  comme un IML, `Option`), et la borne de pagination essayée contre sa
+  valeur littérale (1 Mio) et non contre la constante.
+- **Relecture indépendante de 6be514f** (quatre mineurs, corrigés ici,
+  essais rouges d'abord ; détail dans la revue du gestionnaire) :
+  - carte lue tout à un après son lancement : `ident::halt` écrit à
+    l'aveugle l'arrêt de la maîtrise du bus puis la remise à zéro, au lieu
+    de ne rien tenter (elle pouvait continuer son DMA) ;
+  - `boot::start` rend `Failed { cause, left }` ; un départ manqué est
+    dit à part, `iwl: card NOT given back, <raison>` (toutes les lignes de
+    départ manqué sont désormais en capitales), et le banc VFIO en fait un
+    verdict, « CARTE NON RENDUE » ;
+  - le refus « needs more than 512 DMA pages » passait les 120 octets
+    d'une ligne (141 aux valeurs maximales) : deux lignes, et
+    `scripts/lignes-iwl.py` (porte) compose chaque ligne du service à ses
+    valeurs maximales et refuse toute ligne trop longue ou tout endroit
+    qui écrit au journal sans y être listé ; le scénario
+    `wifi-intel-absente` refuse la ligne `iwl: firmware needs more than` ;
+  - la part DMA n'est effacée qu'une fois, par le noyau au démarrage
+    (Basalte v0.33.0, `kernel/src/frames.rs:114`) ; le gestionnaire rend
+    une part reprise telle quelle : le pilote l'efface toute entière avant
+    d'y poser quoi que ce soit (`boot::wipe`), et les mises à zéro
+    partielles, devenues redondantes, sont retirées avec leurs mutants.
+  - La revue dit ce que seule la vraie carte tranchera : causes
+    d'interruption lues avec tout masqué, réglages du contexte, adresse de
+    bus de la part DMA (IOMMU supposée en identité).
+- **Une ligne du journal garde toujours son saut** (`quartz-rt`, `Line`) :
+  le tampon d'une ligne passe de 96 octets à `LINE_MAX` (120, la ligne du
+  journal de Basalte), et une ligne pleine perd son dernier octet plutôt
+  que son saut. La ligne du micrologiciel d'iwl faisait 96 octets sans
+  saut avec le vrai fichier : elle se collait à « no AX211 card » ; le
+  scénario `wifi-intel-absente` avec `QUARTZ_IWL_FW` l'a vu rouge.
+- **Miri en neuf tranches** : `quartz-iwlwifi` seul en tranche 9
+  (`scripts/miri-tranches.txt`, `ci.yml`). Ses essais du jalon J2 avaient
+  porté la tranche 6 à 764 s sur la seconde machine, au-dessus de son
+  plafond local de 570 s (`boot.rs` 476 s et `ucode.rs` 559 s de
+  l'horloge de Miri). Deux allègements : le fichier modèle se construit
+  par recopie d'un cycle de 251 octets (mêmes octets ; l'essai qui refuse
+  une part DMA trop petite prenait 11 s sous Miri sur la seconde machine
+  avant, 1,2 s ici après), et, sous Miri seulement,
+  l'essai des coupes coupe autour de chaque TLV (frontière, en-tête et
+  4 premiers octets de données, 4 derniers octets avant la frontière
+  suivante) au lieu des 25 000 longueurs, les mêmes chemins de
+  `Ucode::parse` ; hors Miri, toutes les coupes. Tranche 9 mesurée en
+  local : 310 s (`ucode` 17 s, `boot` 220 s, `ident` 51 s), 29 % du
+  plafond de la CI.
+- Porte courte, sur la machine de développement : `check.sh --no-miri`
+  vert (mutants de la campagne sautés ; les 59 de `ucode.rs` et `boot.rs`
+  joués à part, tous tués), Miri de la tranche 9, scénarios `entrees`,
+  `reseau`, `wifi-absente` et `wifi-intel-absente` (sans micrologiciel,
+  puis avec `iwlwifi-ma-b0-gf-a0-89.ucode`) sous KVM.
+- NOTICE, LICENSE de la crate et en-têtes : fichiers d'`iwlwifi` portés au
+  jalon J2, tous sous « GPL-2.0 OR BSD-3-Clause », copyrights d'Intel
+  Corporation 2003-2015 et 2018-2026 ; README, manuel (administration,
+  développement, index), revue du gestionnaire à jour.
 ## 0.37.1 — 2026-12-23 · « Miri en huit tranches »
 
 La 0.37.0 n'a pas été étiquetée : une tranche Miri dépassait son plafond

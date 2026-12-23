@@ -1,5 +1,6 @@
 # La carte Wi-Fi Intel AX211 : le gestionnaire de périphériques et le
-# pilote Wi-Fi d'Intel, rien d'autre (jalon J1 : identification).
+# pilote Wi-Fi d'Intel, rien d'autre (jalons J1, identification, et J2,
+# micrologiciel jusqu'à ALIVE).
 #
 # L'ordre de `caps` fixe les poignées de chaque service (à partir de 2).
 # Le nom d'une section signe les lignes que le service écrit par sa
@@ -19,12 +20,16 @@ restart = 5/30s
 # droit ne permet que l'AX211 (`registry:0x03028000` : puce n° 3, classe
 # 02.80.00 ; liste `8086:7e40` dans la table du gestionnaire). Une carte
 # Wi-Fi d'un autre fabricant, la RTL8851BE comprise, ne lui est pas
-# confiée. Il n'en reçoit que les registres (BAR 0) ; il ne tient encore
-# aucun micrologiciel (jalon J2).
+# confiée. Il en reçoit les registres (BAR 0) et une part de l'arène DMA
+# de la carte, du nombre de pages que demande le micrologiciel (469 pour
+# iwlwifi-ma-b0-gf-a0-89.ucode, 512 au plus). Du micrologiciel il ne tient
+# que l'entrée `iwl_ucode` de l'image de démarrage (`boot-entry:`), en
+# lecture seule, de sa longueur exacte ; sans micrologiciel,
+# `scripts/services.sh` retire cette capacité et le pilote le dit.
 [iwl]
 source = boot:quartz-iwld
 after = [devmgr]
-caps = [receive, registry:0x03028000, log]
+caps = [receive, registry:0x03028000, log, boot-entry:iwl_ucode]
 quota = 512K
 priority = service
 restart = never

@@ -998,14 +998,22 @@ def check_intel_wifi(esp: pathlib.Path, work: pathlib.Path) -> int:
     dit et ne sert rien. L'AX211 réelle n'est jamais prêtée ici."""
     machine = Machine(esp, work, devices=("rocker,name=leurre",))
     try:
-        machine.refused = ["iwl: FAILED", "devmgr: FAILED", "panic", "given to class 02.80.00"]
+        machine.refused = ["iwl: FAILED", "devmgr: FAILED", "panic", "given to class 02.80.00",
+                           "iwl: firmware needs more than"]
         machine.expect(r"^devmgr: chip table read, 3 chip rights$")
+        # Le micrologiciel n'est dans l'image que si l'assemblage l'a reçu
+        # (QUARTZ_IWL_FW) : jamais dans le dépôt ni dans la CI. Présent, il
+        # est vérifié dans Basalte et compté en pages DMA avant la
+        # réclamation.
+        firmware = machine.expect(r"^iwl: (firmware file, \d+ bytes, .*|no firmware in the boot image)$")
+        if "refused" in firmware.group(1) or "not loaded" in firmware.group(1):
+            raise SystemExit(f"wifi-intel-absente : micrologiciel refusé : {firmware.group(1)}")
         machine.expect(r"^iwl: no AX211 card, serving none$")
         log = machine.log()
         if "iwl: card at" in log or "iwl: hw rev" in log:
             raise SystemExit(f"wifi-intel-absente : une carte confiée au pilote\n{log[-3000:]}")
         print("wifi-intel-absente : table de 3 droits lue, leurre rocker de classe 02.80.00 "
-              "refusé au droit de l'AX211, le pilote le dit et ne sert rien")
+              f"refusé au droit de l'AX211, le pilote le dit et ne sert rien ; {firmware.group(1)}")
         return 0
     finally:
         machine.close()

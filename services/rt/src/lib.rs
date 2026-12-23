@@ -471,11 +471,11 @@ pub fn place(line: Line, address: u16) -> Line {
         .decimal(u64::from(low & 7))
 }
 
-/// Une ligne du journal, composée sans allocation ; ce qui dépasse est
-/// coupé.
+/// Une ligne du journal, composée sans allocation, aussi longue qu'une
+/// ligne du journal ; un morceau qui dépasse est laissé.
 #[derive(Debug)]
 pub struct Line {
-    bytes: [u8; 96],
+    bytes: [u8; LINE_MAX],
     len: usize,
 }
 
@@ -490,7 +490,7 @@ impl Line {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            bytes: [0; 96],
+            bytes: [0; LINE_MAX],
             len: 0,
         }
     }
@@ -545,9 +545,16 @@ impl Line {
         self.bytes.get(..self.len).unwrap_or(&[])
     }
 
-    /// Écrit la ligne au journal, suivie d'un saut.
-    pub fn say(self) {
-        let line = self.text(b"\n");
-        say(line.bytes.get(..line.len).unwrap_or(b"?\n"));
+    /// Écrit la ligne au journal, suivie d'un saut, toujours : une ligne
+    /// pleine perd son dernier octet plutôt que son saut, sans quoi elle se
+    /// collerait à la suivante (0.38.0 : la ligne du micrologiciel d'iwl,
+    /// 96 octets sans son saut, dans un tampon de 96).
+    pub fn say(mut self) {
+        let end = self.len.min(self.bytes.len().saturating_sub(1));
+        if let Some(slot) = self.bytes.get_mut(end) {
+            *slot = b'\n';
+        }
+        self.len = end.saturating_add(1);
+        say(self.bytes.get(..self.len).unwrap_or(b"?\n"));
     }
 }

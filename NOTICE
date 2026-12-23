@@ -27,7 +27,7 @@ La révision de Linux d'où rtw89 a été porté n'a pas été notée et ne se
 retrouve pas avec certitude ; elle n'est donc pas déclarée.
 
 quartz-iwlwifi et quartz-iwld (pilote Wi-Fi Intel AX211)
-Copyright (C) 2005-2015, 2018-2026 Intel Corporation
+Copyright (C) 2003-2015, 2018-2026 Intel Corporation
 Copyright (C) 2013-2015 Intel Mobile Communications GmbH
 Copyright (C) 2015-2017 Intel Deutschland GmbH — BSD-3-Clause
 (voir crates/quartz-iwlwifi/LICENSE)
@@ -35,7 +35,11 @@ Copyright (C) 2015-2017 Intel Deutschland GmbH — BSD-3-Clause
 Portage en Rust de parties du pilote iwlwifi de Linux v7.4 (commit
 87b69755cfd30f028f8f8822a7f1ea88036f7d88, déclaré dans dependances.toml) :
 drivers/net/wireless/intel/iwlwifi, fichiers iwl-csr.h, iwl-prph.h,
-iwl-config.h, iwl-drv.c, cfg/ax210.c, pcie/trans.c et pcie/drv.c, dont
+iwl-config.h, iwl-drv.c, cfg/ax210.c, pcie/trans.c et pcie/drv.c (jalon
+J1), puis iwl-fh.h, iwl-trans.h, iwl-modparams.h, fw/file.h, fw/img.h,
+fw/api/ctxt-info.h, fw/api/ctxt-info-v2.h, fw/api/rx.h, fw/api/alive.h,
+fw/api/txq.h, pcie/trans-gen2.c, pcie/ctxt-info.c, pcie/ctxt-info-v2.c,
+pcie/rx.c, pcie/internal.h, pcie/utils.h et mvm/fw.c (jalon J2), dont
 chacun porte « SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause » ; ces
 parties sont prises sous BSD-3-Clause. Aucun fichier GPL-2.0 seul n'est lu.
 Les micrologiciels d'Intel (licence binaire d'Intel, linux-firmware) ne sont
