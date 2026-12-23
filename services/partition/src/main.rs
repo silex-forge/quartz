@@ -361,6 +361,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         memory,
         own,
         client: None,
+        silence_said: false,
     };
     let mut windows = Windows::new(WINDOWS_VA);
     // Le serveur naît quand la partition est accordée : au départ, sinon

@@ -139,7 +139,7 @@ mod tests {
     use std::path::Path;
 
     use basalte_manifest::{Cap, Manifest, entry_tag, text};
-    use quartz_wire::chips::{self, Chips, is_chip_right};
+    use quartz_wire::chips::{self, Chip, Chips, is_chip_right};
     use quartz_wire::registry::RIGHT_LIST;
 
     /// Entrée de l'image qui porte le micrologiciel du pilote Wi-Fi.
@@ -264,18 +264,89 @@ mod tests {
         rights
     }
 
+    /// Le droit du pilote Wi-Fi : la puce 1 de la classe 02.80.00.
+    const WIFI_RIGHT: u32 = 0x0102_8000;
+    /// La RTL8851BE.
+    const RTL8851BE: Chip = Chip {
+        vendor: 0x10EC,
+        device: 0xB851,
+    };
+
+    #[test]
+    fn the_chip_table_is_exactly_the_policy() {
+        // Toute la table, droit par droit et couple par couple : la puce du
+        // pilote Wi-Fi, et la carte Ethernet que le témoin du scénario
+        // reseau réclame sous un droit par puce pour s'en voir refuser une
+        // autre.
+        let table = chip_table();
+        let read: Vec<(u32, Vec<Chip>)> = table
+            .rights()
+            .map(|right| (right, table.list(right).unwrap().to_vec()))
+            .collect();
+        assert_eq!(
+            read,
+            vec![
+                (WIFI_RIGHT, vec![RTL8851BE]),
+                (
+                    0x0202_0000,
+                    vec![Chip {
+                        vendor: 0x10EC,
+                        device: 0x8168
+                    }]
+                ),
+            ]
+        );
+    }
+
     #[test]
     fn the_wifi_driver_is_restricted_to_its_chip() {
         let table = chip_table();
-        for (file, right) in rights_of("wifi") {
-            assert!(is_chip_right(right), "{file} : registry:{right:#x}");
-            assert_eq!(right & 0xFF_FFFF, 0x02_80_00, "{file}");
-            // La RTL8851BE, et aucune autre carte Wi-Fi.
-            assert!(table.allows(right, 0x10EC, 0xB851), "{file}");
-            for (vendor, device) in [(0x8086, 0x2723), (0x10EC, 0xC852), (0x14C3, 0x7961)] {
-                assert!(!table.allows(right, vendor, device), "{file}");
+        for (file, manifest) in manifests() {
+            let mut wifi = 0;
+            for service in manifest.services() {
+                let rights: Vec<u32> = service
+                    .caps()
+                    .iter()
+                    .filter_map(|cap| match *cap {
+                        Cap::Registry(_, right) => Some(right),
+                        _ => None,
+                    })
+                    .collect();
+                if service.name() == "wifi" {
+                    wifi += 1;
+                    // Un seul droit, cette valeur exacte, et sa liste est
+                    // la seule RTL8851BE.
+                    assert_eq!(rights, vec![WIFI_RIGHT], "{file}");
+                    assert_eq!(table.list(WIFI_RIGHT), Some(&[RTL8851BE][..]), "{file}");
+                }
+                // Aucun autre droit de la table n'ouvre la puce du pilote
+                // Wi-Fi, et aucun service ne tient un droit qui l'ouvre,
+                // sauf le pilote Wi-Fi ou, dans les images d'essai sans
+                // lui, le témoin qui s'assure de ne rien en recevoir.
+                for right in rights {
+                    if table.allows(right, RTL8851BE.vendor, RTL8851BE.device) {
+                        assert_eq!(right, WIFI_RIGHT, "{file}");
+                        assert!(
+                            service.name() == "wifi" || service.name() == "witness",
+                            "{file} : {} tient la puce du pilote Wi-Fi",
+                            service.name()
+                        );
+                    }
+                }
             }
+            assert!(wifi <= 1, "{file} : deux pilotes Wi-Fi");
         }
+        // Le seul droit qui nomme la RTL8851BE est celui du pilote Wi-Fi.
+        let openers: Vec<u32> = table
+            .rights()
+            .filter(|right| table.allows(*right, RTL8851BE.vendor, RTL8851BE.device))
+            .collect();
+        assert_eq!(openers, vec![WIFI_RIGHT]);
+        assert_eq!(
+            rights_of("wifi").len(),
+            1,
+            "un manifeste déclare le pilote Wi-Fi"
+        );
     }
 
     #[test]

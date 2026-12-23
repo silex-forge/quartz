@@ -14,7 +14,7 @@ use quartz_wire::block::{
 use quartz_wire::{Call, Words};
 
 use crate::device::{PAGE, Region};
-use crate::{Buffer, Line, rights, unanswered};
+use crate::{Buffer, Line, rights, unanswered, unanswered_line};
 
 /// Délai d'un appel d'un relais à son pilote de disque : dix secondes.
 ///
@@ -103,6 +103,9 @@ pub struct Upstream {
     pub own: Region,
     /// Le client du pilote, quand la fenêtre lui est confiée.
     pub client: Option<Client>,
+    /// Le silence du pilote est déjà au journal : il n'y est dit qu'une
+    /// fois, jusqu'à ce que le pilote réponde de nouveau.
+    pub silence_said: bool,
 }
 
 impl Upstream {
@@ -110,7 +113,10 @@ impl Upstream {
     /// pas de disque, ou le pilote refuse.
     ///
     /// Un pilote muet jusqu'à l'échéance, ou parti pour de bon, est dit au
-    /// journal : `disk: driver does not answer`.
+    /// journal ([`crate::unanswered_line`] : `disk: driver does not answer
+    /// after <n> ms`, `disk: driver is gone`), une fois : le relais le
+    /// cherche de nouveau à chaque demande de ses clients (un pilote relancé
+    /// est retrouvé), mais ne le redit qu'après une réponse.
     pub fn connect(&mut self, buffer: &mut Buffer) -> Option<Geometry> {
         self.client = None;
         let mut link = BlockLink {
@@ -118,20 +124,28 @@ impl Upstream {
             buffer,
             timeout: Some(DRIVER_TIMEOUT_NS),
         };
-        let who = self.who;
-        let silent = |error: &block::Error<Error>| {
-            if matches!(error, block::Error::Link(error) if unanswered(*error)) {
-                Line::new()
-                    .text(who)
-                    .text(b": driver does not answer")
-                    .say();
+        let (who, said) = (self.who, &mut self.silence_said);
+        let mut silent = |error: block::Error<Error>, waited_ms: u64| {
+            if let block::Error::Link(error) = error
+                && unanswered(error)
+                && !*said
+            {
+                *said = true;
+                unanswered_line(who, b"driver", error, waited_ms).say();
             }
         };
-        let mut client = Client::open(&mut link).inspect_err(silent).ok()?;
-        client
-            .attach(&mut link, self.memory, self.own.bytes())
-            .inspect_err(silent)
-            .ok()?;
+        let mut client = match Client::open(&mut link) {
+            Ok(client) => client,
+            Err(error) => {
+                silent(error, link.buffer.waited_ms());
+                return None;
+            }
+        };
+        if let Err(error) = client.attach(&mut link, self.memory, self.own.bytes()) {
+            silent(error, link.buffer.waited_ms());
+            return None;
+        }
+        *said = false;
         let geometry = client.geometry();
         self.client = Some(client);
         Some(geometry)

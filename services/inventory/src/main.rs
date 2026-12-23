@@ -34,7 +34,9 @@ use basalte_manifest::Cap;
 use basalte_sys::{
     Error as SysError, handle_close, message_info, process_exit, receive, reply, system_memory,
 };
-use quartz_rt::{Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, say, unanswered};
+use quartz_rt::{
+    Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, say, unanswered, unanswered_line,
+};
 use quartz_wire::Call;
 use quartz_wire::inventory::{Catalog, LABEL, Section};
 use quartz_wire::registry::{self, FUNCTIONS, Function, TABLES};
@@ -114,11 +116,15 @@ struct Silent;
 /// Une réponse du gestionnaire : `Err(Silent)`, dit au journal, s'il ne
 /// répond pas (muet jusqu'à l'échéance, ou parti) ; tout autre refus est
 /// une faute.
-fn asked<T>(answer: Result<T, registry::Error<SysError>>, what: &[u8]) -> Result<T, Silent> {
+fn asked<T>(
+    answer: Result<T, registry::Error<SysError>>,
+    waited_ms: u64,
+    what: &[u8],
+) -> Result<T, Silent> {
     match answer {
         Ok(value) => Ok(value),
         Err(registry::Error::Link(error)) if unanswered(error) => {
-            say(b"inventory: device manager does not answer\n");
+            unanswered_line(b"inventory", b"device manager", error, waited_ms).say();
             Err(Silent)
         }
         Err(_) => fail(what),
@@ -131,7 +137,12 @@ fn tables(catalog: &mut Catalog, link: &mut ScreenLink<'_>) -> Result<(), Silent
     let mut line = Line::new();
     let mut held = 0u32;
     for rank in 0..TABLES as u64 {
-        let Some(signature) = asked(registry::table(link, rank), b"registry (tables)")? else {
+        let Some(signature) = asked(
+            registry::table(link, rank),
+            link.buffer.waited_ms(),
+            b"registry (tables)",
+        )?
+        else {
             break;
         };
         line = line.text(&signature).text(b" ");
@@ -152,7 +163,11 @@ fn tables(catalog: &mut Catalog, link: &mut ScreenLink<'_>) -> Result<(), Silent
 fn functions(catalog: &mut Catalog, link: &mut ScreenLink<'_>) -> u64 {
     let mut count = 0u64;
     for rank in 0..FUNCTIONS as u64 {
-        match asked(registry::function(link, rank), b"registry (functions)") {
+        match asked(
+            registry::function(link, rank),
+            link.buffer.waited_ms(),
+            b"registry (functions)",
+        ) {
             Ok(Some(found)) => function(catalog, found),
             Ok(None) | Err(Silent) => break,
         }
@@ -221,14 +236,18 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             };
             // Un gestionnaire muet ou parti n'est demandé qu'une fois : le
             // catalogue est servi sans ce qu'il aurait dit.
-            let answered = asked(registry::processors(&mut link), b"registry (processors)")
-                .map(|count| {
-                    if let Some(count) = count {
-                        let count = Line::new().decimal(u64::from(count));
-                        catalog.push(Section::Processor, b"threads", count.bytes());
-                    }
-                })
-                .and_then(|()| tables(&mut catalog, &mut link));
+            let answered = asked(
+                registry::processors(&mut link),
+                link.buffer.waited_ms(),
+                b"registry (processors)",
+            )
+            .map(|count| {
+                if let Some(count) = count {
+                    let count = Line::new().decimal(u64::from(count));
+                    catalog.push(Section::Processor, b"threads", count.bytes());
+                }
+            })
+            .and_then(|()| tables(&mut catalog, &mut link));
             match answered {
                 Ok(()) => functions(&mut catalog, &mut link),
                 Err(Silent) => 0,

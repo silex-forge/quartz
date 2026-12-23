@@ -209,10 +209,24 @@ impl Chips {
         self.count == 0
     }
 
-    fn list(&self, right: u32) -> Option<&[Chip]> {
+    /// La liste du droit `right`, dans l'ordre du texte ; `None` si la
+    /// table ne le nomme pas.
+    #[must_use]
+    pub fn list(&self, right: u32) -> Option<&[Chip]> {
         let entries = self.entries.get(..self.count)?;
         let entry = entries.iter().find(|entry| entry.right == right)?;
         entry.chips.get(..entry.count)
+    }
+
+    /// Les droits par puce de la table, dans l'ordre du texte : avec
+    /// [`Chips::list`], la table entière, pour qu'un essai la compare à
+    /// ce qu'il attend.
+    pub fn rights(&self) -> impl Iterator<Item = u32> + '_ {
+        self.entries
+            .get(..self.count)
+            .unwrap_or(&[])
+            .iter()
+            .map(|entry| entry.right)
     }
 
     /// Vrai si la table donne une liste au droit `right`.

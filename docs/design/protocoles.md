@@ -65,8 +65,12 @@ qui en appelle un autre n'attend plus sans fin un serveur muet :
 
 À l'échéance, ou quand le noyau congédie l'appelant (serveur mort pendant
 l'appel ou abandonné par `init` : `PeerClosed`), l'appelant le dit au
-journal une fois (`<service>: device manager does not answer`,
-`<relais>: driver does not answer`) et continue sans ce serveur : pas de
+journal une fois : muet, `<service>: device manager does not answer after
+<n> ms` (`<relais>: driver does not answer after <n> ms`), la durée
+attendue mesurée par l'appelant à l'horloge du noyau ; parti, `<service>:
+device manager is gone` (`<relais>: driver is gone`). Un relais retrouve le
+pilote à chaque demande de ses clients (un pilote relancé est repris), et
+ne redit son silence qu'après une réponse. Il continue sans ce serveur : pas de
 panique, pas de nouvel essai en boucle. Le témoin et le compositeur
 appellent les pilotes sans échéance : un client ordinaire choisit la
 sienne.
@@ -347,8 +351,9 @@ n'ouvre rien. Une fonction est tenue par l'étiquette qui l'a réclamée : un
 droit par classe et un droit par puce de la même classe ne prennent rien
 l'un à l'autre. Chaque appel au gestionnaire est à échéance de 5 s
 (`quartz_rt::REGISTRY_TIMEOUT_NS`, `call_until` de Basalte 0.30.0) : un
-gestionnaire muet ou parti est dit au journal (`<service>: device manager
-does not answer`), le service continue sans rien de lui.
+gestionnaire muet ou parti est dit au journal, une fois (`<service>:
+device manager does not answer after <n> ms`, ou `… is gone`), le service
+continue sans rien de lui.
 
 | Service | Droit | Classe |
 |---|---|---|

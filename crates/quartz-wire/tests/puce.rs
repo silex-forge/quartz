@@ -115,7 +115,7 @@ fn the_wireless_driver_does_not_get_a_card_of_another_maker() {
 }
 
 #[test]
-fn the_wireless_driver_gets_its_chip_and_keeps_it() {
+fn the_wireless_driver_gets_its_chip_keeps_it_and_claims_it_again() {
     let mut registry = two_wireless_cards();
     assert!(matches!(
         claim(&mut registry, WIFI_RIGHT, WIRELESS, 0),
@@ -151,7 +151,11 @@ fn the_wireless_driver_gets_its_chip_and_keeps_it() {
         refused(STATUS_DENIED)
     );
     assert_eq!(registry.owner(0x0030), Some(WIFI_RIGHT));
-    // Un pilote Wi-Fi relancé réclame de nouveau, et l'obtient.
+    // La même étiquette réclame de nouveau la carte qu'elle tient, et
+    // l'obtient : c'est tout ce que cet essai montre. La relance d'un
+    // processus (mort, capacités défaites, nouvelle instance) n'est pas
+    // représentée ici ; les scénarios gpu-mort et usb-mort la jouent pour
+    // d'autres pilotes, aucun pour le pilote Wi-Fi.
     assert!(matches!(
         claim(&mut registry, WIFI_RIGHT, WIRELESS, 0),
         Action::Claim { slot: 1, .. }
@@ -376,6 +380,8 @@ fn fuzz_a_table_says_exactly_what_it_lists() {
     campaign("wire-puces-table", |rng| {
         let (text, model) = random_table(rng);
         let chips = Chips::parse(text.as_bytes()).unwrap();
+        assert_eq!(table_of(&chips), model);
+        assert_eq!(reference(text.as_bytes()), Some(model.clone()));
         for (right, list) in &model {
             assert!(chips.holds(*right));
             for chip in list {
@@ -398,42 +404,128 @@ fn fuzz_a_table_says_exactly_what_it_lists() {
     });
 }
 
+/// La table telle que `Chips` la lit : chaque droit et sa liste, dans
+/// l'ordre du texte.
+fn table_of(chips: &Chips) -> Vec<(u32, Vec<Chip>)> {
+    chips
+        .rights()
+        .map(|right| (right, chips.list(right).unwrap().to_vec()))
+        .collect()
+}
+
+/// Lecture de référence de la forme décrite au module `chips`, écrite à
+/// part, avec les chaînes de la bibliothèque standard : `None` pour une
+/// table refusée.
+fn reference(bytes: &[u8]) -> Option<Vec<(u32, Vec<Chip>)>> {
+    let blank = |c: char| c == ' ' || c == '\t';
+    let hex = |word: &str, most: usize| {
+        (!word.is_empty() && word.len() <= most && word.chars().all(|c| c.is_ascii_hexdigit()))
+            .then(|| u32::from_str_radix(word, 16).unwrap())
+    };
+    if bytes.len() > TABLE_BYTES_MAX {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut table: Vec<(u32, Vec<Chip>)> = Vec::new();
+    for line in text.split('\n') {
+        if !line.chars().all(|c| c.is_ascii_graphic() || blank(c)) {
+            return None;
+        }
+        let line = line.split('#').next().unwrap().trim_matches(blank);
+        if line.is_empty() {
+            continue;
+        }
+        let (right, list) = line.split_once('=')?;
+        let right = hex(right.trim_matches(blank).strip_prefix("0x")?, 8)?;
+        if right >> 24 == 0 || right & 0xFF_FFFF == 0 || table.iter().any(|(r, _)| *r == right) {
+            return None;
+        }
+        let mut chips: Vec<Chip> = Vec::new();
+        for word in list.split(',') {
+            let (vendor, device) = word.trim_matches(blank).split_once(':')?;
+            if vendor.len() != 4 || device.len() != 4 {
+                return None;
+            }
+            let chip = Chip {
+                vendor: hex(vendor, 4)? as u16,
+                device: hex(device, 4)? as u16,
+            };
+            if chip.vendor == 0 || chip.vendor == 0xFFFF || chips.contains(&chip) {
+                return None;
+            }
+            chips.push(chip);
+        }
+        if chips.len() > CHIPS_MAX {
+            return None;
+        }
+        table.push((right, chips));
+    }
+    (table.len() <= RIGHTS_MAX).then_some(table)
+}
+
+#[test]
+fn the_reference_reading_agrees_with_the_written_examples() {
+    assert_eq!(reference(TABLE), Some(vec![(WIFI_RIGHT, vec![RTL8851BE])]));
+    assert_eq!(
+        table_of(&Chips::parse(TABLE).unwrap()),
+        vec![(WIFI_RIGHT, vec![RTL8851BE])]
+    );
+    assert_eq!(reference(b"0x01028000 = ffff:b851\n"), None);
+    assert_eq!(reference(b"0X01028000 = 10ec:b851\n"), None);
+    assert_eq!(reference(b""), Some(vec![]));
+}
+
 #[test]
 fn fuzz_a_damaged_table_is_refused_or_says_no_more_than_its_text() {
+    let (mut accepted, mut refused) = (0_u64, 0_u64);
     campaign("wire-puces-texte", |rng| {
         let (text, _) = random_table(rng);
         let mut bytes = text.into_bytes();
         // Quelques octets changés, retirés ou ajoutés, parfois n'importe
-        // quoi.
+        // quoi ; souvent un chiffre hexadécimal pour un autre ou une lettre
+        // changée de casse, ce qui garde la table bien formée mais en
+        // change le sens, ou la rend tout juste fausse.
         if rng.chance(1, 8) {
             bytes = vec![0; rng.index(TABLE_BYTES_MAX + 64)];
             rng.fill(&mut bytes);
         } else {
             for _ in 0..1 + rng.index(4) {
                 let at = rng.index(bytes.len() + 1);
-                match rng.below(3) {
+                match rng.below(6) {
                     0 if at < bytes.len() => bytes[at] = rng.byte(),
+                    // Une lettre changée de casse : `0X`, `B851`.
+                    4 if at < bytes.len() && bytes[at].is_ascii_alphabetic() => bytes[at] ^= 0x20,
                     1 if at < bytes.len() => {
                         bytes.remove(at);
+                    }
+                    2 | 3 if at < bytes.len() && bytes[at].is_ascii_hexdigit() => {
+                        bytes[at] = b"0123456789abcdefABCDEF"[rng.index(22)];
                     }
                     _ => bytes.insert(at, rng.byte()),
                 }
             }
         }
-        let Ok(chips) = Chips::parse(&bytes) else {
-            return;
-        };
-        // Acceptée : chaque droit qu'elle tient est celui d'une puce, et
-        // chacun est écrit dans le texte.
-        let text = String::from_utf8(bytes).unwrap().to_ascii_lowercase();
-        for _ in 0..8 {
-            let right = (1 + rng.below(255) as u32) << 24 | rng.below(0x100_0000) as u32;
-            if chips.holds(right) {
-                assert!(is_chip_right(right));
-                assert!(text.contains(&format!("{right:x}")), "{right:#x} {text}");
-            }
+        // Acceptée par l'une, acceptée par l'autre, et la même table,
+        // droit par droit et couple par couple ; refusée, refusée par les
+        // deux.
+        let read = Chips::parse(&bytes).ok().map(|chips| table_of(&chips));
+        assert_eq!(
+            read,
+            reference(&bytes),
+            "{:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+        if read.is_some() {
+            accepted += 1;
+        } else {
+            refused += 1;
         }
     });
+    // La campagne a vraiment comparé des tables acceptées, et refusées.
+    assert!(
+        accepted > 0 && refused > 0,
+        "{accepted} acceptées, {refused} refusées"
+    );
 }
 
 #[test]

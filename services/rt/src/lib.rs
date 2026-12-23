@@ -100,6 +100,23 @@ pub fn unanswered(error: Error) -> bool {
     matches!(error, Error::TimedOut | Error::PeerClosed)
 }
 
+/// La ligne du journal d'un service `who` que `whom` n'a pas servi
+/// (`error` tel que [`unanswered`] le reconnaît) : muet, `<who>: <whom>
+/// does not answer after <n> ms`, la durée attendue mesurée par
+/// [`Buffer::call`] ; parti, `<who>: <whom> is gone`. L'appelant y ajoute
+/// ce qu'il fait sans lui, et la dit.
+#[must_use]
+pub fn unanswered_line(who: &[u8], whom: &[u8], error: Error, waited_ms: u64) -> Line {
+    let line = Line::new().text(who).text(b": ").text(whom);
+    if error == Error::TimedOut {
+        line.text(b" does not answer after ")
+            .decimal(waited_ms)
+            .text(b" ms")
+    } else {
+        line.text(b" is gone")
+    }
+}
+
 /// Ne répond plus jamais, sans calculer : le fil attend une notification
 /// que rien ne lève. Pour les scénarios d'un service muet seulement ; sans
 /// notification, le service sort avec `code`.
@@ -123,6 +140,8 @@ pub fn rights(rights: Rights) -> u64 {
 pub struct Buffer {
     /// Adresse de la page du tampon.
     messages: u64,
+    /// Durée du dernier appel à échéance, en ms, de l'horloge du noyau.
+    waited_ms: u64,
 }
 
 impl Buffer {
@@ -142,7 +161,10 @@ impl Buffer {
         if messages == 0 {
             None
         } else {
-            Some(Self { messages })
+            Some(Self {
+                messages,
+                waited_ms: 0,
+            })
         }
     }
 
@@ -200,11 +222,21 @@ impl Buffer {
         let Some(timeout) = timeout else {
             return call(endpoint, info, words);
         };
-        let deadline = clock_now(0)?.saturating_add(timeout);
+        let started = clock_now(0)?;
+        let deadline = started.saturating_add(timeout);
         // SAFETY: `messages` est la page du tampon de ce fil, projetée en
         // lecture et écriture pour la vie du processus (contrat de `new`) ;
         // `call_until` n'y écrit que le mot de l'échéance, à l'octet 280.
-        unsafe { call_until(self.messages, endpoint, info, words, deadline) }
+        let answer = unsafe { call_until(self.messages, endpoint, info, words, deadline) };
+        self.waited_ms = clock_now(0).map_or(0, |now| now.saturating_sub(started) / 1_000_000);
+        answer
+    }
+
+    /// Durée du dernier appel à échéance, en ms : ce qu'un service muet a
+    /// coûté, pour le journal ([`unanswered_line`]).
+    #[must_use]
+    pub const fn waited_ms(&self) -> u64 {
+        self.waited_ms
     }
 
     /// Nombre de poignées acceptées dans le prochain message reçu (appel

@@ -44,6 +44,7 @@ use quartz_fb::Geometry;
 use quartz_hid::Transition;
 use quartz_rt::{
     Buffer, InputLink, InventoryLink, Line, REGISTRY_TIMEOUT_NS, ScreenLink, say, unanswered,
+    unanswered_line,
 };
 use quartz_wire::input::{Client, Error, Event};
 use quartz_wire::registry::{self, Claim, Interrupt, What};
@@ -326,7 +327,13 @@ fn registry_bounds(buffer: &mut Buffer) {
     if cfg!(feature = "sans-gestionnaire") {
         match registry::claim(&mut link, 0x02_80_00, 0, 1) {
             Err(registry::Error::Link(error)) if unanswered(error) => {
-                say(b"witness: device manager does not answer\n");
+                unanswered_line(
+                    b"witness",
+                    b"device manager",
+                    error,
+                    link.buffer.waited_ms(),
+                )
+                .say();
             }
             _ => fail(b"device manager answered"),
         }

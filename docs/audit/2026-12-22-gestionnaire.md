@@ -124,11 +124,17 @@ réclame puis laisse) est dite plus bas.
   `an_empty_or_malformed_list_refuses_the_whole_table` (30 tables
   fausses, ligne fautive rendue), `the_table_is_bounded`, et trois
   campagnes `fuzz_` (table tirée au hasard relue exactement ; table
-  abîmée refusée ou n'en disant pas plus que son texte ; aucune fonction
-  hors de la liste confiée).
+  abîmée lue exactement comme une lecture de référence écrite à part,
+  ou refusée par les deux, droit par droit et couple par couple, la
+  campagne comptant ses tables acceptées et refusées, 0.35.2 ; aucune
+  fonction hors de la liste confiée).
 - `services/image` : chaque droit `registry:` des manifestes est une
   classe, une puce de la table ou la liste, jamais deux fois ; le
-  gestionnaire seul lit `chip_rights` ; le pilote Wi-Fi n'a que sa puce ;
+  gestionnaire seul lit `chip_rights` ; la table est exactement la
+  politique (deux droits, un couple chacun) ; le pilote Wi-Fi tient un
+  seul droit, `0x01028000`, dont la liste est la seule `10ec:b851`, et
+  aucun autre droit ni aucun autre service que lui (ou le témoin, dans
+  les images d'essai sans lui) n'ouvre cette puce (0.35.2) ;
   les pilotes génériques gardent leur classe (rouges sur les manifestes
   de la 0.34.0).
 - Sous QEMU, scénario `reseau` : le témoin tient en plus le droit d'une
@@ -286,9 +292,38 @@ Quartz 0.35.0 épingle Basalte 0.33.0 (`409cf00`). Relu dans les services :
   (`disque-mort`, `partition-mort`) n'avait pas de commande en cours :
   rien de bloqué. Tous les scénarios sont rejoués avec l'IOMMU de QEMU
   (`QUARTZ_IOMMU=1`), sous KVM et sans KVM, et exigent : IOMMU en marche,
-  aucune part refusée, aucun accès bloqué.
+  aucune part refusée, aucun accès bloqué, et (0.35.2) le nombre exact de
+  parts attachées et de domaines rendus que chaque scénario attend
+  (`IOMMU_DMA` de `scripts/essai-pilotes.py` ; un scénario absent de la
+  table est refusé), chaque domaine rendu après l'attache de sa fonction
+  et avant celle du pilote relancé, avec au moins 3 tables. Le compte
+  débité n'est pas nommé par le noyau : que ce soit celui du gestionnaire
+  se lit dans le code (seul appelant de `memory_attach`), pas au journal.
 - **Génération du mot de porte** (D2, 0.33.0) : interne au noyau,
   l'interface des interruptions ne change pas ; rien à adapter.
+
+## Relecture indépendante de `a7ff40d..9d6a8b3` (Quartz 0.35.2)
+
+Une relecture des preuves de la 0.35.0 n'établit aucun défaut grave,
+mais quatre garanties écrites plus haut sans essai qui échoue quand elles
+tombent, et deux remarques. Chaque point a été vérifié dans le code ;
+chaque essai renforcé a été vu rouge sur une mutation que les essais de
+la 0.35.1 laissaient passer.
+
+| Point | Verdict | Ce qui change |
+|---|---|---|
+| 1. La campagne des tables abîmées vérifie peu | exact : huit droits tirés sur 2³², presque jamais un droit de la table ; une sous-chaîne pour preuve | chaque table abîmée est comparée, entière, à une lecture de référence écrite à part (`reference`, chaînes de la bibliothèque standard) : acceptée par les deux et identique droit par droit et couple par couple, ou refusée par les deux ; mutations de casse et de chiffres hexadécimaux qui gardent la table bien formée ; la campagne exige des tables acceptées et refusées. `Chips::list` et `Chips::rights` rendus publics pour cela. Rouge : un `0X` accepté passe les essais de la 0.35.1, pas les neufs |
+| 2. L'exclusivité de la RTL8851BE n'est pas démontrée | exact : trois couples refusés, ni le nombre de couples ni la valeur du droit fixés | `the_chip_table_is_exactly_the_policy` (table entière égale à la politique), et le pilote Wi-Fi tient exactement `[0x01028000]`, liste exactement `[10ec:b851]`, aucun autre droit ni service n'ouvre la puce. Rouge : une seconde puce ajoutée à sa liste passe les essais de la 0.35.1, pas les neufs |
+| 3. Le rendu des domaines IOMMU est affiché, pas exigé | exact | `IOMMU_DMA` : nombre exact de parts attachées et de domaines rendus par scénario, ordre attache, rendu, nouvelle attache, au moins 3 tables. Rouge : le journal de `usb-mort` privé de sa ligne de rendu passe le contrôle de la 0.35.1, pas le neuf. Le compte débité reste hors de portée du journal |
+| 4. Les échéances ne sont pas mesurées, l'unicité pas vérifiée | exact ; de plus, inexact au CHANGELOG de la 0.35.0 : chaque relais du disque disait son silence à chaque demande (deux fois chacun dans `disque-muet`), pas une fois | chaque appelant mesure son attente à l'horloge du noyau et la dit (`does not answer after <n> ms`) ; un serveur parti a sa propre ligne (`is gone`) ; un relais ne redit plus son silence avant une réponse. Les scénarios exigent chaque ligne exactement une fois, du bon genre (muet ou parti), et une attente entre l'échéance et l'échéance plus 2,5 s. Nouveaux scénarios `gestionnaire-muet-gpu` et `gestionnaire-muet-wifi` : les pilotes virtio-gpu et Wi-Fi |
+| 5. La relance du pilote Wi-Fi est une réclamation répétée | exact | essai renommé (`…_and_claims_it_again`), commentaire réduit à ce qu'il montre ; aucun scénario ne relance le pilote Wi-Fi (limite) |
+| 6. L'arrêt du xHCI est mieux dit que montré | exact | l'essai sert d'abord un clavier, puis exige après `halt` : aucun emplacement, aucune adresse du pilote tenue (contextes, commandes, événements), et aucune écriture du contrôleur dans la mémoire DMA quand le clavier parle (`device_writes` du banc) |
+
+Non couvert, et dit : une réponse **invalide** d'un serveur (autre chose
+que le silence ou le départ) relève des essais de chaque protocole sur
+l'hôte, pas de ces scénarios ; l'identité du compte débité des tables ;
+la relance du pilote Wi-Fi ; la mort du gestionnaire au milieu d'une
+lecture.
 
 ## Limites
 

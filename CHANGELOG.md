@@ -3,6 +3,48 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.35.2 — 2026-12-23 · « Exiger, pas observer »
+
+Réponse à une relecture indépendante de `a7ff40d..9d6a8b3` (aucun défaut
+grave, quatre preuves trop faibles, deux remarques ; détail et verdicts au
+rapport d'audit, section « Relecture indépendante »). Chaque essai
+renforcé a été vu rouge sur une mutation que les essais de la 0.35.1
+laissaient passer.
+
+- **Table des puces abîmée** : la campagne compare chaque table, entière,
+  à une lecture de référence écrite à part (même verdict, même table droit
+  par droit et couple par couple), mute aussi la casse et les chiffres
+  hexadécimaux, et exige des tables acceptées et refusées.
+  `quartz_wire::chips::Chips::list` et `Chips::rights` sont publics.
+  Rouge : `0X` accepté.
+- **Droit Wi-Fi exact** (`services/image`) : la table est exactement la
+  politique ; le pilote Wi-Fi tient le seul droit `0x01028000`, de liste
+  exactement `10ec:b851`, et rien d'autre n'ouvre cette puce. Rouge : une
+  seconde puce dans sa liste.
+- **Domaines IOMMU comptés** : chaque scénario dit combien de parts sont
+  attachées et de domaines rendus (`IOMMU_DMA`), dans quel ordre, avec au
+  moins 3 tables ; un scénario sans attente est refusé. Rouge : le
+  journal de `usb-mort` privé de son rendu.
+- **Échéances mesurées et dites une fois** : `quartz_rt::Buffer::call`
+  mesure chaque appel à échéance (`waited_ms`), et
+  `quartz_rt::unanswered_line` dit `<service>: <serveur> does not answer
+  after <n> ms` (muet) ou `<service>: <serveur> is gone` (parti) ; les
+  lignes de la 0.35.0 (`… does not answer`) changent donc. Un relais du
+  disque ne redit son silence qu'après une réponse du pilote : il le
+  disait à chaque demande, deux fois dans `disque-muet`, quand le
+  CHANGELOG de la 0.35.0 promettait une fois. Les scénarios exigent chaque
+  ligne une fois, du bon genre, et une attente entre l'échéance et
+  l'échéance plus 2,5 s ; `gestionnaire-muet-gpu` et
+  `gestionnaire-muet-wifi` couvrent les pilotes virtio-gpu et Wi-Fi.
+- **Arrêt du xHCI** : l'essai sert un clavier, puis exige après `halt`
+  aucun emplacement, aucune adresse du pilote dans le contrôleur et aucune
+  écriture DMA quand le clavier parle (`device_writes`,
+  `addresses_held` du banc).
+- Relance du pilote Wi-Fi : essai renommé selon ce qu'il montre (la même
+  étiquette réclame de nouveau) ; aucune relance réelle n'est jouée.
+- Mutants : `0X` accepté et `rights` tronqué (crates), silence redit,
+  attente jamais mesurée, serveur parti dit muet (services).
+
 ## 0.35.1 — 2026-12-23 · « Deux plafonds »
 
 - **Correctif de la CI de 9d6a8b3** : les tranches 5/7 et 6/7 de Miri,

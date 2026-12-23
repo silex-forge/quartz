@@ -57,13 +57,26 @@ fn pointer(dx: i16, dy: i16, wheel: i8, buttons: u8) -> Event {
 #[test]
 fn a_halted_controller_stops_running() {
     let mut sim = Sim::new();
-    let controller = started(&mut sim);
+    let mut controller = started(&mut sim);
+    // Un clavier servi : un emplacement, ses anneaux, des transferts en
+    // attente que le contrôleur remplirait.
+    sim.plug(1, Usb::keyboard());
+    assert_eq!(poll(&mut controller, &mut sim), [attached(1, true, false)]);
     assert!(sim.running());
+    assert_eq!(sim.slots_in_use(), 1);
+    assert!(sim.addresses_held().iter().all(|address| *address != 0));
     assert!(controller.halt(&mut sim));
     assert!(!sim.running());
-    // Arrêté puis remis à zéro : plus aucun emplacement ni anneau, rien
-    // qu'un périphérique réveillé puisse faire écrire.
+    // Arrêté puis remis à zéro : plus aucun emplacement, plus aucune
+    // adresse du pilote (contextes, commandes, événements)…
     assert_eq!(sim.resets(), 2);
+    assert_eq!(sim.slots_in_use(), 0);
+    assert_eq!(sim.addresses_held(), [0, 0, 0]);
+    // … et un clavier qui parle ne fait plus rien écrire dans la mémoire
+    // DMA : rien qu'un IOMMU aurait à bloquer.
+    let writes = sim.device_writes;
+    sim.report(1, 0x81, &[0, 0, 4, 0, 0, 0, 0, 0]);
+    assert_eq!(sim.device_writes, writes);
 }
 
 #[test]

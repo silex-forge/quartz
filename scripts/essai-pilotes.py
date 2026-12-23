@@ -814,7 +814,32 @@ def check_partition(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     return 0
 
 
-SILENT_VARIANTS = ("gestionnaire-muet", "gestionnaire-mort", "disque-muet")
+SILENT_VARIANTS = ("gestionnaire-muet", "gestionnaire-mort", "disque-muet",
+                   "gestionnaire-muet-gpu", "gestionnaire-muet-wifi")
+# Échéances des appels, en ms (`REGISTRY_TIMEOUT_NS`, `DRIVER_TIMEOUT_NS`),
+# et ce qu'un client peut attendre au-delà, réveil compris, sans KVM et
+# machine chargée.
+REGISTRY_DEADLINE_MS = 5_000
+DRIVER_DEADLINE_MS = 10_000
+DEADLINE_SLACK_MS = 2_500
+# Les clients du gestionnaire dans chaque image, et ce que chacun ajoute.
+MANAGER_CLIENTS = {
+    "gestionnaire-muet": (("inventory", ""), ("xhci", ""), ("nvme", ", serving no disk"),
+                          ("net", ", serving none"), ("witness", "")),
+    "gestionnaire-muet-gpu": (("inventory", ""), ("xhci", ""), ("nvme", ", serving no disk"),
+                              ("gpu", ", serving none"), ("witness", "")),
+    "gestionnaire-muet-wifi": (("wifi", ", serving none"),),
+}
+MANAGER_CLIENTS["gestionnaire-mort"] = MANAGER_CLIENTS["gestionnaire-muet"]
+
+
+def silences(log: str, who: str, whom: str, tail: str) -> tuple[list[int], int]:
+    """Les durées des lignes « muet » de `who` vers `whom`, et le nombre
+    de ses lignes « parti »."""
+    muted = [int(found.group(1)) for found in re.finditer(
+        rf"^{who}: {whom} does not answer after (\d+) ms{re.escape(tail)}\r?$", log, re.M)]
+    gone = len(re.findall(rf"^{who}: {whom} is gone{re.escape(tail)}\r?$", log, re.M))
+    return muted, gone
 
 
 def check_silent(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
@@ -825,16 +850,22 @@ def check_silent(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     témoin avec `sans-gestionnaire`) : le gestionnaire de périphériques ne
     reçoit plus rien après le parcours du PCI, ou sort pour de bon au
     premier appel (`init` ne le relance pas). L'inventaire, les pilotes
-    xHCI, NVMe et virtio-net et le témoin le disent chacun au journal,
-    après l'échéance de leur appel (5 s) ou dès que le noyau les congédie,
-    et le pilote PS/2, qui ne lui demande rien, sert toujours le témoin.
+    xHCI, NVMe et virtio-net et le témoin le disent chacun **une fois** au
+    journal : muet, après l'échéance de leur appel, mesurée par eux (de 5 s
+    à 5 s plus la marge) ; tué, « is gone », et jamais « does not
+    answer ». Le pilote PS/2, qui ne lui demande rien, sert toujours le
+    témoin. `gestionnaire-muet-gpu` (manifeste `gpu`) ajoute le pilote
+    virtio-gpu, `gestionnaire-muet-wifi` (manifeste `wifi`, sans clavier ni
+    témoin) le pilote Wi-Fi, chacun une fois, à l'échéance.
 
     Variante `disque-muet` (manifeste `partition`, pilote NVMe construit
     avec `ecriture` et `essai-muet`) : le pilote décrit le disque puis ne
-    reçoit plus rien. Les deux relais le disent après l'échéance (10 s), ne
-    servent aucun disque, le témoin n'a ni disque ni partition, et l'image
-    du disque ne change pas d'un octet."""
+    reçoit plus rien. Chacun des deux relais le dit une fois, après
+    l'échéance (10 s, mesurée par lui), ne sert aucun disque, le témoin n'a
+    ni disque ni partition, et l'image du disque ne change pas d'un
+    octet."""
     disk = variant == "disque-muet"
+    wifi = variant == "gestionnaire-muet-wifi"
     image = partition_image(work, "partition") if disk else None
     before = image.read_bytes() if image else b""
     machine = Machine(esp, work,
@@ -845,27 +876,45 @@ def check_silent(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         if disk:
             machine.expect(rf"^nvme: {DISK_BLOCKS} blocks of 512 bytes, 8 MiB, writable$")
             machine.expect(r"^nvme: mute, by the scenario$")
-            lines = (r"^disk: driver does not answer$", r"^partition: driver does not answer$",
-                     r"^partition: nothing granted, no disk yet$", r"^witness: no disk$",
+            clients = (("disk", "driver", ""), ("partition", "driver", ""))
+            lines = (r"^partition: nothing granted, no disk yet$", r"^witness: no disk$",
                      r"^witness: no partition granted$",
                      r"^witness: disk inventory read, 0 lines$")
         else:
-            if variant == "gestionnaire-muet":
-                machine.expect(r"^devmgr: mute, by the scenario$")
-            else:
+            if variant == "gestionnaire-mort":
                 machine.expect(r"^devmgr: killed by the scenario$")
                 machine.expect(r"^init: devmgr exited \(3\), not restarted$")
-            lines = (r"^inventory: device manager does not answer$",
-                     r"^xhci: device manager does not answer$",
-                     r"^nvme: device manager does not answer, serving no disk$",
-                     r"^net: device manager does not answer, serving none$",
-                     r"^witness: device manager does not answer$")
+            else:
+                machine.expect(r"^devmgr: mute, by the scenario$")
+            clients = tuple((who, "device manager", tail) for who, tail in MANAGER_CLIENTS[variant])
+            lines = ()
+        dead = variant == "gestionnaire-mort"
+        for who, whom, tail in clients:
+            machine.expect(rf"^{who}: {whom} " + ("is gone" if dead else r"does not answer after \d+ ms")
+                           + re.escape(tail) + "$")
         for line in lines:
             machine.expect(line)
-        # Les autres services vivent : le clavier et la souris passent.
-        machine.expect(r"^witness: present keyboard pointer$")
-        check_input(machine)
+        if not wifi:
+            # Les autres services vivent : le clavier et la souris passent.
+            machine.expect(r"^witness: present keyboard pointer$")
+            check_input(machine)
+        else:
+            # Rien après : le pilote ne redit pas, ne réessaie pas.
+            time.sleep(2)
         log = machine.log()
+        deadline = DRIVER_DEADLINE_MS if disk else REGISTRY_DEADLINE_MS
+        waited = []
+        for who, whom, tail in clients:
+            muted, gone = silences(log, who, whom, tail)
+            # Chacun une fois, et du bon genre : muet ou parti.
+            if (len(muted), gone) != ((0, 1) if dead else (1, 0)):
+                raise SystemExit(f"{who} : {len(muted)} lignes « does not answer » et {gone} "
+                                 f"« is gone », attendu {'0 et 1' if dead else '1 et 0'}\n{log[-3000:]}")
+            for ms in muted:
+                if not deadline <= ms <= deadline + DEADLINE_SLACK_MS:
+                    raise SystemExit(f"{who} : a attendu {ms} ms, échéance de {deadline} ms "
+                                     f"(marge {DEADLINE_SLACK_MS} ms)\n{log[-3000:]}")
+                waited.append(f"{who} {ms} ms")
         # Gestionnaire muet ou tué : rien n'est confié. Pilote muet : rien
         # n'est accordé pour l'écriture.
         refused = ["FAILED", "panic", "restarting",
@@ -877,16 +926,13 @@ def check_silent(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         machine.close()
     if image and image.read_bytes() != before:
         raise SystemExit("l'image du disque a changé : quelque chose y a écrit")
+    said = ", ".join(waited) if waited else "chacun « is gone », une fois"
     print(f"essai-pilotes ({variant}) : "
-          + ("pilote NVMe muet, les deux relais le disent à l'échéance et ne servent rien, "
+          + ("pilote NVMe muet, chaque relais le dit une fois à l'échéance et ne sert rien, "
              "image inchangée" if disk else
-             "gestionnaire " + ("muet" if variant == "gestionnaire-muet" else "tué, non relancé")
-             + ", inventaire, pilotes et témoin le disent sans l'attendre")
-          + " ; clavier et souris servis")
-    for line in log.splitlines():
-        if line.startswith(("devmgr: ", "nvme: ", "disk: ", "partition: ", "net: ", "xhci: ",
-                            "inventory: ", "witness: d", "witness: no", "init: devmgr")):
-            print("  " + line)
+             "gestionnaire " + ("tué, non relancé" if dead else "muet")
+             + ", chaque client le dit une fois sans l'attendre")
+          + f" ({said})" + ("" if wifi else " ; clavier et souris servis"))
     return 0
 
 
@@ -1360,27 +1406,70 @@ def check_gpu_death(esp: pathlib.Path, work: pathlib.Path) -> int:
         machine.close()
 
 
+# Ce que chaque scénario joué avec l'IOMMU doit montrer de la mémoire DMA
+# (0.35.2) : parts attachées et domaines rendus, comptés exactement. Une
+# fonction dont le pilote est tué (`*-mort`) voit sa part attachée, son
+# domaine rendu à la mort du pilote, puis une nouvelle part attachée au
+# pilote relancé, dans cet ordre. Un scénario absent de la table est
+# refusé : chaque scénario dit ce qu'il attend.
+IOMMU_DMA = {
+    **{variant: (0, 0) for variant in (
+        "ecran", "entrees", "gestionnaire-mort", "gestionnaire-muet", "gestionnaire-muet-gpu",
+        "gestionnaire-muet-wifi", "gpu-absente",
+        "mort", "sans-controleur", "wifi-absente")},
+    **{variant: (1, 0) for variant in (
+        "disque", "disque-4k", "disque-ecrit", "disque-muet", "gpu-2d", "gpu-curseur",
+        "gpu-taille", "livre", "partition", "partition-autre-type", "partition-chevauche",
+        "partition-client-mort", "reseau", "usb", "usb-msi", "usb-scrute")},
+    **{variant: (2, 1) for variant in ("disque-mort", "gpu-mort", "partition-mort", "usb-mort")},
+}
+# Tables d'une part, au moins : une par niveau de l'unité de QEMU (trois
+# niveaux, aw-bits=39).
+IOMMU_TABLES_MIN = 3
+
+
 def iommu_checked(work: pathlib.Path, variant: str) -> None:
     """Après un scénario vert joué avec l'IOMMU : le noyau l'a mise en
-    marche, chaque part de l'arène confiée a été attachée à sa fonction
-    (Basalte 0.33.0 : tables au compte du gestionnaire, qui paie les
-    parts), aucune n'a été refusée, et aucun accès d'un périphérique n'a
-    été bloqué : un pilote mort ou rendu n'a rien laissé écrire après lui.
-    Une fonction confiée sans part (réclamée puis laissée) n'en demande pas."""
+    marche, aucune part n'a été refusée, aucun accès d'un périphérique n'a
+    été bloqué ni de faute perdue ; les parts attachées et les domaines
+    rendus sont ceux qu'attend le scénario ([`IOMMU_DMA`]), dans l'ordre :
+    chaque domaine rendu l'est après l'attache de sa fonction, et le
+    pilote relancé en attache une nouvelle ensuite. Une fonction réclamée
+    puis laissée (l'e1000e, que le pilote virtio-net passe) ne prend pas
+    de part. Le compte débité n'est pas nommé par le noyau : cela, le
+    journal ne le prouve pas."""
     with open(work / "serie.log", "rb") as file:
         log = file.read(LOG_MAX).decode("utf-8", "replace").replace("\r", "")
     if not IOMMU_ON.search(log):
         raise SystemExit(f"{variant} : l'IOMMU n'est pas en marche\n{log[-3000:]}")
-    # Une fonction réclamée puis laissée (l'e1000e, que le pilote
-    # virtio-net passe) ne prend pas de part : rien à attacher.
-    attached = set(re.findall(r"^devmgr: (\S+) DMA of \d+ pages attached$", log, re.M))
     for line in ("NOT attached", "iommu: blocked", "iommu: faults lost"):
         if line in log:
             raise SystemExit(f"{variant} : « {line} » dans le journal\n{log[-3000:]}")
-    released = re.findall(r"^iommu: domain of \S+ released, \d+ tables returned to its account$",
-                          log, re.M)
+    if variant not in IOMMU_DMA:
+        raise SystemExit(f"{variant} : aucune attente IOMMU pour ce scénario (IOMMU_DMA)")
+    events = [(found.start(), "attached" if found.group(1) else "released",
+               found.group(1) or found.group(2), int(found.group(3) or 0))
+              for found in re.finditer(
+                  r"^devmgr: (\S+) DMA of \d+ pages attached$|"
+                  r"^iommu: domain of (\S+) released, (\d+) tables returned to its account$",
+                  log, re.M)]
+    attached = [event for event in events if event[1] == "attached"]
+    released = [event for event in events if event[1] == "released"]
+    expected = IOMMU_DMA[variant]
+    if (len(attached), len(released)) != expected:
+        raise SystemExit(f"{variant} : {len(attached)} parts attachées et {len(released)} domaines "
+                         f"rendus, attendu {expected[0]} et {expected[1]}\n{log[-3000:]}")
+    for at, _, function, tables in released:
+        before = [event for event in attached if event[2] == function and event[0] < at]
+        after = [event for event in attached if event[2] == function and event[0] > at]
+        if not before or not after:
+            raise SystemExit(f"{variant} : domaine de {function} rendu sans attache avant et "
+                             f"nouvelle attache après\n{log[-3000:]}")
+        if tables < IOMMU_TABLES_MIN:
+            raise SystemExit(f"{variant} : {tables} tables rendues pour {function}, "
+                             f"au moins {IOMMU_TABLES_MIN} attendues")
     print(f"  IOMMU : {len(attached)} parts attachées, {len(released)} domaines rendus, "
-          "aucun accès bloqué")
+          "comme attendu, aucun accès bloqué")
 
 
 def main() -> int:

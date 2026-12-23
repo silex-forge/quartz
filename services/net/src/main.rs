@@ -40,7 +40,9 @@ use basalte_sys::{
 };
 use quartz_rt::device::{PAGE, Region};
 use quartz_rt::virtio::{Dma, Mmio, enable, located, reset};
-use quartz_rt::{Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, rights, say, unanswered};
+use quartz_rt::{
+    Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, rights, say, unanswered, unanswered_line,
+};
 use quartz_virtio::features::EVENT_IDX;
 use quartz_virtio::transport::{Registers, Transport};
 use quartz_virtio_net::{CONFIG_BYTES, Config, MAX_FRAME, Receiver, Transmitter, WANTED};
@@ -172,7 +174,9 @@ fn claim_virtio(link: &mut ScreenLink<'_>) -> Option<(Claim, VirtioLayout)> {
             Ok(Some(claim)) => claim,
             Ok(None) => break,
             Err(registry::Error::Link(error)) if unanswered(error) => {
-                say(b"net: device manager does not answer, serving none\n");
+                unanswered_line(b"net", b"device manager", error, link.buffer.waited_ms())
+                    .text(b", serving none")
+                    .say();
                 return None;
             }
             Err(_) => continue,

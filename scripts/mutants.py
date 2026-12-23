@@ -340,6 +340,8 @@ MUTANTS = [
     ("quartz-wire", "src/chips.rs", "label >> 24 != 0 && label & 0xFF_FFFF != 0", "label >> 24 != 0"),
     ("quartz-wire", "src/chips.rs", "label >> 24 != 0 && label & 0xFF_FFFF != 0", "label & 0xFF_FFFF != 0"),
     ("quartz-wire", "src/chips.rs", "if digits.is_empty() || digits.len() > 8 {", "if digits.is_empty() {"),
+    ("quartz-wire", "src/chips.rs", 'let right = hex(trim(right).strip_prefix(b"0x")?)?;', 'let right = hex(trim(right).strip_prefix(b"0x").or_else(|| trim(right).strip_prefix(b"0X"))?)?;'),
+    ("quartz-wire", "src/chips.rs", "            .get(..self.count)\n            .unwrap_or(&[])", "            .get(..self.count.min(1))\n            .unwrap_or(&[])"),
     ("quartz-wire", "src/chips.rs", "let entry = entries.iter().find(|entry| entry.right == right)?;", "let entry = entries.first()?;"),
     ("quartz-wire", "src/chips.rs", "*chips.entries.get_mut(chips.count).ok_or(bad)? = entry;", "let _ = (&entry, bad);"),
     ("quartz-wire", "src/chips.rs", "let line = line.split(|byte| *byte == b'#').next().unwrap_or(&[]);", "let line = line.split(|byte| *byte == b'!').next().unwrap_or(&[]);"),

@@ -43,7 +43,9 @@ use basalte_sys::{
 };
 use quartz_hid::Transition;
 use quartz_rt::device::{PAGE, Region};
-use quartz_rt::{Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, say, unanswered};
+use quartz_rt::{
+    Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, say, unanswered, unanswered_line,
+};
 use quartz_wire::Call;
 use quartz_wire::input::{self, Outbox, Presence, Served};
 use quartz_wire::inventory::{self, Catalog, Section};
@@ -390,7 +392,7 @@ fn obtain(link: &mut ScreenLink<'_>, index: u64) -> Result<Option<Given>, ()> {
         Ok(None) => return Err(()),
         // Plus personne à qui demander le suivant.
         Err(registry::Error::Link(error)) if unanswered(error) => {
-            say(b"xhci: device manager does not answer\n");
+            unanswered_line(b"xhci", b"device manager", error, link.buffer.waited_ms()).say();
             return Err(());
         }
         Err(_) => {

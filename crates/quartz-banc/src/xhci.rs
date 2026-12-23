@@ -142,6 +142,9 @@ pub struct Sim {
     pub interrupts: usize,
     /// Écritures de 1 dans `PED` : le pilote aurait coupé un port.
     pub ports_cut: usize,
+    /// Écritures du contrôleur dans la mémoire DMA (événements, données
+    /// des transferts, contextes) : ce qu'un IOMMU verrait passer.
+    pub device_writes: usize,
     usbcmd: u32,
     usbsts: u32,
     crcr: u64,
@@ -185,6 +188,7 @@ impl Sim {
             accesses: 0,
             interrupts: 0,
             ports_cut: 0,
+            device_writes: 0,
             usbcmd: 1,
             usbsts: 0,
             crcr: 0,
@@ -232,6 +236,13 @@ impl Sim {
         self.slots.len()
     }
 
+    /// Les adresses que le contrôleur tient du pilote : tableau des
+    /// contextes, anneau des commandes, table des segments d'événements ;
+    /// toutes nulles après une remise à zéro.
+    pub fn addresses_held(&self) -> [u64; 3] {
+        [self.dcbaap, self.crcr, self.erstba]
+    }
+
     /// Paquet de contrôle évalué pour le périphérique du port.
     pub fn packet0(&self, port: u8) -> Option<u32> {
         self.slots
@@ -264,6 +275,7 @@ impl Sim {
     }
 
     fn put(&mut self, address: u64, bytes: &[u8]) {
+        self.device_writes += 1;
         let (page, at) = self.locate(address, bytes.len());
         self.dma[page][at..at + bytes.len()].copy_from_slice(bytes);
     }
@@ -578,6 +590,7 @@ impl Sim {
             accesses: self.accesses,
             interrupts: self.interrupts,
             ports_cut: self.ports_cut,
+            device_writes: self.device_writes,
             legacy: self.legacy,
             legacy_control: self.legacy_control,
             resets: self.resets + 1,

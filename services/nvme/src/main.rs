@@ -41,7 +41,9 @@ use basalte_sys::{
 use quartz_nvme::{Controller, Error, Host, Info, PAGE_DATA, PAGES};
 use quartz_rt::block::{Disk, Piece, Windows, copy, pieces};
 use quartz_rt::device::{PAGE, Region};
-use quartz_rt::{Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, say, unanswered};
+use quartz_rt::{
+    Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, say, unanswered, unanswered_line,
+};
 use quartz_wire::Call;
 use quartz_wire::block::{self, Geometry, Server, Span};
 use quartz_wire::inventory::{self, Catalog, Section};
@@ -232,7 +234,9 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Nvme, u16)> {
             return None;
         }
         Err(registry::Error::Link(error)) if unanswered(error) => {
-            say(b"nvme: device manager does not answer, serving no disk\n");
+            unanswered_line(b"nvme", b"device manager", error, link.buffer.waited_ms())
+                .text(b", serving no disk")
+                .say();
             return None;
         }
         Err(_) => {
