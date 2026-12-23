@@ -377,6 +377,26 @@ qu'ils n'ont pas de contrôleur.
 | réclamer (1) | `[1, classe sur 24 bits, rang, pages DMA]` | `[0, adresse \| interruption << 16, octets des registres, pages DMA]` ; `[2, 0, 0, 0]` : aucune fonction de cette classe à ce rang |
 | prendre (2) | `[2, adresse, quoi, 0]` | `[0, octets, 0, 0]` et **une** poignée |
 | lister (4) | `[4, quoi, rang, 0]` | `[0, mot, mot, 0]` ; `[2, 0, 0, 0]` au-delà de la dernière ligne |
+| épingler (5) | `[5, adresse, rang, 0]` et **une** poignée | `[0, octets, 0, 0]` |
+
+« Épingler » (0.36.0) ouvre à la fonction réclamée une mémoire du pilote
+hors de sa part de l'arène, l'image de balayage de la carte graphique :
+avec une IOMMU, la carte n'atteindrait pas sinon des pages que le pilote
+lui donne. Le pilote joint un double de sa mémoire en **lecture seule**
+(`registry::pin`, trait `Lend` ; il garde l'original) ; le gestionnaire
+l'épingle lui-même (`memory_pin` sur son arène : l'épingle est à son
+compte, comme les parts de l'arène, et une fonction n'a qu'un compte
+d'IOMMU), l'attache à la fonction (`memory_attach`), en garde une poignée
+par rang et répond la taille. Une épingle de Basalte ne se transmet pas :
+le pilote épingle la même mémoire de son côté (sur sa part de l'arène)
+pour lire les adresses de ses pages, les mêmes. Une épingle d'une mémoire
+reçue en lecture seule n'ouvre la mémoire à la carte qu'en lecture. Rangs 0 et 1 seulement (`PINS` : l'image, le
+curseur) ; une nouvelle épingle au même rang remplace l'ancienne, une
+nouvelle réclamation les rend toutes. Une mémoire de plus de 8 192 pages
+(`PIN_PAGES_MAX`, 32 Mio), une fonction que l'appelant ne tient pas, un
+rang hors borne ou une poignée jointe à toute autre demande sont refusés ;
+le pilote refuse une réponse dont la taille n'est pas celle de sa mémoire,
+et ferme toute poignée jointe à la réponse.
 
 « Lister » (0.33.0, droit `0x1000000` seulement) lit ce que le
 gestionnaire a trouvé au démarrage, sans rien mettre en service :
@@ -759,15 +779,38 @@ Le pilote, `quartz-gpud` (`services/gpu`, section `[gpu]`,
 `caps = [receive, registry:0x038000, log]`, `after = [devmgr]`, quota 24 Mio),
 réclame la première fonction `03.80.00` virtio moderne, en reçoit 46 pages
 de l'arène DMA (deux anneaux, 21 cases de commandes de 2 Kio, la liste des
-pages d'une ressource : 8 192 entrées) et négocie l'EDID seulement. L'image
-de balayage est une mémoire anonyme du pilote, épinglée (`memory_pin`,
-Basalte 0.22.0) : ses pages, éparses, sont données à la carte en suites
-contiguës. Au démarrage :
+pages d'une ressource : 8 192 entrées) et négocie l'EDID seulement (et
+`ACCESS_PLATFORM` quand la carte passe par l'IOMMU). L'image de balayage
+est une mémoire anonyme du pilote, épinglée et attachée à la fonction par
+le gestionnaire (« épingler », 0.36.0) : ses pages, éparses, sont données
+à la carte en suites contiguës. Seule la classe d'affichage fait épingler,
+et les tables de l'IOMMU de toutes les épingles, payées par le
+gestionnaire et comptées au plus large avant l'attache, ne passent jamais
+64 pages : au-delà, l'image est refusée et le pilote reste sans image
+(`gpu: first scanout refused, serving none`, scénario `gpu-tables`).
+Pendant un lot, les interruptions ne réveillent pas le fil principal ;
+il relit la configuration après tout appel qui a fait des lots (leurs
+retours sonnent aussi), et encore tant qu'une interruption a sonné
+pendant la relecture elle-même (huit fois de suite au plus).
+
+Depuis la 0.36.0, **sur interruption MSI-X** : un second fil du pilote
+attend le vecteur, réveille le premier (un futex pendant une commande, une
+notification liée au point d'appel au repos) et l'acquitte ; le pilote ne
+relit plus la file ni la configuration à échéance, et dort sans échéance
+quand rien ne change. Sans MSI-X, il relit la file comme avant.
+**Double tampon** (`quartz_virtio_gpu::flip`) : deux ressources de la
+carte sur les mêmes pages ; une présentation copie les zones abîmées, et
+celles de la présentation d'avant, dans la ressource cachée, la montre
+(`SET_SCANOUT`), l'affiche et attend la barrière (`FLAG_FENCE`) avant de
+répondre. La ressource montrée ne reçoit jamais de copie : plus de
+déchirure. Le protocole du fil ne change pas. Au démarrage :
 
 ```text
 devmgr: 00:03.0 given to class 03.80.00, msi-x
 gpu: virtio-gpu at 00:03.0, display 1280x800, screen ABC
+devmgr: 00:03.0 lent memory of 1000 pages pinned and attached
 gpu: scanout 1280x800 shown, 1000 pages pinned
+gpu: msi-x interrupts, scanout double buffered
 ```
 
 (`ABC` : le code du fabricant de l'écran, lu dans son EDID.)
@@ -809,6 +852,10 @@ autrement que le pilote. Le témoin, programme d'essai, n'a pas `log`.
 | protocole de la carte graphique : un seul détenteur, image périmée à chaque génération, zones trois par message, curseur borné, client qui ne croit ni la définition ni la mémoire reçue | `crates/quartz-wire/tests/gpu.rs` (14 essais, dont deux campagnes) |
 | virtio-gpu 2D : chaque commande à la place que disent les en-têtes de Linux, réponses vérifiées contre ce qui est attendu (type, longueur, barrière), refus rendus, file cassée au premier mensonge, zones rognées dans l'image, pages regroupées en suites | `crates/quartz-virtio-gpu/tests/gpu.rs` (22 essais, dont trois campagnes) |
 | carte virtio-gpu de QEMU à côté de la carte VGA : le même motif peint par le témoin sur l'écran du micrologiciel et sur l'image de balayage, captures identiques au pixel et à l'image attendue ; tout l'écran transféré une fois, puis les seuls 2 048 pixels du bloc abîmé | `scripts/essai-pilotes.py … gpu-2d`, sous KVM et sans KVM |
+| double tampon : aucune copie dans la ressource montrée, aucun affichage d'une cachée, l'image montrée toujours celle du client, lots perdus en partie (0.36.0) | `crates/quartz-virtio-gpu/tests/flip.rs` (6 essais, dont une campagne) |
+| pilote virtio-gpu sur interruption MSI-X : au repos, aucune relecture de la file, une échéance par fenêtre de 10 s (de 49 à 88 avant) | `… gpu-repos` (0.36.0, pilote construit avec `essai-reveils`), sous KVM et sans KVM, avec et sans IOMMU |
+| image de balayage et curseur épinglés et attachés par le gestionnaire, comptés exactement, attachés après la part de la fonction | `… gpu-2d`, `gpu-curseur`, `gpu-taille`, `gpu-mort`, `gpu-repos` avec IOMMU (0.36.0) |
+| épingle au-delà de la borne des tables refusée avant d'être ouverte à la carte, pilote vivant sans image | `… gpu-tables`, gestionnaire construit avec `essai-tables` (0.36.0) |
 | sans carte virtio-gpu, pilote en vie, « aucune capacité » au témoin | `… gpu-absente` |
 | curseur matériel : la forme que QEMU tient hors de l'image (vue par VNC) est, pixel à pixel, celle du témoin ; déplacé par la souris PS/2, gardé dans l'image ; capture de la carte sans trace du curseur | `… gpu-curseur` (0.31.0), sous KVM et sans KVM |
 | définition changée par la carte (1360 × 768 puis 2560 × 1600, demandée par VNC) : nouvelle image, nouvelle génération, reprise et recomposée à l'échelle 2, curseur gardé, rien de redémarré ; captures identiques à l'image composée | `… gpu-taille` (0.31.0), sous KVM et sans KVM |
@@ -817,6 +864,7 @@ autrement que le pilote. Le témoin, programme d'essai, n'a pas `log`.
 | disposition virtio : donnée au seul tenant, refusée hors des registres des deux côtés | `crates/quartz-wire/tests/registre.rs` |
 | virtio-net : configuration, réception et émission face à un périphérique honnête puis hostile (longueurs impossibles, anneaux griffonnés) | `crates/quartz-virtio-net/tests/trames.rs` (13 essais, dont deux campagnes) |
 | carte virtio-net de QEMU à côté d'une e1000e : la bonne carte confiée au pilote, une requête ARP du témoin et la réponse de la passerelle de l'émulateur à travers le pilote | `scripts/essai-pilotes.py … reseau` |
+| pilote virtio-net tué à la première trame, relancé, carte réclamée de nouveau ; le témoin rouvre la carte et reçoit la réponse ARP (0.36.0) | `… reseau-mort` (pilote construit avec `essai-mort`) |
 | protocole des blocs : bornes du disque et de la fenêtre, serveur en lecture seule, place d'un client parti rendue, réponses hostiles | `crates/quartz-wire/tests/blocs.rs` (15 essais, dont une campagne) |
 | contrôleur NVMe : mise en service, identification, lecture, écriture, vidage ; contrôleur hostile (tailles absurdes, réponse d'une autre commande, silence, état fatal) sans jamais sortir des pages du pilote | `crates/quartz-nvme/tests/nvme.rs` (14 essais, dont deux campagnes) contre `quartz_banc::nvme` |
 | disque NVMe de QEMU (`-device nvme`, GPT et ext4) lu d'un bout à l'autre à travers le relais, somme comparée à celle de l'image ; écriture et vidage refusés par le relais, image inchangée au bit près | `scripts/essai-pilotes.py … disque` |
@@ -830,7 +878,7 @@ autrement que le pilote. Le témoin, programme d'essai, n'a pas `log`.
 | client tué pendant qu'il fait écrire 1 Mio : écriture menée à son terme et retrouvée dans l'image, réponse sans destinataire, fenêtres défaites par les deux relais, les autres clients servis | `… partition-client-mort` (manifeste `partition-victime`, pilote construit aussi avec `essai-lent`) |
 | identité d'un périphérique USB lue dans 18 octets hostiles ; liste de ce qui est branché, une entrée par port | `crates/quartz-usb/tests/usb.rs`, `crates/quartz-xhci/tests/branches.rs` (6 essais, 1 campagne), `tests/xhci.rs` (nom dit avant le sort, descripteur court) |
 | périphériques USB nommés au journal et servis à l'inventaire, liste à jour au débranchement ; mémoire de la machine | `scripts/essai-pilotes.py … usb` (`xhci: port 5: device 0627:0001 class 00 at 00:03.0`, `witness: usb inventory …`), `… entrees` (`witness: inventory 2 total = 251 MiB`) |
-| registre du gestionnaire : droit par classe exacte, pilote filaire et pilote Wi-Fi séparés, anciens masques sans effet, liste réservée à l'inventaire, parts de l'arène, requêtes et réponses hostiles | `crates/quartz-wire/tests/registre.rs` (18 essais, 1 campagne) |
+| registre du gestionnaire : droit par classe exacte, pilote filaire et pilote Wi-Fi séparés, anciens masques sans effet, liste réservée à l'inventaire, parts de l'arène, épingles par rang (0.36.0), requêtes et réponses hostiles | `crates/quartz-wire/tests/registre.rs` (21 essais, 1 campagne) |
 | contrôleur xHCI confié au seul pilote dont le droit est sa classe ; refusé au témoin, qui tient le droit du pilote Wi-Fi (0.33.0), comme la carte filaire (`… reseau`), le disque, l'affichage et la liste du matériel ; rien à prendre à aucune adresse du bus 0 pour qui ne tient pas la fonction | `scripts/essai-pilotes.py … usb` (lignes `devmgr: … given to class 0c.03.30` et `witness: registry denies what the right does not allow`) |
 | aucune présence USB annoncée avant la fin de la première passe | `scripts/essai-pilotes.py … usb` (refuse `witness: usb present nothing`) |
 | format des événements, file bornée, abonné unique, présence annoncée, demandes refusées, client sous un pilote hostile, modèle de la file sous appelants hostiles | `crates/quartz-wire/tests/entrees.rs` (26 essais, 3 campagnes) |

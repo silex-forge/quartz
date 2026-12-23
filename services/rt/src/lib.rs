@@ -34,7 +34,7 @@ use basalte_sys::{
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use quartz_wire::journal::{Journal, LINE_MAX};
 use quartz_wire::screen::Granted;
-use quartz_wire::{Call, Words, input, inventory, screen};
+use quartz_wire::{Call, Words, input, inventory, registry, screen};
 
 /// Taille d'une page.
 const PAGE: u64 = 4096;
@@ -332,18 +332,19 @@ pub struct ScreenLink<'a> {
     pub timeout: Option<u64>,
 }
 
-impl screen::Link for ScreenLink<'_> {
-    type Error = Error;
-
-    fn call_for_handle(
+impl ScreenLink<'_> {
+    /// Un appel à l'étiquette `label` qui joint `sent` poignées (déjà
+    /// posées dans le tampon) et accepte une poignée en réponse.
+    fn exchange(
         &mut self,
         label: u32,
         words: Words,
+        sent: u64,
     ) -> Result<(Words, Option<Granted>), Error> {
         self.buffer.accept(1);
         let reply = self.buffer.call(
             self.endpoint,
-            message_info(0, 0, label, false),
+            message_info(0, sent, label, false),
             words,
             self.timeout,
         );
@@ -360,9 +361,42 @@ impl screen::Link for ScreenLink<'_> {
         });
         Ok((reply.words, granted))
     }
+}
+
+impl screen::Link for ScreenLink<'_> {
+    type Error = Error;
+
+    fn call_for_handle(
+        &mut self,
+        label: u32,
+        words: Words,
+    ) -> Result<(Words, Option<Granted>), Error> {
+        self.exchange(label, words, 0)
+    }
 
     fn discard(&mut self, handle: u64) {
         let _ = handle_close(handle);
+    }
+}
+
+impl registry::Lend for ScreenLink<'_> {
+    fn call_lending(
+        &mut self,
+        label: u32,
+        words: Words,
+        lent: u64,
+    ) -> Result<(Words, Option<Granted>), Error> {
+        // Un double en lecture seule part avec l'appel ; l'appelant garde
+        // `lent`. Livré, le message a emporté le double ; refusé, il est
+        // encore là et il est fermé (aucune poignée n'a été reçue entre
+        // les deux : le numéro ne désigne rien d'autre).
+        let double = handle_duplicate(lent, rights(Rights::READ.union(Rights::TRANSFER)), 0, 0)?;
+        self.buffer.attach(double, Rights::READ);
+        let reply = self.exchange(label, words, 1);
+        if reply.is_err() {
+            let _ = handle_close(double);
+        }
+        reply
     }
 }
 

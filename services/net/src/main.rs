@@ -39,12 +39,12 @@ use basalte_sys::{
     receive, reply,
 };
 use quartz_rt::device::{PAGE, Region};
-use quartz_rt::virtio::{Dma, Mmio, enable, located, reset};
+use quartz_rt::virtio::{Dma, Mmio, Slot, enable, located, reset};
 use quartz_rt::{
     Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, rights, say, unanswered, unanswered_line,
 };
 use quartz_virtio::features::EVENT_IDX;
-use quartz_virtio::transport::{Registers, Transport};
+use quartz_virtio::transport::{NO_VECTOR, Registers, Transport};
 use quartz_virtio_net::{CONFIG_BYTES, Config, MAX_FRAME, Receiver, Transmitter, WANTED};
 use quartz_wire::Call;
 use quartz_wire::frames::{self, Action, RECEIVE_OFFSET, SEND_OFFSET, Sent, Server, WINDOW_BYTES};
@@ -262,8 +262,11 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Card, u16)> {
                 &mut common,
                 &mut rx_ring,
                 physical,
-                RX_RING_PAGE,
-                0,
+                Slot {
+                    index: 0,
+                    ring_page: RX_RING_PAGE,
+                    vector: NO_VECTOR,
+                },
                 event_index,
             )
         })
@@ -276,8 +279,11 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Card, u16)> {
                 &mut common,
                 &mut tx_ring,
                 physical,
-                TX_RING_PAGE,
-                1,
+                Slot {
+                    index: 1,
+                    ring_page: TX_RING_PAGE,
+                    vector: NO_VECTOR,
+                },
                 event_index,
             )
         })
@@ -434,6 +440,36 @@ fn serve(
     }
 }
 
+#[cfg(feature = "essai-mort")]
+mod death {
+    //! Mort sur commande, pour le scénario de relance `reseau-mort`.
+
+    /// Marque lue dans l'image de démarrage : cette construction n'est pas
+    /// livrable.
+    #[used]
+    static TEST_BUILD: [u8; 34] = *b"QUARTZ-TEST-BUILD: net essai-mort\n";
+
+    /// Code de sortie de la mort voulue.
+    const EXIT_KILLED: u64 = 7;
+
+    /// Au premier lancement, meurt à la première trame à envoyer, sans
+    /// répondre : le client voit son appel échouer, le superviseur relance
+    /// le pilote, qui ne meurt plus.
+    pub struct Death {
+        pub restarted: bool,
+    }
+
+    impl Death {
+        pub fn check(&self, call: &quartz_wire::Call) {
+            let send = call.label == quartz_wire::frames::LABEL
+                && call.words.first() == Some(&quartz_wire::frames::OP_SEND);
+            if send && !self.restarted {
+                super::fail(b"killed by the scenario", EXIT_KILLED);
+            }
+        }
+    }
+}
+
 // Le point d'entrée que `basalte-sys` appelle doit garder son nom, et le
 // tampon de messages se prend au mot de départ : ce sont les deux seuls
 // `unsafe` du service.
@@ -483,6 +519,10 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         (Server::new(mac, card.config.link_up()), card)
     });
     let mut window: Option<Window> = None;
+    #[cfg(feature = "essai-mort")]
+    let death = death::Death {
+        restarted: basalte_manifest::StartWord::decode(word).restarts != 0,
+    };
 
     loop {
         // Une poignée au plus est acceptée par message : la fenêtre.
@@ -511,6 +551,8 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         };
         let call = Call::from_info(message.label, message.info, message.words);
         let received = (call.handles > 0).then(|| buffer.received());
+        #[cfg(feature = "essai-mort")]
+        death.check(&call);
         let words = match found.as_mut() {
             Some((server, card)) => serve(server, card, &mut window, &call, received),
             None => {

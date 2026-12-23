@@ -26,6 +26,8 @@
 pub mod command;
 pub mod control;
 pub mod display;
+pub mod doorbell;
+pub mod flip;
 pub mod scanout;
 
 /// Fonctionnalité : l'EDID de chaque sortie se lit.

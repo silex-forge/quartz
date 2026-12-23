@@ -22,5 +22,10 @@ quartz-virtio = { path = "../../crates/quartz-virtio" }
 quartz-virtio-net = { path = "../../crates/quartz-virtio-net" }
 quartz-wire = { path = "../../crates/quartz-wire" }
 
+[features]
+# Mort sur commande à la première trame, pour le scénario de relance
+# `reseau-mort` : jamais livré.
+essai-mort = []
+
 [lints]
 workspace = true

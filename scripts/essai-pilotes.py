@@ -963,6 +963,33 @@ def check_network(esp: pathlib.Path, work: pathlib.Path) -> int:
         machine.close()
 
 
+def check_network_death(esp: pathlib.Path, work: pathlib.Path) -> int:
+    """`reseau-mort` (`quartz-netd/essai-mort`) : le pilote virtio-net meurt
+    à la première trame que le témoin lui confie, sans répondre ; le
+    témoin voit son appel échouer, le superviseur relance le pilote, qui
+    réclame de nouveau la carte, et le témoin rouvre la carte et reçoit la
+    réponse ARP. Un seul lancement de plus, une seule mort."""
+    machine = Machine(esp, work, netdevs=("user,id=net1,restrict=on",),
+                      devices=("virtio-net-pci,disable-legacy=on,netdev=net1,romfile=,"
+                               "mac=52:54:00:12:34:56",))
+    try:
+        machine.refused = ["witness: FAILED", "panic"]
+        card = r"^net: virtio-net at [0-9a-f]{2}:[0-9a-f]{2}\.\d, address 52:54:00:12:34:56, link up$"
+        first = machine.expect(card)
+        died = machine.expect(r"^net: FAILED killed by the scenario$", first.end())
+        machine.expect(r"^witness: network driver lost, opening the card again$", died.end())
+        again = machine.expect(card, died.end())
+        machine.expect(r"^witness: network ARP answered by 52:55:0a:00:02:02$", again.end())
+        log = machine.log()
+        if log.count("net: FAILED") != 1 or len(re.findall(card.replace("$", "\r?$"), log, re.M)) != 2:
+            raise SystemExit(f"reseau-mort : une mort et deux lancements attendus\n{log[-3000:]}")
+        print("reseau-mort : pilote tué à la première trame, relancé, carte réclamée de nouveau ; "
+              "le témoin rouvre la carte et reçoit la réponse ARP")
+        return 0
+    finally:
+        machine.close()
+
+
 def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     """La carte Wi-Fi RTL8851BE d'une machine réelle, prêtée à QEMU par
     VFIO (`QUARTZ_VFIO` : son adresse PCI sur l'hôte, liée à `vfio-pci`) :
@@ -1037,7 +1064,8 @@ def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
 
 # --- Carte graphique (virtio-gpu 2D) ---------------------------------------
 
-GPU_VARIANTS = ("gpu-2d", "gpu-absente", "gpu-curseur", "gpu-taille", "gpu-mort")
+GPU_VARIANTS = ("gpu-2d", "gpu-absente", "gpu-curseur", "gpu-taille", "gpu-mort", "gpu-repos",
+                "gpu-tables")
 # La flèche du curseur du témoin (`quartz-witness`, `gpu::arrow`) : haute
 # de 24 pixels, pointe (point actif) en (0, 0).
 CURSOR_ARROW = 24
@@ -1192,9 +1220,13 @@ def gpu_machine(esp: pathlib.Path, work: pathlib.Path, width: int, height: int,
                 extra: tuple[str, ...] = ()) -> Machine:
     """Une machine à deux affichages : la carte VGA de QEMU, dont le
     micrologiciel cède le tampon (GOP) au pilote de l'écran, et une carte
-    virtio-gpu (`gpu0`, 00:03.0) de définition `width` × `height`."""
+    virtio-gpu (`gpu0`, 00:03.0) de définition `width` × `height`. Avec
+    l'IOMMU, la carte y passe (`iommu_platform`) : sans cela, QEMU lit les
+    pages de l'image directement, et l'attache de l'image ne serait pas
+    éprouvée."""
+    platform = ",iommu_platform=on" if IOMMU else ""
     return Machine(esp, work, memory="512M", extra=extra,
-                   devices=(f"virtio-gpu-pci,id=gpu0,addr=03.0,xres={width},yres={height}",))
+                   devices=(f"virtio-gpu-pci,id=gpu0,addr=03.0,xres={width},yres={height}{platform}",))
 
 
 def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
@@ -1216,6 +1248,10 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         return check_gpu_size(esp, work)
     if variant == "gpu-mort":
         return check_gpu_death(esp, work)
+    if variant == "gpu-repos":
+        return check_gpu_idle(esp, work)
+    if variant == "gpu-tables":
+        return check_gpu_tables(esp, work)
     if variant == "gpu-absente":
         machine = Machine(esp, work, memory="512M")
         try:
@@ -1254,6 +1290,110 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         print(f"gpu-2d : capture virtio-gpu {width}x{height} identique au pixel à celle du GOP "
               f"et à l'image attendue (sha256 {digest}) ; transférés : {whole} pixels puis "
               "les seuls 2048 du bloc abîmé")
+        return 0
+    finally:
+        machine.close()
+
+
+def check_gpu_tables(esp: pathlib.Path, work: pathlib.Path) -> int:
+    """`gpu-tables` (gestionnaire construit avec `essai-tables`, qui ne
+    laisse que 4 pages de tables à toutes les épingles) : l'image de
+    balayage en demande plus ; le gestionnaire la refuse avant de l'ouvrir
+    à la carte et le dit, le pilote le dit, ne montre rien et reste en
+    vie ; le témoin apprend qu'il n'y a pas d'image (relecture de la
+    0.36.0, M1)."""
+    width, height = 1280, 800
+    machine = gpu_machine(esp, work, width, height)
+    try:
+        machine.refused = ["witness: FAILED", "gpu: FAILED", "panic", "pinned and attached"]
+        machine.expect(r"^devmgr: 00:03\.0 given to class 03\.80\.00, ")
+        refused = machine.expect(r"^devmgr: 00:03\.0 lent memory of (\d+) pages refused, (\d+) IOMMU "
+                                 r"tables at most, 4 left$")
+        pages, tables = int(refused.group(1)), int(refused.group(2))
+        if pages != width * height * 4 // 4096 or tables <= 4:
+            raise SystemExit(f"gpu-tables : {pages} pages et {tables} tables refusées")
+        machine.expect(rf"^gpu: image of {pages} pages not pinned by the device manager, state \d+$")
+        machine.expect(r"^gpu: first scanout refused, serving none$")
+        machine.expect(r"^witness: gpu offers 0x0 caps 0$")
+        machine.expect(r"^witness: registry denies what the right does not allow$")
+        print(f"gpu-tables : image de {pages} pages refusée par le gestionnaire ({tables} tables au "
+              "plus, 4 laissées), rien d'ouvert à la carte, pilote en vie sans image")
+        return 0
+    finally:
+        machine.close()
+
+
+# Une fenêtre de mesure des réveils du pilote (`quartz-gpud/essai-reveils`).
+GPU_WAKES = re.compile(r"^gpu: in 10000 ms, (\d+) calls, (\d+) timer wakeups, (\d+) interrupts, "
+                       r"(\d+) polls, (\d+) sleeps, (\d+) late\r?$", re.M)
+# Fenêtres de repos mesurées, après la composition du témoin.
+GPU_IDLE_WINDOWS = 3
+
+
+def check_gpu_idle(esp: pathlib.Path, work: pathlib.Path) -> int:
+    """`gpu-repos` : le témoin compose et présente comme dans `gpu-2d`,
+    puis ne fait plus que son battement (un `bonjour` toutes les 200 ms).
+    Le pilote compte ses réveils par cause et les dit toutes les dix
+    secondes. Au repos, il ne se réveille que pour les appels du témoin et
+    l'échéance de la mesure elle-même : au plus une échéance par fenêtre,
+    aucune interruption, aucune relecture de la file, aucun sommeil dans
+    l'attente d'un lot. Pendant la composition, la file n'est jamais
+    relue : le pilote dort jusqu'à l'interruption (MSI-X), aucun sommeil
+    ne finit à l'échéance du lot (une interruption perdue, un vecteur non
+    acquitté ou un fil qui ne réveille pas le pilote s'y verraient), et
+    les retours des lots ne réveillent pas le fil principal une fois de
+    plus (relecture de la 0.36.0, m1) : aucune interruption comptée.
+
+    Les fenêtres de la composition sont toutes celles dites jusqu'à la
+    première après la dernière présentation du témoin, additionnées : un
+    rapport tombé entre la réponse du pilote et la ligne du témoin ne
+    laisse plus une fenêtre de composition vide (m4)."""
+    width, height = 1280, 800
+    machine = gpu_machine(esp, work, width, height)
+    try:
+        machine.refused = ["witness: FAILED", "gpu: FAILED", "panic"]
+        machine.expect(r"^devmgr: 00:03\.0 given to class 03\.80\.00, msi-x$")
+        machine.expect(rf"^gpu: virtio-gpu at 00:03\.0, display {width}x{height}, screen [A-Z?]{{3}}$")
+        started = machine.expect(r"^gpu: msi-x interrupts, scanout double buffered$").end()
+        composed = machine.expect(r"^witness: gpu damage, presented 1 rects 2048 pixels$").end()
+        pattern = GPU_WAKES.pattern.replace("\\r?$", "$")
+        # La première fenêtre finie après la composition, et celles d'avant.
+        first = machine.expect(pattern, composed)
+        busy_windows = [tuple(int(value) for value in found.groups())
+                        for found in re.compile(GPU_WAKES.pattern, re.M).finditer(
+                            machine.log(), started, first.start())]
+        busy_windows.append(tuple(int(value) for value in first.groups()))
+        windows = []
+        start = first.end()
+        for _ in range(GPU_IDLE_WINDOWS):
+            found = machine.expect(pattern, start)
+            windows.append(tuple(int(value) for value in found.groups()))
+            start = found.end()
+        busy = tuple(sum(column) for column in zip(*busy_windows))
+        idle = windows
+        said = "; ".join(f"{c} appels, {t} échéances, {i} interruptions, {p} relectures, {z} sommeils, "
+                         f"{late} en retard" for c, t, i, p, z, late in [busy, *windows])
+        print(f"  réveils (composition sur {len(busy_windows)} fenêtre(s), puis par fenêtre de 10 s) : "
+              f"{said}")
+        if busy[3] != 0:
+            raise SystemExit(f"gpu-repos : {busy[3]} relectures de la file pendant la composition")
+        if busy[4] == 0:
+            raise SystemExit("gpu-repos : aucun sommeil jusqu'à l'interruption pendant la composition")
+        if busy[2] != 0:
+            raise SystemExit(f"gpu-repos : {busy[2]} réveils du fil principal par interruption pendant "
+                             "la composition (les retours d'un lot ne doivent pas le réveiller)")
+        late = busy[5] + sum(window[5] for window in windows)
+        if late:
+            raise SystemExit(f"gpu-repos : {late} sommeils finis à l'échéance du lot, sans interruption")
+        for calls, timers, interrupts, polls, sleeps, _ in idle:
+            if timers > 1 or interrupts or polls or sleeps:
+                raise SystemExit(f"gpu-repos : au repos, {timers} échéances, {interrupts} interruptions, "
+                                 f"{polls} relectures, {sleeps} sommeils (attendu au plus 1, 0, 0, 0)")
+            if calls == 0:
+                raise SystemExit("gpu-repos : aucun appel du témoin dans une fenêtre")
+        print(f"gpu-repos : au repos, le pilote ne se réveille que pour les appels du témoin "
+              f"et une échéance de mesure par fenêtre ({GPU_IDLE_WINDOWS} fenêtres de 10 s) ; "
+              f"pendant la composition, il dort jusqu'aux interruptions sans être réveillé par elles")
         return 0
     finally:
         machine.close()
@@ -1419,10 +1559,24 @@ IOMMU_DMA = {
         "mort", "sans-controleur", "wifi-absente")},
     **{variant: (1, 0) for variant in (
         "disque", "disque-4k", "disque-ecrit", "disque-muet", "gpu-2d", "gpu-curseur",
-        "gpu-taille", "livre", "partition", "partition-autre-type", "partition-chevauche",
+        "gpu-repos", "gpu-tables", "gpu-taille", "livre", "partition", "partition-autre-type", "partition-chevauche",
         "partition-client-mort", "reseau", "usb", "usb-msi", "usb-scrute")},
-    **{variant: (2, 1) for variant in ("disque-mort", "gpu-mort", "partition-mort", "usb-mort")},
+    **{variant: (2, 1) for variant in (
+        "disque-mort", "gpu-mort", "partition-mort", "reseau-mort", "usb-mort")},
 }
+# Pages de tables de l'IOMMU que toutes les épingles font payer au
+# gestionnaire, au plus : lue dans quartz_wire::registry, jamais recopiée.
+PIN_TABLES_MAX = int(re.search(
+    r"^pub const PIN_TABLES_MAX: u64 = (\d+);$",
+    (pathlib.Path(__file__).resolve().parent.parent / "crates/quartz-wire/src/registry.rs").read_text(),
+    re.M).group(1))
+# Mémoires d'un pilote épinglées par le gestionnaire et attachées (0.36.0) :
+# l'image de balayage et celle du curseur du pilote virtio-gpu, chaque
+# image refaite (nouvelle définition, pilote relancé) comptant de nouveau :
+# `gpu-taille`, une seconde image ; `gpu-mort`, l'image d'avant la mort
+# (tué avant d'avoir montré son curseur), puis image et curseur du pilote
+# relancé. Toute autre variante n'en a aucune.
+IOMMU_LENT = {"gpu-2d": 2, "gpu-curseur": 2, "gpu-repos": 2, "gpu-taille": 3, "gpu-mort": 3}
 # Tables d'une part, au moins : une par niveau de l'unité de QEMU (trois
 # niveaux, aw-bits=39).
 IOMMU_TABLES_MIN = 3
@@ -1459,6 +1613,24 @@ def iommu_checked(work: pathlib.Path, variant: str) -> None:
     if (len(attached), len(released)) != expected:
         raise SystemExit(f"{variant} : {len(attached)} parts attachées et {len(released)} domaines "
                          f"rendus, attendu {expected[0]} et {expected[1]}\n{log[-3000:]}")
+    lent = [(found.start(), found.group(1)) for found in re.finditer(
+        r"^devmgr: (\S+) lent memory of \d+ pages pinned and attached, \d+ IOMMU tables at most\r?$",
+        log, re.M)]
+    # Ce que coûtent les épingles en tables, au plus, chacune sous la borne
+    # du gestionnaire (relecture de la 0.36.0, M1).
+    costs = [(int(found.group(1)), int(found.group(2))) for found in re.finditer(
+        r"^devmgr: \S+ lent memory of (\d+) pages pinned and attached, (\d+) IOMMU tables at most\r?$",
+        log, re.M)]
+    if any(tables > PIN_TABLES_MAX for _, tables in costs):
+        raise SystemExit(f"{variant} : épingle au-delà de {PIN_TABLES_MAX} tables : {costs}")
+    if len(lent) != IOMMU_LENT.get(variant, 0):
+        raise SystemExit(f"{variant} : {len(lent)} mémoires prêtées attachées, attendu "
+                         f"{IOMMU_LENT.get(variant, 0)}\n{log[-3000:]}")
+    # Une mémoire prêtée n'est attachée qu'à une fonction dont la part
+    # l'est déjà : le même domaine, payé par le même compte.
+    for at, function in lent:
+        if not any(event[2] == function and event[0] < at for event in attached):
+            raise SystemExit(f"{variant} : mémoire prêtée de {function} attachée avant sa part")
     for at, _, function, tables in released:
         before = [event for event in attached if event[2] == function and event[0] < at]
         after = [event for event in attached if event[2] == function and event[0] > at]
@@ -1468,8 +1640,11 @@ def iommu_checked(work: pathlib.Path, variant: str) -> None:
         if tables < IOMMU_TABLES_MIN:
             raise SystemExit(f"{variant} : {tables} tables rendues pour {function}, "
                              f"au moins {IOMMU_TABLES_MIN} attendues")
-    print(f"  IOMMU : {len(attached)} parts attachées, {len(released)} domaines rendus, "
-          "comme attendu, aucun accès bloqué")
+    print(f"  IOMMU : {len(attached)} parts et {len(lent)} mémoires prêtées attachées, "
+          f"{len(released)} domaines rendus, comme attendu, aucun accès bloqué")
+    if costs:
+        print("  épingles (pages, tables au plus) : "
+              + ", ".join(f"{pages} p. {tables} t." for pages, tables in costs))
 
 
 def main() -> int:
@@ -1483,7 +1658,7 @@ def main() -> int:
 def run() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "entrees"
-    known = ("entrees", "mort", "ecran", "sans-controleur", "livre", "reseau", "wifi",
+    known = ("entrees", "mort", "ecran", "sans-controleur", "livre", "reseau", "reseau-mort", "wifi",
              "wifi-absente", "wifi-config", *USB_VARIANTS,
              *DISK_VARIANTS, *PARTITION_VARIANTS, *GPU_VARIANTS, *SILENT_VARIANTS)
     if variant not in known:
@@ -1502,6 +1677,8 @@ def run() -> int:
         return check_wifi(pathlib.Path(sys.argv[1]), work, variant)
     if variant == "reseau":
         return check_network(pathlib.Path(sys.argv[1]), work)
+    if variant == "reseau-mort":
+        return check_network_death(pathlib.Path(sys.argv[1]), work)
     if variant == "sans-controleur":
         return check_absent(pathlib.Path(sys.argv[1]), work)
     if variant == "livre":

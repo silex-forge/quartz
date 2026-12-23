@@ -20,7 +20,7 @@ env:
 
 jobs:
   check:
-    name: versions, fmt, clippy, tests, doc, no_std, aucune dépendance, aucun C, fuzzing court
+    name: versions, fmt, clippy, tests, doc, no_std, dépendances git (gres-dependances verifier), aucune dépendance tierce, aucun C, fuzzing court
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

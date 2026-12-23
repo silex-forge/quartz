@@ -37,8 +37,8 @@
 //! Deux services qui tiennent la même étiquette sont, pour le registre, le
 //! même demandeur : l'assemblage n'en donne jamais deux pareilles.
 //!
-//! Quatre demandes, étiquette de protocole [`LABEL`], aucun octet ni
-//! poignée joints :
+//! Cinq demandes, étiquette de protocole [`LABEL`], aucun octet joint, une
+//! poignée jointe à la seule demande « épingler » :
 //!
 //! | Demande | Mots | Réponse |
 //! |---|---|---|
@@ -46,6 +46,7 @@
 //! | prendre | [`OP_TAKE`], adresse, quoi, 0 | état, octets, 0, 0 et **une poignée** |
 //! | décrire virtio | [`OP_VIRTIO`], adresse, partie, 0 | état, décalage, longueur, multiplicateur |
 //! | lister | [`OP_LIST`], quoi, rang, 0 | état, puis deux mots selon [`Listed`], 0 |
+//! | épingler | [`OP_PIN`], adresse, rang, 0 et **une poignée** | état, octets, 0, 0 |
 //!
 //! « Réclamer » désigne la fonction de rang `rang` parmi celles de la
 //! classe du demandeur ; le gestionnaire la met en service et la lui
@@ -54,6 +55,25 @@
 //! l'arène DMA ([`What::Dma`]) ou l'interruption ([`What::Interrupt`]).
 //! Un pilote relancé réclame de nouveau : il retrouve la même part de
 //! l'arène.
+//!
+//! « Épingler » (0.36.0) ouvre à la fonction une mémoire du pilote hors de
+//! sa part : l'image de balayage d'une carte graphique. Le pilote joint sa
+//! mémoire en lecture seule ; le gestionnaire l'épingle lui-même
+//! (`memory_pin` sur l'arène), l'attache à la fonction dans l'IOMMU — les
+//! tables d'un domaine sont débitées à un seul compte, le sien — et répond
+//! sa taille. Une épingle de Basalte ne se transmet pas : le pilote
+//! épingle la même mémoire de son côté pour en lire les adresses des
+//! pages, les mêmes. Le gestionnaire garde son épingle par rang, au plus
+//! [`PINS`] : une nouvelle épingle au
+//! même rang rend d'abord l'ancienne (même refusée), et la réclamation
+//! suivante de la fonction (pilote relancé) les rend toutes.
+//!
+//! Ce qu'un pilote fait payer au gestionnaire reste borné (relecture de
+//! la 0.36.0, M1) : seules les classes de [`PIN_CLASSES`] (l'affichage)
+//! font épingler, et les tables de l'IOMMU que toutes les épingles
+//! peuvent coûter, comptées au plus large sur leurs trames
+//! ([`pin_tables`]) avant de rien ouvrir, ne passent jamais
+//! [`PIN_TABLES_MAX`] ([`pin_fits`]) ; au-delà, l'épingle est refusée.
 //!
 //! Une fonction virtio moderne range ses structures (configuration
 //! commune, notifications, état d'interruption, configuration propre)
@@ -89,6 +109,87 @@ pub const OP_VIRTIO: u64 = 3;
 
 /// Demande : lire une ligne de la liste du matériel ([`Listed`]).
 pub const OP_LIST: u64 = 4;
+/// Demande : épingler pour la fonction réclamée une mémoire du pilote,
+/// jointe (0.36.0).
+pub const OP_PIN: u64 = 5;
+/// Mémoires qu'un pilote fait épingler pour une fonction, au plus : une
+/// par rang, de 0 à `PINS - 1` (l'image de balayage, celle du curseur).
+pub const PINS: u64 = 2;
+/// Pages d'une mémoire épinglée, au plus : celles d'une épingle de
+/// Basalte (`PIN_PAGES_MAX`, 32 Mio).
+pub const PIN_PAGES_MAX: u64 = 8192;
+/// Les seules classes qui font épingler : l'affichage « autre »
+/// (virtio-gpu), dont l'image de balayage est hors de la part de l'arène.
+/// Les tables de l'IOMMU d'une épingle sont payées par le gestionnaire :
+/// aucune autre classe n'en a besoin (xHCI, NVMe, virtio-net, Wi-Fi
+/// travaillent dans leur part), aucune n'en a le droit.
+pub const PIN_CLASSES: [u32; 1] = [0x03_80_00];
+
+/// Pages de tables de l'IOMMU que les épingles de **toutes** les
+/// fonctions font payer au gestionnaire, au plus (relecture de la 0.36.0,
+/// M1) : 256 Kio sur son quota de 1 Mio, dont 412 Kio servent déjà aux
+/// parts de l'arène. Une image de 2560 × 1600 contiguë et le curseur en
+/// demandent 15 ; au-delà, l'épingle est refusée.
+pub const PIN_TABLES_MAX: u64 = 64;
+
+/// Pages de tables de l'IOMMU, au plus, qu'ouvrir les trames `frames`
+/// peut créer dans un domaine à quatre niveaux, l'adresse vue par la
+/// carte étant l'adresse physique (Basalte) : la racine, puis une table
+/// par tranche **distincte** de 2 Mio (table de pages), de 1 Gio
+/// (répertoire) et de 512 Gio (répertoire de répertoires) ; un domaine à
+/// trois niveaux en demande moins. Le compte est exact jusqu'à
+/// [`PIN_TABLES_MAX`] et s'arrête au-delà : il rend alors
+/// `PIN_TABLES_MAX + 1`, sans mémoire au-delà de la borne. Une trame
+/// illisible fait refuser l'épingle : `None` (relecture du correctif,
+/// m-A).
+pub fn pin_tables<E, I: IntoIterator<Item = Result<u64, E>>>(frames: I) -> Option<u64> {
+    const SHIFTS: [u32; 3] = [21, 30, 39];
+    // La borne tient dans un `usize` (vérifié à la compilation).
+    const CAP: usize = 64;
+    const _: () = assert!(CAP as u64 == PIN_TABLES_MAX);
+    // Les tranches vues, niveau et numéro ; la racine en plus.
+    let mut seen = [(0_u32, 0_u64); CAP];
+    let mut count = 0_usize;
+    let mut any = false;
+    for frame in frames {
+        let frame = frame.ok()?;
+        any = true;
+        for shift in SHIFTS {
+            let slice = (shift, frame >> shift);
+            if seen
+                .get(..count)
+                .is_some_and(|known| known.contains(&slice))
+            {
+                continue;
+            }
+            // La racine compte aussi : au-delà de la borne, on s'arrête,
+            // mais chaque trame est encore lue (une illisible refuse).
+            if count.saturating_add(1) >= CAP {
+                count = CAP;
+                continue;
+            }
+            if let Some(free) = seen.get_mut(count) {
+                *free = slice;
+            }
+            count = count.saturating_add(1);
+        }
+    }
+    Some(match (any, count) {
+        (false, _) => 0,
+        (true, CAP) => PIN_TABLES_MAX.saturating_add(1),
+        (true, count) => (count as u64).saturating_add(1),
+    })
+}
+
+/// Vrai si une épingle de `more` tables tient avec les `held` que les
+/// épingles gardées font déjà payer ([`PIN_TABLES_MAX`]).
+#[must_use]
+pub const fn pin_fits(held: u64, more: u64) -> bool {
+    match held.checked_add(more) {
+        Some(total) => total <= PIN_TABLES_MAX,
+        None => false,
+    }
+}
 
 /// Étiquette du droit de lister, celui de l'inventaire : hors de toute
 /// classe (une classe tient dans 24 bits).
@@ -409,6 +510,18 @@ pub enum Action {
         /// Pages de sa part de l'arène DMA.
         pages: u32,
     },
+    /// Épingler la mémoire jointe pour la fonction de la place `slot`,
+    /// l'ouvrir à elle seule (IOMMU) et la garder au rang `rank` (celle
+    /// qui y était est rendue) : répondre [`granted`] avec sa taille, sans
+    /// poignée, ou [`status`] ([`STATUS_DEVICE`]).
+    Pin {
+        /// La place.
+        slot: usize,
+        /// Adresse PCI de la fonction.
+        address: u16,
+        /// Le rang, inférieur à [`PINS`].
+        rank: usize,
+    },
 }
 
 /// Le côté gestionnaire : les fonctions, qui les tient, les parts de
@@ -511,7 +624,9 @@ impl Registry {
     /// Ce qu'il faut faire de `call`.
     pub fn decide(&mut self, call: &Call) -> Action {
         let refuse = |refusal| Action::Reply(status(refusal));
-        if call.label != LABEL || call.bytes != 0 || call.handles != 0 {
+        // Une seule demande porte une poignée, et elle en porte une.
+        let lends = u8::from(call.words[0] == OP_PIN);
+        if call.label != LABEL || call.bytes != 0 || call.handles != lends {
             return refuse(STATUS_BAD_REQUEST);
         }
         // L'étiquette est le droit du manifeste : une classe exacte, une
@@ -551,6 +666,22 @@ impl Registry {
                         .layout
                         .and_then(|layout| layout.part(part))
                         .map_or_else(|| refuse(STATUS_NONE), Action::Reply),
+                }
+            }
+            [OP_PIN, address, rank, 0] => {
+                let Some(rank) = usize::try_from(rank).ok().filter(|_| rank < PINS) else {
+                    return refuse(STATUS_BAD_REQUEST);
+                };
+                let pins = right
+                    .class()
+                    .is_some_and(|class| PIN_CLASSES.contains(&class));
+                match self.held(right, address).filter(|_| pins) {
+                    None => refuse(STATUS_DENIED),
+                    Some((slot, entry)) => Action::Pin {
+                        slot,
+                        address: entry.function.address,
+                        rank,
+                    },
                 }
             }
             [OP_LIST, listed, rank, 0] => {
@@ -818,6 +949,52 @@ pub fn take<L: Link>(link: &mut L, claim: &Claim, what: What) -> Result<u64, Err
         {
             Ok(granted.handle)
         }
+        (_, Some(granted)) => {
+            link.discard(granted.handle);
+            Err(Error::Malformed)
+        }
+        ([STATUS_OK, ..], None) => Err(Error::Malformed),
+        (_, None) => Err(refusal(reply)),
+    }
+}
+
+/// Ce que le pilote sait faire de plus de son lien vers le gestionnaire :
+/// joindre une poignée.
+pub trait Lend: Link {
+    /// Comme [`Link::call_for_handle`], en joignant un double de la
+    /// mémoire `lent` réduit à la lecture ; l'appelant garde `lent`.
+    ///
+    /// # Errors
+    ///
+    /// L'appel au noyau a échoué.
+    fn call_lending(
+        &mut self,
+        label: u32,
+        words: Words,
+        lent: u64,
+    ) -> Result<(Words, Option<Granted>), Self::Error>;
+}
+
+/// Fait épingler par le gestionnaire, pour la fonction réclamée et au rang
+/// `rank`, la mémoire `lent` de `bytes` octets (prêtée en lecture seule,
+/// le pilote la garde) : ouverte à la seule fonction dans l'IOMMU, elle
+/// remplace celle du même rang. La taille répondue doit être `bytes`.
+///
+/// # Errors
+///
+/// [`Error`] ; une poignée jointe à la réponse est fermée.
+pub fn pin<L: Lend>(
+    link: &mut L,
+    claim: &Claim,
+    rank: u64,
+    lent: u64,
+    bytes: u64,
+) -> Result<(), Error<L::Error>> {
+    let (reply, handle) = link
+        .call_lending(LABEL, [OP_PIN, u64::from(claim.address), rank, 0], lent)
+        .map_err(Error::Link)?;
+    match (reply, handle) {
+        ([STATUS_OK, said, 0, 0], None) if said == bytes => Ok(()),
         (_, Some(granted)) => {
             link.discard(granted.handle);
             Err(Error::Malformed)

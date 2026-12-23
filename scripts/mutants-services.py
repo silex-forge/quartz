@@ -35,9 +35,12 @@ NVME = "services/nvme/src/main.rs"
 DISK = "services/disk/src/main.rs"
 BLOCK = "services/rt/src/block.rs"
 PARTITION = "services/partition/src/main.rs"
+GPU = "services/gpu/src/main.rs"
+NET = "services/net/src/main.rs"
 # Le scénario qui doit voir le défaut d'un fichier.
 VARIANTS = {PS2: "entrees", XHCI: "usb", RT: "livre", DEVMGR: "usb", REGISTRY: "usb", INVENTORY: "entrees",
-            NVME: "disque", DISK: "disque", BLOCK: "disque", PARTITION: "partition"}
+            NVME: "disque", DISK: "disque", BLOCK: "disque", PARTITION: "partition", GPU: "gpu-repos",
+            NET: "reseau-mort"}
 # Les mutants qu'un autre scénario que celui de leur fichier doit voir.
 OTHER = {
     "gestionnaire : carte filaire confiée au droit du Wi-Fi": "reseau",
@@ -61,6 +64,8 @@ OTHER = {
     "serveur parti dit muet": "gestionnaire-mort",
     "échéance du gestionnaire raccourcie": "gestionnaire-muet",
     "xHCI : contrôleur jamais arrêté avant de mourir": "usb-mort@iommu",
+    "gestionnaire : mémoire prêtée jamais attachée": "gpu-2d@iommu",
+    "gestionnaire : aucune poignée acceptée": "gpu-2d",
 }
 # Manifeste et fonctionnalités des scénarios qui ne se jouent pas sur la
 # construction ordinaire.
@@ -80,19 +85,46 @@ SETUPS = {
     "disque-muet": ("partition", ["quartz-nvmed/ecriture", "quartz-nvmed/essai-muet",
                                   "quartz-witness/partition"]),
     "usb-mort@iommu": ("pilotes", ["quartz-xhcid/essai-mort"]),
+    "gpu-repos": ("gpu", ["quartz-witness/gpu", "quartz-gpud/essai-reveils"]),
+    "gpu-2d@iommu": ("gpu", ["quartz-witness/gpu"]),
+    "gpu-2d": ("gpu", ["quartz-witness/gpu"]),
+    "reseau-mort": ("reseau", ["quartz-witness/reseau", "quartz-netd/essai-mort"]),
 }
 INTACT = ("entrees", "usb", "livre", "reseau", "disque", "disque-mort", "disque-ecrit", "partition",
           "partition-mort", "partition-autre-type", "partition-chevauche", "partition-client-mort",
-          "gestionnaire-muet", "gestionnaire-mort", "disque-muet", "usb-mort@iommu")
+          "gestionnaire-muet", "gestionnaire-mort", "disque-muet", "usb-mort@iommu", "gpu-repos",
+          "gpu-2d@iommu", "gpu-2d", "reseau-mort")
 # Borne d'un scénario qui échoue par silence, en secondes.
 DEADLINE_S = "40"
 # Scénarios dont l'issue verte passe elle-même par des échéances : le
 # pilote muet coûte 10 s (DRIVER_TIMEOUT_NS) à chaque appel des deux
 # relais, quatre fois de suite avant la dernière ligne du témoin.
-DEADLINES = {"disque-muet": "90"}
+# `gpu-repos` compte quatre fenêtres de 10 s après le démarrage.
+DEADLINES = {"disque-muet": "90", "gpu-repos": "90"}
 
 # (nom, fichier, texte d'origine, texte du mutant)
 MUTANTS = [
+    ("gpu : interruption jamais prise", GPU,
+     "let vector = (claim.interrupt == Interrupt::MsiX)",
+     "let vector = (claim.interrupt == Interrupt::MsiX && false)"),
+    ("gpu : le second fil ne réveille jamais le premier", GPU,
+     "            let _ = futex_wake(&SEQUENCE, 1);\n", ""),
+    ("gpu : vecteur jamais acquitté", GPU,
+     "            let _ = interrupt_ack(vector);\n", ""),
+    ("gpu : la file relue même sur interruption", GPU,
+     "                    if self.interrupts {\n                        count(Wake::Sleep);",
+     "                    if false {\n                        count(Wake::Sleep);"),
+    ("gpu : réveil à échéance même sur interruption", GPU,
+     "        let deadline = if driver.is_some() && !interrupts {",
+     "        let deadline = if driver.is_some() {"),
+    ("gestionnaire : aucune poignée acceptée", DEVMGR,
+     "        buffer.accept(1);\n        let Ok(message) = receive(endpoint, u64::MAX) else {",
+     "        let Ok(message) = receive(endpoint, u64::MAX) else {"),
+    ("gestionnaire : mémoire prêtée jamais attachée", DEVMGR,
+     "    if attach(roots.device, device.config, pin).is_err() {",
+     "    if false {"),
+    ("réseau : le pilote relancé meurt encore", NET,
+     "            if send && !self.restarted {", "            if send {"),
     ("interruptions jamais liées au point de réception", PS2,
      'kernel(notification_bind(notification, ENDPOINT), b"binding");',
      ""),
@@ -344,7 +376,12 @@ def copy() -> None:
 def scenario(log: pathlib.Path, variant: str) -> bool | None:
     """Construit la copie et joue le scénario ; vrai s'il passe, `None` si
     la copie ne se construit pas."""
-    environment = dict(os.environ, QUARTZ_ESSAI_DELAI=DEADLINES.get(variant, DEADLINE_S))
+    # Sur des cœurs lents, `QUARTZ_DELAI_FACTEUR` (2 à 2,5 GHz) allonge la
+    # borne : un défaut s'y voit à une ligne attendue et jamais vue, pas à
+    # une lenteur de l'hôte.
+    factor = float(os.environ.get("QUARTZ_DELAI_FACTEUR", "1"))
+    deadline = str(round(int(DEADLINES.get(variant, DEADLINE_S)) * factor))
+    environment = dict(os.environ, QUARTZ_ESSAI_DELAI=deadline)
     manifest, features = SETUPS.get(variant, ("pilotes", []))
     # `<variante>@iommu` : jouée avec l'IOMMU de QEMU.
     variant, iommu = variant.removesuffix("@iommu"), variant.endswith("@iommu")

@@ -3,6 +3,186 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.36.0 — 2026-12-23 · « La carte se tait quand rien ne change »
+
+Première étape, côté pilote, du rendu par carte graphique (note de
+conception du 2026-12-23, étape 2). Le protocole `quartz_wire::gpu` ne
+change pas : le bureau actuel n'a rien à changer.
+
+- **virtio-gpu sur interruption MSI-X** (`services/gpu`) : le
+  gestionnaire programme l'entrée 0 de la table MSI-X ; la file de
+  contrôle et la configuration y sont rattachées (le curseur n'a pas de
+  vecteur). Un second fil du pilote (tremplin d'entrée à lui, le
+  `thread_entry!` de Basalte 0.33.1 n'étant pas épinglé) attend le
+  vecteur, avance une séquence, réveille par un futex le fil principal
+  qui attend un lot, lève la notification liée au point d'appel (un
+  changement de définition au repos) et acquitte. Le pilote ne relit plus
+  la file ni la configuration à échéance ; au repos, il attend sans
+  échéance. Sans MSI-X, il relit la file comme avant. Au journal : `gpu:
+  msi-x interrupts, scanout double buffered`.
+- **Réveils au repos mesurés** (fonctionnalité `essai-reveils`, scénario
+  `gpu-repos`, même témoin et même machine avant et après, fenêtres de
+  10 s) : échéances au repos de 68 à 88 (sous KVM) et de 49 à 60 (sans
+  KVM) avant, **1** après (l'échéance de la mesure elle-même) ;
+  relectures de la file pendant la composition 269 (KVM) et 18 (sans KVM)
+  avant, **0** après (5 interruptions). Les appels du témoin (un
+  `bonjour` toutes les 200 ms, 47 à 56 par fenêtre) restent : ce sont
+  ceux du client. Le scénario exige aussi des interruptions pendant la
+  composition et aucun sommeil fini à l'échéance du lot (`late`) : un
+  vecteur non acquitté ou un second fil qui ne réveille pas le premier
+  ralentissent chaque lot d'une seconde sans rien casser, et seuls ces
+  comptes les voient (deux mutants survivaient sans eux).
+- **Double tampon et bascule sur barrière** (`quartz_virtio_gpu::flip`,
+  nouveau) : deux ressources de la carte sur les mêmes pages ; une
+  présentation copie dans la cachée les zones abîmées et celles que la
+  présentation d'avant lui a fait manquer, la montre (`SET_SCANOUT`),
+  l'affiche, et le pilote ne répond qu'après la barrière (`FLAG_FENCE`).
+  La ressource montrée ne reçoit jamais de copie : plus de déchirure.
+  Après un lot qui n'aboutit pas, la bascule est défaite, la montrée est
+  remontrée avant toute copie et l'image est recopiée entière dans
+  chacune. Essais : un hôte modèle qui refuse toute copie vers la
+  ressource montrée et tout affichage d'une cachée (rouges sur une
+  version à une seule ressource : 5 essais sur 6), campagne `gpu-bascule`
+  avec des lots perdus en partie. La réponse à `OP_PRESENT` compte
+  toujours les seules zones du client.
+- **Image de balayage attachée à l'IOMMU** : nouvelle demande du
+  gestionnaire « épingler » (`registry::OP_PIN`, `registry::pin`, trait
+  `Lend`) : le pilote prête un double en lecture seule de sa mémoire ; le
+  gestionnaire l'épingle sur son arène, l'attache à la fonction (un seul
+  payeur par domaine, le sien), la garde par rang (`PINS` = 2 : l'image,
+  le curseur ; remplacée au même rang, rendue à la réclamation
+  suivante), et répond sa taille. Une épingle de Basalte ne se transmet
+  pas : le pilote épingle les mêmes pages de son côté pour en lire les
+  adresses. L'épingle d'une mémoire reçue en lecture seule n'ouvre à la
+  carte que la lecture. Au journal : `devmgr: 00:03.0 lent memory of 1000
+  pages pinned and attached, 10 IOMMU tables at most`. Les scénarios avec IOMMU passent
+  `iommu_platform=on` à la carte et comptent ces lignes exactement.
+  Limite de l'audit levée.
+- **`essai-mort` dans `quartz-netd`** (demande de l'assemblage) : le
+  pilote meurt à la première trame à émettre, au premier lancement
+  seulement ; marque `QUARTZ-TEST-BUILD: net essai-mort` comme les
+  autres fautes d'essai, absente des constructions de version. Scénario
+  `reseau-mort` : pilote tué, relancé, carte réclamée de nouveau ; le
+  témoin voit son appel échouer, rouvre la carte et reçoit la réponse
+  ARP.
+- **Grès épinglé par SHA** (`rev = "a01418…"` au lieu du tag `v0.4.1`) et
+  **`dependances.toml`** d'après Grès 0.5.0 (Grès et Basalte, SHA,
+  version, licence) ; `gres-dependances verifier` (outil de Grès,
+  construit à `b50220c`) dans la porte et donc dans la CI. La révision de
+  Linux d'où `rtw89` a été porté n'a pas été notée et ne se retrouve pas
+  avec certitude : pas d'entrée, c'est dit au manifeste et au README.
+- `quartz_rt::virtio::enable` prend une `Slot` (numéro, page de l'anneau,
+  vecteur) ; le gestionnaire accepte une poignée par message (la mémoire
+  prêtée) et ferme toute poignée jointe à une autre demande.
+- `scripts/mutants.py` : un mutant dont les essais dépassent le délai
+  n'est plus compté tué ; il est dit à part (`DÉLAI DÉPASSÉ`) et compté
+  dans la dernière ligne. `QUARTZ_DELAI_FACTEUR` multiplie ce délai, et
+  la borne des scénarios de `mutants-services.py`, sur des cœurs lents
+  (la porte locale le met à 2 sur les cœurs à 2,5 GHz).
+- Mutants : double tampon (copie dans la montrée, retard oublié, bascule
+  oubliée, lot perdu oublié), épingles (rang, taille, poignée parasite),
+  services (interruption jamais prise, fil qui ne réveille pas, vecteur
+  jamais acquitté, file relue malgré l'interruption, mémoire prêtée
+  jamais attachée, aucune poignée acceptée, pilote réseau relancé qui
+  meurt encore).
+
+Réponse à la relecture indépendante de `6480983` (aucun constat grave,
+deux moyens, cinq mineurs ; verdicts au rapport d'audit), puis à la
+relecture de ce correctif (un défaut moyen de la sonnette, D1, et trois
+mineurs, m-A à m-C, repris ci-dessous) :
+
+- **M1, épingles bornées** : `OP_PIN` n'est plus ouvert qu'aux classes de
+  `registry::PIN_CLASSES`, l'affichage (`0x038000`) ; xHCI, NVMe,
+  virtio-net et Wi-Fi travaillent dans leur part de l'arène et sont
+  refusés (`STATUS_DENIED`, essais rouges d'abord). Le gestionnaire lit
+  les trames de chaque épingle avant de l'ouvrir et compte au plus large
+  ce qu'elle peut coûter en tables (`registry::pin_tables` : la racine,
+  puis une table par tranche distincte de 2 Mio, 1 Gio et 512 Gio, compte
+  arrêté au-delà de la borne ; une trame illisible fait refuser
+  l'épingle) ;
+  toutes les épingles gardées ensemble ne passent jamais
+  `PIN_TABLES_MAX` = 64 pages (256 Kio du quota de 1 Mio,
+  `registry::pin_fits`), au-delà l'épingle est refusée et dite
+  (`devmgr: … lent memory of <n> pages refused, <t> IOMMU tables at most,
+  <r> left`). L'épingle d'un rang est rendue avant d'épingler la
+  suivante. La ligne d'une épingle acceptée dit son coût : `devmgr:
+  00:03.0 lent memory of 1000 pages pinned and attached, 10 IOMMU tables
+  at most`. Mesuré sous QEMU (512 Mio, IOMMU) : image de 1 000 ou 1 020
+  pages, 10 tables au plus, la même après relance du pilote ; 4 000
+  pages, 15 ; curseur, 4 ; au plus 19 tenues ensemble, pour 64 (en
+  comptant les changements de tranche au lieu des tranches distinctes,
+  la même image relancée en valait 29). Quota du gestionnaire : 412 Kio mesurés sans
+  épingle, plus 256 Kio au pire pour les épingles, sous son 1 Mio. Sans la borne, une épingle de 8 192 pages éparses, une par
+  tranche de 2 Mio, pouvait faire payer au gestionnaire une table par
+  page : 8 192 tables (32 Mio) sur une machine de 16 Gio, 256 (1 Mio,
+  tout son quota) dans les 512 Mio d'un scénario.
+  Scénario `gpu-tables` (gestionnaire construit avec `essai-tables`, qui
+  ne laisse que 4 tables) : l'image est refusée avant d'être ouverte à la
+  carte, le pilote le dit (`gpu: first scanout refused, serving none`) et
+  reste en vie sans image au lieu de mourir. Faire payer les tables au
+  pilote demande Basalte : demande écrite au journal.
+- **M2, échéance avalée** : `ensure_cursor` rend la faute ; une carte en
+  faute (échéance du lot comprise) finit le processus au lieu de rendre
+  l'image du curseur et de réécrire la zone des entrées sous des
+  commandes encore en vol. Aucun autre appel du service n'avalait
+  `Fault::Broken` (relu : présentation, curseur, définition, EDID,
+  première image).
+- **m1, réveil de trop** : une sonnette (`quartz_virtio_gpu::doorbell`)
+  entre le fil des interruptions et le fil principal ; pendant un lot,
+  les interruptions ne réveillent plus le fil principal. Seul le réveil
+  est évité : les retours des lots sonnent comme un changement de
+  configuration, qui est donc relue après tout appel qui a fait des lots.
+  Une interruption qui sonne pendant les lots de la relecture elle-même
+  (un second changement de définition) est relue aussitôt
+  (`Doorbell::settle`, huit relectures de suite au plus, puis
+  `gpu: display keeps changing, left to the next call`). `gpu-repos`
+  exige désormais aucune interruption comptée pendant la composition
+  (5 avant).
+- **m2, mise en place à mi-chemin** : une mise en place ou un démontage
+  de l'image refusé par la carte compte comme une carte en faute
+  (processus fini, carte remise à zéro à la relance) ; refusée avant
+  toute commande (définition, épingle), l'image manque et le pilote le
+  dit.
+- **m3, essai trop faible** : `after_a_refused_batch_…` présente une fois
+  avant le lot raté et deux fois après ; nouvel essai « copie refusée,
+  bascule faite » ; tous deux rouges sans `whole` ou sans `unsure`
+  (contre-essais joués) ; la campagne `gpu-bascule` joue aussi des refus
+  au milieu d'un lot dont les commandes suivantes sont faites.
+- **m4, fenêtre instable** : `gpu-repos` additionne toutes les fenêtres
+  dites jusqu'à la première après la composition.
+- **m5, ordre de l'acquittement** : vérifié dans Basalte 0.33.0, rien à
+  changer ; une interruption reçue avant l'acquittement met la porte du
+  vecteur « en attente » et l'acquittement la signale aussitôt
+  (`basalte_msg::Gates::ack`, `GATE_PENDING`). Dit dans le code.
+
+Où a tourné la porte courte de la réponse à la relecture (cœurs 14-15
+ici, 12-19 sur la seconde machine) : ici, `check.sh --no-miri` sans
+mutants vert (format, clippy, essais de l'hôte, services et manifestes) ;
+ici, sous KVM, une résolution, scénarios `entrees`, `usb`, `disque`,
+`reseau`, `gpu-2d`, `gpu-absente`, `gpu-curseur`, `gpu-taille`,
+`gpu-mort`, `gpu-repos`, `gpu-tables`, `gestionnaire-muet-gpu`, puis
+`gpu-2d`, `gpu-taille`, `gpu-mort`, `gpu-repos`, `gpu-tables` avec
+IOMMU : 17 verts, puis, après la relecture du correctif, les 13 de la
+carte graphique de nouveau verts ; seconde machine : Miri de `quartz-wire` et
+`quartz-virtio-gpu` sans aucun essai en défaut. Laissés à la CI et à la nuit :
+mutants (211 des deux crates touchées tués sur la seconde machine avant la relecture du correctif ; les 5 nouveaux de ce tour non joués),
+scénarios sans KVM, seconde résolution, Miri des autres crates.
+
+Où la porte complète avait tourné (sur `b50d96f`, code d'avant la
+réponse à la relecture) :
+
+- ici, cœurs 14-15 (2,5 GHz) : `check.sh --no-miri` vert ; scénarios sous
+  KVM, sans KVM, avec IOMMU sous KVM et sans KVM, tous verts ; mutants des
+  services, 73 tués sur 74 : « xHCI : « rien » annoncé avant la première
+  passe » a survécu (code du xHCI inchangé ici, tué à la 0.35.2 sur des
+  cœurs plus rapides ; à reprendre en 0.36.1) ;
+- seconde machine, cœurs 12-19 : mutants des crates, 486 tués sur 486,
+  aucun en délai dépassé (`QUARTZ_DELAI_FACTEUR=2`) ; Miri, sept tranches,
+  aucun essai en défaut ; durées de 264 à 1242 s, cinq tranches au-delà
+  du plafond local de 570 s, qui est calibré pour les cœurs d'ici : le
+  verdict de durée reste à la CI ;
+- rien ne tournait plus au moment du commit.
+
 ## 0.35.2 — 2026-12-23 · « Exiger, pas observer »
 
 Réponse à une relecture indépendante de `a7ff40d..9d6a8b3` (aucun défaut

@@ -7,7 +7,7 @@
 //! annoncés ; la logique de la file vient de `quartz-virtio`.
 
 use basalte_sys::spin_delay;
-use quartz_virtio::transport::{self, Locations, NO_VECTOR, QueueAddresses, Registers, Transport};
+use quartz_virtio::transport::{self, Locations, QueueAddresses, Registers, Transport};
 use quartz_virtio::{Fault, Layout, Queue, RingMemory};
 use quartz_wire::registry::{self, VirtioLayout};
 
@@ -164,18 +164,35 @@ pub fn queue_size(wanted: usize, max: u16) -> Option<u16> {
     (limit != 0).then(|| 1_u16 << (15_u32.saturating_sub(limit.leading_zeros())))
 }
 
-/// Met en service la file `index` : anneau dans la page `ring_page` des
-/// pages DMA d'adresse physique `physical`. Rend la file initialisée et
-/// son décalage de notification.
+/// Une file à mettre en service : son numéro, la page de son anneau
+/// parmi les pages DMA, et le vecteur MSI-X qui annonce ses retours
+/// (`NO_VECTOR` : aucun, la file est relue).
+#[derive(Clone, Copy, Debug)]
+pub struct Slot {
+    /// Le numéro de la file.
+    pub index: u16,
+    /// La page de son anneau parmi les pages DMA.
+    pub ring_page: u64,
+    /// Le vecteur MSI-X de ses retours, ou `NO_VECTOR`.
+    pub vector: u16,
+}
+
+/// Met en service la file `slot`, anneau dans les pages DMA d'adresse
+/// physique `physical`. Rend la file initialisée et son décalage de
+/// notification.
 pub fn enable<const N: usize>(
     transport: &mut Transport,
     common: &mut Mmio,
     ring: &mut Dma,
     physical: u64,
-    ring_page: u64,
-    index: u16,
+    slot: Slot,
     event_index: bool,
 ) -> Option<(Queue<N>, u32)> {
+    let Slot {
+        index,
+        ring_page,
+        vector,
+    } = slot;
     let max = transport.queue_max_size(common, index).ok()?;
     let size = queue_size(N, max)?;
     let layout = Layout::new(size).ok()?;
@@ -188,7 +205,7 @@ pub fn enable<const N: usize>(
         device: base.saturating_add(u64::from(layout.used())),
     };
     let notify = transport
-        .enable_queue(common, index, size, addresses, NO_VECTOR)
+        .enable_queue(common, index, size, addresses, vector)
         .ok()?;
     Some((queue, notify))
 }

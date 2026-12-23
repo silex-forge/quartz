@@ -22,6 +22,10 @@ essai-muet = []
 # (code 3, jamais relancé) au premier appel reçu, sans y répondre. Un
 # service livré ne meurt pas sur commande.
 essai-mort = []
+# Pour le scénario des tables de l'IOMMU seulement : toutes les épingles
+# n'ont plus que 4 pages de tables (au lieu de PIN_TABLES_MAX), l'image de
+# balayage est refusée. Un service livré a toute sa borne.
+essai-tables = []
 
 [dependencies]
 basalte-acpi = { path = "../../target/basalte/lib/acpi" }

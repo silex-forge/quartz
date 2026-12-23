@@ -11,10 +11,11 @@
 
 use quartz_essai::campaign;
 use quartz_wire::registry::{
-    Action, Claim, DMA_PAGES_MAX, Error, FUNCTIONS, Function, Granted, Interrupt, LABEL, Link,
-    OP_CLAIM, OP_LIST, OP_TAKE, PROCESSORS_MAX, REGISTERS_MAX, RIGHT_LIST, Registry,
-    STATUS_BAD_REQUEST, STATUS_BUSY, STATUS_DENIED, STATUS_DEVICE, STATUS_NONE, STATUS_OK, TABLES,
-    What, claim, granted, status, take,
+    Action, Claim, DMA_PAGES_MAX, Error, FUNCTIONS, Function, Granted, Interrupt, LABEL, Lend,
+    Link, OP_CLAIM, OP_LIST, OP_PIN, OP_TAKE, PIN_PAGES_MAX, PIN_TABLES_MAX, PINS, PROCESSORS_MAX,
+    REGISTERS_MAX, RIGHT_LIST, Registry, STATUS_BAD_REQUEST, STATUS_BUSY, STATUS_DENIED,
+    STATUS_DEVICE, STATUS_NONE, STATUS_OK, TABLES, What, claim, granted, pin, pin_fits, pin_tables,
+    status, take,
 };
 use quartz_wire::{Call, Words};
 
@@ -272,6 +273,191 @@ fn a_claimed_function_gives_its_three_capabilities_to_its_holder_only() {
     assert_eq!(granted(0x4000), [STATUS_OK, 0x4000, 0, 0]);
 }
 
+/// Classe d'une carte d'affichage « autre » (virtio-gpu), seule classe
+/// qui fait épingler (0.36.0) ; droit du pilote graphique.
+const DISPLAY: u32 = 0x03_80_00;
+const SCREEN: u64 = DISPLAY as u64;
+
+/// Deux cartes graphiques en 00:03.0 et 00:04.0, un xHCI et un NVMe
+/// derrière ; arène de 1 000 pages.
+fn screens() -> Registry {
+    let mut registry = Registry::new(1000);
+    assert!(registry.push(function(0x0018, DISPLAY)));
+    assert!(registry.push(function(0x0020, DISPLAY)));
+    assert!(registry.push(function(0x0100, XHCI)));
+    assert!(registry.push(function(0x0108, NVME)));
+    registry
+}
+
+fn lend(registry: &mut Registry, caller: u64, words: Words, handles: u8) -> Action {
+    let mut request = call(caller, words);
+    request.handles = handles;
+    registry.decide(&request)
+}
+
+#[test]
+fn only_a_display_function_pins_lent_memory() {
+    // Le pilote xHCI, le pilote NVMe tiennent leur fonction, en service :
+    // ils ne font rien épingler (M1 de la relecture de la 0.36.0 : les
+    // tables de l'IOMMU sont payées par le gestionnaire).
+    let mut registry = screens();
+    registry.decide(&call(SERIAL, [OP_CLAIM, u64::from(XHCI), 0, 309]));
+    registry.claimed(2, Interrupt::MsiX, 0x1_0000);
+    registry.decide(&call(STORAGE, [OP_CLAIM, u64::from(NVME), 0, 38]));
+    registry.claimed(3, Interrupt::Polled, 0x4000);
+    for (caller, address) in [(SERIAL, 0x0100), (STORAGE, 0x0108)] {
+        for rank in 0..PINS {
+            assert_eq!(
+                lend(&mut registry, caller, [OP_PIN, address, rank, 0], 1),
+                refused(STATUS_DENIED),
+                "{caller:#x} {address:#x} {rank}"
+            );
+        }
+    }
+    // Ils gardent tout le reste.
+    assert!(matches!(
+        registry.decide(&call(SERIAL, [OP_TAKE, 0x0100, What::Dma as u64, 0])),
+        Action::Take { slot: 2, .. }
+    ));
+}
+
+#[test]
+fn a_wifi_function_pins_nothing_either() {
+    // Le pilote Wi-Fi (classe 02.80, droit par classe) : sa mémoire DMA
+    // est sa part de l'arène, il ne fait rien épingler.
+    let mut registry = Registry::new(1000);
+    assert!(registry.push(function(0x0018, WIRELESS)));
+    registry.decide(&call(WIFI, [OP_CLAIM, u64::from(WIRELESS), 0, 512]));
+    registry.claimed(0, Interrupt::MsiX, 0x10_0000);
+    assert_eq!(
+        lend(&mut registry, WIFI, [OP_PIN, 0x0018, 0, 0], 1),
+        refused(STATUS_DENIED)
+    );
+}
+
+#[test]
+fn a_held_function_pins_lent_memory_by_rank_for_its_holder_only() {
+    let mut registry = screens();
+    // Rien avant d'avoir réclamé, ni pendant la mise en service.
+    assert_eq!(
+        lend(&mut registry, SCREEN, [OP_PIN, 0x0018, 0, 0], 1),
+        refused(STATUS_DENIED)
+    );
+    registry.decide(&call(SCREEN, [OP_CLAIM, u64::from(DISPLAY), 0, 64]));
+    assert_eq!(
+        lend(&mut registry, SCREEN, [OP_PIN, 0x0018, 0, 0], 1),
+        refused(STATUS_DENIED)
+    );
+    registry.claimed(0, Interrupt::MsiX, 0x1_0000);
+    for rank in 0..PINS {
+        assert_eq!(
+            lend(&mut registry, SCREEN, [OP_PIN, 0x0018, rank, 0], 1),
+            Action::Pin {
+                slot: 0,
+                address: 0x0018,
+                rank: rank as usize
+            }
+        );
+    }
+    // Un rang de trop, un mot de trop, sans la mémoire ou avec deux.
+    for (words, handles) in [
+        ([OP_PIN, 0x0018, PINS, 0], 1),
+        ([OP_PIN, 0x0018, u64::MAX, 0], 1),
+        ([OP_PIN, 0x0018, 0, 1], 1),
+        ([OP_PIN, 0x0018, 0, 0], 0),
+        ([OP_PIN, 0x0018, 0, 0], 2),
+    ] {
+        assert_eq!(
+            lend(&mut registry, SCREEN, words, handles),
+            refused(STATUS_BAD_REQUEST),
+            "{words:?} {handles}"
+        );
+    }
+    // Une poignée jointe à une autre demande est refusée comme avant.
+    for words in [
+        [OP_TAKE, 0x0018, What::Dma as u64, 0],
+        [OP_CLAIM, u64::from(DISPLAY), 1, 8],
+        [OP_LIST, 1, 0, 0],
+    ] {
+        assert_eq!(
+            lend(&mut registry, SCREEN, words, 1),
+            refused(STATUS_BAD_REQUEST),
+            "{words:?}"
+        );
+    }
+    // Un autre droit, une autre fonction, une fonction inconnue.
+    for (caller, address) in [
+        (SERIAL, 0x0018),
+        (STORAGE, 0x0018),
+        (LIST, 0x0018),
+        (SCREEN | SERIAL, 0x0018),
+        (SCREEN, 0x0020),
+        (SCREEN, 0x0100),
+        (SCREEN, 0x7777),
+        (SCREEN, 0x1_0018),
+    ] {
+        assert_eq!(
+            lend(&mut registry, caller, [OP_PIN, address, 0, 0], 1),
+            refused(STATUS_DENIED),
+            "{caller:#x} {address:#x}"
+        );
+    }
+    // Une fonction sans interruption épingle aussi : rien n'y tient.
+    registry.decide(&call(SCREEN, [OP_CLAIM, u64::from(DISPLAY), 1, 64]));
+    registry.claimed(1, Interrupt::Polled, 0x4000);
+    assert_eq!(
+        lend(&mut registry, SCREEN, [OP_PIN, 0x0020, 1, 0], 1),
+        Action::Pin {
+            slot: 1,
+            address: 0x0020,
+            rank: 1
+        }
+    );
+}
+
+#[test]
+fn a_driver_pins_through_its_link_and_keeps_only_the_announced_size() {
+    let mut link = Manager {
+        registry: screens(),
+        caller: SCREEN,
+        kernel_bytes: None,
+        discarded: Vec::new(),
+        next_handle: 40,
+        lent: Vec::new(),
+    };
+    let claimed = claim(&mut link, DISPLAY, 0, 64).unwrap().unwrap();
+    assert_eq!(pin(&mut link, &claimed, 0, 7, 3 * 4096), Ok(()));
+    assert_eq!(pin(&mut link, &claimed, 1, 8, 3 * 4096), Ok(()));
+    assert_eq!(link.lent, [7, 8]);
+    // Un rang de trop n'est pas demandé.
+    assert_eq!(
+        pin(&mut link, &claimed, PINS, 9, 3 * 4096),
+        Err(Error::Refused(STATUS_BAD_REQUEST))
+    );
+    // Une autre taille que la mémoire prêtée.
+    assert_eq!(
+        pin(&mut link, &claimed, 0, 9, 2 * 4096),
+        Err(Error::Malformed)
+    );
+    // Une poignée jointe à la réponse : fermée, la réponse refusée.
+    link.kernel_bytes = Some(3 * 4096);
+    assert_eq!(
+        pin(&mut link, &claimed, 0, 10, 3 * 4096),
+        Err(Error::Malformed)
+    );
+    assert_eq!(link.discarded, [41]);
+    link.kernel_bytes = None;
+    // Une fonction que le pilote ne tient pas : rien d'épinglé.
+    let other = Claim {
+        address: 0x0020,
+        ..claimed
+    };
+    assert_eq!(
+        pin(&mut link, &other, 0, 11, 3 * 4096),
+        Err(Error::Refused(STATUS_DENIED))
+    );
+}
+
 #[test]
 fn a_function_keeps_its_share_of_the_arena() {
     let mut registry = machine();
@@ -401,19 +587,13 @@ struct Manager {
     kernel_bytes: Option<u64>,
     discarded: Vec<u64>,
     next_handle: u64,
+    /// Les poignées prêtées au gestionnaire, dans l'ordre.
+    lent: Vec<u64>,
 }
 
-impl Link for Manager {
-    type Error = ();
-
-    fn call_for_handle(
-        &mut self,
-        label: u32,
-        words: Words,
-    ) -> Result<(Words, Option<Granted>), ()> {
-        let mut request = call(self.caller, words);
-        request.label = label;
-        Ok(match self.registry.decide(&request) {
+impl Manager {
+    fn answer(&mut self, request: &Call) -> (Words, Option<Granted>) {
+        match self.registry.decide(request) {
             Action::Reply(words) => (words, None),
             Action::Claim { slot, .. } => {
                 (self.registry.claimed(slot, Interrupt::MsiX, 0x4000), None)
@@ -431,7 +611,49 @@ impl Link for Manager {
                 };
                 (granted(bytes), Some(handle))
             }
-        })
+            // L'épingle rend la taille de la mémoire prêtée, 3 pages, sans
+            // poignée ; un gestionnaire hostile (`kernel_bytes`) en joint une.
+            Action::Pin { .. } => match self.kernel_bytes {
+                None => (granted(3 * 4096), None),
+                Some(bytes) => {
+                    self.next_handle += 1;
+                    let handle = Granted {
+                        handle: self.next_handle,
+                        bytes,
+                    };
+                    (granted(3 * 4096), Some(handle))
+                }
+            },
+        }
+    }
+}
+
+impl Lend for Manager {
+    fn call_lending(
+        &mut self,
+        label: u32,
+        words: Words,
+        lent: u64,
+    ) -> Result<(Words, Option<Granted>), ()> {
+        self.lent.push(lent);
+        let mut request = call(self.caller, words);
+        request.label = label;
+        request.handles = 1;
+        Ok(self.answer(&request))
+    }
+}
+
+impl Link for Manager {
+    type Error = ();
+
+    fn call_for_handle(
+        &mut self,
+        label: u32,
+        words: Words,
+    ) -> Result<(Words, Option<Granted>), ()> {
+        let mut request = call(self.caller, words);
+        request.label = label;
+        Ok(self.answer(&request))
     }
 
     fn discard(&mut self, handle: u64) {
@@ -447,6 +669,7 @@ fn a_driver_claims_and_takes_through_its_link() {
         kernel_bytes: None,
         discarded: Vec::new(),
         next_handle: 40,
+        lent: Vec::new(),
     };
     let claimed = claim(&mut link, XHCI, 0, 309).unwrap().unwrap();
     assert_eq!(
@@ -661,6 +884,8 @@ fn no_call_gives_a_function_outside_the_class_of_the_caller() {
                         shares.push((first, pages));
                     }
                 }
+                // Aucune poignée jointe : jamais d'épingle.
+                Action::Pin { .. } => panic!("épingle sans poignée jointe"),
                 // Seul le droit de lister lit la liste.
                 Action::Reply([STATUS_OK, ..]) if words[0] == OP_LIST => assert_eq!(mask, LIST),
                 Action::Reply(_) => {}
@@ -811,7 +1036,7 @@ fn a_driver_reads_the_layout_through_its_link() {
                     };
                     (words, None)
                 }
-                Action::Take { .. } => panic!(),
+                Action::Take { .. } | Action::Pin { .. } => panic!(),
             })
         }
         fn discard(&mut self, handle: u64) {
@@ -1012,6 +1237,7 @@ fn the_inventory_reads_the_list_through_its_link() {
         kernel_bytes: None,
         discarded: Vec::new(),
         next_handle: 40,
+        lent: Vec::new(),
     };
     assert_eq!(
         listed_function(&mut link, 1),
@@ -1039,6 +1265,7 @@ fn the_inventory_reads_the_list_through_its_link() {
         kernel_bytes: None,
         discarded: Vec::new(),
         next_handle: 40,
+        lent: Vec::new(),
     };
     assert_eq!(processors(&mut link), Ok(None));
     assert_eq!(table(&mut link, 0), Ok(None));
@@ -1109,4 +1336,93 @@ fn the_inventory_keeps_nothing_of_a_list_that_is_not_of_the_protocol() {
     assert_eq!(link.2, [9, 9, 9]);
     let mut link = Fixed(status(STATUS_DENIED), None, Vec::new());
     assert_eq!(processors(&mut link), Err(Error::Refused(STATUS_DENIED)));
+}
+
+/// Trames d'une mémoire épinglée, en pages de 4 Kio.
+const KIB4: u64 = 4096;
+const MIB2: u64 = 2 << 20;
+const GIB1: u64 = 1 << 30;
+const GIB512: u64 = 512 << 30;
+
+/// Les tables d'une épingle aux trames toutes lisibles.
+fn tables<I: IntoIterator<Item = u64>>(frames: I) -> u64 {
+    pin_tables(frames.into_iter().map(Ok::<u64, ()>)).unwrap()
+}
+
+/// Au-delà de la borne : la valeur exacte n'importe plus.
+const BEYOND: u64 = PIN_TABLES_MAX + 1;
+
+#[test]
+fn the_tables_of_a_pin_are_counted_level_by_level() {
+    // Rien épinglé : aucune table.
+    assert_eq!(tables([]), 0);
+    // Une page : la racine, un répertoire de répertoires, un répertoire,
+    // une table de pages.
+    assert_eq!(tables([0x1234_5000]), 4);
+    // 512 pages contiguës dans une tranche de 2 Mio : toujours quatre.
+    assert_eq!(tables((0..512).map(|i| 0x4000_0000 + i * KIB4)), 4);
+    // Une de plus déborde sur la tranche suivante : une table de pages
+    // de plus.
+    assert_eq!(tables((0..513).map(|i| 0x4000_0000 + i * KIB4)), 5);
+    // Image de 2560 × 1600 contiguë (4 000 pages), alignée : huit tranches.
+    assert_eq!(tables((0..4000).map(|i| 0x4000_0000 + i * KIB4)), 3 + 8);
+    // Pages éparses, une par tranche de 2 Mio : une table par page.
+    assert_eq!(tables((0..40).map(|i| i * MIB2)), 3 + 40);
+    // Une par tranche de 1 Gio : un répertoire et une table par page.
+    assert_eq!(tables((0..10).map(|i| i * GIB1)), 2 + 2 * 10);
+    // Une par tranche de 512 Gio : trois tables par page, et la racine.
+    assert_eq!(tables((0..3).map(|i| i * GIB512)), 1 + 3 * 3);
+    // Adresses au bout de l'espace : aucun débordement.
+    assert_eq!(tables([!0xFFF, 0]), 1 + 3 * 2);
+}
+
+#[test]
+fn frames_alternating_between_two_slices_cost_two_page_tables_not_one_per_frame() {
+    // Relecture du correctif, m-B : les tranches distinctes, pas les
+    // changements de tranche dans l'ordre des trames.
+    assert_eq!(tables([0, MIB2, KIB4, MIB2 + KIB4]), 3 + 2);
+    let alternating = (0..4000).map(|i| (i % 2) * MIB2 + (i / 2 % 512) * KIB4);
+    assert_eq!(tables(alternating), 3 + 2);
+    // Une image dispersée sur 40 tranches, trames mêlées : 40 tables.
+    let mixed = (0..4000_u64).map(|i| (i * 7 % 40) * MIB2 + (i / 40) * KIB4);
+    assert_eq!(tables(mixed), 3 + 40);
+}
+
+#[test]
+fn beyond_the_budget_the_count_stops_and_says_beyond() {
+    assert_eq!(tables((0..61).map(|i| i * MIB2)), 3 + 61);
+    assert_eq!(tables((0..62).map(|i| i * MIB2)), BEYOND);
+    assert_eq!(tables((0..100).map(|i| i * MIB2)), BEYOND);
+    // Le pire cas d'une épingle de Basalte : 8 192 pages éparses.
+    assert_eq!(tables((0..PIN_PAGES_MAX).map(|i| i * GIB512)), BEYOND);
+    assert_eq!(tables((0..PIN_PAGES_MAX).map(|i| i * MIB2)), BEYOND);
+}
+
+#[test]
+fn an_unreadable_frame_refuses_the_pin() {
+    // Relecture du correctif, m-A : une trame illisible, où qu'elle soit,
+    // ne compte pas pour une tranche : l'épingle est refusée.
+    assert_eq!(pin_tables([Err::<u64, ()>(())]), None);
+    assert_eq!(pin_tables([Ok(0), Err(()), Ok(KIB4)]), None);
+    assert_eq!(pin_tables((0..3).map(|_| Err::<u64, ()>(()))), None);
+    assert_eq!(pin_tables([Ok::<u64, ()>(0), Ok(KIB4), Err(())]), None);
+}
+
+#[test]
+fn pins_fit_in_one_budget_of_tables_for_the_whole_manager() {
+    assert!(pin_fits(0, PIN_TABLES_MAX));
+    assert!(pin_fits(PIN_TABLES_MAX - 11, 11));
+    assert!(!pin_fits(PIN_TABLES_MAX - 10, 11));
+    assert!(!pin_fits(0, PIN_TABLES_MAX + 1));
+    assert!(!pin_fits(u64::MAX, 1));
+    assert!(!pin_fits(1, u64::MAX));
+    // Une image de 2560 × 1600 contiguë et le curseur tiennent, avec
+    // de quoi en refaire une éparse sur 40 tranches.
+    let image = tables((0..4000).map(|i| 0x4000_0000 + i * KIB4));
+    let cursor = tables((0..4).map(|i| 0x8000_0000 + i * KIB4));
+    assert!(pin_fits(image, cursor));
+    assert!(pin_fits(image + cursor, 3 + 40));
+    // Le pire cas d'une seule épingle ne tient jamais.
+    assert!(!pin_fits(0, tables((0..PIN_PAGES_MAX).map(|i| i * MIB2))));
+    assert!(!pin_fits(0, BEYOND));
 }

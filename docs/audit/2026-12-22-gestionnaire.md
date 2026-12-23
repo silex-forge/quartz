@@ -271,8 +271,16 @@ Quartz 0.35.0 épingle Basalte 0.33.0 (`409cf00`). Relu dans les services :
   appelle `memory_attach`, sur la part de l'arène qu'il vient de dériver :
   l'objet est à son compte, il paie donc les tables de chaque domaine, et
   chaque fonction n'a qu'un payeur (pas de `Busy`). Les pilotes ne paient
-  aucune table ; l'image épinglée du pilote virtio-gpu n'est pas attachée
-  (limite connue). Mesuré sous QEMU (scénario `usb`, une part de 309
+  aucune table. **Limite levée à la 0.36.0** : l'image épinglée du pilote
+  virtio-gpu n'était pas attachée ; le pilote la prête désormais au
+  gestionnaire en lecture seule (demande « épingler », `OP_PIN`), qui
+  l'épingle lui-même sur son arène (l'épingle est à son compte, le même
+  que la part de l'arène : un seul payeur par domaine), l'attache et la
+  garde ; le pilote épingle les mêmes pages de son côté pour en lire les
+  adresses (une épingle ne se transmet pas). L'épingle d'une mémoire reçue
+  en lecture seule n'est ouverte à la carte qu'en lecture
+  (`FLAG_LENT_WRITABLE` de Basalte) : la carte lit l'image, n'y écrit
+  rien. Mesuré sous QEMU (scénario `usb`, une part de 309
   pages, unité à 3 niveaux) : 3 tables, rendues à la mort du pilote
   (`iommu: domain of 00:03.0 released, 3 tables returned to its account`) ;
   quota minimal du gestionnaire 412 Kio avec ou sans IOMMU (408 Kio avec
@@ -325,6 +333,22 @@ l'hôte, pas de ces scénarios ; l'identité du compte débité des tables ;
 la relance du pilote Wi-Fi ; la mort du gestionnaire au milieu d'une
 lecture.
 
+## Relecture indépendante de `9e6094f..6480983` (Quartz 0.36.0)
+
+Aucun défaut grave, deux moyens, cinq mineurs. Chaque constat a été
+vérifié dans le code, et tranché par un essai rouge d'abord quand c'était
+possible.
+
+| Constat | Verdict | Ce qui change |
+|---|---|---|
+| M1. `OP_PIN` ouvert à toutes les classes ; tables de l'IOMMU payées par le gestionnaire | exact : `decide` acceptait l'épingle de tout pilote tenant une fonction, et `attach_lent` (Basalte) débite les tables au propriétaire de l'épingle, le gestionnaire. Pire cas : une table de pages par page éparse, 256 pages (tout son quota) dans les 512 Mio d'un scénario | `OP_PIN` réservé à `PIN_CLASSES` (affichage, `0x038000`) ; coût compté au plus large sur les trames avant l'attache (`pin_tables`) ; toutes les épingles ensemble sous `PIN_TABLES_MAX` = 64 pages (`pin_fits`), refus dit ; l'épingle d'un rang rendue avant la suivante. Une trame illisible fait refuser l'épingle ; les tranches distinctes sont comptées, compte arrêté au-delà de la borne (relecture du correctif, m-A et m-B). Mesuré : 10 tables pour une image de 1 000 pages (relancée comprise), 15 pour 4 000, 4 pour le curseur. Scénario `gpu-tables` (borne réduite) : refus propre, pilote vivant sans image. Les faire payer au pilote demande Basalte (demande au journal) |
+| M2. `ensure_cursor` avale une échéance | exact | la faute est rendue et finit le processus ; l'image n'est rendue que sur un refus. Aucun autre appel du service n'avalait `Broken` |
+| m1. Réveil de trop après chaque lot | exact | sonnette `quartz_virtio_gpu::doorbell` : le réveil est évité, pas la relecture de la configuration après un appel (m-C) ; un changement arrivé pendant la relecture d'un autre est relu aussitôt (`Doorbell::settle`, D1, essai sur un modèle de deux changements) ; `gpu-repos` exige 0 interruption comptée pendant la composition (5 avant) |
+| m2. Mise en place ou démontage refusés à mi-chemin | exact | carte en faute : processus fini, carte remise à zéro à la relance ; un refus avant toute commande laisse le pilote vivant sans image |
+| m3. Essai du lot refusé trop faible | exact | présentation réussie avant, deux après ; essai « copie refusée, bascule faite » ; rouges sur `whole = 0`, `whole = 1` et `unsure = false` ; campagne avec refus au milieu d'un lot |
+| m4. Fenêtre instable de `gpu-repos` | exact | fenêtres additionnées jusqu'à la première après la composition |
+| m5. Acquittement après la notification | faux : une interruption reçue avant l'acquittement met la porte « en attente » (`GATE_PENDING`, `basalte_msg`), que `Gates::ack` signale aussitôt ; rien n'est perdu | dit en commentaire dans le pilote |
+
 ## Limites
 
 - Levée à la 0.35.0 pour le pilote Wi-Fi : il ne voit plus que sa puce
@@ -343,5 +367,12 @@ lecture.
 - Un pilote tué par une faute ne peut pas arrêter son contrôleur : ses
   accès sont alors bloqués par l'IOMMU (et dits par le noyau) jusqu'à sa
   relance ; sans IOMMU, ils continuent dans sa part de l'arène.
+- Épingles (0.36.0) : classe d'affichage seule, deux par fonction au
+  plus, rendues à la réclamation suivante ; un pilote mort laisse les
+  siennes attachées jusqu'à sa relance (comme sa part de l'arène). Le
+  compte du gestionnaire paie leurs tables, bornées à 64 pages pour
+  toutes ensemble : une image très éparse (machine longtemps allumée)
+  peut être refusée, le pilote reste alors sans image. Mesuré sous QEMU
+  seulement (au plus 19 tables tenues).
 - Tout est prouvé sur l'hôte et sous QEMU. Rien sur matériel réel ; la
   carte Wi-Fi réelle n'a pas été essayée avec cette version.

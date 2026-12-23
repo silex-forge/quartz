@@ -112,29 +112,43 @@ impl Scanout {
     /// [`Damage`]) : copie des seules lignes de la zone, puis affichage.
     #[must_use]
     pub fn present(&self, zone: &Zone) -> [Command; 2] {
-        let rect = Rect {
-            x: zone.x0(),
-            y: zone.y0(),
-            width: zone.x1().saturating_sub(zone.x0()),
-            height: zone.y1().saturating_sub(zone.y0()),
-        };
+        [
+            self.transfer(zone),
+            Command::Flush {
+                id: self.id,
+                rect: rect_of(zone),
+            },
+        ]
+    }
+
+    /// La copie des seules lignes de la zone `zone` vers la ressource.
+    #[must_use]
+    pub fn transfer(&self, zone: &Zone) -> Command {
+        let rect = rect_of(zone);
         let offset = u64::from(zone.y0())
             .saturating_mul(u64::from(self.stride()))
             .saturating_add(u64::from(zone.x0()).saturating_mul(4));
-        [
-            Command::Transfer {
-                id: self.id,
-                rect,
-                offset,
-            },
-            Command::Flush { id: self.id, rect },
-        ]
+        Command::Transfer {
+            id: self.id,
+            rect,
+            offset,
+        }
     }
 
     /// Zones vides pour cette image.
     #[must_use]
     pub fn damage(&self) -> Option<Damage> {
         self.geometry().map(|geometry| Damage::new(&geometry))
+    }
+}
+
+/// Le rectangle de la carte pour une zone.
+const fn rect_of(zone: &Zone) -> Rect {
+    Rect {
+        x: zone.x0(),
+        y: zone.y0(),
+        width: zone.x1().saturating_sub(zone.x0()),
+        height: zone.y1().saturating_sub(zone.y0()),
     }
 }
 

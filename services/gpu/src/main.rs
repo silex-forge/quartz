@@ -9,23 +9,36 @@
 //! Il ne tient aucune racine du matériel. Il réclame au gestionnaire de
 //! périphériques (le droit du manifeste est cette classe exacte) la
 //! première fonction d'affichage `03.80.00` qui est virtio
-//! moderne, en reçoit le BAR de ses structures et [`PAGES`] pages de
-//! l'arène DMA : les deux anneaux, les cases des commandes, la liste des
-//! pages des ressources. Il ne prend pas d'interruption : il attend la
-//! réponse de chaque lot de commandes en relisant la file, borné.
+//! moderne, en reçoit le BAR de ses structures, [`PAGES`] pages de
+//! l'arène DMA (les deux anneaux, les cases des commandes, la liste des
+//! pages des ressources) et, si la fonction a MSI-X, son interruption.
+//!
+//! **Interruption** (0.36.0) : le vecteur 0 annonce les retours de la file
+//! de contrôle et les changements de la configuration. Un second fil
+//! l'attend et réveille le fil principal (module `irq`) : pendant un lot,
+//! celui-ci dort jusqu'au retour, et au repos il ne se réveille que pour un
+//! appel ou un changement de définition, jamais à échéance. Sans MSI-X, la
+//! file est relue (20 µs entre deux lectures) et la configuration toutes
+//! les 100 ms, comme avant.
 //!
 //! **L'image de balayage** est une mémoire anonyme du pilote (payée par
-//! son quota), épinglée (`memory_pin`, Basalte 0.22.0) : la carte en
-//! reçoit les pages, éparses, regroupées en suites. Le compositeur en
-//! reçoit une poignée qui ne permet que lire, écrire et projeter ; il
-//! compose, puis présente ses zones abîmées. Seules ces zones sont
-//! transférées (une copie et un affichage par rectangle, seize au plus),
-//! et la réponse attend la barrière de la carte. Le rendu reste sur
+//! son quota), prêtée en lecture seule au gestionnaire, qui l'épingle et
+//! l'ouvre à la seule carte dans l'IOMMU (`quartz_wire::registry::pin`) :
+//! la carte en reçoit les pages, éparses, regroupées en suites. Le
+//! compositeur en reçoit une poignée qui ne permet que lire, écrire et
+//! projeter ; il compose, puis présente ses zones abîmées.
+//!
+//! **Double tampon** (0.36.0, `quartz_virtio_gpu::flip`) : deux ressources
+//! de l'hôte sur ces mêmes pages. Une présentation ne copie que dans la
+//! cachée (ses zones et celles qu'elle a manquées), puis la montre et
+//! l'affiche, le lot fini sur une barrière (`FLAG_FENCE`) dont la réponse
+//! est attendue avant de répondre au compositeur : la sortie passe d'une
+//! image entière à la suivante, sans déchirure. Le rendu reste sur
 //! processeur : opaque, sans effet.
 //!
 //! **Le curseur** est une ressource de 64 × 64 pixels, son image une
-//! seconde mémoire épinglée ; la file du curseur le forme et le déplace,
-//! sans toucher l'image de balayage.
+//! seconde mémoire épinglée par le gestionnaire ; la file du curseur le
+//! forme et le déplace, sans toucher l'image de balayage.
 //!
 //! **Changement de définition** : la carte lève un événement (fenêtre de
 //! l'hôte redimensionnée) ; le pilote relit les définitions, fait une
@@ -35,11 +48,6 @@
 //! Sans carte il reste en vie et répond « pas de carte ». Une carte qui
 //! ment ou ne répond plus finit le processus : son superviseur le relance,
 //! la carte est remise à zéro, le compositeur reprend l'image.
-//!
-//! Limite : l'image épinglée n'est pas attachée à la fonction dans
-//! l'IOMMU (il y faudrait la page de configuration, que seul le
-//! gestionnaire tient) ; la carte virtio de QEMU ne passe pas par l'IOMMU
-//! sans `iommu_platform`.
 #![no_std]
 #![no_main]
 
@@ -53,20 +61,21 @@ use basalte_sys::{
 };
 use quartz_fb::Damage;
 use quartz_rt::device::{PAGE, Region};
-use quartz_rt::virtio::{Dma, Mmio, enable, located, reset};
+use quartz_rt::virtio::{Dma, Mmio, Slot, enable, located, reset};
 use quartz_rt::{
     Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, rights, say, unanswered, unanswered_line,
 };
 use quartz_virtio::RingMemory;
 use quartz_virtio::features::EVENT_IDX;
-use quartz_virtio::transport::{Registers, Transport};
+use quartz_virtio::transport::{NO_VECTOR, Registers, Transport};
 use quartz_virtio_gpu::command::{self, Command, ENTRY_BYTES, Reply};
 use quartz_virtio_gpu::control::{Control, Cursor};
 use quartz_virtio_gpu::display::{CONFIG_BYTES, Config, EVENTS_CLEAR, Mode};
-use quartz_virtio_gpu::scanout::{CURSOR_SIDE, Runs, Scanout};
+use quartz_virtio_gpu::flip::{FLIP_COMMANDS, Flip};
+use quartz_virtio_gpu::scanout::{CURSOR_SIDE, Runs};
 use quartz_virtio_gpu::{FEATURE_EDID, WANTED};
 use quartz_wire::gpu::{self, Action, CAP_CURSOR, CAP_SCANOUT, Server};
-use quartz_wire::registry::{self, Claim, VirtioLayout, What};
+use quartz_wire::registry::{self, Claim, Interrupt, VirtioLayout, What};
 use quartz_wire::{Call, Words};
 
 /// Classe, sous-classe et interface d'un affichage « autre » : celle de
@@ -93,9 +102,18 @@ const MAX_ENTRIES: u64 = ENTRIES_PAGES * PAGE / ENTRY_BYTES as u64;
 /// Octets d'une entrée, en `u32`.
 const ENTRY_BYTES_U32: u32 = 16;
 const _: () = assert!(ENTRY_BYTES_U32 as usize == ENTRY_BYTES);
-/// Ressources : l'image de balayage, le curseur.
+/// Ressources : les deux de l'image de balayage (double tampon, sur les
+/// mêmes pages), le curseur.
 const SCANOUT_ID: u32 = 1;
 const CURSOR_ID: u32 = 2;
+const BACK_ID: u32 = 3;
+/// Rangs des épingles faites par le gestionnaire : l'image, le curseur.
+const RANK_SCANOUT: u64 = 0;
+const RANK_CURSOR: u64 = 1;
+/// Le vecteur MSI-X (la première entrée de la table, que le gestionnaire
+/// programme) : retours de la file de contrôle et changements de la
+/// configuration.
+const VECTOR: u16 = 0;
 /// La sortie montrée.
 const SCANOUT: u32 = 0;
 /// Adresses des projections : registres, pages DMA.
@@ -105,9 +123,10 @@ const DMA_VA: u64 = REGISTERS_VA + (512 << 20);
 const REGISTER_PAGES: u64 = 16;
 /// Borne de l'attente d'un lot de commandes : une seconde.
 const BATCH_NS: u64 = 1_000_000_000;
-/// Pause entre deux relectures de la file.
+/// Pause entre deux relectures de la file, sans interruption.
 const POLL_NS: u64 = 20_000;
-/// Intervalle de la relecture des événements de la carte.
+/// Intervalle de la relecture des événements de la carte, sans
+/// interruption.
 const EVENTS_NS: u64 = 100_000_000;
 /// Code de sortie : carte cassée (le superviseur relance).
 const EXIT_CARD: u64 = 2;
@@ -153,6 +172,241 @@ mod death {
     }
 }
 
+/// Les réveils du pilote, comptés par cause : la mesure du repos
+/// (`essai-reveils`, scénario `gpu-repos`). Sans la fonctionnalité, rien
+/// n'est compté ni dit.
+mod wakes {
+    #[cfg(feature = "essai-reveils")]
+    mod counted {
+        use core::sync::atomic::{AtomicU64, Ordering};
+
+        use quartz_rt::Line;
+
+        /// Marque lue dans l'image de démarrage : cette construction n'est
+        /// pas livrable.
+        #[used]
+        static TEST_BUILD: [u8; 37] = *b"QUARTZ-TEST-BUILD: gpu essai-reveils\n";
+
+        /// Durée d'une fenêtre de mesure : dix secondes.
+        pub const WINDOW_NS: u64 = 10_000_000_000;
+
+        /// Appels reçus, échéances, interruptions, relectures de la file,
+        /// sommeils dans l'attente d'un lot, et ceux qui ont fini à
+        /// l'échéance du lot (aucune interruption ne les a réveillés).
+        pub static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+        /// Dit la fenêtre écoulée et la remet à zéro.
+        pub fn report() {
+            let take = |index: usize| {
+                COUNTS
+                    .get(index)
+                    .map_or(0, |n| n.swap(0, Ordering::Relaxed))
+            };
+            Line::new()
+                .text(b"gpu: in ")
+                .decimal(WINDOW_NS / 1_000_000)
+                .text(b" ms, ")
+                .decimal(take(0))
+                .text(b" calls, ")
+                .decimal(take(1))
+                .text(b" timer wakeups, ")
+                .decimal(take(2))
+                .text(b" interrupts, ")
+                .decimal(take(3))
+                .text(b" polls, ")
+                .decimal(take(4))
+                .text(b" sleeps, ")
+                .decimal(take(5))
+                .text(b" late")
+                .say();
+        }
+    }
+
+    #[cfg(feature = "essai-reveils")]
+    pub use counted::{WINDOW_NS, report};
+
+    /// Une cause de réveil.
+    #[derive(Clone, Copy)]
+    pub enum Wake {
+        Call = 0,
+        Timer = 1,
+        Interrupt = 2,
+        Poll = 3,
+        Sleep = 4,
+        Late = 5,
+    }
+
+    /// Compte un réveil.
+    #[inline]
+    pub fn count(wake: Wake) {
+        #[cfg(feature = "essai-reveils")]
+        if let Some(counter) = counted::COUNTS.get(wake as usize) {
+            counter.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(not(feature = "essai-reveils"))]
+        let _ = wake;
+    }
+}
+
+use wakes::{Wake, count};
+
+/// Les interruptions de la carte (MSI-X), reçues par un second fil.
+///
+/// Une notification liée au point d'appel ne s'attend que par `receive`,
+/// et un second `receive` pendant un appel tenu le libère (Basalte) : le
+/// fil principal ne peut donc pas attendre la fin d'un lot sur son point
+/// d'appel. Le second fil attend l'interruption sur une notification à
+/// lui, avance une séquence (un mot en mémoire du processus), réveille
+/// par le futex le fil principal qui dort sur elle pendant un lot, lève
+/// la sonnette ([`Doorbell`]) et, hors d'un lot seulement, la
+/// notification du point d'appel (au repos, un changement de définition
+/// réveille le fil principal ; les retours d'un lot ne le réveillent pas
+/// une fois de plus, relecture de la 0.36.0, m1), puis acquitte le
+/// vecteur. Acquitter après avoir réveillé ne perd rien : une
+/// interruption reçue avant l'acquittement met la porte du vecteur « en
+/// attente », et l'acquittement la signale aussitôt (Basalte,
+/// `basalte_msg::Gates::ack`, `GATE_PENDING`). Aucun
+/// tampon de messages : ce fil ne dit rien. Le tremplin d'entrée est le
+/// seul `unsafe` du service hors de son point d'entrée.
+#[allow(unsafe_code)]
+mod irq {
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+    use basalte_sys::{
+        Error, INIT_SELF, THREAD_SPEC_VERSION, ThreadSpec, futex_wait, futex_wake, interrupt_ack,
+        interrupt_bind, memory_create, notification_bind, notification_create, notify,
+        process_exit, thread_create, wait,
+    };
+    use quartz_rt::device::{PAGE, Region};
+    use quartz_virtio_gpu::doorbell::Doorbell;
+
+    /// La sonnette : un lot en cours, une interruption pas encore vue.
+    static DOORBELL: Doorbell = Doorbell::new();
+
+    /// Où la pile du second fil est projetée, et ses pages.
+    const STACK_VA: u64 = 373 << 30;
+    const STACK_PAGES: u64 = 4;
+    /// Code de sortie : le noyau refuse l'attente de l'interruption.
+    const EXIT_IRQ: u64 = 4;
+
+    /// Interruptions reçues : la séquence sur laquelle dort le fil
+    /// principal.
+    static SEQUENCE: AtomicU32 = AtomicU32::new(0);
+    /// Le vecteur, la notification qu'il lève, celle du point d'appel.
+    static VECTOR: AtomicU64 = AtomicU64::new(0);
+    static RAISED: AtomicU64 = AtomicU64::new(0);
+    static ENDPOINT: AtomicU64 = AtomicU64::new(0);
+
+    // Tremplin d'entrée du fil : le noyau pose la pile alignée sur 16, une
+    // fonction `extern "C"` l'attend décalée de 8, comme après un `call`
+    // (le `thread_entry!` de Basalte 0.33.1, pas encore épinglé).
+    // SAFETY: deux instructions, aucune pile lue ni registre supposé :
+    // `irq_main` ne rend jamais la main, `ud2` n'est jamais atteint.
+    core::arch::global_asm!(
+        ".globl quartz_gpud_irq_entry",
+        "quartz_gpud_irq_entry:",
+        "call {main}",
+        "ud2",
+        main = sym irq_main,
+    );
+    // SAFETY: le symbole est le tremplin ci-dessus ; il n'est jamais
+    // appelé, seulement donné au noyau comme entrée du fil.
+    unsafe extern "C" {
+        fn quartz_gpud_irq_entry();
+    }
+
+    extern "C" fn irq_main(_: u64) -> ! {
+        let raised = RAISED.load(Ordering::Acquire);
+        let endpoint = ENDPOINT.load(Ordering::Acquire);
+        let vector = VECTOR.load(Ordering::Acquire);
+        loop {
+            if wait(raised, u64::MAX).is_err() {
+                process_exit(EXIT_IRQ);
+            }
+            SEQUENCE.fetch_add(1, Ordering::Release);
+            let _ = futex_wake(&SEQUENCE, 1);
+            if DOORBELL.rung() {
+                let _ = notify(endpoint, 1);
+            }
+            let _ = interrupt_ack(vector);
+        }
+    }
+
+    /// Lie le vecteur `vector` et lance le second fil ; `endpoint` est le
+    /// point d'appel du pilote. Faux si le noyau refuse : le pilote relit
+    /// alors la file.
+    pub fn start(vector: u64, endpoint: u64) -> bool {
+        let started = || -> Result<(), Error> {
+            let raised = notification_create()?;
+            interrupt_bind(vector, raised, 1)?;
+            let woken = notification_create()?;
+            notification_bind(woken, endpoint)?;
+            let stack = memory_create(STACK_PAGES)?;
+            Region::map(
+                stack,
+                STACK_VA,
+                STACK_PAGES,
+                basalte_sys::ACCESS_READ | basalte_sys::ACCESS_WRITE,
+            )?;
+            VECTOR.store(vector, Ordering::Release);
+            RAISED.store(raised, Ordering::Release);
+            ENDPOINT.store(woken, Ordering::Release);
+            let spec = ThreadSpec {
+                version: THREAD_SPEC_VERSION,
+                entry: quartz_gpud_irq_entry as *const () as u64,
+                stack: STACK_VA + STACK_PAGES * PAGE,
+                arg: 0,
+                ..ThreadSpec::default()
+            };
+            thread_create(u64::from(INIT_SELF), &spec).map(|_| ())
+        };
+        started().is_ok()
+    }
+
+    /// Un lot commence : ses retours ne réveillent plus le fil principal.
+    pub fn begin() {
+        DOORBELL.begin();
+    }
+
+    /// Le lot est fini.
+    pub fn end() {
+        DOORBELL.end();
+    }
+
+    /// Vrai si une interruption est arrivée depuis la dernière fois (après
+    /// [`end`]) : la configuration est à relire.
+    pub fn take() -> bool {
+        DOORBELL.take()
+    }
+
+    /// Relit la configuration par `follow`, et encore tant qu'une
+    /// interruption a sonné pendant ses lots, au plus
+    /// [`FOLLOW_ROUNDS`] fois (relecture du correctif, D1).
+    pub fn settle(follow: impl FnMut()) -> bool {
+        DOORBELL.settle(FOLLOW_ROUNDS, follow)
+    }
+
+    /// Relectures de suite, au plus : chacune qui trouve une nouvelle
+    /// définition refait l'image ; au-delà, une tempête de changements est
+    /// laissée à l'appel suivant.
+    const FOLLOW_ROUNDS: u32 = 8;
+
+    /// La séquence, à lire **avant** de relire la file.
+    pub fn seen() -> u32 {
+        SEQUENCE.load(Ordering::Acquire)
+    }
+
+    /// Dort jusqu'à une interruption arrivée après `seen`, ou l'échéance :
+    /// faux si l'échéance est passée sans interruption.
+    pub fn sleep(seen: u32, deadline: u64) -> Result<bool, Error> {
+        match futex_wait(&SEQUENCE, seen, deadline) {
+            Ok(()) | Err(Error::WouldBlock) => Ok(true),
+            Err(Error::TimedOut) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 /// Une mémoire anonyme épinglée pour la carte : l'image de balayage ou
 /// celle du curseur.
 struct Pinned {
@@ -167,9 +421,9 @@ impl Pinned {
     }
 }
 
-/// L'image de balayage montrée.
+/// L'image de balayage montrée : deux ressources sur les mêmes pages.
 struct Image {
-    scanout: Scanout,
+    flip: Flip,
     pages: Pinned,
 }
 
@@ -189,8 +443,15 @@ struct Card {
     cursor_notify: u32,
     entries: Dma,
     entries_address: u64,
-    /// La part de l'arène, autorité des épingles.
+    /// La part de l'arène : l'autorité des épingles du pilote.
     dma: u64,
+    /// Le point d'appel vers le gestionnaire, qui épingle aussi les images
+    /// pour la fonction réclamée (IOMMU).
+    manager: u64,
+    claim: Claim,
+    /// Vrai si les retours de la file arrivent par interruption (MSI-X,
+    /// second fil) ; sinon la file est relue.
+    interrupts: bool,
     fence: u64,
 }
 
@@ -223,6 +484,9 @@ impl Card {
         let end = clock_now(0).map_or(0, |now| now.saturating_add(BATCH_NS));
         let mut refused = false;
         while self.control.in_flight() > 0 {
+            // La séquence avant la relecture : une interruption qui arrive
+            // entre les deux réveille aussitôt.
+            let seen = irq::seen();
             fence(Ordering::SeqCst);
             match self.control.complete(&mut self.control_ring, &self.slots) {
                 Ok(Some(done)) => match done.outcome {
@@ -234,6 +498,18 @@ impl Card {
                     if clock_now(0).map_or(true, |now| now > end) {
                         return Err(Fault::Broken);
                     }
+                    if self.interrupts {
+                        count(Wake::Sleep);
+                        match irq::sleep(seen, end) {
+                            Ok(true) => continue,
+                            Ok(false) => {
+                                count(Wake::Late);
+                                continue;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    count(Wake::Poll);
                     let _ = spin_delay(POLL_NS);
                 }
                 Err(_) => return Err(Fault::Broken),
@@ -243,8 +519,16 @@ impl Card {
     }
 
     /// Envoie `commands`, la dernière avec une barrière si `fenced`, et
-    /// attend toutes les réponses.
+    /// attend toutes les réponses ; pendant ce temps, les interruptions ne
+    /// réveillent pas le fil principal (la sonnette les garde).
     fn run(&mut self, commands: &[Command], fenced: bool) -> Result<Option<Reply>, Fault> {
+        irq::begin();
+        let result = self.batch(commands, fenced);
+        irq::end();
+        result
+    }
+
+    fn batch(&mut self, commands: &[Command], fenced: bool) -> Result<Option<Reply>, Fault> {
         let mut info = None;
         let last = commands.len().saturating_sub(1);
         for (index, command) in commands.iter().enumerate() {
@@ -282,12 +566,51 @@ impl Card {
         Ok(info)
     }
 
-    /// Une mémoire anonyme de `pages` pages, épinglée, et la liste de ses
-    /// pages écrite dans la zone des entrées ; rend aussi le nombre
+    /// Une mémoire anonyme de `pages` pages, épinglée par le gestionnaire
+    /// au rang `rank` et ouverte à la seule carte dans l'IOMMU, et la liste
+    /// de ses pages écrite dans la zone des entrées ; rend aussi le nombre
     /// d'entrées.
-    fn pin(&mut self, pages: u64) -> Option<(Pinned, u32)> {
+    fn pin(&mut self, buffer: &mut Buffer, rank: u64, pages: u64) -> Option<(Pinned, u32)> {
         let memory = memory_create(pages).ok()?;
+        let mut link = ScreenLink {
+            endpoint: self.manager,
+            buffer,
+            timeout: Some(REGISTRY_TIMEOUT_NS),
+        };
+        let bytes = pages.saturating_mul(PAGE);
+        // Le gestionnaire épingle la mémoire pour la carte (IOMMU) ; une
+        // épingle ne se transmet pas : le pilote épingle les mêmes pages de
+        // son côté pour en lire les adresses.
+        if let Err(error) = registry::pin(&mut link, &self.claim, rank, memory, bytes) {
+            let line = Line::new().text(b"gpu: image of ").decimal(pages);
+            match error {
+                registry::Error::Link(error) if unanswered(error) => {
+                    unanswered_line(b"gpu", b"device manager", error, link.buffer.waited_ms())
+                        .text(b", image of ")
+                        .decimal(pages)
+                        .text(b" pages not pinned")
+                        .say();
+                }
+                registry::Error::Refused(state) => line
+                    .text(b" pages not pinned by the device manager, state ")
+                    .decimal(state)
+                    .say(),
+                registry::Error::Link(_) => line
+                    .text(b" pages not pinned by the device manager, call refused")
+                    .say(),
+                registry::Error::Malformed => line
+                    .text(b" pages not pinned by the device manager, malformed answer")
+                    .say(),
+            }
+            let _ = handle_close(memory);
+            return None;
+        }
         let Ok(pin) = memory_pin(self.dma, memory) else {
+            Line::new()
+                .text(b"gpu: image of ")
+                .decimal(pages)
+                .text(b" pages not pinned")
+                .say();
             let _ = handle_close(memory);
             return None;
         };
@@ -327,54 +650,29 @@ impl Card {
     }
 
     /// Fait l'image de balayage de définition `mode` et la montre, toute
-    /// noire.
-    fn show(&mut self, mode: Mode) -> Result<Image, Fault> {
-        let scanout = Scanout::new(SCANOUT_ID, mode).ok_or(Fault::Refused)?;
-        let (pages, entries) = self.pin(scanout.pages()).ok_or(Fault::Refused)?;
-        let full = scanout.full();
-        let commands = [
-            scanout.create(),
-            Command::Attach {
-                id: SCANOUT_ID,
-                entries,
-            },
-            scanout.show(SCANOUT),
-            Command::Transfer {
-                id: SCANOUT_ID,
-                rect: full,
-                offset: 0,
-            },
-            Command::Flush {
-                id: SCANOUT_ID,
-                rect: full,
-            },
-        ];
-        match self.run(&commands, true) {
-            Ok(_) => Ok(Image { scanout, pages }),
-            Err(fault) => {
-                pages.release();
-                Err(fault)
-            }
-        }
+    /// noire. Refusée avant toute commande (définition, épingle) : rien
+    /// n'est créé sur la carte, le pilote reste sans image. Une mise en
+    /// place refusée à mi-chemin laisse des ressources créées que rien ne
+    /// défait : comptée comme une carte en faute, le processus finit et la
+    /// carte est remise à zéro à la relance (relecture de la 0.36.0, m2).
+    fn show(&mut self, buffer: &mut Buffer, mode: Mode) -> Result<Image, Fault> {
+        let flip = Flip::new(SCANOUT_ID, BACK_ID, mode).ok_or(Fault::Refused)?;
+        let (pages, entries) = self
+            .pin(buffer, RANK_SCANOUT, flip.pages())
+            .ok_or(Fault::Refused)?;
+        self.run(&flip.setup(SCANOUT, entries), true)
+            .map_err(|_| Fault::Broken)?;
+        Ok(Image { flip, pages })
     }
 
-    /// Éteint la sortie et défait l'image.
+    /// Éteint la sortie et défait l'image ; ses pages ne sont rendues
+    /// qu'une fois la carte d'accord. Un démontage refusé à mi-chemin :
+    /// carte en faute, comme une mise en place (m2).
     fn drop_image(&mut self, image: Image) -> Result<(), Fault> {
-        let off = Command::SetScanout {
-            scanout: SCANOUT,
-            id: 0,
-            rect: command::Rect::default(),
-        };
-        let result = self.run(
-            &[
-                off,
-                Command::Detach { id: SCANOUT_ID },
-                Command::Unref { id: SCANOUT_ID },
-            ],
-            false,
-        );
+        self.run(&image.flip.teardown(SCANOUT), false)
+            .map_err(|_| Fault::Broken)?;
         image.pages.release();
-        result.map(|_| ())
+        Ok(())
     }
 
     /// Les définitions offertes : celle de la sortie montrée.
@@ -448,9 +746,10 @@ fn claim_virtio(link: &mut ScreenLink<'_>) -> Option<(Claim, VirtioLayout)> {
     None
 }
 
-/// Réclame la carte, la remet à zéro et la met en service. `None`, avec
-/// la raison au journal : pas de carte.
-fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Card, u16, bool)> {
+/// Réclame la carte, la remet à zéro et la met en service ; `endpoint` est
+/// le point d'appel du pilote, où le second fil lève la notification des
+/// interruptions. `None`, avec la raison au journal : pas de carte.
+fn bring_up(link: &mut ScreenLink<'_>, endpoint: u64) -> Option<(Card, u16, bool)> {
     let (claim, layout) = claim_virtio(link)?;
     let address = claim.address;
     let refuse = |why: &[u8]| {
@@ -469,6 +768,11 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Card, u16, bool)> {
         let _ = handle_close(registers);
         return None;
     };
+    // Une interruption MSI-X, si le gestionnaire en a programmé une ;
+    // virtio n'a pas de vecteur sans MSI-X : la file est alors relue.
+    let vector = (claim.interrupt == Interrupt::MsiX)
+        .then(|| registry::take(link, &claim, What::Interrupt).ok())
+        .flatten();
     let access = ACCESS_READ | ACCESS_WRITE;
     let pages = (claim.registers / PAGE).min(REGISTER_PAGES);
     let Ok(registers) = Region::map(registers, REGISTERS_VA, pages, access) else {
@@ -496,6 +800,16 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Card, u16, bool)> {
         return None;
     };
     let event_index = features.bits() & EVENT_IDX != 0;
+    // Le vecteur annonce les retours de la file de contrôle et les
+    // changements de la configuration ; celle du curseur n'en a pas (le
+    // pilote reprend ses cases à l'envoi suivant). Une carte qui refuse
+    // le vecteur est en faute (virtio : le pilote le dit au périphérique).
+    let msix = vector.is_some();
+    if msix && transport.set_config_vector(&mut common, VECTOR).is_err() {
+        refuse(b"interrupt vector");
+        return None;
+    }
+    let control_vector = if msix { VECTOR } else { NO_VECTOR };
     let mut control_ring = Dma::new(memory, CONTROL_RING_PAGE, 1);
     let mut cursor_ring = Dma::new(memory, CURSOR_RING_PAGE, 1);
     let area = |page: u64| physical.saturating_add(page.saturating_mul(PAGE));
@@ -507,8 +821,11 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Card, u16, bool)> {
                 &mut common,
                 &mut control_ring,
                 physical,
-                CONTROL_RING_PAGE,
-                0,
+                Slot {
+                    index: 0,
+                    ring_page: CONTROL_RING_PAGE,
+                    vector: control_vector,
+                },
                 event_index,
             )
         })
@@ -521,8 +838,11 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Card, u16, bool)> {
                 &mut common,
                 &mut cursor_ring,
                 physical,
-                CURSOR_RING_PAGE,
-                1,
+                Slot {
+                    index: 1,
+                    ring_page: CURSOR_RING_PAGE,
+                    vector: NO_VECTOR,
+                },
                 event_index,
             )
         })
@@ -558,12 +878,18 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Card, u16, bool)> {
         entries: Dma::new(memory, ENTRIES_PAGE, ENTRIES_PAGES),
         entries_address: area(ENTRIES_PAGE),
         dma,
+        manager: link.endpoint,
+        claim,
+        interrupts: false,
         fence: 0,
     };
     if card.transport.driver_ok(&mut card.common).is_err() {
         refuse(b"does not start");
         return None;
     }
+    // Le second fil ne part qu'une fois la carte en marche ; s'il ne part
+    // pas, la file est relue.
+    card.interrupts = msix && vector.is_some_and(|vector| irq::start(vector, endpoint));
     Some((card, address, features.bits() & FEATURE_EDID != 0))
 }
 
@@ -583,25 +909,25 @@ struct Driver {
 impl Driver {
     fn mode(&self) -> Option<(u32, u32)> {
         self.image.as_ref().map(|image| {
-            let mode = image.scanout.mode();
+            let mode = image.flip.shown().mode();
             (mode.width(), mode.height())
         })
     }
 
     /// Montre une image de définition `mode`, à la place de l'ancienne.
-    fn replace(&mut self, mode: Mode) -> Result<(), Fault> {
+    fn replace(&mut self, buffer: &mut Buffer, mode: Mode) -> Result<(), Fault> {
         if let Some(old) = self.image.take() {
             self.card.drop_image(old)?;
         }
-        let image = self.card.show(mode)?;
-        self.damage = image.scanout.damage();
+        let image = self.card.show(buffer, mode)?;
+        self.damage = image.flip.damage();
         Line::new()
             .text(b"gpu: scanout ")
             .decimal(u64::from(mode.width()))
             .text(b"x")
             .decimal(u64::from(mode.height()))
             .text(b" shown, ")
-            .decimal(image.scanout.pages())
+            .decimal(image.flip.pages())
             .text(b" pages pinned")
             .say();
         self.image = Some(image);
@@ -620,38 +946,41 @@ impl Driver {
     }
 
     /// Présente les zones abîmées : rend rectangles et pixels transférés.
+    /// Présente les zones abîmées dans l'image cachée, puis la montre ;
+    /// rend les zones présentées et leurs pixels (celles du client, sans
+    /// le retard de l'image cachée).
     fn present(&mut self) -> Result<(u64, u64), Fault> {
-        let (Some(image), Some(damage)) = (self.image.as_ref(), self.damage.as_mut()) else {
+        let (Some(image), Some(damage)) = (self.image.as_mut(), self.damage.as_mut()) else {
             return Err(Fault::Refused);
         };
-        let scanout = image.scanout;
         let zones = *damage;
-        if let Some(fresh) = scanout.damage() {
-            *damage = fresh;
-        }
-        let mut commands = [Command::GetDisplayInfo; 2 * 16];
-        let mut count = 0_usize;
-        for zone in zones.rects() {
-            for command in scanout.present(zone) {
-                if let Some(slot) = commands.get_mut(count) {
-                    *slot = command;
-                    count = count.saturating_add(1);
-                }
-            }
-        }
-        if count > 0 {
-            self.card.run(commands.get(..count).unwrap_or(&[]), true)?;
+        damage.clear();
+        let mut commands = [Command::GetDisplayInfo; FLIP_COMMANDS];
+        let count = image.flip.present(&zones, SCANOUT, &mut commands);
+        if count > 0
+            && let Err(fault) = self.card.run(commands.get(..count).unwrap_or(&[]), true)
+        {
+            image.flip.forget();
+            return Err(fault);
         }
         Ok((zones.rects().len() as u64, zones.pixels()))
     }
 
-    fn ensure_cursor(&mut self) -> Option<u64> {
+    /// L'image du curseur, faite à la première demande. Refusée (épingle,
+    /// ou commande refusée par la carte) : `None`, rien de gardé. Carte en
+    /// faute (une échéance du lot comprise) : l'erreur, et le processus
+    /// finit ; les commandes peuvent être encore en vol, ni l'image ni la
+    /// zone des entrées ne sont rendues ou réécrites (relecture de la
+    /// 0.36.0, M2).
+    fn ensure_cursor(&mut self, buffer: &mut Buffer) -> Result<Option<u64>, Fault> {
         if self.cursor.is_none() {
             let pages = u64::from(CURSOR_SIDE)
                 .saturating_mul(u64::from(CURSOR_SIDE))
                 .saturating_mul(4)
                 / PAGE;
-            let (pinned, entries) = self.card.pin(pages)?;
+            let Some((pinned, entries)) = self.card.pin(buffer, RANK_CURSOR, pages) else {
+                return Ok(None);
+            };
             let commands = [
                 Command::Create {
                     id: CURSOR_ID,
@@ -664,13 +993,16 @@ impl Driver {
                     entries,
                 },
             ];
-            if self.card.run(&commands, false).is_err() {
-                pinned.release();
-                return None;
+            match self.card.run(&commands, false) {
+                Ok(_) => self.cursor = Some(pinned),
+                Err(Fault::Refused) => {
+                    pinned.release();
+                    return Ok(None);
+                }
+                Err(Fault::Broken) => return Err(Fault::Broken),
             }
-            self.cursor = Some(pinned);
         }
-        self.cursor.as_ref().map(|pinned| pinned.memory)
+        Ok(self.cursor.as_ref().map(|pinned| pinned.memory))
     }
 
     /// Prend la forme de l'image du curseur et le montre (`show`) ou le
@@ -742,7 +1074,7 @@ impl Driver {
 
     /// La carte a-t-elle changé de définition ? Rend la nouvelle, une fois
     /// montrée.
-    fn follow(&mut self) -> Result<Option<(u32, u32)>, Fault> {
+    fn follow(&mut self, buffer: &mut Buffer) -> Result<Option<(u32, u32)>, Fault> {
         if !self.card.display_changed()? {
             return Ok(None);
         }
@@ -753,7 +1085,7 @@ impl Driver {
             return Ok(None);
         }
         say(b"gpu: display changed\n");
-        self.replace(mode)?;
+        self.replace(buffer, mode)?;
         Ok(self.mode())
     }
 }
@@ -799,7 +1131,7 @@ fn serve(
             }
             None => Ok(gpu::status(gpu::STATUS_DEVICE)),
         },
-        Action::GrantCursor(words) => match driver.ensure_cursor() {
+        Action::GrantCursor(words) => match driver.ensure_cursor(buffer)? {
             Some(memory) => Ok(grant(buffer, memory, words)),
             None => Ok(gpu::status(gpu::STATUS_DEVICE)),
         },
@@ -830,12 +1162,15 @@ fn serve(
 }
 
 /// Réclame la carte et montre sa première image ; `None` : pas de carte.
-fn start(buffer: &mut Buffer, manager: u64) -> Option<Driver> {
-    let (mut card, address, edid) = bring_up(&mut ScreenLink {
-        endpoint: manager,
-        buffer,
-        timeout: Some(REGISTRY_TIMEOUT_NS),
-    })?;
+fn start(buffer: &mut Buffer, manager: u64, endpoint: u64) -> Option<Driver> {
+    let (mut card, address, edid) = bring_up(
+        &mut ScreenLink {
+            endpoint: manager,
+            buffer,
+            timeout: Some(REGISTRY_TIMEOUT_NS),
+        },
+        endpoint,
+    )?;
     let line = place(Line::new().text(b"gpu: virtio-gpu at "), address);
     let mode = match card.mode() {
         Ok(Some(mode)) => mode,
@@ -860,6 +1195,11 @@ fn start(buffer: &mut Buffer, manager: u64) -> Option<Driver> {
         }
     }
     line.say();
+    say(if card.interrupts {
+        b"gpu: msi-x interrupts, scanout double buffered\n" as &[u8]
+    } else {
+        b"gpu: no interrupt, queue polled, scanout double buffered\n"
+    });
     let mut driver = Driver {
         card,
         image: None,
@@ -869,15 +1209,43 @@ fn start(buffer: &mut Buffer, manager: u64) -> Option<Driver> {
         hot: (0, 0),
         damage: None,
     };
-    if driver.replace(mode).is_err() {
-        fail(b"first scanout", EXIT_CARD);
+    match driver.replace(buffer, mode) {
+        Ok(()) => Some(driver),
+        // Image refusée avant toute commande (le gestionnaire n'a pas
+        // épinglé, par exemple) : rien n'est créé sur la carte ; le pilote
+        // reste en vie sans image, le compositeur l'apprend.
+        Err(Fault::Refused) => {
+            say(b"gpu: first scanout refused, serving none\n");
+            None
+        }
+        Err(Fault::Broken) => fail(b"first scanout", EXIT_CARD),
     }
-    Some(driver)
+}
+
+/// Suit les changements de définition de la carte signalés par une
+/// interruption : relit, puis relit encore si une interruption a sonné
+/// pendant les lots de la relecture (un second changement).
+fn settle(mut driver: Option<&mut Driver>, server: &mut Server, buffer: &mut Buffer) {
+    if !irq::settle(|| follow(driver.as_deref_mut(), server, buffer)) {
+        say(b"gpu: display keeps changing, left to the next call\n");
+    }
+}
+
+/// Suit un changement de définition de la carte.
+fn follow(driver: Option<&mut Driver>, server: &mut Server, buffer: &mut Buffer) {
+    if let Some(driver) = driver {
+        match driver.follow(buffer) {
+            Ok(Some(mode)) => server.set_mode(Some(mode)),
+            Ok(None) => {}
+            Err(Fault::Refused) => server.set_mode(None),
+            Err(Fault::Broken) => fail(b"card broken", EXIT_CARD),
+        }
+    }
 }
 
 // Le point d'entrée que `basalte-sys` appelle doit garder son nom, et le
-// tampon de messages se prend au mot de départ : ce sont les deux seuls
-// `unsafe` du service.
+// tampon de messages se prend au mot de départ : ce sont, avec le
+// tremplin du fil des interruptions (`irq`), les seuls `unsafe` du service.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "C" fn basalte_main(word: u64, _: u64) -> ! {
@@ -901,7 +1269,10 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         fail(b"no registry capability", EXIT_KERNEL)
     };
 
-    let mut driver = start(&mut buffer, manager);
+    let mut driver = start(&mut buffer, manager, endpoint);
+    // Sur interruption, rien n'est relu à échéance : le pilote dort tant
+    // que personne ne l'appelle et que la carte ne change pas.
+    let interrupts = driver.as_ref().is_some_and(|driver| driver.card.interrupts);
     // Une génération tirée de l'horloge : relancé, le pilote en a une
     // autre, et le compositeur reprend l'image.
     let mut server = Server::new(
@@ -910,6 +1281,8 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     )
     .starting_at(clock_now(0).unwrap_or(1));
     let mut next_check = 0_u64;
+    #[cfg(feature = "essai-reveils")]
+    let mut next_report = clock_now(0).unwrap_or(0).saturating_add(wakes::WINDOW_NS);
     #[cfg(feature = "essai-mort")]
     let mut death = death::Death {
         restarted: basalte_manifest::StartWord::decode(word).restarts != 0,
@@ -920,26 +1293,40 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         // Aucune poignée n'est acceptée.
         buffer.accept(0);
         let now = clock_now(0).unwrap_or(0);
-        if now >= next_check {
+        if !interrupts && now >= next_check {
             next_check = now.saturating_add(EVENTS_NS);
-            if let Some(driver) = driver.as_mut() {
-                match driver.follow() {
-                    Ok(Some(mode)) => server.set_mode(Some(mode)),
-                    Ok(None) => {}
-                    Err(Fault::Refused) => server.set_mode(None),
-                    Err(Fault::Broken) => fail(b"card broken", EXIT_CARD),
-                }
-            }
+            follow(driver.as_mut(), &mut server, &mut buffer);
         }
-        let deadline = if driver.is_some() {
+        let deadline = if driver.is_some() && !interrupts {
             next_check
         } else {
             u64::MAX
         };
+        #[cfg(feature = "essai-reveils")]
+        let deadline = {
+            if now >= next_report {
+                wakes::report();
+                next_report = now.saturating_add(wakes::WINDOW_NS);
+            }
+            deadline.min(next_report)
+        };
         let message = match receive(endpoint, deadline) {
-            Ok(message) if message.info & INFO_NOTIFICATION != 0 => continue,
-            Ok(message) => message,
-            Err(SysError::TimedOut | SysError::WouldBlock) => continue,
+            Ok(message) if message.info & INFO_NOTIFICATION != 0 => {
+                // Le second fil : une interruption hors d'un lot, peut-être
+                // un changement de définition.
+                count(Wake::Interrupt);
+                let _ = irq::take();
+                settle(driver.as_mut(), &mut server, &mut buffer);
+                continue;
+            }
+            Ok(message) => {
+                count(Wake::Call);
+                message
+            }
+            Err(SysError::TimedOut | SysError::WouldBlock) => {
+                count(Wake::Timer);
+                continue;
+            }
             Err(_) => fail(b"receive", EXIT_KERNEL),
         };
         let call = Call::from_info(message.label, message.info, message.words);
@@ -967,6 +1354,14 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         }
         if driver.as_mut().is_some_and(|driver| driver.card.broken()) {
             fail(b"card broken", EXIT_CARD);
+        }
+        // Une interruption arrivée pendant les lots de cet appel n'a pas
+        // réveillé le fil principal : peut-être un changement de
+        // définition. Les retours des lots sonnent aussi (rien ne les
+        // distingue sans relire) : la configuration est relue après tout
+        // appel qui a fait des lots, sans réveil de plus (m-C).
+        if interrupts && irq::take() {
+            settle(driver.as_mut(), &mut server, &mut buffer);
         }
     }
 }

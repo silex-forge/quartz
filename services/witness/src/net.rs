@@ -6,11 +6,13 @@
 //! requête ARP, jusqu'à recevoir la réponse : une trame est partie, une
 //! autre est revenue, à travers le pilote et la carte.
 
-use basalte_sys::{ACCESS_READ, ACCESS_WRITE, clock_now, memory_create, notification_create, wait};
+use basalte_sys::{
+    ACCESS_READ, ACCESS_WRITE, clock_now, handle_close, memory_create, notification_create, wait,
+};
 use quartz_rt::block::BlockLink;
 use quartz_rt::device::{PAGE, Region};
 use quartz_rt::{Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, say};
-use quartz_wire::frames::{Client, RECEIVE_OFFSET, SEND_OFFSET, WINDOW_BYTES};
+use quartz_wire::frames::{Client, Error as FrameError, RECEIVE_OFFSET, SEND_OFFSET, WINDOW_BYTES};
 use quartz_wire::registry::{self, Claim, Error, Interrupt, STATUS_DENIED, What};
 
 use crate::fail;
@@ -101,8 +103,39 @@ pub fn foreign_chip(endpoint: u64, buffer: &mut Buffer) {
     say(b"witness: registry gives no card of another maker\n");
 }
 
+/// Pilotes perdus que le témoin supporte : le scénario `reseau-mort` tue
+/// le pilote une fois, à la première trame.
+const LOSSES: u32 = 1;
+/// Pause avant de rouvrir la carte d'un pilote perdu : le superviseur le
+/// relance.
+const REOPEN_NS: u64 = 500_000_000;
+
+/// Pourquoi un essai de la carte n'a pas abouti.
+enum Lost {
+    /// Le pilote est parti pendant un appel (`reseau-mort`).
+    Driver,
+}
+
 /// Demande l'adresse de la passerelle à travers la carte de `endpoint`.
+/// Un pilote perdu pendant un appel est attendu, puis la carte rouverte :
+/// une fois au plus.
 pub fn check(endpoint: u64, buffer: &mut Buffer) {
+    for _ in 0..=LOSSES {
+        match attempt(endpoint, buffer) {
+            Ok(()) => return,
+            Err(Lost::Driver) => {
+                say(b"witness: network driver lost, opening the card again\n");
+                if let Ok(notification) = notification_create() {
+                    let now = clock_now(0).unwrap_or(0);
+                    let _ = wait(notification, now.saturating_add(REOPEN_NS));
+                }
+            }
+        }
+    }
+    fail(b"network driver lost too often");
+}
+
+fn attempt(endpoint: u64, buffer: &mut Buffer) -> Result<(), Lost> {
     let mut link = BlockLink {
         endpoint,
         buffer,
@@ -130,6 +163,11 @@ pub fn check(endpoint: u64, buffer: &mut Buffer) {
     ) else {
         fail(b"network window not mapped")
     };
+    let lost = |window: Region| {
+        window.unmap();
+        let _ = handle_close(memory);
+        Err(Lost::Driver)
+    };
     if client.attach(&mut link, memory, WINDOW_BYTES).is_err() {
         fail(b"network window refused");
     }
@@ -139,8 +177,13 @@ pub fn check(endpoint: u64, buffer: &mut Buffer) {
     let mut frame = [0_u8; 1514];
     for _ in 0..TRIES {
         let sent = request(mac);
-        if !window.store(SEND_OFFSET, &sent) || client.send(&mut link, 42) != Ok(true) {
+        if !window.store(SEND_OFFSET, &sent) {
             fail(b"network send");
+        }
+        match client.send(&mut link, 42) {
+            Ok(true) => {}
+            Err(FrameError::Link(_)) => return lost(window),
+            _ => fail(b"network send"),
         }
         for _ in 0..POLLS_PER_TRY {
             while let Ok(Some((len, _))) = client.receive(&mut link) {
@@ -154,7 +197,7 @@ pub fn check(endpoint: u64, buffer: &mut Buffer) {
                         gateway,
                     )
                     .say();
-                    return;
+                    return Ok(());
                 }
             }
             let now = clock_now(0).unwrap_or(0);

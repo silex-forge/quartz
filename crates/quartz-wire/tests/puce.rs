@@ -581,6 +581,8 @@ fn fuzz_no_chip_right_gets_a_function_outside_its_list() {
             let slot = match action {
                 Action::Claim { slot, .. } | Action::Take { slot, .. } => slot,
                 Action::Reply(_) => continue,
+                // Aucune poignée jointe : jamais d'épingle.
+                Action::Pin { .. } => panic!("épingle sans poignée jointe"),
             };
             let function = functions[slot];
             if is_chip_right(caller) {

@@ -31,9 +31,10 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORK = ROOT / "target" / "mutants"
 TREE = WORK / "tree"
-# Plafond d'espace d'adressage des tests d'un mutant, et délai.
+# Plafond d'espace d'adressage des tests d'un mutant, et délai, multiplié
+# par `QUARTZ_DELAI_FACTEUR` sur des cœurs lents (2 sur des cœurs à 2,5 GHz).
 ADDRESS_SPACE = 3 << 30
-TIMEOUT_SECONDS = 600
+TIMEOUT_SECONDS = 600 * float(os.environ.get("QUARTZ_DELAI_FACTEUR", "1"))
 
 # (crate, fichier, texte d'origine, texte muté). Le texte d'origine doit
 # apparaître une seule fois dans le fichier.
@@ -312,8 +313,41 @@ MUTANTS = [
     ("quartz-wire", "src/block.rs", '    ) -> Result<Span, Error<L::Error>> {\n        if !self.writable {', '    ) -> Result<Span, Error<L::Error>> {\n        if false {'),
     ("quartz-wire", "src/block.rs", '    pub fn flush<L: Link>(&mut self, link: &mut L) -> Result<(), Error<L::Error>> {\n        if !self.writable {', '    pub fn flush<L: Link>(&mut self, link: &mut L) -> Result<(), Error<L::Error>> {\n        if false {'),
     ("quartz-wire", "src/block.rs", '|| !bytes.is_multiple_of(PAGE) {', '{'),
-    ("quartz-wire", "src/registry.rs", "if call.label != LABEL || call.bytes != 0 || call.handles != 0 {", "if call.label != LABEL || call.bytes != 0 {"),
-    ("quartz-wire", "src/registry.rs", "if call.label != LABEL || call.bytes != 0 || call.handles != 0 {", "if call.bytes != 0 || call.handles != 0 {"),
+    ("quartz-wire", "src/registry.rs", "if call.label != LABEL || call.bytes != 0 || call.handles != lends {", "if call.label != LABEL || call.bytes != 0 {"),
+    ("quartz-wire", "src/registry.rs", "if call.label != LABEL || call.bytes != 0 || call.handles != lends {", "if call.bytes != 0 || call.handles != lends {"),
+    ("quartz-wire", "src/registry.rs", "if call.label != LABEL || call.bytes != 0 || call.handles != lends {", "if call.label != LABEL || call.bytes != 0 || call.handles > 1 {"),
+    # --- quartz-wire, épingles (0.36.0)
+    ("quartz-wire", "src/registry.rs", ".filter(|_| rank < PINS)", ".filter(|_| rank <= PINS)"),
+    ("quartz-wire", "src/registry.rs", "([STATUS_OK, said, 0, 0], None) if said == bytes => Ok(()),", "([STATUS_OK, _, 0, 0], None) => Ok(()),"),
+    ("quartz-wire", "src/registry.rs", "([STATUS_OK, said, 0, 0], None) if said == bytes => Ok(()),\n        (_, Some(granted)) => {\n            link.discard(granted.handle);", "([STATUS_OK, said, 0, 0], None) if said == bytes => Ok(()),\n        (_, Some(granted)) => {\n            let _ = granted;"),
+    # --- quartz-wire, épingles bornées (relecture de la 0.36.0, M1)
+    ("quartz-wire", "src/registry.rs", ".filter(|_| pins)", ""),
+    ("quartz-wire", "src/registry.rs", "PIN_CLASSES.contains(&class)", "class != 0"),
+    ("quartz-wire", "src/registry.rs", "(true, count) => (count as u64).saturating_add(1),", "(true, count) => count as u64,"),
+    ("quartz-wire", "src/registry.rs", "is_some_and(|known| known.contains(&slice))", "is_some_and(|known| known.last() == Some(&slice))"),
+    ("quartz-wire", "src/registry.rs", "        let frame = frame.ok()?;", "        let Ok(frame) = frame else { continue };"),
+    ("quartz-wire", "src/registry.rs", "            if count.saturating_add(1) >= CAP {", "            if count.saturating_add(1) > CAP {"),
+    ("quartz-wire", "src/registry.rs", "const SHIFTS: [u32; 3] = [21, 30, 39];", "const SHIFTS: [u32; 3] = [22, 30, 39];"),
+    ("quartz-wire", "src/registry.rs", "Some(total) => total <= PIN_TABLES_MAX,", "Some(total) => total < PIN_TABLES_MAX,"),
+    ("quartz-wire", "src/registry.rs", "            None => false,\n        }", "            None => true,\n        }"),
+    # --- quartz-virtio-gpu, double tampon (0.36.0)
+    ("quartz-virtio-gpu", "src/flip.rs", "        let hidden = self.image(self.hidden_rank());", "        let hidden = self.shown();"),
+    ("quartz-virtio-gpu", "src/flip.rs", "        let mut copies = self.behind;", "        let mut copies = *zones;"),
+    ("quartz-virtio-gpu", "src/flip.rs", "        self.shown = self.hidden_rank();\n        self.behind = *zones;", "        self.behind = *zones;"),
+    ("quartz-virtio-gpu", "src/flip.rs", "        self.shown = self.hidden_rank();\n        self.whole = 2;", "        self.whole = 2;"),
+    ("quartz-virtio-gpu", "src/flip.rs", "        self.unsure = true;", "        self.unsure = false;"),
+    ("quartz-virtio-gpu", "src/flip.rs", "            self.unsure = false;\n            put(self.shown().show(scanout));", "            self.unsure = false;"),
+    ("quartz-virtio-gpu", "src/flip.rs", "        self.behind = *zones;", ""),
+    ("quartz-virtio-gpu", "src/flip.rs", "        if zones.is_empty() {\n            return 0;", "        if false {\n            return 0;"),
+    ("quartz-virtio-gpu", "src/flip.rs", "        self.whole = 2;", "        self.whole = 0;"),
+    ("quartz-virtio-gpu", "src/flip.rs", "        if first == second {\n            return None;", "        if false {\n            return None;"),
+    # --- quartz-virtio-gpu, sonnette (relecture de la 0.36.0, m1)
+    ("quartz-virtio-gpu", "src/doorbell.rs", "        !self.busy.load(Ordering::SeqCst)", "        true"),
+    ("quartz-virtio-gpu", "src/doorbell.rs", "        self.pending.store(true, Ordering::SeqCst);\n        !self.busy", "        !self.busy"),
+    ("quartz-virtio-gpu", "src/doorbell.rs", "        self.busy.store(false, Ordering::SeqCst);", ""),
+    ("quartz-virtio-gpu", "src/doorbell.rs", "        self.pending.swap(false, Ordering::SeqCst)", "        self.pending.load(Ordering::SeqCst)"),
+    ("quartz-virtio-gpu", "src/doorbell.rs", "            if !self.take() {\n                return true;", "            if true {\n                return true;"),
+    ("quartz-virtio-gpu", "src/doorbell.rs", "        self.pending.store(true, Ordering::SeqCst);\n        false", "        false"),
     ("quartz-wire", "src/registry.rs", "            let mine = entry.ready\n                && entry.owner == right.label()\n                && right.admits(&self.chips, &entry.function);", "            let mine = entry.ready;"),
     ("quartz-wire", "src/registry.rs", "            let mine = entry.ready\n                && entry.owner == right.label()\n                && right.admits(&self.chips, &entry.function);", "            let mine = entry.owner == right.label()\n                && right.admits(&self.chips, &entry.function);"),
     ("quartz-wire", "src/registry.rs", "            let mine = entry.ready\n                && entry.owner == right.label()\n                && right.admits(&self.chips, &entry.function);", "            let mine = entry.ready\n                && right.admits(&self.chips, &entry.function);"),
@@ -574,7 +608,9 @@ def main() -> int:
     only = sys.argv[1:]
     copy_tree()
     failures = []
+    late = []
     played = 0
+    killed_count = 0
     for crate, relative, old, new in MUTANTS:
         if only and crate not in only:
             continue
@@ -597,15 +633,23 @@ def main() -> int:
                 print(f"{verdict} {label}", flush=True)
                 failures.append(label)
                 continue
-            # Un mutant dont les essais ne finissent pas est vu : le délai
-            # le tue.
-            killed = cargo(["test", "-q", "-p", crate], limited=True) != 0
+            tested = cargo(["test", "-q", "-p", crate], limited=True)
         finally:
             path.write_text(text)
+        # Un mutant dont les essais ne finissent pas dans le délai n'est pas
+        # compté tué : il est dit à part (une boucle sans fin, ou un hôte
+        # trop lent), et ne fait pas échouer la porte.
+        if tested is None:
+            print("DÉLAI DÉPASSÉ " + label, flush=True)
+            late.append(label)
+            continue
+        killed = tested != 0
+        killed_count += killed
         print(("tué          " if killed else "SURVIT       ") + label, flush=True)
         if not killed:
             failures.append(label)
-    print(f"{played} mutants joués, {len(failures)} en défaut")
+    print(f"{played} mutants joués, {killed_count} tués, "
+          f"{len(late)} en délai dépassé (non comptés tués), {len(failures)} en défaut")
     return 1 if failures or played == 0 else 0
 
 

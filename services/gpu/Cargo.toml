@@ -26,6 +26,9 @@ quartz-wire = { path = "../../crates/quartz-wire" }
 [features]
 # Mort sur commande, pour le scénario de relance `gpu-mort` : jamais livré.
 essai-mort = []
+# Réveils comptés par cause et dits toutes les dix secondes, pour le
+# scénario `gpu-repos` : jamais livré.
+essai-reveils = []
 
 [lints]
 workspace = true

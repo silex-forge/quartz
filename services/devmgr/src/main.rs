@@ -35,8 +35,9 @@ use basalte_acpi::PhysicalMemory;
 use basalte_acpi::enumerate::CopyView;
 use basalte_manifest::Cap;
 use basalte_sys::{
-    CACHE_UNCACHED, Rights, handle_close, handle_info, interrupt_create, interrupt_msi_message,
-    memory_derive, message_info, process_exit, receive, reply,
+    CACHE_UNCACHED, ObjectType, Rights, handle_close, handle_info, interrupt_create,
+    interrupt_msi_message, memory_derive, memory_pin, memory_pin_page, message_info, process_exit,
+    receive, reply,
 };
 use quartz_pci::{Address, Bar, BarKind, ConfigAccess, Function, inspect, scan};
 use quartz_rt::device::{Config, Functions, PAGE, Sealed, Tables, attach, device, ecam};
@@ -44,8 +45,8 @@ use quartz_rt::{Buffer, Line, place, rights, say};
 use quartz_virtio::transport::locate;
 use quartz_wire::chips::{self, Chips};
 use quartz_wire::registry::{
-    self, Action, FUNCTIONS, Interrupt, LABEL, REGISTERS_MAX, Region, Registry, STATUS_DEVICE,
-    VirtioLayout, What, granted, status,
+    self, Action, FUNCTIONS, Interrupt, LABEL, PIN_PAGES_MAX, PIN_TABLES_MAX, PINS, REGISTERS_MAX,
+    Region, Registry, STATUS_DEVICE, VirtioLayout, What, granted, pin_fits, pin_tables, status,
 };
 use quartz_wire::{Call, Words};
 
@@ -53,6 +54,18 @@ use quartz_wire::{Call, Words};
 /// sont projetées.
 /// Vendeur PCI des périphériques virtio.
 const VIRTIO_VENDOR: u16 = 0x1AF4;
+/// Épingles gardées par fonction, une par rang (`PINS` du protocole).
+const PIN_SLOTS: usize = 2;
+const _: () = assert!(PIN_SLOTS as u64 == PINS);
+/// Tables de l'IOMMU tenues pour déjà prises par les épingles :
+/// aucune, sauf pour le scénario `gpu-tables`, qui n'en laisse que 4.
+const TRIAL_RESERVE: u64 = if cfg!(feature = "essai-tables") {
+    PIN_TABLES_MAX - 4
+} else {
+    0
+};
+/// La borne du protocole est celle d'une épingle de Basalte.
+const _: () = assert!(PIN_PAGES_MAX == basalte_sys::PIN_PAGES_MAX);
 const TABLES_VA: u64 = 344 << 30;
 const CONFIG_VA: u64 = 345 << 30;
 const MSIX_VA: u64 = 346 << 30;
@@ -116,6 +129,109 @@ struct Device {
     address: u16,
     /// L'interruption créée pour le pilote, pas encore prise.
     interrupt: Option<u64>,
+    /// Les mémoires du pilote épinglées pour elle (`OP_PIN`), une par
+    /// rang, avec les tables de l'IOMMU qu'elles peuvent coûter au plus
+    /// ([`pin_tables`]) : le gestionnaire les a payées et les rend à la
+    /// réclamation suivante.
+    pins: [Option<(u64, u64)>; PIN_SLOTS],
+}
+
+/// Rend ce que le gestionnaire tenait encore d'une réclamation d'avant :
+/// l'interruption jamais prise, les épingles.
+fn forget(previous: Device) {
+    for handle in previous
+        .pins
+        .into_iter()
+        .map(|kept| kept.map(|(pin, _)| pin))
+        .chain([previous.interrupt])
+        .flatten()
+    {
+        let _ = handle_close(handle);
+    }
+}
+
+/// Épingle la mémoire `lent`, prêtée par le pilote de `device` en lecture,
+/// l'ouvre à la seule fonction dans l'IOMMU (les tables sont débitées au
+/// gestionnaire, qui paie déjà le domaine), la garde au rang `rank` et
+/// rend sa taille. L'épingle qui était à ce rang est rendue d'abord, même
+/// si la nouvelle est refusée : ses tables ne comptent plus. `held` : les
+/// tables que coûtent au plus toutes les autres épingles gardées ; la
+/// nouvelle est refusée si elle passe [`PIN_TABLES_MAX`] avec elles
+/// (relecture de la 0.36.0, M1). Une épingle ne se transmet pas
+/// (Basalte) : le pilote épingle la même mémoire de son côté pour en lire
+/// les adresses. `lent` est toujours fermée.
+fn lend(roots: &Roots, device: &mut Device, rank: usize, lent: u64, held: u64) -> Option<u64> {
+    if let Some((old, _)) = device.pins.get_mut(rank).and_then(Option::take) {
+        let _ = handle_close(old);
+    }
+    let info = handle_info(lent, 0).ok();
+    let bytes = info
+        .filter(|info| info.word & 0xFF == ObjectType::Memory as u64)
+        .map_or(0, |info| info.bytes);
+    let pages = bytes / PAGE;
+    let pinned = if pages == 0 || pages > PIN_PAGES_MAX {
+        None
+    } else {
+        memory_pin(roots.arena, lent).ok()
+    };
+    let _ = handle_close(lent);
+    let Some(pin) = pinned else {
+        lent_line(device.address, pages, b" refused");
+        return None;
+    };
+    // Les trames, lues avant d'ouvrir quoi que ce soit : une trame
+    // illisible fait refuser l'épingle.
+    let Some(tables) = pin_tables((0..pages).map(|page| memory_pin_page(pin, page))) else {
+        lent_line(device.address, pages, b" refused, a frame unreadable");
+        let _ = handle_close(pin);
+        return None;
+    };
+    if !pin_fits(held, tables) {
+        // Au-delà de la borne, le compte s'est arrêté (`pin_tables`).
+        let line = place(Line::new().text(b"devmgr: "), device.address)
+            .text(b" lent memory of ")
+            .decimal(pages)
+            .text(b" pages refused, ");
+        let line = if tables > PIN_TABLES_MAX {
+            line.text(b"more than ")
+                .decimal(PIN_TABLES_MAX)
+                .text(b" IOMMU tables, ")
+        } else {
+            line.decimal(tables).text(b" IOMMU tables at most, ")
+        };
+        line.decimal(PIN_TABLES_MAX.saturating_sub(held))
+            .text(b" left")
+            .say();
+        let _ = handle_close(pin);
+        return None;
+    }
+    if attach(roots.device, device.config, pin).is_err() {
+        lent_line(device.address, pages, b" NOT attached, refused");
+        let _ = handle_close(pin);
+        return None;
+    }
+    if let Some(kept) = device.pins.get_mut(rank) {
+        *kept = Some((pin, tables));
+    }
+    place(Line::new().text(b"devmgr: "), device.address)
+        .text(b" lent memory of ")
+        .decimal(pages)
+        .text(b" pages pinned and attached, ")
+        .decimal(tables)
+        .text(b" IOMMU tables at most")
+        .say();
+    Some(pages.saturating_mul(PAGE))
+}
+
+/// Dit au journal une mémoire prêtée par un pilote :
+/// `devmgr: 00:03.0 lent memory of 1000 pages pinned and attached`.
+fn lent_line(address: u16, pages: u64, outcome: &[u8]) {
+    place(Line::new().text(b"devmgr: "), address)
+        .text(b" lent memory of ")
+        .decimal(pages)
+        .text(b" pages")
+        .text(outcome)
+        .say();
 }
 
 /// Dit au journal la mémoire DMA ouverte (ou refusée) à une fonction :
@@ -223,9 +339,10 @@ fn bring_up(
             .text(b")")
             .say();
     };
-    // L'interruption d'une réclamation d'avant, jamais prise : rendue.
-    if let Some(stale) = previous.and_then(|device| device.interrupt) {
-        let _ = handle_close(stale);
+    // L'interruption d'une réclamation d'avant, jamais prise, et ses
+    // épingles : rendues.
+    if let Some(previous) = previous {
+        forget(previous);
     }
     let [bus, low] = address.to_be_bytes();
     let place = Address::new(bus, low >> 3, low & 7)?;
@@ -272,6 +389,7 @@ fn bring_up(
         config: config_base,
         address,
         interrupt: interrupt.map(|(irq, _)| irq),
+        pins: [None; PIN_SLOTS],
     };
     Some((
         device,
@@ -469,21 +587,32 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     trial::mute();
 
     loop {
+        // Une poignée au plus est acceptée par message : la mémoire prêtée
+        // à « épingler ».
+        buffer.accept(1);
         let Ok(message) = receive(endpoint, u64::MAX) else {
             fail(b"receive")
         };
         let call = Call::from_info(message.label, message.info, message.words);
-        if call.handles > 0 {
-            let _ = handle_close(buffer.received());
-        }
+        // La mémoire jointe à « épingler » ; à toute autre demande, une
+        // poignée jointe est fermée aussitôt.
+        let mut lent = (call.handles > 0).then(|| buffer.received());
         #[cfg(feature = "essai-mort")]
         trial::die();
-        match registry.decide(&call) {
+        let action = registry.decide(&call);
+        if !matches!(action, Action::Pin { .. })
+            && let Some(handle) = lent.take()
+        {
+            let _ = handle_close(handle);
+        }
+        match action {
             Action::Reply(words) => {
                 let _ = answer(0, words);
             }
             Action::Claim { slot, address } => {
-                let previous = devices.get(slot).copied().flatten();
+                // Sortie de sa place : si la mise en service échoue, rien de
+                // ce qu'elle tenait n'est rendu deux fois.
+                let previous = devices.get_mut(slot).and_then(Option::take);
                 let brought = functions
                     .as_mut()
                     .and_then(|functions| bring_up(&roots, functions, address, previous));
@@ -518,6 +647,31 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                     _ => registry.failed(slot),
                 };
                 let _ = answer(0, words);
+            }
+            Action::Pin { slot, rank, .. } => {
+                // Les tables de toutes les autres épingles gardées, toutes
+                // fonctions confondues.
+                let held = devices
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(at, device)| {
+                        device.iter().flat_map(move |device| {
+                            device.pins.iter().enumerate().filter_map(move |(r, kept)| {
+                                kept.filter(|_| (at, r) != (slot, rank)).map(|(_, t)| t)
+                            })
+                        })
+                    })
+                    .fold(TRIAL_RESERVE, u64::saturating_add);
+                let device = devices.get_mut(slot).and_then(Option::as_mut);
+                let given = match (device, lent.take()) {
+                    (Some(device), Some(lent)) => lend(&roots, device, rank, lent, held),
+                    (None, Some(lent)) => {
+                        let _ = handle_close(lent);
+                        None
+                    }
+                    _ => None,
+                };
+                let _ = answer(0, given.map_or(status(STATUS_DEVICE), granted));
             }
             Action::Take {
                 slot,

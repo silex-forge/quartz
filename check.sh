@@ -87,6 +87,21 @@ no_third_party() {
     echo "aucune dépendance tierce : $packages crates, toutes locales"
 }
 
+# Dépendances git : `dependances.toml` dit exactement ce que les
+# `Cargo.toml`, `Cargo.lock` et `*.rev` épinglent (SHA complets, licences),
+# relu par l'outil de Grès, construit à la révision ci-dessous dans
+# target/outils (une fois ; la CI le construit à chaque passe).
+GRES_OUTIL_REV=b50220c4b9cc7c213e6d5a06946e8f7fd68ab227
+dependencies() {
+    local tool=target/outils/bin/gres-dependances
+    if [[ ! -x "$tool" || "$(cat target/outils/rev 2>/dev/null)" != "$GRES_OUTIL_REV" ]]; then
+        cargo install --quiet --locked --git https://github.com/silex-forge/gres \
+            --rev "$GRES_OUTIL_REV" gres-dependances --root target/outils
+        echo "$GRES_OUTIL_REV" > target/outils/rev
+    fi
+    "$tool" verifier --depot .
+}
+
 # Rien de personnel dans les fichiers du dépôt (suivis, ou à suivre) : ni
 # chemin de machine, ni adresse électronique.
 nothing_personal() {
@@ -118,9 +133,12 @@ services() {
     for features in "" quartz-ps2d/essai-mort quartz-xhcid/essai-mort \
         quartz-nvmed/essai-mort quartz-nvmed/ecriture quartz-witness/ecriture \
         quartz-witness/partition quartz-witness/reseau quartz-witness/gpu quartz-gpud/essai-mort \
+        "quartz-witness/gpu quartz-gpud/essai-reveils" \
+        "quartz-witness/reseau quartz-netd/essai-mort" \
         "quartz-nvmed/ecriture quartz-nvmed/essai-lent" quartz-nvmed/essai-muet \
         "quartz-devmgr/essai-muet quartz-witness/sans-gestionnaire" \
-        "quartz-devmgr/essai-mort quartz-witness/sans-gestionnaire"; do
+        "quartz-devmgr/essai-mort quartz-witness/sans-gestionnaire" \
+        "quartz-devmgr/essai-tables quartz-witness/gpu"; do
         CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
             --locked -p quartz-rt -p quartz-ps2d -p quartz-fbd -p quartz-inventory \
             -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-netd -p quartz-gpud -p quartz-diskd -p quartz-partd -p quartz-witness -p quartz-victim -p quartz-wifid \
@@ -209,6 +227,9 @@ if [[ "$mode" != --miri-only ]]; then
             fail "$library ne verrouille pas unsafe_code"
         cargo build -p "$library" --target x86_64-unknown-none --locked
     done
+
+    step "dépendances git (gres-dependances verifier)"
+    dependencies
 
     step "aucune dépendance tierce"
     no_third_party
