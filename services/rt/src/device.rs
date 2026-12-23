@@ -8,6 +8,7 @@
 
 use basalte_acpi::PhysicalMemory;
 use basalte_acpi::enumerate::CopyView;
+use basalte_manifest::start::Grant;
 use basalte_sys::{
     ACCESS_READ, ACCESS_WRITE, CACHE_UNCACHED, Error, INIT_SELF, Rights, handle_close, handle_info,
     memory_attach, memory_derive, memory_map, memory_unmap,
@@ -282,29 +283,47 @@ pub struct Sealed {
 }
 
 impl Sealed {
-    /// Projette toute la mémoire `handle` à `va` ; `None` si le noyau
-    /// refuse.
-    #[must_use]
-    pub fn map(handle: u64, va: u64) -> Option<Self> {
-        let info = handle_info(handle, 0).ok()?;
-        let bytes = usize::try_from(info.bytes).ok()?;
-        Region::map(handle, va, info.bytes / PAGE, ACCESS_READ).ok()?;
-        Some(Self { va, bytes })
+    /// Projette toute la mémoire `handle` à `va` ; l'erreur du noyau s'il
+    /// refuse, pour que l'appelant la dise.
+    pub fn map(handle: u64, va: u64) -> Result<Self, Error> {
+        let info = handle_info(handle, 0)?;
+        let bytes = usize::try_from(info.bytes).map_err(|_| Error::InvalidArgument)?;
+        Region::map(handle, va, info.bytes / PAGE, ACCESS_READ)?;
+        Ok(Self { va, bytes })
     }
 
     /// Projette à `va` l'entrée de l'image de démarrage que donne
-    /// `boot-entry:` : `bytes` octets exactement (la longueur du bloc de
-    /// départ), sur les seules pages de cette entrée. `None` si `bytes`
-    /// est nul, si la mémoire est plus courte, ou si le noyau refuse.
-    #[must_use]
-    pub fn map_entry(handle: u64, va: u64, bytes: u32) -> Option<Self> {
-        let info = handle_info(handle, 0).ok()?;
-        let pages = crate::entry::pages(u64::from(bytes), info.bytes)?;
-        Region::map(handle, va, pages, ACCESS_READ).ok()?;
-        Some(Self {
+    /// `boot-entry:` (`grant`, tirée du bloc de départ) : `bytes` octets
+    /// exactement (la longueur du bloc de départ), sur les seules pages de
+    /// cette entrée.
+    ///
+    /// `Ok(None)` : pas d'entrée à projeter, et c'est un état normal
+    /// (capacité retirée du manifeste, entrée absente de cette image, ou
+    /// vide). `Err` : l'entrée est là, mais elle ment sur sa longueur ou le
+    /// noyau refuse de la projeter (quota trop court pour ses tables de
+    /// pages, par exemple) ; l'appelant le dit, jamais comme une entrée
+    /// absente (0.39.0 : un manque de mémoire passait pour « pas de
+    /// micrologiciel »).
+    pub fn map_entry(grant: Option<Grant>, va: u64) -> Result<Option<Self>, EntryRefused> {
+        let Some(Grant {
+            handle: Some(handle),
+            bytes,
+            ..
+        }) = grant
+        else {
+            return Ok(None);
+        };
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let handle = u64::from(handle);
+        let info = handle_info(handle, 0).map_err(EntryRefused::Kernel)?;
+        let pages = crate::entry::pages(u64::from(bytes), info.bytes).ok_or(EntryRefused::Lying)?;
+        Region::map(handle, va, pages, ACCESS_READ).map_err(EntryRefused::Kernel)?;
+        Ok(Some(Self {
             va,
-            bytes: usize::try_from(bytes).ok()?,
-        })
+            bytes: usize::try_from(bytes).map_err(|_| EntryRefused::Lying)?,
+        }))
     }
 
     /// Les octets projetés.
@@ -326,15 +345,36 @@ impl Sealed {
     }
 }
 
+/// Pourquoi une entrée de l'image de démarrage donnée n'est pas projetée
+/// ([`Sealed::map_entry`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryRefused {
+    /// Plus longue que la mémoire qui la porte : un bloc de départ qui
+    /// mentirait.
+    Lying,
+    /// Le noyau refuse de la décrire ou de la projeter.
+    Kernel(Error),
+}
+
+impl EntryRefused {
+    /// La raison, pour le journal.
+    #[must_use]
+    pub const fn why(self) -> &'static [u8] {
+        match self {
+            Self::Lying => b"longer than its memory",
+            Self::Kernel(error) => crate::kernel_why(error),
+        }
+    }
+}
+
 /// La copie des tables ACPI (`caps = [acpi]`), projetée en lecture.
 #[derive(Debug)]
 pub struct Tables(Sealed);
 
 impl Tables {
-    /// Projette la copie de la poignée `handle` à `va` ; `None` si le
-    /// noyau refuse.
-    #[must_use]
-    pub fn map(handle: u64, va: u64) -> Option<Self> {
+    /// Projette la copie de la poignée `handle` à `va` ; l'erreur du
+    /// noyau s'il refuse.
+    pub fn map(handle: u64, va: u64) -> Result<Self, Error> {
         Sealed::map(handle, va).map(Self)
     }
 

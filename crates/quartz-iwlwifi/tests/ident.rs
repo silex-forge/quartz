@@ -325,3 +325,21 @@ fn mac_and_radio_types_read_only_the_bits_linux_reads() {
     card.csr.insert(CSR_HW_RF_ID, 0x0F00_0000);
     assert_eq!(ident::identify(&mut card).unwrap().rf_type(), 0x10D);
 }
+
+#[test]
+fn a_card_that_never_says_its_bus_mastering_stopped_is_not_given_back() {
+    // Linux ne fait que l'écrire au journal (`iwl_pcie_apm_stop_master`) et
+    // remet la carte à zéro quand même ; ici aussi, mais le départ n'est
+    // pas confirmé : le pilote garde sa part DMA (0.39.0, relecture du
+    // correctif, n3).
+    let mut card = Card::ax211();
+    ident::identify(&mut card).unwrap();
+    card.master_stuck = true;
+    card.csr_writes.clear();
+    assert_eq!(ident::leave(&mut card).err(), Some(Error::Master));
+    assert!(card.wrote(CSR_RESET, RESET_SW_RESET));
+    assert_eq!(card.reg(CSR_GP_CNTRL) & GP_CNTRL_INIT_DONE, 0);
+    // Une carte qui le dit : rendue.
+    card.master_stuck = false;
+    assert!(ident::leave(&mut card).is_ok());
+}

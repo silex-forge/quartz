@@ -21,7 +21,11 @@
 //!   hostile, et en tirer l'IML et les sections ;
 //! - [`boot`] (jalon J2) : poser en mémoire DMA le contexte de démarrage,
 //!   l'IML et les sections, lancer la carte et attendre son ALIVE
-//!   (`iwl_trans_pcie_gen2_start_fw`, contexte v2).
+//!   (`iwl_trans_pcie_gen2_start_fw`, contexte v2) ;
+//! - [`hcmd`] et [`nvm`] (jalon J3, commencé) : commandes vers le
+//!   micrologiciel, paquets qu'il rend lus comme hostiles, adresse MAC ;
+//! - [`pnvm`] : le fichier PNVM, hostile, la partie qui va à la carte et
+//!   ce qu'elle demande de la part DMA ([`init`] la pose).
 //!
 //! La carte est tenue pour **hostile** : toute attente est bornée, un
 //! registre tout à un dit qu'il n'y a plus de carte, et ce qu'elle écrit
@@ -31,7 +35,11 @@
 
 pub mod boot;
 pub mod csr;
+pub mod hcmd;
 pub mod ident;
+pub mod init;
+pub mod nvm;
+pub mod pnvm;
 pub mod ucode;
 
 /// Fabricant Intel.
@@ -86,4 +94,16 @@ pub enum Error {
     Memory,
     /// La carte a rendu un ALIVE mal formé, ou autre chose qu'un ALIVE.
     Firmware,
+    /// La carte n'a pas dit sa maîtrise du bus arrêtée : elle peut encore
+    /// écrire en mémoire (départ non confirmé, [`ident::leave`]).
+    Master,
+    /// Le SKU de l'ALIVE demande un PNVM et aucun ne lui est donné, ou
+    /// celui donné n'est pas le sien.
+    Pnvm,
+    /// La partie du PNVM donnée ne tient pas dans les pages réservées en
+    /// fin de part (relecture de f4da7ed, q3).
+    PnvmReserve,
+    /// Le micrologiciel prend le PNVM d'un bloc et la partie donnée n'a pas
+    /// exactement deux morceaux (`UNFRAGMENTED_PNVM_PAYLOADS_NUMBER`, q3).
+    PnvmPieces,
 }

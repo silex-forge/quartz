@@ -29,6 +29,11 @@
 # retirée de la copie du manifeste et le pilote écrit « no firmware in the
 # boot image ».
 #
+# QUARTZ_IWL_PNVM=<fichier> pose de même le PNVM de l'AX211
+# (iwlwifi-ma-b0-gf-a0.pnvm, décompressé, ou .zst) comme entrée `iwl_pnvm`,
+# lue par `boot-entry:iwl_pnvm` ; sans lui, la capacité est retirée et le
+# pilote écrit « no PNVM in the boot image ». Jamais copié dans le dépôt.
+#
 # Commande lourde : sur une machine partagée, à lancer sous un plafond de
 # mémoire.
 set -euo pipefail
@@ -75,6 +80,15 @@ if [[ -n "${QUARTZ_IWL_FW:-}" ]]; then
     *) firmware+=("data:iwl_ucode=$QUARTZ_IWL_FW") ;;
     esac
 fi
+if [[ -n "${QUARTZ_IWL_PNVM:-}" ]]; then
+    case "$QUARTZ_IWL_PNVM" in
+    *.zst)
+        zstd -dqf "$QUARTZ_IWL_PNVM" -o "$work/iwl_pnvm.bin"
+        firmware+=("data:iwl_pnvm=$work/iwl_pnvm.bin")
+        ;;
+    *) firmware+=("data:iwl_pnvm=$QUARTZ_IWL_PNVM") ;;
+    esac
+fi
 # Chaque capacité `boot-entry:` d'un micrologiciel absent est retirée.
 # QUARTZ_IWL_LEURRE=1 (scénario `wifi-intel-leurre` seulement) : la table
 # des puces donne le droit de l'AX211 (0x03028000) au commutateur rocker de
@@ -92,7 +106,18 @@ if [[ "${QUARTZ_IWL_LEURRE:-}" == 1 ]]; then
 fi
 drop=()
 [[ -n "${QUARTZ_WIFI_FW:-}" ]] || drop+=(-e 's/, boot-entry:rtw8851b_fw\]/]/')
-[[ -n "${QUARTZ_IWL_FW:-}" ]] || drop+=(-e 's/, boot-entry:iwl_ucode\]/]/')
+[[ -n "${QUARTZ_IWL_PNVM:-}" ]] || drop+=(-e 's/, boot-entry:iwl_pnvm\]/]/')
+[[ -n "${QUARTZ_IWL_FW:-}" ]] || drop+=(-e 's/, boot-entry:iwl_ucode\([],]\)/\1/')
+# QUARTZ_IWL_QUOTA=<quota> (scénarios `wifi-intel-quota*` et mesures seulement) : le
+# quota du pilote d'Intel, à la place de celui du manifeste, pour essayer
+# un manque de mémoire au départ. Jamais dans une image livrée.
+if [[ -n "${QUARTZ_IWL_QUOTA:-}" ]]; then
+    [[ "$QUARTZ_IWL_QUOTA" =~ ^[0-9]+K$ ]] || {
+        echo "QUARTZ_IWL_QUOTA : attendu <n>K, pas « $QUARTZ_IWL_QUOTA »" >&2
+        exit 1
+    }
+    drop+=(-e "/^\[iwl\]/,/^restart/ s/^quota = .*/quota = $QUARTZ_IWL_QUOTA/")
+fi
 if [[ ${#drop[@]} -gt 0 ]]; then
     sed "${drop[@]}" "$manifest" >"$work/manifeste.silex"
     manifest="$work/manifeste.silex"

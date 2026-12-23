@@ -113,6 +113,15 @@ pub const OP_LIST: u64 = 4;
 /// Demande : épingler pour la fonction réclamée une mémoire du pilote,
 /// jointe (0.36.0).
 pub const OP_PIN: u64 = 5;
+/// Demande : couper la maîtrise du bus de la fonction réclamée (0.39.0).
+/// Le pilote dont la carte n'a pas confirmé son arrêt ne rend pas sa part
+/// DMA (en sortant) avant cet accord. Une carte défaillante mais honnête
+/// ne peut alors plus écrire dans la mémoire ; une carte hostile peut
+/// ignorer le bit et dire « coupé » à sa relecture, qu'elle sert elle-même :
+/// contre elle, la barrière est l'IOMMU, dont Basalte détache la part à la
+/// sortie du pilote (relecture de b054d21, p2). Le gestionnaire la rouvre
+/// à la prochaine réclamation.
+pub const OP_QUIESCE: u64 = 6;
 /// Mémoires qu'un pilote fait épingler pour une fonction, au plus : une
 /// par rang, de 0 à `PINS - 1` (l'image de balayage, celle du curseur).
 pub const PINS: u64 = 2;
@@ -515,6 +524,16 @@ pub enum Action {
         /// Pages de sa part de l'arène DMA.
         pages: u32,
     },
+    /// Couper la maîtrise du bus de la fonction de la place `slot` (bit 2
+    /// du registre de commande), la relire coupée, puis répondre
+    /// `[STATUS_OK, 0, 0, 0]`, ou [`status`] ([`STATUS_DEVICE`]) si elle
+    /// reste ouverte.
+    Quiesce {
+        /// La place.
+        slot: usize,
+        /// Adresse PCI de la fonction.
+        address: u16,
+    },
     /// Épingler la mémoire jointe pour la fonction de la place `slot`,
     /// l'ouvrir à elle seule (IOMMU) et la garder au rang `rank` (celle
     /// qui y était est rendue) : répondre [`granted`] avec sa taille, sans
@@ -675,6 +694,13 @@ impl Registry {
                         .map_or_else(|| refuse(STATUS_NONE), Action::Reply),
                 }
             }
+            [OP_QUIESCE, address, 0, 0] => match self.held(right, address) {
+                None => refuse(STATUS_DENIED),
+                Some((slot, entry)) => Action::Quiesce {
+                    slot,
+                    address: entry.function.address,
+                },
+            },
             [OP_PIN, address, rank, 0] => {
                 let Some(rank) = usize::try_from(rank).ok().filter(|_| rank < PINS) else {
                     return refuse(STATUS_BAD_REQUEST);
@@ -964,6 +990,27 @@ pub fn take<L: Link>(link: &mut L, claim: &Claim, what: What) -> Result<u64, Err
         }
         ([STATUS_OK, ..], None) => Err(Error::Malformed),
         (_, None) => Err(refusal(reply)),
+    }
+}
+
+/// Fait couper par le gestionnaire la maîtrise du bus de la fonction
+/// réclamée : `Ok(())` sur le seul accord `[STATUS_OK, 0, 0, 0]`, sans
+/// poignée.
+///
+/// # Errors
+///
+/// [`Error`] ; une poignée jointe à la réponse est fermée.
+pub fn quiesce<L: Link>(link: &mut L, claim: &Claim) -> Result<(), Error<L::Error>> {
+    let (reply, handle) = link
+        .call_for_handle(LABEL, [OP_QUIESCE, u64::from(claim.address), 0, 0])
+        .map_err(Error::Link)?;
+    if let Some(granted) = handle {
+        link.discard(granted.handle);
+        return Err(Error::Malformed);
+    }
+    match reply {
+        [STATUS_OK, 0, 0, 0] => Ok(()),
+        _ => Err(refusal(reply)),
     }
 }
 

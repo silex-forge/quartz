@@ -41,12 +41,13 @@ use basalte_sys::{
 };
 use quartz_pci::{Address, Bar, BarKind, ConfigAccess, Function, inspect, scan};
 use quartz_rt::device::{Config, Functions, PAGE, Sealed, Tables, attach, device, ecam};
-use quartz_rt::{Buffer, Line, place, rights, say};
+use quartz_rt::{Buffer, Line, entry_refused_line, kernel_why, place, rights, say};
 use quartz_virtio::transport::locate;
 use quartz_wire::chips::{self, Chips};
 use quartz_wire::registry::{
     self, Action, FUNCTIONS, Interrupt, LABEL, PIN_PAGES_MAX, PIN_TABLES_MAX, PINS, REGISTERS_MAX,
-    Region, Registry, STATUS_DEVICE, VirtioLayout, What, granted, pin_fits, pin_tables, status,
+    Region, Registry, STATUS_DEVICE, STATUS_OK, VirtioLayout, What, granted, pin_fits, pin_tables,
+    status,
 };
 use quartz_wire::{Call, Words};
 
@@ -398,6 +399,22 @@ fn bring_up(
     ))
 }
 
+/// Coupe la maîtrise du bus de la fonction à `address` et la relit :
+/// `Some(())` si elle est coupée, d'après la carte : une carte défaillante
+/// mais honnête s'arrête, une carte hostile peut ignorer le bit et mentir à
+/// la relecture (la barrière est alors l'IOMMU, relecture de b054d21, p2).
+fn quiesce(functions: &mut Functions, address: u16) -> Option<()> {
+    let [bus, low] = address.to_be_bytes();
+    let place = Address::new(bus, low >> 3, low & 7)?;
+    let mut config = Config(functions.page(place)?);
+    let command = config.read(0x04) & 0xFFFF;
+    config.write(0x04, command & !BUS_MASTER);
+    (config.read(0x04) & BUS_MASTER == 0).then_some(())
+}
+
+/// Maîtrise du bus, bit 2 du registre de commande.
+const BUS_MASTER: u32 = 1 << 2;
+
 /// Pour une fonction virtio moderne (vendeur 0x1AF4) dont les structures
 /// sont toutes dans un même BAR : ce BAR et leur place. Une fonction
 /// virtio dont les capacités sont fausses n'en a pas : son pilote la
@@ -514,10 +531,19 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     // La table des droits par puce, par la seule entrée de l'image que le
     // manifeste donne (`boot-entry:chip_rights`), lue une fois. Absente,
     // vide ou refusée : aucun droit par puce n'ouvre rien ; les droits
-    // par classe n'en dépendent pas.
-    let table = block
-        .entry(chips::ENTRY)
-        .and_then(|grant| Sealed::map_entry(u64::from(grant.handle?), CHIPS_VA, grant.bytes));
+    // par classe n'en dépendent pas. Présente mais non projetée (quota trop
+    // court, par exemple) : dit comme un échec, jamais comme une table
+    // absente ; le gestionnaire continue (les autres pilotes n'en
+    // dépendent pas), sans droit par puce.
+    let table = match Sealed::map_entry(block.entry(chips::ENTRY), CHIPS_VA) {
+        Ok(table) => table,
+        Err(refused) => {
+            entry_refused_line(b"devmgr", chips::ENTRY.as_bytes(), refused)
+                .text(b", no chip right opens anything")
+                .say();
+            None
+        }
+    };
     match table.as_ref().map(|table| Chips::parse(table.bytes())) {
         Some(Ok(table)) => {
             registry.restrict(table);
@@ -537,18 +563,26 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let mut devices: [Option<Device>; FUNCTIONS] = [None; FUNCTIONS];
     // Ce que l'inventaire lira : les tables présentes et les processeurs
     // en service. Le registre borne les deux.
-    let window = Tables::map(acpi, TABLES_VA)
-        .as_ref()
-        .and_then(Tables::view)
-        .and_then(|mut view| {
-            for table in view.tables() {
-                let _ = registry.table(table.signature);
-            }
-            if let Some(count) = threads(&mut view) {
-                let _ = registry.processors(count);
-            }
-            ecam(&mut view)
-        });
+    // Une copie refusée par le noyau (quota trop court, par exemple) est
+    // dite comme telle, jamais comme une machine sans tables.
+    let tables = Tables::map(acpi, TABLES_VA)
+        .inspect_err(|error| {
+            Line::new()
+                .text(b"devmgr: FAILED ACPI tables not mapped (")
+                .text(kernel_why(*error))
+                .text(b")")
+                .say();
+        })
+        .ok();
+    let window = tables.as_ref().and_then(Tables::view).and_then(|mut view| {
+        for table in view.tables() {
+            let _ = registry.table(table.signature);
+        }
+        if let Some(count) = threads(&mut view) {
+            let _ = registry.processors(count);
+        }
+        ecam(&mut view)
+    });
     let mut functions = window.map(|(ecam, first, last)| {
         let mut functions = Functions::new(roots.device, ecam, CONFIG_VA);
         let mut count = 0u64;
@@ -647,6 +681,30 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                     _ => registry.failed(slot),
                 };
                 let _ = answer(0, words);
+            }
+            Action::Quiesce { address, .. } => {
+                // La maîtrise du bus coupée (bit 2 du registre de
+                // commande), relue coupée : la carte d'un pilote qui n'a pas
+                // pu l'arrêter n'écrit plus dans sa part DMA quand il la
+                // rend. Rouverte à la prochaine réclamation (`bring_up`).
+                let cut = functions
+                    .as_mut()
+                    .and_then(|functions| quiesce(functions, address));
+                if let Some(functions) = functions.as_mut() {
+                    functions.release();
+                }
+                let outcome: &[u8] = if cut.is_some() {
+                    b" bus mastering cut"
+                } else {
+                    b" bus mastering NOT cut"
+                };
+                place(Line::new().text(b"devmgr: "), address)
+                    .text(outcome)
+                    .say();
+                let _ = answer(
+                    0,
+                    cut.map_or(status(STATUS_DEVICE), |()| [STATUS_OK, 0, 0, 0]),
+                );
             }
             Action::Pin { slot, rank, .. } => {
                 // Les tables de toutes les autres épingles gardées, toutes

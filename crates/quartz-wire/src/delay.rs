@@ -93,3 +93,49 @@ pub fn pause<C: Clock>(clock: &mut C, ns: u64) -> Result<u64, Error<C::Error>> {
         }
     }
 }
+
+/// Le repos d'une boucle qui ne peut que recommencer : une seconde.
+pub const REST_NS: u64 = 1_000_000_000;
+/// Cessions du cœur d'un repos sans horloge ni attente possible.
+pub const REST_YIELDS: u32 = 1_000;
+
+/// L'attente sans horloge d'un pilote qui n'a plus rien à faire.
+pub trait Idle: Clock {
+    /// Attend sans échéance (rien ne réveille ; un réveil rend `Ok`).
+    ///
+    /// # Errors
+    ///
+    /// Une attente refusée.
+    fn sleep_forever(&mut self) -> Result<(), Self::Error>;
+    /// Cède le cœur, une fois.
+    fn yield_now(&mut self);
+}
+
+/// Ce qu'a été un repos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rested {
+    /// [`REST_NS`] dormies.
+    Slept,
+    /// L'horloge refusée : une attente sans échéance, finie par un réveil.
+    Forever,
+    /// L'horloge et l'attente refusées : [`REST_YIELDS`] cessions du cœur.
+    Yielded,
+}
+
+/// Un repos entre deux essais d'une boucle sans fin (`park` d'`iwl`,
+/// relecture de b054d21, p3) : [`REST_NS`] de sommeil ; l'horloge refusée,
+/// une attente sans échéance, qui ne demande pas d'horloge ; elle aussi
+/// refusée, [`REST_YIELDS`] cessions du cœur : jamais une boucle qui
+/// tourne sans rendre le processeur.
+pub fn rest<C: Idle>(clock: &mut C) -> Rested {
+    if pause(clock, REST_NS).is_ok() {
+        return Rested::Slept;
+    }
+    if clock.sleep_forever().is_ok() {
+        return Rested::Forever;
+    }
+    for _ in 0..REST_YIELDS {
+        clock.yield_now();
+    }
+    Rested::Yielded
+}

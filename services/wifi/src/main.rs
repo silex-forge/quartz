@@ -48,7 +48,8 @@ use quartz_80211::networks::{Network, Security};
 use quartz_80211::sme::Why;
 use quartz_rt::device::{PAGE, Region, Sealed};
 use quartz_rt::{
-    Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, rights, say, unanswered, unanswered_line,
+    Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, entry_refused_line, kernel_why, place, rights,
+    say, unanswered, unanswered_line,
 };
 use quartz_rtw89::firmware::{self, Image};
 use quartz_rtw89::station::{self, Heard, Link};
@@ -201,26 +202,64 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Registers, u16)> {
             .text(b")")
             .say();
     };
-    let Ok(handle) = registry::take(link, &claim, What::Registers) else {
-        refuse(b"registers not given");
-        return None;
+    // Un refus du noyau (table des poignées pleine, quota) se dit avec sa
+    // raison, jamais comme une part que le gestionnaire n'a pas donnée
+    // (0.39.0, relecture).
+    let kernel_refused = |what: &[u8], error| {
+        place(Line::new().text(b"wifi: FAILED card at "), address)
+            .text(b", ")
+            .text(what)
+            .text(b" (")
+            .text(kernel_why(error))
+            .text(b")")
+            .say();
+    };
+    let handle = match registry::take(link, &claim, What::Registers) {
+        Ok(handle) => handle,
+        Err(registry::Error::Link(error)) => {
+            kernel_refused(b"registers not taken", error);
+            return None;
+        }
+        Err(_) => {
+            refuse(b"registers not given");
+            return None;
+        }
     };
     let pages = (claim.registers / PAGE).min(REGISTER_PAGES);
-    let Ok(region) = Region::map(handle, REGISTERS_VA, pages, ACCESS_READ | ACCESS_WRITE) else {
-        refuse(b"registers not mapped");
-        let _ = handle_close(handle);
-        return None;
+    let region = match Region::map(handle, REGISTERS_VA, pages, ACCESS_READ | ACCESS_WRITE) {
+        Ok(region) => region,
+        Err(error) => {
+            kernel_refused(b"registers not mapped", error);
+            let _ = handle_close(handle);
+            return None;
+        }
     };
-    let memory = registry::take(link, &claim, What::Dma)
-        .ok()
-        .and_then(|dma| {
-            let physical = memory_physical(dma).ok()?;
-            let memory = Region::map(dma, DMA_VA, DMA_PAGES, ACCESS_READ | ACCESS_WRITE).ok()?;
-            Some((memory, physical))
-        });
-    let Some((memory, physical)) = memory else {
-        refuse(b"DMA pages not given");
-        return None;
+    let dma = match registry::take(link, &claim, What::Dma) {
+        Ok(dma) => dma,
+        Err(registry::Error::Link(error)) => {
+            kernel_refused(b"DMA pages not taken", error);
+            return None;
+        }
+        Err(_) => {
+            refuse(b"DMA pages not given");
+            return None;
+        }
+    };
+    // Donnée mais non projetée (quota trop court, par exemple) : la raison
+    // du noyau, jamais « pas donnée » (0.39.0).
+    let memory = memory_physical(dma).and_then(|physical| {
+        Ok((
+            Region::map(dma, DMA_VA, DMA_PAGES, ACCESS_READ | ACCESS_WRITE)?,
+            physical,
+        ))
+    });
+    let (memory, physical) = match memory {
+        Ok(memory) => memory,
+        Err(error) => {
+            kernel_refused(b"DMA pages not mapped", error);
+            let _ = handle_close(dma);
+            return None;
+        }
     };
     place(Line::new().text(b"wifi: card at "), address)
         .text(b", ")
@@ -889,9 +928,18 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     // (`boot-entry:`) : une fenêtre en lecture seule sur ses pages, de sa
     // longueur exacte, jamais copiée. Aucune autre partie de l'image n'est
     // demandée ni lue. Entrée absente ou vide : pas de micrologiciel.
-    let image = block
-        .entry(FIRMWARE_ENTRY)
-        .and_then(|grant| Sealed::map_entry(u64::from(grant.handle?), IMAGE_VA, grant.bytes));
+    // Présente mais non projetée (quota trop court, par exemple) : un
+    // échec, dit, et une sortie non nulle, jamais « pas de micrologiciel ».
+    let image = match Sealed::map_entry(block.entry(FIRMWARE_ENTRY), IMAGE_VA) {
+        Ok(image) => image,
+        Err(refused) => {
+            entry_refused_line(b"wifi", FIRMWARE_ENTRY.as_bytes(), refused)
+                .text(b", exit ")
+                .decimal(EXIT_KERNEL)
+                .say();
+            process_exit(EXIT_KERNEL)
+        }
+    };
     let file = image.as_ref().map(Sealed::bytes);
     match file {
         Some(file) => Line::new()

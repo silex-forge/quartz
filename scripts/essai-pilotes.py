@@ -1023,18 +1023,29 @@ def check_intel_wifi(esp: pathlib.Path, work: pathlib.Path) -> int:
 
 def check_intel_decoy(esp: pathlib.Path, work: pathlib.Path) -> int:
     """`wifi-intel-leurre` (manifeste `wifi-intel`, image construite avec
-    QUARTZ_IWL_LEURRE=1 et QUARTZ_IWL_FW=<fichier de scripts/ucode-essai.py>) :
+    QUARTZ_IWL_LEURRE=1, QUARTZ_IWL_FW=<fichier de scripts/ucode-essai.py> et
+    QUARTZ_IWL_PNVM=<fichier de scripts/ucode-essai.py --pnvm>) :
     la table des puces donne le droit de l'AX211 au rocker de QEMU. Le
     pilote réclame donc une carte avec la part DMA que son fichier demande,
     la reçoit attachée, et doit l'annoncer de la MÊME taille : c'est ce que
     `wifi-intel-absente` ne voyait pas (0.38.0 annonçait 4 pages, celles
     des registres). Le rocker n'est pas une AX211 : l'identification
-    s'arrête là, et la carte n'est pas démarrée."""
+    s'arrête là, et la carte n'est pas démarrée. Depuis la 0.39.0 (J3), la
+    part compte aussi les premiers tampons des commandes et la commande en
+    cours (3 pages) ; le reste de J3 (commandes, NVM, adresse MAC) demande
+    un ALIVE, que le leurre ne peut pas donner : il n'est essayé que sur la
+    carte simulée des essais de quartz-iwlwifi et sur la vraie carte. Depuis
+    la 0.39.0 (PNVM), la part compte aussi la réserve de la plus grande
+    partie du PNVM d'essai (5 pages en morceaux : le tableau des adresses,
+    puis 1 et 3 pages)."""
     machine = Machine(esp, work, devices=("rocker,name=leurre",))
     try:
         machine.refused = ["iwl: FAILED", "devmgr: FAILED", "panic", "iwl: firmware needs more than",
-                           "iwl: DMA pages not given", "iwl: firmware loaded up to ALIVE"]
+                           "iwl: DMA pages not given", "iwl: firmware ALIVE", "iwl: PNVM given",
+                           "iwl: PNVM status", "iwl: PNVM not", "iwl: SKU", "iwl: no PNVM",
+                           "iwl: firmware initialized", "iwl: wait refused"]
         machine.expect(r"^devmgr: chip table read, 3 chip rights$")
+        machine.expect(r"^iwl: PNVM file, \d+ bytes, up to 5 DMA pages, in pieces$")
         firmware = machine.expect(
             r"^iwl: firmware file, \d+ bytes, version 89, IML \d+ bytes, sections 1/1/0, (\d+) DMA pages$")
         pages = firmware.group(1)
@@ -1042,8 +1053,125 @@ def check_intel_decoy(esp: pathlib.Path, work: pathlib.Path) -> int:
         address = re.escape(attached.group(1))
         machine.expect(rf"^iwl: card at {address}, {pages} DMA pages$")
         final = machine.expect(r"^iwl: (card not identified, .*|identification only, .*), serving none$")
+        # Le refus n'arrête l'attente que tant que la ligne attendue manque :
+        # une ligne refusée venue avant elle (une attente refusée faute de
+        # quota, relecture du correctif) est cherchée ici.
+        for line in machine.refused:
+            if line in machine.log():
+                raise SystemExit(f"wifi-intel-leurre : « {line} » dans le journal\n{machine.log()[-3000:]}")
         print(f"wifi-intel-leurre : part de {pages} pages demandée, attachée et annoncée de la même "
               f"taille ; rocker en {attached.group(1)} non identifié ({final.group(1)})")
+        return 0
+    finally:
+        machine.close()
+
+
+def check_intel_departure(esp: pathlib.Path, work: pathlib.Path, kept: bool) -> int:
+    """`wifi-intel-depart` et `wifi-intel-depart-garde` (manifeste
+    `wifi-intel`, QUARTZ_IWL_LEURRE=1, QUARTZ_IWL_FW=<fichier d'essai>,
+    pilote construit avec `quartz-iwld/essai-depart`, et
+    `quartz-iwld/essai-coupure-refusee` pour le second) : la part DMA, à
+    peine prise, est tenue pour montrée à une carte qui n'a pas confirmé
+    son arrêt (0.39.0, relecture du correctif, n3). Attendu : le pilote ne
+    rend pas la part avant que le gestionnaire ait coupé la maîtrise du bus
+    de la carte (relue coupée), puis sort en code 5 ; sous l'IOMMU, le
+    domaine de la carte n'est rendu qu'après la coupure. Si le
+    gestionnaire refuse (coupure demandée pour une autre fonction), le
+    pilote le dit, garde la part et ne sort pas."""
+    name = "wifi-intel-depart-garde" if kept else "wifi-intel-depart"
+    machine = Machine(esp, work, devices=("rocker,name=leurre",))
+    try:
+        machine.refused = ["panic", "iwl: hw rev", "iwl: card not identified", "iwl: FAILED",
+                           "init: iwl ended" if kept else "bus mastering NOT cut"]
+        machine.expect(r"^devmgr: chip table read, 3 chip rights$")
+        attached = machine.expect(r"^devmgr: (\S+) DMA of \d+ pages attached$")
+        address = re.escape(attached.group(1))
+        machine.expect(rf"^iwl: card at {address}, \d+ DMA pages$")
+        machine.expect(r"^iwl: card at departure NOT confirmed \(trial\)$")
+        if kept:
+            machine.expect(r"^iwl: bus mastering NOT cut \(refused\), DMA part kept, serving none$")
+            # Le pilote reste, la part avec lui.
+            time.sleep(5)
+            if "init: iwl ended" in machine.log() or "domain of" in machine.log():
+                raise SystemExit(f"{name} : le pilote est sorti ou sa part rendue\n{machine.log()[-3000:]}")
+            outcome = "coupure refusée, part gardée, pilote resté"
+        else:
+            cut = machine.expect(rf"^devmgr: {address} bus mastering cut$")
+            machine.expect(r"^iwl: bus mastering cut by the device manager, DMA part given back, exit 5$")
+            machine.expect(r"^init: iwl ended$")
+            if IOMMU:
+                released = machine.expect(rf"^iommu: domain of {address} released, \d+ tables returned")
+                if released.start() < cut.start():
+                    raise SystemExit(f"{name} : domaine rendu avant la coupure")
+            outcome = "maîtrise du bus coupée, puis part rendue, sortie 5"
+        print(f"{name} : départ non confirmé de {attached.group(1)} ; {outcome}")
+        return 0
+    finally:
+        machine.close()
+
+
+def check_intel_quota_part(esp: pathlib.Path, work: pathlib.Path) -> int:
+    """`wifi-intel-quota-part` (manifeste `wifi-intel`, QUARTZ_IWL_LEURRE=1,
+    QUARTZ_IWL_FW=<fichier d'essai>, QUARTZ_IWL_QUOTA=444K) : le quota laisse
+    projeter le micrologiciel et les registres du leurre, pas la part DMA
+    (relecture de la 0.39.0, m2, rejoué à la relecture du correctif, n4).
+    Attendu : le refus dit avec la raison du noyau, jamais « DMA pages not
+    given » (part que le gestionnaire n'aurait pas donnée) ; la carte
+    seulement identifiée, puisque rien ne lui a été montré de la part."""
+    machine = Machine(esp, work, devices=("rocker,name=leurre",))
+    try:
+        machine.refused = ["panic", "iwl: DMA pages not given", "iwl: firmware ALIVE", "iwl: firmware not started"]
+        machine.expect(r"^devmgr: chip table read, 3 chip rights$")
+        machine.expect(r"^iwl: firmware file, \d+ bytes, version 89, .* (\d+) DMA pages$")
+        card = machine.expect(r"^iwl: card at (\S+), \d+ KiB of registers$")
+        failed = machine.expect(r"^iwl: FAILED DMA pages not taken or mapped \((quota exceeded|out of memory)\), "
+                                r"identification only$")
+        final = machine.expect(r"^iwl: (card not identified, .*|identification only, .*), serving none$")
+        print(f"wifi-intel-quota-part : part de {card.group(1)} non projetée, dite ({failed.group(1)}) ; "
+              f"{final.group(1)}")
+        return 0
+    finally:
+        machine.close()
+
+
+def check_intel_quota(esp: pathlib.Path, work: pathlib.Path, decoy: bool) -> int:
+    """`wifi-intel-quota` et `wifi-intel-quota-leurre` (manifeste
+    `wifi-intel`, image construite avec QUARTZ_IWL_FW=<fichier de
+    scripts/ucode-essai.py> et QUARTZ_IWL_QUOTA=428K ou 432K, les deux
+    seuls quotas où le pilote démarre sans pouvoir projeter l'entrée depuis
+    la relecture de f4da7ed (412K et 416K avant le PNVM, 424K et 428K avant la relecture) ; le second aussi avec QUARTZ_IWL_LEURRE=1) : le quota laisse le pilote démarrer, mais pas
+    projeter l'entrée du micrologiciel (ses tables de pages manquent).
+    Avant la 0.39.0, le pilote disait « no firmware in the boot image » et
+    finissait par « init: iwl ended » comme un arrêt normal (constat de
+    l'assemblage, quota trop court). Attendu : l'échec dit, avec la raison
+    du noyau ; puis, sans carte, l'arrêt propre (code 0), quel que soit le
+    quota ; avec une carte (le leurre), la carte laissée intacte et la
+    sortie en code 4 (relecture de la 0.39.0 : la sortie en 4 venait avant
+    de savoir s'il y avait une carte). `restart = never` : `init` dit
+    « ended » dans les deux cas ; la ligne du pilote porte le code."""
+    name = "wifi-intel-quota-leurre" if decoy else "wifi-intel-quota"
+    machine = Machine(esp, work, devices=("rocker,name=leurre",) if decoy else ())
+    try:
+        # Pas « DMA pages » ici : la ligne de devmgr (« 4096 DMA pages ») la
+        # porte toujours, et le refus coupait l'attente dès qu'une ligne
+        # attendue n'était pas encore entière (rouge intermittent). Les
+        # lignes d'iwl sur la part sont cherchées à la fin.
+        machine.refused = ["no firmware in the boot image", "panic", "iwl: hw rev", "KiB of registers",
+                           "iwl: no AX211 card" if decoy else "left untouched"]
+        machine.expect(r"^devmgr: chip table read, 3 chip rights$")
+        failed = machine.expect(
+            r"^iwl: FAILED boot entry iwl_ucode not mapped \((quota exceeded|out of memory)\)$")
+        if decoy:
+            card = machine.expect(r"^iwl: card at (\S+) left untouched, firmware not mapped, exit 4$")
+            outcome = f"leurre en {card.group(1)} laissé intact, sortie 4"
+        else:
+            machine.expect(r"^iwl: no AX211 card, stopping$")
+            outcome = "sans carte, arrêt propre (code 0)"
+        machine.expect(r"^init: iwl ended$")
+        part = re.search(r"^iwl: .*DMA pages.*$", machine.log(), re.M)
+        if part:
+            raise SystemExit(f"{name} : la part DMA touchée sans micrologiciel : {part.group(0)}")
+        print(f"{name} : entrée du micrologiciel non projetée, dite ({failed.group(1)}) ; {outcome}")
         return 0
     finally:
         machine.close()
@@ -1615,8 +1743,15 @@ IOMMU_DMA = {
     **{variant: (0, 0) for variant in (
         "ecran", "entrees", "gestionnaire-mort", "gestionnaire-muet", "gestionnaire-muet-gpu",
         "gestionnaire-muet-wifi", "gpu-absente",
-        "mort", "sans-controleur", "wifi-absente", "wifi-intel-absente")},
-    **{variant: (1, 0) for variant in ("wifi-intel-leurre",)},
+        "mort", "sans-controleur", "wifi-absente", "wifi-intel-absente", "wifi-intel-quota",
+        "wifi-intel-quota-leurre")},
+    **{variant: (1, 0) for variant in ("wifi-intel-leurre", "wifi-intel-depart-garde")},
+    # Rendu pour de bon : le pilote ne revient pas (`restart = never`).
+    "wifi-intel-depart": (1, 1),
+    # Part attachée que le pilote, faute de quota, n'a pu ni prendre ni
+    # projeter : sa dernière poignée finie, le domaine est rendu, et
+    # personne ne la reprend (`restart = never`, le pilote reste).
+    "wifi-intel-quota-part": (1, 1),
     **{variant: (1, 0) for variant in (
         "disque", "disque-4k", "disque-ecrit", "disque-muet", "gpu-2d", "gpu-curseur",
         "gpu-repos", "gpu-tables", "gpu-taille", "livre", "partition", "partition-autre-type", "partition-chevauche",
@@ -1624,6 +1759,10 @@ IOMMU_DMA = {
     **{variant: (2, 1) for variant in (
         "disque-mort", "gpu-mort", "partition-mort", "reseau-mort", "usb-mort")},
 }
+# Domaines rendus pour de bon, sans pilote relancé après : le départ non
+# confirmé, dont le pilote sort une fois la maîtrise du bus coupée, et la
+# part que le pilote n'a pu projeter faute de quota.
+IOMMU_FOR_GOOD = {"wifi-intel-depart", "wifi-intel-quota-part"}
 # Pages de tables de l'IOMMU que toutes les épingles font payer au
 # gestionnaire, au plus : lue dans quartz_wire::registry, jamais recopiée.
 PIN_TABLES_MAX = int(re.search(
@@ -1694,7 +1833,7 @@ def iommu_checked(work: pathlib.Path, variant: str) -> None:
     for at, _, function, tables in released:
         before = [event for event in attached if event[2] == function and event[0] < at]
         after = [event for event in attached if event[2] == function and event[0] > at]
-        if not before or not after:
+        if not before or not after and variant not in IOMMU_FOR_GOOD:
             raise SystemExit(f"{variant} : domaine de {function} rendu sans attache avant et "
                              f"nouvelle attache après\n{log[-3000:]}")
         if tables < IOMMU_TABLES_MIN:
@@ -1719,7 +1858,9 @@ def run() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "entrees"
     known = ("entrees", "mort", "ecran", "sans-controleur", "livre", "reseau", "reseau-mort", "wifi",
-             "wifi-absente", "wifi-config", "wifi-intel-absente", "wifi-intel-leurre", *USB_VARIANTS,
+             "wifi-absente", "wifi-config", "wifi-intel-absente", "wifi-intel-leurre", "wifi-intel-quota",
+             "wifi-intel-quota-leurre", "wifi-intel-quota-part", "wifi-intel-depart", "wifi-intel-depart-garde",
+             *USB_VARIANTS,
              *DISK_VARIANTS, *PARTITION_VARIANTS, *GPU_VARIANTS, *SILENT_VARIANTS)
     if variant not in known:
         raise SystemExit(f"variante inconnue : {variant}")
@@ -1737,6 +1878,12 @@ def run() -> int:
         return check_intel_wifi(pathlib.Path(sys.argv[1]), work)
     if variant == "wifi-intel-leurre":
         return check_intel_decoy(pathlib.Path(sys.argv[1]), work)
+    if variant == "wifi-intel-quota-part":
+        return check_intel_quota_part(pathlib.Path(sys.argv[1]), work)
+    if variant in ("wifi-intel-depart", "wifi-intel-depart-garde"):
+        return check_intel_departure(pathlib.Path(sys.argv[1]), work, variant.endswith("-garde"))
+    if variant in ("wifi-intel-quota", "wifi-intel-quota-leurre"):
+        return check_intel_quota(pathlib.Path(sys.argv[1]), work, variant.endswith("-leurre"))
     if variant in ("wifi", "wifi-absente", "wifi-config"):
         return check_wifi(pathlib.Path(sys.argv[1]), work, variant)
     if variant == "reseau":

@@ -12,10 +12,10 @@
 use quartz_essai::campaign;
 use quartz_wire::registry::{
     Action, Claim, DMA_PAGES_MAX, Error, FUNCTIONS, Function, Granted, Interrupt, LABEL, Lend,
-    Link, OP_CLAIM, OP_LIST, OP_PIN, OP_TAKE, PIN_PAGES_MAX, PIN_TABLES_MAX, PINS, PROCESSORS_MAX,
-    REGISTERS_MAX, RIGHT_LIST, Registry, STATUS_BAD_REQUEST, STATUS_BUSY, STATUS_DENIED,
-    STATUS_DEVICE, STATUS_NONE, STATUS_OK, TABLES, What, claim, granted, pin, pin_fits, pin_tables,
-    status, take,
+    Link, OP_CLAIM, OP_LIST, OP_PIN, OP_QUIESCE, OP_TAKE, PIN_PAGES_MAX, PIN_TABLES_MAX, PINS,
+    PROCESSORS_MAX, REGISTERS_MAX, RIGHT_LIST, Registry, STATUS_BAD_REQUEST, STATUS_BUSY,
+    STATUS_DENIED, STATUS_DEVICE, STATUS_NONE, STATUS_OK, TABLES, What, claim, granted, pin,
+    pin_fits, pin_tables, quiesce, status, take,
 };
 use quartz_wire::{Call, Words};
 
@@ -655,6 +655,8 @@ impl Manager {
             }
             // L'épingle rend la taille de la mémoire prêtée, 3 pages, sans
             // poignée ; un gestionnaire hostile (`kernel_bytes`) en joint une.
+            // La maîtrise du bus coupée : rien d'autre que l'accord.
+            Action::Quiesce { .. } => ([STATUS_OK, 0, 0, 0], None),
             Action::Pin { .. } => match self.kernel_bytes {
                 None => (granted(3 * 4096), None),
                 Some(bytes) => {
@@ -898,7 +900,7 @@ fn no_call_gives_a_function_outside_the_class_of_the_caller() {
                 ]
             } else {
                 [
-                    [OP_TAKE, OP_LIST][rng.index(2)],
+                    [OP_TAKE, OP_LIST, OP_QUIESCE][rng.index(3)],
                     rng.below(22),
                     rng.below(5),
                     rng.below(20) / 19,
@@ -931,6 +933,11 @@ fn no_call_gives_a_function_outside_the_class_of_the_caller() {
                         }
                         shares.push((first, pages));
                     }
+                }
+                // Seul le détenteur fait couper la maîtrise du bus.
+                Action::Quiesce { address, .. } => {
+                    assert_eq!(registry.owner(address).map(u64::from), Some(mask));
+                    assert_eq!(words[0], OP_QUIESCE);
                 }
                 // Aucune poignée jointe : jamais d'épingle.
                 Action::Pin { .. } => panic!("épingle sans poignée jointe"),
@@ -1084,7 +1091,7 @@ fn a_driver_reads_the_layout_through_its_link() {
                     };
                     (words, None)
                 }
-                Action::Take { .. } | Action::Pin { .. } => panic!(),
+                Action::Take { .. } | Action::Pin { .. } | Action::Quiesce { .. } => panic!(),
             })
         }
         fn discard(&mut self, handle: u64) {
@@ -1510,4 +1517,138 @@ fn pins_fit_in_one_budget_of_tables_for_the_whole_manager() {
     // Le pire cas d'une seule épingle ne tient jamais.
     assert!(!pin_fits(0, tables((0..WORST_PAGES).map(|i| i * MIB2))));
     assert!(!pin_fits(0, BEYOND));
+}
+
+// Couper la maîtrise du bus (0.39.0, relecture du correctif, n3) : un
+// pilote dont la carte n'a pas confirmé son arrêt ne rend pas sa part DMA
+// avant que le gestionnaire ait coupé la maîtrise du bus de la fonction.
+
+#[test]
+fn only_the_holder_has_the_bus_mastering_of_its_function_cut() {
+    let mut registry = machine();
+    let cut = |registry: &mut Registry, caller, words| registry.decide(&call(caller, words));
+    let words = [OP_QUIESCE, 0x0018, 0, 0];
+    // Ni avant la réclamation, ni pendant la mise en service.
+    assert_eq!(cut(&mut registry, SERIAL, words), refused(STATUS_DENIED));
+    registry.decide(&call(SERIAL, [OP_CLAIM, u64::from(XHCI), 0, 309]));
+    assert_eq!(cut(&mut registry, SERIAL, words), refused(STATUS_DENIED));
+    registry.claimed(0, Interrupt::MsiX, 0x4000);
+    assert_eq!(
+        cut(&mut registry, SERIAL, words),
+        Action::Quiesce {
+            slot: 0,
+            address: 0x0018
+        }
+    );
+    // Un autre droit, une autre fonction, une fonction inconnue : refusés.
+    for (caller, address) in [
+        (STORAGE, 0x0018),
+        (LIST, 0x0018),
+        (0, 0x0018),
+        (u64::MAX, 0x0018),
+        (SERIAL, 0x0020),
+        (SERIAL, 0x0100),
+        (SERIAL, 0x7777),
+        (SERIAL, 0x1_0018),
+    ] {
+        assert_eq!(
+            cut(&mut registry, caller, [OP_QUIESCE, address, 0, 0]),
+            refused(STATUS_DENIED),
+            "{caller:#x} {address:#x}"
+        );
+    }
+    // Un mot de trop, une poignée jointe : hors du protocole.
+    for words in [[OP_QUIESCE, 0x0018, 1, 0], [OP_QUIESCE, 0x0018, 0, 1]] {
+        assert_eq!(
+            cut(&mut registry, SERIAL, words),
+            refused(STATUS_BAD_REQUEST),
+            "{words:?}"
+        );
+    }
+    let mut handle = call(SERIAL, words);
+    handle.handles = 1;
+    assert_eq!(registry.decide(&handle), refused(STATUS_BAD_REQUEST));
+}
+
+#[test]
+fn a_driver_has_the_bus_mastering_cut_through_its_link_and_trusts_only_a_plain_yes() {
+    let mut link = Manager {
+        registry: machine(),
+        caller: SERIAL,
+        kernel_bytes: None,
+        discarded: Vec::new(),
+        next_handle: 40,
+        lent: Vec::new(),
+    };
+    let claimed = claim(&mut link, XHCI, 0, 309).unwrap().unwrap();
+    assert_eq!(quiesce(&mut link, &claimed), Ok(()));
+    let other = Claim {
+        address: 0x0020,
+        ..claimed
+    };
+    assert_eq!(
+        quiesce(&mut link, &other),
+        Err(Error::Refused(STATUS_DENIED))
+    );
+    // Lien mort : l'erreur du noyau, jamais un refus ni un accord.
+    assert_eq!(
+        quiesce(&mut Fixed([u64::MAX; 4], None, Vec::new()), &claimed),
+        Err(Error::Link(3))
+    );
+    // Tout autre accord est hors du protocole ; une poignée jointe est
+    // fermée.
+    for reply in [
+        [STATUS_OK, 1, 0, 0],
+        [STATUS_OK, 0, 0, 1],
+        [STATUS_DEVICE, 1, 0, 0],
+    ] {
+        assert_eq!(
+            quiesce(&mut Fixed(reply, None, Vec::new()), &claimed),
+            Err(Error::Malformed),
+            "{reply:?}"
+        );
+    }
+    let mut fixed = Fixed(
+        [STATUS_OK, 0, 0, 0],
+        Some(Granted {
+            handle: 9,
+            bytes: 0,
+        }),
+        Vec::new(),
+    );
+    assert_eq!(quiesce(&mut fixed, &claimed), Err(Error::Malformed));
+    assert_eq!(fixed.2, [9]);
+    assert_eq!(
+        quiesce(
+            &mut Fixed(status(STATUS_DEVICE), None, Vec::new()),
+            &claimed
+        ),
+        Err(Error::Refused(STATUS_DEVICE))
+    );
+}
+
+#[test]
+fn a_dead_link_is_told_apart_from_a_refusal_when_taking() {
+    // Ce que le pilote Wi-Fi d'Intel dit avec la raison du noyau (m2 de la
+    // relecture de la 0.39.0) : `Link`, jamais `Refused`.
+    let claimed = Claim {
+        address: 0x0018,
+        interrupt: Interrupt::MsiX,
+        registers: 0x4000,
+        dma_pages: 309,
+    };
+    for what in [What::Registers, What::Dma, What::Interrupt] {
+        assert_eq!(
+            take(&mut Fixed([u64::MAX; 4], None, Vec::new()), &claimed, what),
+            Err(Error::Link(3))
+        );
+        assert_eq!(
+            take(
+                &mut Fixed(status(STATUS_DENIED), None, Vec::new()),
+                &claimed,
+                what
+            ),
+            Err(Error::Refused(STATUS_DENIED))
+        );
+    }
 }

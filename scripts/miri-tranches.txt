@@ -96,5 +96,30 @@ tranche 8 570 1080
 # CI de d3cdda9 : 174 s. Rejoint par trois fichiers de rtw89 sortis de la
 # tranche 3 (0.38.1).
 tranche 9 570 1080
-9 quartz-iwlwifi
+9 quartz-iwlwifi lib doc boot hcmd ident ucode
 9 quartz-rtw89 rfk_channel rfk mac_init
+
+# Les essais de J3 (0.39.0, tests/init.rs) à part : chacun démarre la carte
+# simulée jusqu'à ALIVE avant d'initialiser, 404 s de l'horloge de Miri sur
+# les cœurs 9-11, où la tranche 9 de la 0.38.3 prend 844 s (148 % de son
+# plafond local, mesuré sur des cœurs plus rapides). Avec eux, la tranche 9
+# passait à 1341 s ; sans eux, elle reste à la taille de la 0.38.3 (boot
+# +38 s). Après le banc J3, tests/arret.rs (13 essais du diagnostic des
+# arrêts) les rejoint : 640 s de Miri à lui seul quand chaque essai
+# démarrait sa carte ; la carte démarrée une fois puis copiée
+# (`common::ax211::booted`), init.rs 213 s et arret.rs 122 s sur les
+# cœurs 9-11 (avant : 452 s pour init.rs seul).
+tranche 10 570 1080
+# Le fichier PNVM (0.39.0, préparé pour le banc J3) : analyse pure, sans
+# carte simulée, rejoint la tranche 10. Après la relecture du correctif :
+# arret.rs 305 s, init.rs 233 s, pnvm.rs 8 s (546 s, cœurs 9-11, 96 % du
+# plafond local ; la CI a été bien plus rapide que ces cœurs jusqu'ici).
+10 quartz-iwlwifi init pnvm
+
+# Le PNVM branché (0.39.0 amendée), cœurs 9-11 : init.rs 264 s, arret.rs
+# 323 s (587 s ensemble, au-delà du plafond local de 570 s), pnvm.rs 10 s,
+# et tests/pnvm_j3.rs, nouveau, 160 s (la carte simulée démarrée une fois
+# puis copiée, trois fois pour de bon). arret.rs part avec pnvm_j3.rs :
+# tranche 10 à 274 s, tranche 11 à 483 s (85 %).
+tranche 11 570 1080
+11 quartz-iwlwifi arret pnvm_j3

@@ -3,7 +3,10 @@
 //! la 0.37.0, M1 : `spin_delay` refuse au-delà, sans attendre).
 #![allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
 
-use quartz_wire::delay::{Clock, Error, PAUSE_MAX_NS, SLEEP_FROM_NS, SPIN_MAX_NS, pause};
+use quartz_wire::delay::{
+    Clock, Error, Idle, PAUSE_MAX_NS, REST_NS, REST_YIELDS, Rested, SLEEP_FROM_NS, SPIN_MAX_NS,
+    pause, rest,
+};
 
 /// L'horloge de Basalte, réduite à ce qui compte : `spin_delay` refuse
 /// au-delà de 2 ms sans attendre, un sommeil peut finir tôt.
@@ -170,4 +173,75 @@ fn a_pause_beyond_a_minute_is_refused_without_waiting() {
     let mut clock = Basalte::new();
     assert_eq!(pause(&mut clock, PAUSE_MAX_NS), Ok(PAUSE_MAX_NS));
     assert_eq!(PAUSE_MAX_NS, 60_000_000_000);
+}
+
+/// L'horloge d'un `park` d'iwl : sommeil, attente sans échéance, et cessions
+/// du cœur comptées, chacune refusable.
+struct Parked {
+    clock: Basalte,
+    forever_refused: bool,
+    forever: u32,
+    yields: u32,
+}
+
+impl Clock for Parked {
+    type Error = &'static str;
+    fn now(&mut self) -> Result<u64, Self::Error> {
+        self.clock.now()
+    }
+    fn spin(&mut self, ns: u64) -> Result<(), Self::Error> {
+        self.clock.spin(ns)
+    }
+    fn sleep_until(&mut self, deadline: u64) -> Result<(), Self::Error> {
+        self.clock.sleep_until(deadline)
+    }
+}
+
+impl Idle for Parked {
+    fn sleep_forever(&mut self) -> Result<(), Self::Error> {
+        self.forever += 1;
+        if self.forever_refused {
+            Err("attente refusée")
+        } else {
+            Ok(())
+        }
+    }
+    fn yield_now(&mut self) {
+        self.yields += 1;
+    }
+}
+
+fn parked(clock_broken: bool, forever_refused: bool) -> Parked {
+    let mut clock = Basalte::new();
+    clock.broken = clock_broken;
+    Parked {
+        clock,
+        forever_refused,
+        forever: 0,
+        yields: 0,
+    }
+}
+
+#[test]
+fn a_rest_sleeps_a_second_when_the_clock_works() {
+    // Relecture de b054d21, p3 : `park` ne tient jamais un cœur à vide.
+    let mut idle = parked(false, false);
+    assert_eq!(rest(&mut idle), Rested::Slept);
+    assert!(idle.clock.slept >= REST_NS - SLEEP_FROM_NS);
+    assert_eq!((idle.forever, idle.yields), (0, 0));
+}
+
+#[test]
+fn without_clock_a_rest_waits_without_end() {
+    let mut idle = parked(true, false);
+    assert_eq!(rest(&mut idle), Rested::Forever);
+    assert_eq!((idle.forever, idle.yields), (1, 0));
+}
+
+#[test]
+fn with_nothing_left_a_rest_still_gives_the_core_away_a_bounded_number_of_times() {
+    let mut idle = parked(true, true);
+    assert_eq!(rest(&mut idle), Rested::Yielded);
+    assert_eq!((idle.forever, idle.yields), (1, REST_YIELDS));
+    const { assert!(REST_YIELDS > 0) };
 }

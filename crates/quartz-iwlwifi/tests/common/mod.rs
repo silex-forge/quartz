@@ -11,6 +11,7 @@
     clippy::cast_possible_truncation
 )]
 
+pub mod ax211;
 pub mod fichier;
 
 use std::collections::HashMap;
@@ -41,7 +42,7 @@ pub const WFPM_OTP_CFG1_ADDR: u32 = 0x00A0_3098 + UMAC;
 /// 2 ms sans attendre, un sommeil finit au top suivant de l'horloge à
 /// 1 000 Hz. La carte reçoit le temps que [`delay::pause`] attend
 /// réellement, pas celui que l'identification demande.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Basalte {
     /// Temps écoulé, en ns.
     pub now: u64,
@@ -71,6 +72,7 @@ impl Clock for Basalte {
 }
 
 /// Une carte simulée : registres CSR, bus périphérique, horloge.
+#[derive(Clone)]
 pub struct Card {
     pub csr: HashMap<u32, u32>,
     pub prph: HashMap<u32, u32>,
@@ -96,6 +98,9 @@ pub struct Card {
     pub gone: bool,
     /// Le système refuse toute attente d'au moins cette durée, en µs.
     pub refused_from: Option<u32>,
+    /// La carte ne dit jamais sa maîtrise du bus arrêtée
+    /// (`MASTER_DISABLED`).
+    pub master_stuck: bool,
 }
 
 impl Card {
@@ -123,6 +128,7 @@ impl Card {
             prph_without_access: 0,
             gone: false,
             refused_from: None,
+            master_stuck: false,
         }
     }
 
@@ -160,7 +166,7 @@ impl Host for Card {
             }
             CSR_RESET => {
                 let value = self.reg(CSR_RESET);
-                if value & RESET_STOP_MASTER == 0 {
+                if value & RESET_STOP_MASTER == 0 || self.master_stuck {
                     value
                 } else {
                     value | RESET_MASTER_DISABLED

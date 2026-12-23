@@ -116,7 +116,7 @@ capacité.** Rien n'est demandé à Basalte.
 | virtio-net (`quartz-netd`) | `0x020000` | le pilote reconnaît lui-même le fabricant virtio (`1af4`) et la forme moderne, et passe toute autre carte de la classe (l'e1000e de chaque machine d'essai) sans y toucher |
 | virtio-gpu (`quartz-gpud`) | `0x038000` | de même : fabricant virtio vérifié avant toute écriture |
 | Wi-Fi (`quartz-wifid`) | `0x01028000`, liste `10ec:b851` | pilote d'une puce, la RTL8851BE : restreint à elle |
-| Wi-Fi Intel (`quartz-iwld`, 0.37.0) | `0x03028000`, liste `8086:7e40` | pilote d'une puce, l'AX211 : restreint à elle ; réclame zéro page DMA sans micrologiciel, et depuis la 0.38.0, avec, les pages que demande le fichier (469 pour `iwlwifi-ma-b0-gf-a0-89.ucode`), sous la borne commune de 512 : ni épingle (`OP_PIN`), ni part propre à la puce, ni classe entière |
+| Wi-Fi Intel (`quartz-iwld`, 0.37.0) | `0x03028000`, liste `8086:7e40` | pilote d'une puce, l'AX211 : restreint à elle ; réclame zéro page DMA sans micrologiciel, et depuis la 0.38.0, avec, les pages que demande le fichier (469 pour `iwlwifi-ma-b0-gf-a0-89.ucode`, 472 depuis la 0.39.0 : trois pages pour les commandes de J3), sous la borne commune de 512 : ni épingle (`OP_PIN`), ni part propre à la puce, ni classe entière |
 
 Les deux pilotes virtio gardent la classe entière : la restreindre à
 `1af4:1041` et `1af4:1050` serait juste, mais n'enlève rien que le pilote
@@ -421,6 +421,215 @@ Ce banc ne prouve pas :
 - Silex nu ;
 - des départs répétés.
 
+## J3 de `quartz-iwld` (Quartz 0.39.0) : ce qui a changé côté DMA
+
+Sujet sensible. La carte lit désormais, en plus, des TFD de la file de
+commandes et les tampons de commande qu'ils nomment, et elle écrit des
+réponses dans les tampons de réception, qu'on lui redonne au fil de l'eau.
+
+- **Part DMA** : trois pages de plus en fin de part, sous la borne de
+  512 : deux pour les premiers tampons des 128 TFD (64 octets chacun),
+  une pour la commande en cours. Il n'y a pas de table des comptes
+  d'octets pour la file de commandes (gen2, comme Linux). Total : 472
+  pages pour `iwlwifi-ma-b0-gf-a0-89.ucode`. Les pages de l'image ne sont
+  pas encore réemployées après ALIVE. Le PNVM ajoute sa réserve après la
+  commande en cours (ci-dessous, 477 pages en tout).
+- **Ce que la carte lit** : chaque TFD nomme un ou deux tampons, tous dans
+  la part : le premier tampon du TFD, et la suite de la commande dans sa
+  page. Ce sont des adresses calculées par le pilote, jamais lues de la
+  carte.
+- **Ce que la carte rend** : un descripteur rendu doit nommer un tampon que
+  la carte tient, c'est-à-dire posé dans l'anneau ET annoncé par l'indice
+  d'écriture. Sinon la carte est refusée et rendue. Un tampon n'est
+  redonné qu'une fois, et l'indice d'écriture n'avance que par 8. La trame
+  est bornée par son tampon. Une réponse n'est copiée qu'à la taille de la
+  copie du pilote, et seulement si sa séquence, son groupe et son numéro
+  sont ceux de la commande en cours. Tout le reste est rendu sans être lu.
+  Un tour d'anneau au plus est lu par attente, avec un sommeil entre deux
+  attentes.
+- **Arrêts** : `SW_ERR` ou `HW_ERR` dans `CSR_INT` ou dans les causes
+  MSI-X, ou une carte qui lit tout à un, arrêtent tout. Chaque attente a
+  le délai de Linux : 250 ms pour le PNVM, 2 s pour une réponse et pour
+  `INIT_COMPLETE`. Tout échec rend la carte (`init::stop` : poignée de
+  main de Linux, 200 ms au plus, puis `ident::leave`), ou l'arrête à
+  l'aveugle (`ident::halt`) si elle a disparu. Un arrêt dit la règle
+  enfreinte et ses valeurs (`init::Refusal`) : registres de cause et
+  tables d'erreur du micrologiciel (lues dans la mémoire de la carte, à
+  l'adresse que dit l'ALIVE, accès à la MAC tenu, avant la remise à zéro),
+  descripteur rendu, ou en-tête de trame (longueur, groupe, numéro,
+  séquence), et les en-têtes des quatre dernières trames. Jamais une
+  charge : rien de ce qu'une trame porte au-delà de son en-tête.
+- **Le plan de la part** est celui que le démarrage a vérifié contre la
+  part (`boot::check`), gardé dans l'ALIVE : J3 ne le recalcule pas d'un
+  autre fichier (relecture de la 0.39.0, m1). Le premier tampon d'une
+  commande est fait de la copie locale, jamais relu dans la page que la
+  carte peut réécrire (m4).
+- **Le journal** : l'adresse MAC n'y va jamais entière. Elle est tenue
+  dans un type opaque (`nvm::MacAddress`, sans `Debug` ni `Display`) : le
+  journal n'en lit que les trois premiers octets (`manufacturer`), et les
+  six ne se lisent que par `octets_for_mac_config`, que le service
+  n'appelle pas ; le `Debug` de `Ready` est écrit à la main et masque
+  l'adresse (essai qui formate tout et la cherche). `scripts/lignes-iwl.py`
+  refuse en plus tout accès du service aux six octets (relecture, m3).
+
+Relecture du correctif `70f7476` (aucun grave ni moyen, quatre mineurs,
+tous corrigés, essais rouges d'abord) :
+
+- **n3, la part n'est rendue qu'après un arrêt confirmé.** Avant, après
+  « card NOT given back », le service pouvait sortir (réception refusée,
+  `fail(b"receive")`) : la part DMA était rendue avec la carte peut-être
+  encore maîtresse du bus. Désormais :
+  - `ident::leave` ne rend `Ok(Quiet)` que si la carte a dit
+    `MASTER_DISABLED` après `STOP_MASTER` (Linux, `iwl_pcie_apm_stop_master`,
+    se contente d'un avertissement) ; sinon `Err(Error::Master)`, après la
+    remise à zéro quand même. Une carte disparue (tout à un), arrêtée à
+    l'aveugle, n'est jamais confirmée. `Quiet` ne se fabrique que là.
+  - Dans le service, la part montrée à la carte (dès `boot::start`) ne
+    redevient libre (`part::Clear`) que sur un `Quiet`. Sinon elle reste
+    tenue (`part::Shown`) et le service ne peut ni servir ni sortir sur
+    une panne de réception. Ce n'est pas le type seul qui le tient
+    (relecture de `b054d21`, p1 : `Clear::untouched` est appelable partout,
+    `Region` n'est qu'une adresse et seule la sortie du processus rend la
+    part) : après la réclamation, toute sortie passe par `part::exit`, qui
+    demande un `Clear`, et `scripts/lignes-iwl.py` refuse `process_exit`
+    hors de `fail`, `exit`, `claim` et `bring_up`, tout `fail` après
+    `bring_up`, et `Clear::untouched` hors de `load`, `drive` et
+    `basalte_main`.
+  - Une part `Shown` : le pilote demande au gestionnaire de couper la
+    maîtrise du bus de sa fonction (`registry::quiesce`, `OP_QUIESCE`,
+    réservé au détenteur de la fonction). `devmgr` efface le bit 2 du
+    registre de commande, le relit, et dit `devmgr: <bdf> bus mastering
+    cut` (ou `NOT cut`). Sur un oui franc, `iwl` dit `bus mastering cut by
+    the device manager, DMA part given back, exit 5` et sort en code 5,
+    la part rendue avec lui. Sur tout autre réponse, `iwl` dit `bus
+    mastering NOT cut (…), DMA part kept, serving none`, garde la part et
+    ne sort jamais. Réception refusée : une seconde de sommeil, puis
+    encore ; l'horloge refusée aussi, une attente sans échéance (un mot
+    que personne ne réveille), ou, refusée elle aussi, 1 000 cessions du
+    cœur par tour : jamais une boucle qui tient le processeur (relecture
+    de `b054d21`, p3, `quartz_wire::delay::rest`).
+  - Ce que la coupure prouve (relecture de `b054d21`, p2) : c'est la carte
+    qui respecte le bit de maîtrise du bus et qui répond à sa relecture.
+    Une carte défaillante mais honnête s'arrête ; une carte hostile peut
+    l'ignorer et répondre « coupé ». Contre elle, la barrière est l'IOMMU,
+    dont Basalte détache la part à la sortie du pilote (ci-dessous) ; sans
+    IOMMU, elle atteint toute la mémoire, comme toute carte qui fait du DMA.
+    L'AX211 intégrée n'a pas de pont amont qu'on puisse couper à sa place.
+  - Scénarios `wifi-intel-depart` (coupure, sortie 5 ; sous l'IOMMU, le
+    domaine n'est rendu qu'après la ligne de `devmgr`) et
+    `wifi-intel-depart-garde` (coupure demandée pour une autre fonction,
+    refusée : part gardée, pilote resté, aucun domaine rendu), sous KVM et
+    avec l'IOMMU, pilote construit avec `essai-depart` (la part tenue pour
+    montrée à une carte qui ne s'est pas arrêtée ; un service livré ne
+    ment pas sur sa carte).
+- **Ce que fait Basalte d'une part dont le pilote meurt** (lu dans Basalte
+  `409cf00`, `lib/cap/src/memory.rs` `end_memory`, `kernel/src/iommu.rs`) :
+  la mort du processus ferme ses poignées ; à la fin du dernier objet
+  `Memory` de la part (genre `Arena`), le noyau la retire du domaine de la
+  fonction (`dma_detach`), TLB de l'unité invalidée avant le retour, donc
+  avant que la plage ne puisse être dérivée de nouveau. Un domaine vidé
+  rend l'entrée de contexte de la fonction : elle ne retombe pas dans le
+  domaine commun, tout accès lui est refusé jusqu'à sa prochaine attache.
+  Les pages de l'arène ne vont jamais à l'allocateur général. Sans DMAR,
+  `memory_attach` réussit sans effet : une carte encore active écrirait
+  dans sa propre part de l'arène, qui ne resservira qu'à la prochaine
+  réclamation de la même fonction (`restart = never` pour `iwl`).
+- **n1, les tables d'erreur où le fichier les dit.** Linux v7.4 ne compare
+  pas l'adresse à une plage fixe : il prend l'adresse des tables au
+  fichier (TLV 55 `LMAC_DEBUG_ADDRS`, 32 octets ; TLV 54
+  `UMAC_DEBUG_ADDRS`, 8 octets ; masquées de `FW_ADDR_CACHE_CONTROL`), et
+  ne fait qu'avertir quand l'ALIVE en dit une autre. Ici : la longueur
+  exacte est exigée (sinon le fichier est refusé), un TLV répété aussi ;
+  une table n'est lue que si l'ALIVE, masqué, dit la même adresse que le
+  fichier, alignée sur 4 (`init::error_table`). Sinon la ligne dit
+  pourquoi (`not given by the ALIVE`, `not read (the file gives none)`,
+  `not read (the file gives 0x…)`, `misaligned`, `MAC access refused`).
+  Fichier 89 : LMAC `0x002F7208`, UMAC `0x0024B5C0`.
+- **n2, le diagnostic filtré contre l'adresse de la carte.** Le
+  micrologiciel choisit environ 80 octets que le diagnostic écrit (tables
+  d'erreur, en-têtes). Avant la remise à zéro, le pilote lit les trois
+  derniers octets des adresses des fusibles et de l'OTP (`nvm::address_tails`,
+  jamais gardées) ; tout champ qui porte ces trois octets consécutifs, dans
+  un sens ou dans l'autre, en gros ou en petit boutiste, y compris à
+  cheval sur deux champs, est mis à zéro, et le nombre est dit (`N
+  diagnostic fields cleared, they held the card's address`). Adresse
+  illisible : `diagnostic not checked against the card's address
+  (unread)`.
+- **n4** : essais ajoutés pour l'accès à la MAC refusé pendant la lecture
+  des tables et pendant la poignée de main, une adresse alignée mais hors
+  du fichier, la raison du noyau sur `registry::take` (m2), et m5 rejoué
+  à plusieurs quotas.
+
+- **Mémoire du pilote** (constat de l'assemblage) : une entrée de l'image,
+  une part DMA, des registres ou une attente que le noyau refuse faute de
+  quota sont dits avec la raison du noyau, et la projection du
+  micrologiciel refusée fait sortir le pilote avec le code 4. Avant, ils
+  se lisaient « no firmware in the boot image » ou « DMA pages not
+  given ». Seul cas muet : un quota si court que la pile manque à la
+  première instruction. Le processus meurt avant tout code de Quartz, et
+  `init` (Basalte) ne dit que « ended » pour `restart = never`.
+
+Banc réel du 2026-12-24 (00:05, images de `bb03bff`, avant amendement) :
+J1 et J2 réussis, ALIVE « via INT » seulement (mode INT : aucune cause
+MSI-X) ; la notification du PNVM et la réponse à `INIT_EXTENDED_CFG_CMD`
+sont venues ; puis « init stopped at NVM_ACCESS_COMPLETE, the card
+answered out of bounds ». Carte rendue, réseau de l'hôte revenu en 5 s,
+aucune adresse entière au journal. Le libellé couvrait aussi une faute du
+micrologiciel : la cause n'est pas connue. Hypothèse la plus forte, non
+prouvée : l'assertion « PNVM data is missing » (le pilote sonne sans
+fichier PNVM). Les bornes ne sont pas desserrées ; l'arrêt est désormais
+dit avec ses valeurs.
+
+Ce que seule la vraie carte tranchera (J3) :
+- que la ROM et le micrologiciel acceptent les TFD tels que posés, avec un
+  ou deux tampons et le premier de 20 octets au plus. C'est relu contre
+  Linux et contre la carte simulée, jamais contre la vraie carte ;
+- que la notification `PNVM_INIT_COMPLETE_NTFY` vienne sans fichier PNVM,
+  comme Linux le suppose : venue au banc du 2026-12-24 ; reste à savoir si
+  le micrologiciel continue sans fichier ;
+- que les tampons redonnés par paquets de 8, sur un anneau de 64 places
+  et 32 tampons, suffisent au micrologiciel pendant l'initialisation ;
+- qu'aucune notification non attendue n'arrive en rafale au point de
+  retarder une réponse au-delà de 2 s ;
+- dans quel registre ALIVE et les causes sont vus, et donc la raison de
+  « image loader not seen » : tranché au banc du 2026-12-24, `CSR_INT`
+  seul (mode INT).
+
+Banc réel du 2026-12-24 (03:30, images de `70f7476`) : la cause est
+confirmée par les tables d'erreur, lues aux adresses du fichier, égales à
+celles de l'ALIVE : `UMAC error 0x2010070d (PNVM data is missing)`, `LMAC
+error 0x00000071`, `CSR_INT 0x82000002`, `PNVM status 0x00050005`. La
+poignée de main n'a pas été acquittée en 200 ms : normal après une faute
+(Linux, même délai, la tente aussi). Carte rendue, réseau revenu en 5 s.
+Le micrologiciel ne continue donc pas sans PNVM.
+
+**Le PNVM chargé (0.39.0 amendée) : ce qui change côté DMA.**
+- Le fichier arrive par l'entrée `iwl_pnvm` (`boot-entry:`), en lecture
+  seule, de sa longueur exacte, comme le micrologiciel ; il est vérifié
+  tout entier avant la réclamation (`pnvm::Pnvm::largest`) : TLV bornés,
+  64 données et 128 Kio par partie au plus (`pnvm::BYTES_MAX`, relecture
+  de `b054d21`, p6) ; mal formé, il est refusé et la raison est redite
+  après l'ALIVE (relecture de `f4da7ed`, q2). Sa réserve ne peut jamais
+  empêcher le micrologiciel de se charger : si la part passait 512 pages
+  avec elle, seul le PNVM est écarté et dit (`PnvmPlan::SetAside`, q4) ;
+  le micrologiciel se charge, J3 s'arrête comme sans PNVM.
+- La réserve, celle de la plus grande partie (le SKU qui choisit ne vient
+  qu'avec l'ALIVE), est comptée dans la part avant la réclamation et
+  effacée avec elle au démarrage ; la partie retenue est vérifiée contre
+  sa réserve avant toute copie (`Error::PnvmReserve` sinon, rien
+  d'écrit ; en un bloc, exactement deux morceaux, `Error::PnvmPieces` ;
+  aucune partie pour son SKU, `Error::Pnvm` : une cause par cas, q3). Le
+  fichier 89 annonce `FRAGMENTED_PNVM_IMG` : un tableau de 64 adresses de
+  bus en tête de réserve, chaque donnée à sa page, adresses calculées par
+  le pilote dans sa part, jamais lues de la carte. Fichier de l'AX211 : 5
+  pages, 477 en tout, sous la borne de 512.
+- `pnvm_cfg` (adresse du tableau, taille totale) est écrit dans les
+  réglages (`prph_scratch`, page 1 de la part) avant la sonnette, comme
+  Linux. La carte lit donc, en plus, le tableau et les données du PNVM.
+- Sans partie pour la carte, J3 n'est pas tenté : la carte est rendue
+  après ALIVE (départ confirmé ou part gardée, comme ailleurs), au lieu
+  d'un J3 voué à la faute.
+
 ## Limites
 
 - Levée à la 0.35.0 pour le pilote Wi-Fi : il ne voit plus que sa puce
@@ -447,5 +656,48 @@ Ce banc ne prouve pas :
   toutes ensemble : une image très éparse (machine longtemps allumée)
   peut être refusée, le pilote reste alors sans image. Mesuré sous QEMU
   seulement (au plus 19 tables tenues).
-- Tout est prouvé sur l'hôte et sous QEMU. Rien sur matériel réel ; la
-  carte Wi-Fi réelle n'a pas été essayée avec cette version.
+- Filtre de l'adresse de la carte (0.39.0) : seuls trois octets
+  consécutifs, dans l'ordre ou à l'envers, sont cherchés ; une autre
+  écriture (bits décalés, octets dispersés, chiffrée) passe. Il couvre le
+  diagnostic d'un arrêt et, depuis la relecture de `b054d21` (p5), ce
+  qu'un J3 réussi écrit en nombres choisis par le micrologiciel (état du
+  PNVM, version de la NVM, adresses, chaînes ; les bandes ne sont écrites
+  qu'en mots du service), et, depuis la relecture de `f4da7ed` (q1), les
+  trois mots du SKU écrits après l'ALIVE (lus aux fusibles et à l'OTP à
+  ce moment ; illisibles, la ligne le dit, « not checked »). Le SKU
+  désigne un modèle de carte, pas un exemplaire : il n'identifie pas la
+  machine. La partie du PNVM se choisit sur le SKU entier, seul ce qui
+  s'écrit est filtré. Reste non filtrée la ligne de l'ALIVE de J2
+  (version, état), écrite avant toute lecture de l'adresse.
+- Un pilote d'`iwl` tué (panique, faute) rend sa part sans arrêt confirmé
+  de la carte : c'est alors Basalte qui la retire du domaine (ci-dessus) ;
+  sans IOMMU, la carte peut encore écrire dans sa part.
+- Le PNVM est chargé (0.39.0 amendée) et J3 a réussi sur la vraie carte
+  (banc VFIO du 2026-12-24, 04:13 : PNVM donné, état 0x00050001, NVM,
+  adresse lue et écrite masquée, poignée de main acquittée, carte rendue,
+  réseau revenu en 5 s). Ce banc ne prouve rien de la radio (aucune
+  émission ni balayage), ni de Silex nu (VFIO sous QEMU, IOMMU de l'hôte).
+- Après ce banc, la relecture de `f4da7ed` a changé des messages et un
+  repli (q1 à q4 : SKU filtré, raison du refus du PNVM gardée, une cause
+  par refus de pose, PNVM écarté plutôt que le micrologiciel) : le banc
+  est à rejouer sur le nouveau commit.
+- Trois points tenus pour acquis par la relecture, et sur quoi ils
+  reposent :
+  - la carte lit `pnvm_cfg` à la sonnette du PNVM, pas au démarrage :
+    c'est l'ordre de Linux (`iwl_trans_pcie_ctx_info_gen3_load_pnvm`
+    puis la sonnette, dans `iwl_pnvm_load`, après ALIVE), et le banc du
+    2026-12-24 le confirme : réglages vides au démarrage, PNVM posé après
+    ALIVE, puis `PNVM given, firmware status 0x00050001` et
+    `INIT_COMPLETE` ; sans lui, « PNVM data is missing ». Ce qui n'est pas
+    établi : que la carte ne relise jamais ces réglages plus tard ;
+  - `rest` sans horloge n'en lit aucune : `futex_wait` de Basalte 0.33.0
+    ne compare que le mot et l'échéance à 0 (`lib/cap/src/futex.rs`,
+    `sys_futex_wait`), et `u64::MAX` y est `NO_DEADLINE`
+    (`lib/cap/src/notify.rs`) ; établi par lecture et par l'essai de
+    `quartz_wire::delay`, pas par un scénario où l'horloge est refusée ;
+  - les fenêtres du micrologiciel (380 Gio) et du PNVM (384 Gio) ne se
+    chevauchent pas : une entrée de l'image a une longueur sur 32 bits
+    (`basalte_manifest::start::Grant::bytes: u32`), donc moins de 4 Gio,
+    l'écart des deux fenêtres ; établi par lecture.
+- Hors du banc VFIO de l'AX211 ci-dessus, tout est prouvé sur l'hôte et
+  sous QEMU.

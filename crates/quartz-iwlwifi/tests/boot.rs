@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
-//! Le démarrage du micrologiciel jusqu'à ALIVE, sur l'hôte, contre une
-//! AX211 simulée : elle relit en mémoire DMA le contexte v2, les réglages
-//! de la périphérie, l'IML et chaque section comme la ROM les lirait
-//! (`iwl_context_info_v2`, `iwl_prph_scratch`), ne démarre que si tout est
-//! à sa place, puis lève la cause ALIVE et, une fois les tampons donnés,
-//! écrit la notification ALIVE dans le premier.
+//! Le démarrage du micrologiciel jusqu'à ALIVE, sur l'hôte, contre
+//! l'AX211 simulée de `common::ax211`.
 #![allow(
     clippy::unwrap_used,
     clippy::indexing_slicing,
@@ -14,505 +10,16 @@
 
 mod common;
 
-use std::ops::Range;
-
-use common::fichier::{sample, sample_iml, sample_sections};
-use common::{Card, MA_B0};
+use common::MA_B0;
+use common::ax211::{Ax211, BASE, Expected, Fault, attempt, left, start};
+use common::fichier::sample;
 use quartz_essai::campaign;
 use quartz_iwlwifi::boot::{self, ALIVE_STATUS_OK, Failed, Layout, PAGE};
 use quartz_iwlwifi::csr::{
-    CSR_DBG_HPET_MEM_REG, CSR_GIO_CHICKEN_BITS, CSR_GIO_REG, CSR_GP_CNTRL, CSR_HW_IF_CONFIG_REG,
-    CSR_INT, CSR_INT_COALESCING, CSR_INT_MASK, CSR_MAC_SHADOW_REG_CTRL, CSR_MSIX_FH_INT_MASK_AD,
-    CSR_MSIX_HW_INT_CAUSES_AD, CSR_MSIX_HW_INT_MASK_AD, CSR_RESET, CSR_UCODE_DRV_GP1_CLR,
-    GP_CNTRL_INIT_DONE, HBUS_TARG_PRPH_WDAT, RESET_STOP_MASTER, RESET_SW_RESET,
-    RFH_Q0_FRBDCB_WIDX_TRG, UREG_CPU_INIT_RUN,
+    CSR_GP_CNTRL, CSR_RESET, GP_CNTRL_INIT_DONE, RESET_STOP_MASTER, RESET_SW_RESET,
 };
 use quartz_iwlwifi::ucode::Ucode;
 use quartz_iwlwifi::{Dma, Error, Host};
-
-/// Adresse de bus de la part DMA simulée : au-dessus de 4 Gio, sans
-/// franchir 8 Gio.
-const BASE: u64 = 0x1_2340_0000;
-const UMAC: u32 = 0x30_0000;
-
-/// Ce que la carte simulée fait de travers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fault {
-    None,
-    /// Jamais de cause ALIVE.
-    NeverAlive,
-    /// La cause, mais aucune notification.
-    NoPacket,
-    /// Le chargeur d'image ne signale jamais sa fin.
-    NoIml,
-    /// La cause dans `CSR_INT` seulement, ou dans MSI-X seulement.
-    LegacyOnly,
-    MsixOnly,
-    /// Un ALIVE d'état autre que 0xCAFE.
-    Status(u16),
-    /// Un descripteur rendu qui désigne ce tampon.
-    Rbid(u16),
-    /// Une trame de cette longueur (`len_n_flags`).
-    Length(u32),
-    /// Un ALIVE de 8 octets.
-    ShortAlive,
-    /// Une autre notification avant l'ALIVE.
-    OtherFirst,
-    /// Une trame invalide avant l'ALIVE.
-    InvalidFirst,
-    /// Une commande 1 d'un autre groupe avant l'ALIVE.
-    OtherGroupFirst,
-    /// Un compte de tampons rendus de 64 : un tour complet de l'anneau de
-    /// 64 places, lu comme zéro (`r &= queue_size - 1`).
-    Wrapped,
-    /// La carte disparaît au lancement du processeur.
-    Vanish,
-}
-
-struct Ax211 {
-    card: Card,
-    memory: Vec<u8>,
-    base: u64,
-    fault: Fault,
-    /// Causes de `CSR_INT` et de `CSR_MSIX_HW_INT_CAUSES_AD`.
-    int: u32,
-    msix: u32,
-    /// Pauses avant la fin de l'IML et avant la cause ALIVE.
-    iml_in: Option<u32>,
-    alive_in: Option<u32>,
-    alive_raised: bool,
-    /// Pourquoi la carte a refusé de démarrer.
-    refused: Option<String>,
-    /// Sections relues en place.
-    checked: usize,
-    /// Plages de la part déjà tenues par une structure.
-    ranges: Vec<Range<u64>>,
-    free_ring: u64,
-    used_ring: u64,
-    status: u64,
-    /// La carte a lancé son processeur.
-    started: bool,
-    /// Ce que la carte attend du fichier chargé.
-    expected: Expected,
-}
-
-fn le16(bytes: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap())
-}
-fn le32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
-}
-fn le64(bytes: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
-}
-
-impl Ax211 {
-    fn new(pages: usize, fault: Fault) -> Self {
-        Self::loading(pages, fault, Expected::sample())
-    }
-
-    fn loading(pages: usize, fault: Fault, expected: Expected) -> Self {
-        Self {
-            expected,
-            card: Card::ax211(),
-            // Des octets non nuls : ce qui doit être à zéro est écrit.
-            memory: vec![0xA5; pages * PAGE],
-            base: BASE,
-            fault,
-            int: 0,
-            msix: 0,
-            iml_in: None,
-            alive_in: None,
-            alive_raised: false,
-            refused: None,
-            checked: 0,
-            ranges: Vec::new(),
-            free_ring: 0,
-            used_ring: 0,
-            status: 0,
-            started: false,
-        }
-    }
-
-    fn sample(fault: Fault) -> (Self, Vec<u8>) {
-        let file = sample().bytes;
-        let pages = Layout::of(&Ucode::parse(&file).unwrap()).unwrap().pages();
-        (Self::new(pages, fault), file)
-    }
-
-    fn reg64(&self, low: u32) -> u64 {
-        u64::from(self.card.reg(low)) | u64::from(self.card.reg(low + 4)) << 32
-    }
-
-    /// Les octets `[address, address + len)` de la part, et la plage tenue.
-    fn claim(&mut self, what: &str, address: u64, len: usize) -> Result<Vec<u8>, String> {
-        let end = address + len as u64;
-        if address < self.base || end > self.base + self.memory.len() as u64 {
-            return Err(format!("{what} hors de la part : {address:#x}"));
-        }
-        let range = address..end;
-        if let Some(other) = self
-            .ranges
-            .iter()
-            .find(|other| other.start < end && address < other.end)
-        {
-            return Err(format!("{what} chevauche {other:#x?}"));
-        }
-        self.ranges.push(range);
-        let at = (address - self.base) as usize;
-        Ok(self.memory[at..at + len].to_vec())
-    }
-
-    fn write_memory(&mut self, address: u64, bytes: &[u8]) {
-        let at = (address - self.base) as usize;
-        self.memory[at..at + bytes.len()].copy_from_slice(bytes);
-    }
-
-    /// Ce que la ROM relit au lancement du processeur.
-    fn verify(&mut self) -> Result<(), String> {
-        let reg = |card: &Card, offset: u32, bits: u32| card.reg(offset) & bits == bits;
-        for (offset, bits, what) in [
-            (CSR_HW_IF_CONFIG_REG, 1 << 1, "démarrage autonome"),
-            (CSR_HW_IF_CONFIG_REG, 0x0008_0000, "HAP_WAKE"),
-            (CSR_GIO_CHICKEN_BITS, 0x0080_0000, "L1A_NO_L0S_RX"),
-            (CSR_DBG_HPET_MEM_REG, 0xFFFF_0000, "seuil HPET"),
-            (CSR_GIO_REG, 0x2, "L0s coupé"),
-            (CSR_GP_CNTRL, GP_CNTRL_INIT_DONE, "INIT_DONE"),
-            (CSR_MAC_SHADOW_REG_CTRL, 0x800F_FFFF, "registres fantômes"),
-            (CSR_MSIX_FH_INT_MASK_AD, u32::MAX, "masque MSI-X FH"),
-            (CSR_MSIX_HW_INT_MASK_AD, u32::MAX, "masque MSI-X HW"),
-        ] {
-            if !reg(&self.card, offset, bits) {
-                return Err(format!("{what} manque"));
-            }
-        }
-        if self.card.reg(CSR_INT_MASK) != 0 {
-            return Err("interruptions non masquées".into());
-        }
-        if self.card.reg(CSR_INT_COALESCING) & 0xFF != 0x40 {
-            return Err("regroupement des interruptions".into());
-        }
-        for bits in [0x2, 0x4] {
-            if !self
-                .card
-                .csr_writes
-                .contains(&(CSR_UCODE_DRV_GP1_CLR, bits))
-            {
-                return Err(format!("GP1_CLR {bits:#x} non effacé"));
-            }
-        }
-        // L'IML.
-        let iml = self.expected.iml.clone();
-        let iml_address = self.reg64(0x120);
-        if self.card.reg(0x128) as usize != iml.len() {
-            return Err("longueur de l'IML".into());
-        }
-        if self.claim("IML", iml_address, iml.len())? != iml {
-            return Err("IML faux".into());
-        }
-        // Le contexte.
-        let context = self.claim("contexte", self.reg64(0x118), 104)?;
-        if context[..8] != [0; 8] {
-            return Err("version, taille, réglage du contexte non nuls".into());
-        }
-        let info = le64(&context, 8);
-        let page = self.claim("état", info, PAGE)?;
-        if page.iter().any(|byte| *byte != 0) {
-            return Err("page d'état non nulle".into());
-        }
-        if le64(&context, 24) != info + 2048 || le64(&context, 32) != info + 3072 {
-            return Err("indices factices de queue".into());
-        }
-        self.status = le64(&context, 16);
-        if self.claim("rb_stts", self.status, 2)? != [0, 0] {
-            return Err("rb_stts non nul".into());
-        }
-        if self
-            .claim("file de commandes", le64(&context, 52), 128 * 256)?
-            .iter()
-            .any(|byte| *byte != 0)
-        {
-            return Err("file de commandes non vide".into());
-        }
-        self.used_ring = le64(&context, 60);
-        if self
-            .claim("tampons rendus", self.used_ring, 64 * 32)?
-            .iter()
-            .any(|byte| *byte != 0)
-        {
-            return Err("anneau des tampons rendus non nul".into());
-        }
-        if le16(&context, 68) != 4 || le16(&context, 70) != 6 {
-            return Err("tailles des anneaux".into());
-        }
-        if le32(&context, 96) != 1660 {
-            return Err("taille des réglages".into());
-        }
-        // Les réglages de la périphérie.
-        let scratch = self.claim("réglages", le64(&context, 88), 1724)?;
-        if le16(&scratch, 0) != (MA_B0 & 0xFFFF) as u16 || le16(&scratch, 2) != 0 {
-            return Err("mac_id ou version des réglages".into());
-        }
-        if le16(&scratch, 4) != 431 {
-            return Err("taille des réglages en mots".into());
-        }
-        if le32(&scratch, 8) != 0x000F_0000 || le32(&scratch, 12) != 0 {
-            return Err(format!("drapeaux {:#x}", le32(&scratch, 8)));
-        }
-        self.free_ring = le64(&scratch, 48);
-        if self
-            .claim("tampons libres", self.free_ring, 64 * 16)?
-            .iter()
-            .any(|byte| *byte != 0)
-        {
-            return Err("anneau des tampons libres non nul".into());
-        }
-        // Chaque section à l'adresse que dit sa table, alignée sur la page.
-        for (table, expected) in [636usize, 124, 1148]
-            .into_iter()
-            .zip(self.expected.sections.clone())
-        {
-            for index in 0..64 {
-                let address = le64(&scratch, table + index * 8);
-                match expected.get(index) {
-                    Some((_, data)) => {
-                        if !address.is_multiple_of(PAGE as u64) {
-                            return Err(format!("section {index} non alignée"));
-                        }
-                        if self.claim("section", address, data.len())? != *data {
-                            return Err(format!("section {index} fausse"));
-                        }
-                        self.checked += 1;
-                    }
-                    None if address != 0 => return Err(format!("entrée {index} en trop")),
-                    None => {}
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn launch(&mut self) {
-        if self.fault == Fault::Vanish {
-            self.card.gone = true;
-            return;
-        }
-        if !self.card.awake() {
-            self.refused = Some("processeur lancé sans l'accès à la MAC".into());
-            return;
-        }
-        match self.verify() {
-            Ok(()) => {
-                self.started = true;
-                self.iml_in = (self.fault != Fault::NoIml).then_some(3);
-                self.alive_in = (self.fault != Fault::NeverAlive).then_some(20);
-            }
-            Err(why) => self.refused = Some(why),
-        }
-    }
-
-    fn tick(&mut self) {
-        if let Some(left) = self.iml_in.as_mut() {
-            *left = left.saturating_sub(1);
-            if *left == 0 {
-                self.msix |= 1 << 1;
-                self.iml_in = None;
-            }
-        }
-        if let Some(left) = self.alive_in.as_mut() {
-            *left = left.saturating_sub(1);
-            if *left == 0 {
-                if self.fault != Fault::MsixOnly {
-                    self.int |= 1;
-                }
-                if self.fault != Fault::LegacyOnly {
-                    self.msix |= 1;
-                }
-                self.alive_in = None;
-                self.alive_raised = true;
-            }
-        }
-    }
-
-    /// Les tampons donnés : la carte y écrit ses notifications.
-    fn restock(&mut self, write: u32) {
-        if !self.alive_raised {
-            self.refused = Some("tampons donnés avant la cause ALIVE".into());
-            return;
-        }
-        if write != 32 {
-            self.refused = Some(format!("indice d'écriture {write}"));
-            return;
-        }
-        let mut buffers = Vec::new();
-        for index in 0..write as usize {
-            let at = (self.free_ring - self.base) as usize + index * 16;
-            let descriptor = self.memory[at..at + 16].to_vec();
-            let rbid = le16(&descriptor, 0);
-            let address = le64(&descriptor, 8);
-            if rbid as usize != index + 1 || !address.is_multiple_of(PAGE as u64) {
-                self.refused = Some(format!("descripteur libre {index}"));
-                return;
-            }
-            if let Err(why) = self.claim("tampon", address, PAGE) {
-                self.refused = Some(why);
-                return;
-            }
-            buffers.push((rbid, address));
-        }
-        if self.fault == Fault::NoPacket {
-            return;
-        }
-        let mut frames: Vec<Vec<u8>> = Vec::new();
-        match self.fault {
-            Fault::OtherFirst => frames.push(frame(2, 0, &[0; 16])),
-            Fault::InvalidFirst => frames.push(0x5555_0000u32.to_le_bytes().to_vec()),
-            Fault::OtherGroupFirst => frames.push(frame(1, 5, &[0; 16])),
-            _ => {}
-        }
-        let status = match self.fault {
-            Fault::Status(status) => status,
-            _ => ALIVE_STATUS_OK,
-        };
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&status.to_le_bytes());
-        payload.extend_from_slice(&0u16.to_le_bytes());
-        payload.extend_from_slice(&89u32.to_le_bytes());
-        payload.extend_from_slice(&0x1234u32.to_le_bytes());
-        payload.resize(
-            if self.fault == Fault::ShortAlive {
-                8
-            } else {
-                80
-            },
-            0,
-        );
-        let mut alive = frame(1, 0, &payload);
-        if let Fault::Length(length) = self.fault {
-            alive[..4].copy_from_slice(&length.to_le_bytes());
-        }
-        frames.push(alive);
-        for (index, bytes) in frames.iter().enumerate() {
-            let (rbid, address) = buffers[index];
-            self.write_memory(address, bytes);
-            let mut used = [0u8; 32];
-            let rbid = match self.fault {
-                Fault::Rbid(rbid) => rbid,
-                _ => rbid,
-            };
-            used[4..6].copy_from_slice(&rbid.to_le_bytes());
-            self.write_memory(self.used_ring + index as u64 * 32, &used);
-        }
-        let closed = if self.fault == Fault::Wrapped {
-            64
-        } else {
-            frames.len() as u16
-        };
-        self.write_memory(self.status, &closed.to_le_bytes());
-    }
-}
-
-/// Une trame : longueur (en-tête de commande compris), commande, groupe,
-/// séquence, données.
-fn frame(command: u8, group: u8, payload: &[u8]) -> Vec<u8> {
-    let mut bytes = ((payload.len() + 4) as u32).to_le_bytes().to_vec();
-    bytes.extend_from_slice(&[command, group, 0, 0]);
-    bytes.extend_from_slice(payload);
-    bytes
-}
-
-/// Ce que la carte attend : l'IML et les sections du fichier chargé.
-struct Expected {
-    iml: Vec<u8>,
-    sections: [Vec<(u32, Vec<u8>)>; 3],
-}
-
-impl Expected {
-    fn sample() -> Self {
-        Self {
-            iml: sample_iml(),
-            sections: sample_sections(),
-        }
-    }
-}
-
-impl Host for Ax211 {
-    fn read32(&mut self, offset: u32) -> u32 {
-        if self.card.gone {
-            return u32::MAX;
-        }
-        match offset {
-            CSR_INT => self.int,
-            CSR_MSIX_HW_INT_CAUSES_AD => self.msix,
-            _ => self.card.read32(offset),
-        }
-    }
-
-    fn write32(&mut self, offset: u32, value: u32) {
-        self.card.write32(offset, value);
-        if self.card.gone {
-            return;
-        }
-        match offset {
-            CSR_INT => self.int &= !value,
-            CSR_MSIX_HW_INT_CAUSES_AD => self.msix &= !value,
-            RFH_Q0_FRBDCB_WIDX_TRG => self.restock(value),
-            HBUS_TARG_PRPH_WDAT
-                if self.card.waddr == (UREG_CPU_INIT_RUN + UMAC) & 0x00FF_FFFF && value == 1 =>
-            {
-                self.launch();
-            }
-            _ => {}
-        }
-    }
-
-    fn pause(&mut self, microseconds: u32) -> Result<u32, Error> {
-        let waited = self.card.pause(microseconds)?;
-        self.tick();
-        Ok(waited)
-    }
-}
-
-impl Dma for Ax211 {
-    fn address(&self) -> u64 {
-        self.base
-    }
-    fn size(&self) -> usize {
-        self.memory.len()
-    }
-    fn store(&mut self, offset: usize, bytes: &[u8]) -> bool {
-        match self.memory.get_mut(offset..offset + bytes.len()) {
-            Some(slot) => {
-                slot.copy_from_slice(bytes);
-                true
-            }
-            None => false,
-        }
-    }
-    fn load(&mut self, offset: usize, bytes: &mut [u8]) -> bool {
-        match self.memory.get(offset..offset + bytes.len()) {
-            Some(slot) => {
-                bytes.copy_from_slice(slot);
-                true
-            }
-            None => false,
-        }
-    }
-}
-
-fn attempt(card: &mut Ax211, file: &[u8]) -> Result<boot::Alive, Failed> {
-    let ucode = Ucode::parse(file).unwrap();
-    boot::start(card, &ucode, MA_B0)
-}
-
-/// La cause seule, pour les essais qui ne regardent pas le départ.
-fn start(card: &mut Ax211, file: &[u8]) -> Result<boot::Alive, Error> {
-    attempt(card, file).map_err(|failed| failed.cause)
-}
-
-fn left(card: &Ax211) -> bool {
-    card.card.wrote(CSR_RESET, RESET_SW_RESET)
-}
 
 #[test]
 fn the_sample_firmware_boots_to_alive_like_linux() {
@@ -538,15 +45,24 @@ fn the_layout_counts_every_page() {
     let file = sample().bytes;
     let ucode = Ucode::parse(&file).unwrap();
     // 14 pages fixes, IML de 4 100 octets (2), 32 tampons, sections de
-    // 5 000 (2), 4 096 (1), 13 (1), 4 097 (2), 8 192 (2) octets.
-    assert_eq!(Layout::of(&ucode).unwrap().pages(), 14 + 2 + 32 + 8);
+    // 5 000 (2), 4 096 (1), 13 (1), 4 097 (2), 8 192 (2) octets, puis
+    // pour J3 les premiers tampons des 128 commandes (2) et la commande
+    // en cours (1).
+    assert_eq!(Layout::of(&ucode).unwrap().pages(), 14 + 2 + 32 + 8 + 3);
 }
 
 #[test]
 fn the_alive_cause_is_seen_in_either_register() {
-    for fault in [Fault::LegacyOnly, Fault::MsixOnly] {
+    for (fault, seen_in) in [
+        (Fault::LegacyOnly, (true, false)),
+        (Fault::MsixOnly, (false, true)),
+        (Fault::None, (true, true)),
+    ] {
         let (mut card, file) = Ax211::sample(fault);
-        assert!(start(&mut card, &file).unwrap().ok(), "{fault:?}");
+        let alive = start(&mut card, &file).unwrap();
+        assert!(alive.ok(), "{fault:?}");
+        // Où la cause a été vue est dit (le banc réel l'écrit).
+        assert_eq!(alive.seen_in, seen_in, "{fault:?}");
     }
 }
 
@@ -600,6 +116,34 @@ fn notifications_before_alive_are_skipped() {
         let (mut card, file) = Ax211::sample(fault);
         assert!(start(&mut card, &file).unwrap().ok(), "{fault:?}");
     }
+}
+
+#[test]
+fn a_buffer_rendered_twice_before_alive_is_refused() {
+    // `iwl_pcie_get_rxb` : un tampon déjà rendu n'est plus à la carte.
+    let (mut card, file) = Ax211::sample(Fault::SameBufferTwice);
+    let before = card.card.now();
+    assert_eq!(start(&mut card, &file), Err(Error::Firmware));
+    assert!(left(&card));
+    // Refusé dès le doublon lu, pas au bout des 2 s d'ALIVE (une attente
+    // qui finit sur des tampons sans ALIVE rend aussi `Firmware`).
+    assert!(
+        card.card.now() - before < 1_500_000,
+        "{} µs",
+        card.card.now() - before
+    );
+}
+
+#[test]
+fn the_sku_is_read_from_an_alive_long_enough_to_hold_it() {
+    let (mut card, file) = Ax211::sample(Fault::None);
+    assert_eq!(
+        start(&mut card, &file).unwrap().sku_id,
+        Some(common::ax211::SKU)
+    );
+    let (mut card, file) = Ax211::sample(Fault::None);
+    card.later = common::ax211::Later::NoSku;
+    assert_eq!(start(&mut card, &file).unwrap().sku_id, None);
 }
 
 #[test]
@@ -684,13 +228,13 @@ fn a_card_that_vanishes_after_its_launch_is_still_stopped_and_said_not_given_bac
 #[test]
 fn a_failed_boot_says_whether_the_card_was_given_back() {
     let (mut card, file) = Ax211::sample(Fault::NeverAlive);
-    assert_eq!(
+    assert!(matches!(
         attempt(&mut card, &file),
         Err(Failed {
             cause: Error::Timeout,
-            left: Some(Ok(())),
+            left: Some(Ok(_)),
         })
-    );
+    ));
     // Le départ complet (`ident::leave`), pas l'arrêt à l'aveugle : la MAC
     // est rendue non initialisée.
     assert_eq!(card.card.reg(CSR_GP_CNTRL) & GP_CNTRL_INIT_DONE, 0);

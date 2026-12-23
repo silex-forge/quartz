@@ -363,8 +363,12 @@ fn read_identity(host: &mut impl Host, hw_rev: u32) -> Result<Identity, Error> {
 ///
 /// # Errors
 ///
-/// [`Error::Clock`] si une attente est refusée : le départ s'arrête là.
-pub fn leave(host: &mut impl Host) -> Result<(), Error> {
+/// [`Error::Clock`] si une attente est refusée : le départ s'arrête là ;
+/// [`Error::Master`] si la carte n'a pas dit sa maîtrise du bus arrêtée
+/// (`MASTER_DISABLED` en 100 µs) : comme Linux, elle est quand même remise
+/// à zéro, mais le départ n'est pas confirmé (0.39.0, relecture du
+/// correctif, n3) ; le pilote garde sa part DMA.
+pub fn leave(host: &mut impl Host) -> Result<Quiet, Error> {
     set_bits(host, CSR_DBG_LINK_PWR_MGMT_REG, LINK_PWR_MGMT_DISABLED);
     set_bits(
         host,
@@ -374,9 +378,10 @@ pub fn leave(host: &mut impl Host) -> Result<(), Error> {
     host.pause(LEAVE_WAKE_US)?;
     clear_bits(host, CSR_DBG_LINK_PWR_MGMT_REG, LINK_PWR_MGMT_DISABLED);
     host.pause(LEAVE_SETTLE_US)?;
-    // Linux ne fait que l'écrire au journal si l'arrêt ne vient pas.
+    // Linux ne fait que l'écrire au journal si l'arrêt ne vient pas, et
+    // continue : ici aussi, mais le départ ne se dit pas confirmé.
     set_bits(host, CSR_RESET, RESET_STOP_MASTER);
-    let _stopped = poll(
+    let stopped = poll(
         host,
         CSR_RESET,
         RESET_MASTER_DISABLED,
@@ -386,8 +391,19 @@ pub fn leave(host: &mut impl Host) -> Result<(), Error> {
     set_bits(host, CSR_RESET, RESET_SW_RESET);
     host.pause(RESET_US)?;
     clear_bits(host, CSR_GP_CNTRL, GP_CNTRL_INIT_DONE);
-    Ok(())
+    if stopped {
+        Ok(Quiet(()))
+    } else {
+        Err(Error::Master)
+    }
 }
+
+/// La preuve d'un départ confirmé : la carte a dit sa maîtrise du bus
+/// arrêtée, puis a été remise à zéro ([`leave`]). Seul [`leave`] la
+/// fabrique ; sans elle, le pilote ne rend pas la mémoire DMA qu'il a
+/// montrée à la carte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quiet(());
 
 /// Arrête à l'aveugle une carte qui lit tout à un : lancée, elle peut
 /// encore écrire en mémoire. Arrêt de la maîtrise du bus puis remise à

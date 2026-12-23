@@ -152,3 +152,31 @@ pub const MSIX_HW_INT_IML: u32 = 1 << 1;
 pub const RFH_Q0_FRBDCB_WIDX_TRG: u32 = 0x1C80;
 /// Lancement du processeur, côté UMAC (`UREG_CPU_INIT_RUN`).
 pub const UREG_CPU_INIT_RUN: u32 = 0x00A0_5C44;
+
+// Jalon J3 : adresse MAC (`iwl_set_hw_address_from_csr`), registres de
+// la famille AX210 (`mac_addr_from_csr = 0x380`, cfg/ax210.c).
+
+/// Adresse MAC de l'OTP, premier mot (`CSR_MAC_ADDR0_OTP`).
+pub const CSR_MAC_ADDR0_OTP: u32 = 0x380;
+/// Adresse MAC de l'OTP, second mot (`CSR_MAC_ADDR1_OTP`).
+pub const CSR_MAC_ADDR1_OTP: u32 = 0x384;
+/// Adresse MAC fusée par le fabricant, premier mot (`CSR_MAC_ADDR0_STRAP`).
+pub const CSR_MAC_ADDR0_STRAP: u32 = 0x388;
+/// Adresse MAC fusée par le fabricant, second mot (`CSR_MAC_ADDR1_STRAP`).
+pub const CSR_MAC_ADDR1_STRAP: u32 = 0x38C;
+/// Indice d'écriture d'une file de transmission, file aux bits 16 et plus
+/// (`HBUS_TARG_WRPTR`).
+pub const HBUS_TARG_WRPTR: u32 = 0x460;
+/// Fenêtre de lecture de la mémoire de la carte, l'adresse s'avançant à
+/// chaque mot lu (`HBUS_TARG_MEM_RADDR`, `HBUS_TARG_MEM_RDAT`).
+pub const HBUS_TARG_MEM_RADDR: u32 = 0x40C;
+/// Voir [`HBUS_TARG_MEM_RADDR`].
+pub const HBUS_TARG_MEM_RDAT: u32 = 0x41C;
+/// Le micrologiciel a fauté (`CSR_INT_BIT_SW_ERR`, et la même cause MSI-X).
+pub const INT_BIT_SW_ERR: u32 = 1 << 25;
+/// Faute du DMA de la carte (`CSR_INT_BIT_HW_ERR`, et la même cause MSI-X).
+pub const INT_BIT_HW_ERR: u32 = 1 << 29;
+/// Sonnette vers le micrologiciel, côté UMAC (`UREG_DOORBELL_TO_ISR6`).
+pub const UREG_DOORBELL_TO_ISR6: u32 = 0x00A0_5C04;
+/// La sonnette du PNVM (`UREG_DOORBELL_TO_ISR6_PNVM`).
+pub const DOORBELL_PNVM: u32 = 1 << 20;

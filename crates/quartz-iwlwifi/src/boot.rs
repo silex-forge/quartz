@@ -59,22 +59,28 @@ pub const RX_QUEUE_SIZE: usize = 64;
 /// Tampons de réception donnés à la carte : un multiple de 8, l'indice
 /// d'écriture n'avançant que par 8 (`iwl_pcie_rxq_inc_wr_ptr`).
 pub const RX_BUFFERS: usize = 32;
+// Un bit par tampon dans un mot de 32 bits (`Alive::consumed`).
+const _: () = assert!(RX_BUFFERS <= 32 && RX_BUFFERS.is_multiple_of(8));
 /// TFD de la file de commandes (`max(IWL_CMD_QUEUE_SIZE, min_txq_size)`).
 pub const CMD_QUEUE_SIZE: usize = 128;
 /// Octets d'un TFD (`iwl_tfh_tfd`, format 256 bits).
-const TFD_SIZE: usize = 256;
+pub(crate) const TFD_SIZE: usize = 256;
 /// Octets d'un descripteur de tampon libre (`iwl_rx_transfer_desc`).
-const FREE_RBD_SIZE: usize = 16;
+pub(crate) const FREE_RBD_SIZE: usize = 16;
 /// Octets d'un descripteur de tampon rendu (`iwl_rx_completion_desc`).
-const USED_RBD_SIZE: usize = 32;
+pub(crate) const USED_RBD_SIZE: usize = 32;
 
 const CTXT_PAGE: usize = 0;
-const SCRATCH_PAGE: usize = 1;
+pub(crate) const SCRATCH_PAGE: usize = 1;
 const INFO_PAGE: usize = 2;
-const STATUS_PAGE: usize = 3;
-const FREE_RING_PAGE: usize = 4;
-const USED_RING_PAGE: usize = 5;
-const CMD_QUEUE_PAGE: usize = 6;
+pub(crate) const STATUS_PAGE: usize = 3;
+pub(crate) const FREE_RING_PAGE: usize = 4;
+pub(crate) const USED_RING_PAGE: usize = 5;
+pub(crate) const CMD_QUEUE_PAGE: usize = 6;
+/// Octets d'un premier tampon de commande (`IWL_FIRST_TB_SIZE_ALIGN`).
+pub(crate) const FIRST_TB_SLOT: usize = 64;
+/// Pages des premiers tampons : un par TFD de la file de commandes.
+const FIRST_TBS_PAGES: usize = CMD_QUEUE_SIZE * FIRST_TB_SLOT / PAGE;
 /// Première page après la file de commandes : l'IML.
 const IML_PAGE: usize = CMD_QUEUE_PAGE + CMD_QUEUE_SIZE * TFD_SIZE / PAGE;
 
@@ -98,7 +104,7 @@ const IML_TIMEOUT_US: u32 = 100_000;
 /// ALIVE : 2 s au plus (`MVM_UCODE_ALIVE_TIMEOUT`), pour la cause puis
 /// pour la notification, scrutées toutes les millisecondes, en dormant.
 const ALIVE_TIMEOUT_US: u32 = 2_000_000;
-const ALIVE_STEP_US: u32 = 1000;
+pub(crate) const ALIVE_STEP_US: u32 = 1000;
 
 /// Trame invalide, fin des trames d'un tampon (`FH_RSCSR_FRAME_INVALID`).
 const FRAME_INVALID: u32 = 0x5555_0000;
@@ -108,6 +114,16 @@ const FRAME_SIZE_MASK: u32 = 0x3FFF;
 const UCODE_ALIVE_NTFY: u8 = 1;
 /// Octets lus de la notification : état, drapeaux, version de la LMAC.
 const ALIVE_READ: usize = 12;
+/// Où est le SKU dans la notification de version 6 et plus
+/// (`iwl_alive_ntf_v7.sku_id`, après deux LMAC et l'UMAC), et sa fin.
+const ALIVE_SKU: usize = 116;
+const ALIVE_SKU_END: usize = ALIVE_SKU + 12;
+/// Où sont les adresses des tables d'erreur (`iwl_alive_ntf_v3` et après :
+/// `lmac_data[0].dbg_ptrs.error_event_table_ptr` à 4 + 16,
+/// `umac_data.dbg_ptrs.error_info_addr` à 4 + 2 × 48 + 8), et leur fin.
+const ALIVE_LMAC_ERRORS: usize = 20;
+const ALIVE_UMAC_ERRORS: usize = 108;
+const ALIVE_ERRORS_END: usize = ALIVE_UMAC_ERRORS + 4;
 /// Un micrologiciel en vie (`IWL_ALIVE_STATUS_OK`).
 pub const ALIVE_STATUS_OK: u16 = 0xCAFE;
 
@@ -123,6 +139,23 @@ pub struct Alive {
     /// Le chargeur d'image a signalé sa fin dans les 100 ms (Linux
     /// poursuit sans, comme ici).
     pub iml_done: bool,
+    /// Où la cause ALIVE a été vue : `CSR_INT`, causes MSI-X.
+    pub seen_in: (bool, bool),
+    /// Le SKU de la carte (`sku_id`), si la notification est assez longue
+    /// pour le porter (version 6 et plus) ; il choisit le PNVM (J3).
+    pub sku_id: Option<[u32; 3]>,
+    /// Adresses, dans la mémoire de la carte, des tables d'erreur de la
+    /// LMAC et de l'UMAC (`dbg_ptrs.error_event_table_ptr`,
+    /// `error_info_addr`) ; 0 si la notification est trop courte.
+    pub error_tables: [u32; 2],
+    /// Le plan de la part, vérifié au démarrage : J3 le reprend tel quel,
+    /// jamais recalculé d'un autre fichier.
+    pub(crate) layout: Layout,
+    /// Premier tampon rendu après celui de l'ALIVE, dans l'anneau.
+    pub(crate) rx_read: usize,
+    /// Tampons rendus jusqu'à l'ALIVE compris, un bit par identifiant
+    /// (bit 0 : identifiant 1) : à redonner à la carte.
+    pub(crate) consumed: u32,
 }
 
 /// Un démarrage manqué : sa cause, et ce qu'a donné le départ de la carte.
@@ -133,7 +166,7 @@ pub struct Failed {
     /// `None` : la carte n'a pas été touchée (part DMA refusée d'abord) ;
     /// sinon ce qu'a rendu son départ, [`ident::leave`], ou [`ident::halt`]
     /// quand elle lisait tout à un : `Err` dit qu'elle n'est PAS rendue.
-    pub left: Option<Result<(), Error>>,
+    pub left: Option<Result<ident::Quiet, Error>>,
 }
 
 impl Alive {
@@ -149,6 +182,15 @@ impl Alive {
 pub struct Layout {
     rx: usize,
     sections: usize,
+    /// Premiers tampons des commandes (J3), 64 octets par TFD.
+    first_tbs: usize,
+    /// La commande en cours, entière (J3).
+    command: usize,
+    /// Pages réservées au PNVM (J3), après la commande ; zéro sans lui.
+    pnvm_pages: usize,
+    /// Le PNVM se donne en morceaux : la capacité du fichier démarré, que
+    /// J3 garde même si on lui donne un autre fichier.
+    fragmented_pnvm: bool,
     pages: usize,
 }
 
@@ -158,17 +200,56 @@ impl Layout {
     pub fn of(ucode: &Ucode<'_>) -> Option<Self> {
         let rx = IML_PAGE.checked_add(ucode.iml.len().div_ceil(PAGE))?;
         let sections = rx.checked_add(RX_BUFFERS)?;
-        let mut pages = sections;
+        let mut first_tbs = sections;
         for part in [Part::Lmac, Part::Umac, Part::Paging] {
             for section in ucode.sections(part) {
-                pages = pages.checked_add(section.data.len().div_ceil(PAGE))?;
+                first_tbs = first_tbs.checked_add(section.data.len().div_ceil(PAGE))?;
             }
         }
+        let command = first_tbs.checked_add(FIRST_TBS_PAGES)?;
         Some(Self {
             rx,
             sections,
-            pages,
+            first_tbs,
+            command,
+            pnvm_pages: 0,
+            fragmented_pnvm: ucode.fragmented_pnvm,
+            pages: command.checked_add(1)?,
         })
+    }
+
+    /// Le même plan, avec `pages` pages pour le PNVM après la commande en
+    /// cours (la réserve de [`crate::pnvm::Pnvm::largest`]) ; `None` si le
+    /// compte déborde.
+    #[must_use]
+    pub fn with_pnvm(self, pages: usize) -> Option<Self> {
+        Some(Self {
+            pnvm_pages: pages,
+            pages: self.command.checked_add(1)?.checked_add(pages)?,
+            ..self
+        })
+    }
+
+    /// Première page du PNVM, combien de pages lui sont réservées, et s'il
+    /// se donne en morceaux.
+    #[must_use]
+    pub const fn pnvm(&self) -> (usize, usize, bool) {
+        (
+            self.command.saturating_add(1),
+            self.pnvm_pages,
+            self.fragmented_pnvm,
+        )
+    }
+
+    /// Page des premiers tampons des commandes.
+    pub(crate) const fn first_tbs(&self) -> usize {
+        self.first_tbs
+    }
+
+    /// Page de la commande en cours.
+    #[must_use]
+    pub const fn command(&self) -> usize {
+        self.command
     }
 
     /// Pages de la part DMA qu'il faut.
@@ -178,16 +259,82 @@ impl Layout {
     }
 }
 
-fn offset(page: usize) -> Result<usize, Error> {
+/// Ce que devient le PNVM de l'image, jugé avant la réclamation de la
+/// carte (relecture de f4da7ed, q2 et q4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PnvmPlan<'a> {
+    /// Aucun PNVM dans l'image.
+    Absent,
+    /// Le fichier est mal formé : la raison.
+    Refused(crate::pnvm::Error),
+    /// Bien formé, mais sa réserve ferait passer la part au-delà de la
+    /// borne : il est écarté et le micrologiciel se charge sans lui (J3
+    /// s'arrête alors comme sans PNVM). Les pages qu'il demandait.
+    SetAside(usize),
+    /// Gardé : le fichier, et les pages réservées à sa plus grande partie.
+    Kept(&'a [u8], usize),
+}
+
+impl<'a> PnvmPlan<'a> {
+    /// Les pages réservées au PNVM en fin de part.
+    #[must_use]
+    pub const fn reserve(&self) -> usize {
+        match self {
+            Self::Kept(_, pages) => *pages,
+            _ => 0,
+        }
+    }
+
+    /// Le fichier gardé.
+    #[must_use]
+    pub const fn file(&self) -> Option<&'a [u8]> {
+        match self {
+            Self::Kept(file, _) => Some(file),
+            _ => None,
+        }
+    }
+}
+
+/// Juge le PNVM `file` de l'image pour `ucode`, la part bornée à `max`
+/// pages : son sort, et les pages de la part (`None` si le plan du
+/// micrologiciel déborde).
+#[must_use]
+pub fn plan<'a>(
+    ucode: &Ucode<'_>,
+    file: Option<&'a [u8]>,
+    max: u64,
+) -> (PnvmPlan<'a>, Option<u64>) {
+    let pages_of = |layout: Layout| u64::try_from(layout.pages()).ok();
+    let alone = Layout::of(ucode);
+    let Some(file) = file else {
+        return (PnvmPlan::Absent, alone.and_then(pages_of));
+    };
+    let reserve = match crate::pnvm::Pnvm::largest(file, ucode.fragmented_pnvm) {
+        Ok(reserve) => reserve,
+        Err(error) => return (PnvmPlan::Refused(error), alone.and_then(pages_of)),
+    };
+    let Some(alone) = alone else {
+        // Le micrologiciel seul déborde : le service le refuse de toute façon.
+        return (PnvmPlan::Kept(file, reserve), None);
+    };
+    match alone.with_pnvm(reserve).and_then(pages_of) {
+        Some(pages) if pages <= max => (PnvmPlan::Kept(file, reserve), Some(pages)),
+        // Un PNVM, même hostile (97 pages au plus), n'empêche jamais le
+        // micrologiciel de se charger : seul lui est écarté (q4).
+        _ => (PnvmPlan::SetAside(reserve), pages_of(alone)),
+    }
+}
+
+pub(crate) fn offset(page: usize) -> Result<usize, Error> {
     page.checked_mul(PAGE).ok_or(Error::Memory)
 }
 
-fn bus(dma: &impl Dma, at: usize) -> Result<u64, Error> {
+pub(crate) fn bus(dma: &impl Dma, at: usize) -> Result<u64, Error> {
     let at = u64::try_from(at).map_err(|_| Error::Memory)?;
     dma.address().checked_add(at).ok_or(Error::Memory)
 }
 
-fn store(dma: &mut impl Dma, at: usize, bytes: &[u8]) -> Result<(), Error> {
+pub(crate) fn store(dma: &mut impl Dma, at: usize, bytes: &[u8]) -> Result<(), Error> {
     if dma.store(at, bytes) {
         Ok(())
     } else {
@@ -195,7 +342,7 @@ fn store(dma: &mut impl Dma, at: usize, bytes: &[u8]) -> Result<(), Error> {
     }
 }
 
-fn load<const N: usize>(dma: &mut impl Dma, at: usize) -> Result<[u8; N], Error> {
+pub(crate) fn load<const N: usize>(dma: &mut impl Dma, at: usize) -> Result<[u8; N], Error> {
     let mut bytes = [0; N];
     if dma.load(at, &mut bytes) {
         Ok(bytes)
@@ -205,7 +352,7 @@ fn load<const N: usize>(dma: &mut impl Dma, at: usize) -> Result<[u8; N], Error>
 }
 
 /// Écrit `bytes` dans `buffer` à `at` ; faux hors du tampon.
-fn put(buffer: &mut [u8], at: usize, bytes: &[u8]) -> Result<(), Error> {
+pub(crate) fn put(buffer: &mut [u8], at: usize, bytes: &[u8]) -> Result<(), Error> {
     buffer
         .get_mut(at..)
         .and_then(|rest| rest.get_mut(..bytes.len()))
@@ -248,13 +395,31 @@ fn check(dma: &impl Dma, layout: &Layout) -> Result<(), Error> {
 /// trame hors des bornes, ou autre chose qu'un ALIVE ; [`Error::Clock`] si
 /// une attente est refusée.
 pub fn start<C: Host + Dma>(card: &mut C, ucode: &Ucode<'_>, hw_rev: u32) -> Result<Alive, Failed> {
+    start_with(card, ucode, hw_rev, 0)
+}
+
+/// [`start`], avec `pnvm_pages` pages réservées au PNVM en fin de part
+/// (J3 les remplit après ALIVE).
+///
+/// # Errors
+///
+/// Comme [`start`].
+pub fn start_with<C: Host + Dma>(
+    card: &mut C,
+    ucode: &Ucode<'_>,
+    hw_rev: u32,
+    pnvm_pages: usize,
+) -> Result<Alive, Failed> {
     let untouched = |cause| Failed { cause, left: None };
-    let layout = Layout::of(ucode).ok_or(untouched(Error::Memory))?;
+    let layout = Layout::of(ucode)
+        .and_then(|layout| layout.with_pnvm(pnvm_pages))
+        .ok_or(untouched(Error::Memory))?;
     check(card, &layout).map_err(untouched)?;
     wipe(card).map_err(untouched)?;
     run(card, ucode, &layout, hw_rev).map_err(|cause| {
         let left = if cause == Error::Absent {
-            ident::halt(card)
+            // Arrêtée à l'aveugle : jamais confirmée.
+            ident::halt(card).and(Err(Error::Master))
         } else {
             ident::leave(card)
         };
@@ -302,14 +467,24 @@ fn run<C: Host + Dma>(
     ident::write_prph(card, UREG_CPU_INIT_RUN + UMAC_PRPH_OFFSET, 1);
     ident::release(card);
     let iml_done = spin_for_iml(card)?;
-    wait_alive_cause(card)?;
+    let seen_in = wait_alive_cause(card)?;
     restock(card, layout)?;
-    let (status, major, minor) = wait_alive(card, layout)?;
+    let Found {
+        said: (status, major, minor, sku_id, error_tables),
+        read,
+        consumed,
+    } = wait_alive(card, layout)?;
     Ok(Alive {
         status,
         major,
         minor,
         iml_done,
+        seen_in,
+        sku_id,
+        error_tables,
+        layout: *layout,
+        rx_read: read,
+        consumed,
     })
 }
 
@@ -479,8 +654,8 @@ fn spin_for_iml(card: &mut impl Host) -> Result<bool, Error> {
 }
 
 /// Attend la cause ALIVE, dans `CSR_INT` ou dans les causes MSI-X, puis
-/// l'acquitte.
-fn wait_alive_cause(card: &mut impl Host) -> Result<(), Error> {
+/// l'acquitte ; rend où elle a été vue.
+fn wait_alive_cause(card: &mut impl Host) -> Result<(bool, bool), Error> {
     let mut waited = 0u32;
     loop {
         let legacy = card.read32(CSR_INT);
@@ -488,10 +663,11 @@ fn wait_alive_cause(card: &mut impl Host) -> Result<(), Error> {
         if legacy == u32::MAX || msix == u32::MAX {
             return Err(Error::Absent);
         }
-        if legacy & INT_BIT_ALIVE != 0 || msix & MSIX_HW_INT_ALIVE != 0 {
+        let seen = (legacy & INT_BIT_ALIVE != 0, msix & MSIX_HW_INT_ALIVE != 0);
+        if seen.0 || seen.1 {
             card.write32(CSR_INT, INT_BIT_ALIVE);
             card.write32(CSR_MSIX_HW_INT_CAUSES_AD, MSIX_HW_INT_ALIVE);
-            return Ok(());
+            return Ok(seen);
         }
         if waited >= ALIVE_TIMEOUT_US {
             return Err(Error::Timeout);
@@ -500,7 +676,7 @@ fn wait_alive_cause(card: &mut impl Host) -> Result<(), Error> {
     }
 }
 
-fn buffer_page(layout: &Layout, index: usize) -> Result<usize, Error> {
+pub(crate) fn buffer_page(layout: &Layout, index: usize) -> Result<usize, Error> {
     layout.rx.checked_add(index).ok_or(Error::Memory)
 }
 
@@ -523,22 +699,36 @@ fn restock<C: Host + Dma>(card: &mut C, layout: &Layout) -> Result<(), Error> {
     Ok(())
 }
 
-/// Ce que dit le descripteur rendu `index` : `None` si sa trame est
-/// invalide ou n'est pas un ALIVE, l'état et la version sinon.
-fn rendered<C: Host + Dma>(
-    card: &mut C,
-    layout: &Layout,
-    index: usize,
-) -> Result<Option<(u16, u32, u32)>, Error> {
+/// Ce que dit une notification ALIVE : état, version, SKU s'il y est.
+type Said = (u16, u32, u32, Option<[u32; 3]>, [u32; 2]);
+
+/// L'identifiant du tampon que nomme le descripteur rendu `index`
+/// (`iwl_pcie_get_rxb` : de 1 au nombre de tampons).
+pub(crate) fn rendered_rbid<C: Host + Dma>(card: &mut C, index: usize) -> Result<usize, Error> {
+    let rbid = usize::from(rendered_raw(card, index)?);
+    if rbid == 0 || rbid > RX_BUFFERS {
+        return Err(Error::Firmware);
+    }
+    Ok(rbid)
+}
+
+/// L'identifiant tel que l'écrit la carte dans le descripteur rendu
+/// `index`, non borné : à l'appelant de le refuser.
+pub(crate) fn rendered_raw<C: Host + Dma>(card: &mut C, index: usize) -> Result<u16, Error> {
     let at = offset(USED_RING_PAGE)?
         .checked_add(index.saturating_mul(USED_RBD_SIZE))
         .ok_or(Error::Memory)?;
     let [_, _, _, _, rbid0, rbid1, ..] = load::<USED_RBD_SIZE>(card, at)?;
-    // `iwl_pcie_get_rxb` : un identifiant donné, de 1 au nombre de tampons.
-    let rbid = usize::from(u16::from_le_bytes([rbid0, rbid1]));
-    if rbid == 0 || rbid > RX_BUFFERS {
-        return Err(Error::Firmware);
-    }
+    Ok(u16::from_le_bytes([rbid0, rbid1]))
+}
+
+/// Ce que dit le tampon `rbid` : `None` si sa trame est invalide ou n'est
+/// pas un ALIVE, l'état, la version et le SKU sinon.
+fn rendered<C: Host + Dma>(
+    card: &mut C,
+    layout: &Layout,
+    rbid: usize,
+) -> Result<Option<Said>, Error> {
     let buffer = offset(buffer_page(layout, rbid.saturating_sub(1))?)?;
     let [l0, l1, l2, l3, command, group, ..] = load::<8>(card, buffer)?;
     let len_n_flags = u32::from_le_bytes([l0, l1, l2, l3]);
@@ -553,21 +743,60 @@ fn rendered<C: Host + Dma>(
     if command != UCODE_ALIVE_NTFY || group != 0 {
         return Ok(None);
     }
-    if length.saturating_sub(4) < ALIVE_READ {
+    let payload_len = length.saturating_sub(4);
+    if payload_len < ALIVE_READ {
         return Err(Error::Firmware);
     }
     let payload = buffer.checked_add(8).ok_or(Error::Memory)?;
     let [s0, s1, _, _, a0, a1, a2, a3, b0, b1, b2, b3] = load::<ALIVE_READ>(card, payload)?;
+    let error_tables = if payload_len >= ALIVE_ERRORS_END {
+        let mut tables = [0u32; 2];
+        for (table, at) in tables
+            .iter_mut()
+            .zip([ALIVE_LMAC_ERRORS, ALIVE_UMAC_ERRORS])
+        {
+            *table = u32::from_le_bytes(load::<4>(
+                card,
+                payload.checked_add(at).ok_or(Error::Memory)?,
+            )?);
+        }
+        tables
+    } else {
+        [0; 2]
+    };
+    let sku_id = if payload_len >= ALIVE_SKU_END {
+        let bytes = load::<12>(card, payload.checked_add(ALIVE_SKU).ok_or(Error::Memory)?)?;
+        let mut words = [0u32; 3];
+        for (word, chunk) in words.iter_mut().zip(bytes.chunks_exact(4)) {
+            let mut four = [0u8; 4];
+            four.copy_from_slice(chunk);
+            *word = u32::from_le_bytes(four);
+        }
+        Some(words)
+    } else {
+        None
+    };
     Ok(Some((
         u16::from_le_bytes([s0, s1]),
         u32::from_le_bytes([a0, a1, a2, a3]),
         u32::from_le_bytes([b0, b1, b2, b3]),
+        sku_id,
+        error_tables,
     )))
 }
 
+/// Une notification ALIVE trouvée : ce qu'elle dit, où reprendre la
+/// lecture de l'anneau, et les tampons rendus jusque-là.
+struct Found {
+    said: Said,
+    read: usize,
+    consumed: u32,
+}
+
 /// Attend la notification ALIVE dans les tampons rendus
-/// (`iwl_pcie_rx_handle`, AX210 : une trame par tampon).
-fn wait_alive<C: Host + Dma>(card: &mut C, layout: &Layout) -> Result<(u16, u32, u32), Error> {
+/// (`iwl_pcie_rx_handle`, AX210 : une trame par tampon). Un tampon rendu
+/// deux fois est refusé (`iwl_pcie_get_rxb` : tampon invalide).
+fn wait_alive<C: Host + Dma>(card: &mut C, layout: &Layout) -> Result<Found, Error> {
     let mut waited = 0u32;
     loop {
         if card.read32(CSR_INT) == u32::MAX {
@@ -575,9 +804,20 @@ fn wait_alive<C: Host + Dma>(card: &mut C, layout: &Layout) -> Result<(u16, u32,
         }
         let [c0, c1] = load::<2>(card, offset(STATUS_PAGE)?)?;
         let closed = usize::from(u16::from_le_bytes([c0, c1])) & (RX_QUEUE_SIZE - 1);
+        let mut consumed = 0u32;
         for index in 0..closed {
-            if let Some(alive) = rendered(card, layout, index)? {
-                return Ok(alive);
+            let rbid = rendered_rbid(card, index)?;
+            let bit = 1u32 << rbid.saturating_sub(1);
+            if consumed & bit != 0 {
+                return Err(Error::Firmware);
+            }
+            consumed |= bit;
+            if let Some(said) = rendered(card, layout, rbid)? {
+                return Ok(Found {
+                    said,
+                    read: index.saturating_add(1),
+                    consumed,
+                });
             }
         }
         if waited >= ALIVE_TIMEOUT_US {

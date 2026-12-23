@@ -10,11 +10,13 @@
 
 mod common;
 
-use common::fichier::{File, TLV_OTHER, pattern, sample, sample_iml, sample_sections};
+use common::fichier::{
+    File, TLV_OTHER, pattern, sample, sample_iml, sample_sections, sample_versioned,
+};
 use quartz_essai::campaign;
 use quartz_iwlwifi::ucode::{
-    CPU1_CPU2_SEPARATOR, Error, MAX_PAGING_SIZE, MAX_SECTIONS, PAGING_SEPARATOR, Part, TLV_SEC_RT,
-    Ucode,
+    CPU1_CPU2_SEPARATOR, Error, MAX_PAGING_SIZE, MAX_SECTIONS, PAGING_SEPARATOR, Part,
+    TLV_ENABLED_CAPABILITIES, TLV_LMAC_DEBUG_ADDRS, TLV_SEC_RT, TLV_UMAC_DEBUG_ADDRS, Ucode,
 };
 
 fn parse(file: &File) -> Result<Ucode<'_>, Error> {
@@ -354,6 +356,42 @@ fn fuzz_hostile_files_never_panic_nor_read_outside() {
     });
 }
 
+#[test]
+fn notification_versions_are_looked_up_like_linux() {
+    let file = sample_versioned();
+    let ucode = parse(&file).unwrap();
+    assert_eq!(ucode.notif_version(0x0, 0x1), Some(6));
+    assert_eq!(ucode.notif_version(0xC, 0x2), Some(4));
+    // Absente, ou à 0 sans valeur connue : rien à dire, la version par
+    // défaut de l'appelant vaut (`iwl_fw_lookup_notif_ver`, `def`).
+    assert_eq!(ucode.notif_version(0x2, 0x3), Some(0));
+    assert_eq!(ucode.notif_version(0xC, 0x9), None);
+    // Le numéro seul ne suffit pas : 2 n'est connu qu'au groupe 0xC.
+    assert_eq!(ucode.notif_version(0x0, 0x2), None);
+    // 99 (`IWL_FW_CMD_VER_UNKNOWN`) vaut absente.
+    let unknown = minimal().versions(&[(0x2, 0xC, 1, 99)]);
+    assert_eq!(parse(&unknown).unwrap().notif_version(0xC, 0x2), None);
+    // Sans TLV de versions : rien.
+    assert_eq!(parse(&minimal()).unwrap().notif_version(0x0, 0x1), None);
+}
+
+#[test]
+fn a_repeated_version_table_is_refused_and_a_ragged_one_cut_like_linux() {
+    let twice = minimal()
+        .versions(&[(1, 0, 1, 6)])
+        .versions(&[(1, 0, 1, 6)]);
+    assert_eq!(parse(&twice).err(), Some(Error::Duplicate));
+    // Une longueur qui n'est pas un multiple de 4 : Linux garde les
+    // entrées entières et laisse le reste.
+    let ragged = minimal().tlv(
+        quartz_iwlwifi::ucode::TLV_CMD_VERSIONS,
+        &[2, 0xC, 1, 4, 9, 9],
+    );
+    let ucode = parse(&ragged).unwrap();
+    assert_eq!(ucode.notif_version(0xC, 0x2), Some(4));
+    assert_eq!(ucode.notif_version(0x9, 0x9), None);
+}
+
 /// Le vrai fichier, s'il est donné (`QUARTZ_IWL_UCODE=<chemin>`) : il
 /// n'entre jamais dans le dépôt.
 #[test]
@@ -374,4 +412,95 @@ fn the_real_file_parses_when_given() {
         layout.pages()
     );
     assert!(layout.pages() <= 512);
+    // Ce que J3 lit : ALIVE en version 6, `NVM_GET_INFO` en version 4.
+    assert_eq!(ucode.notif_version(0x0, 0x1), Some(6));
+    assert_eq!(ucode.notif_version(0xC, 0x2), Some(4));
+    // Les tables d'erreur où Linux les lit (TLV 55 et 54 du fichier 89).
+    assert_eq!(ucode.error_tables, [Some(0x002F_7208), Some(0x0024_B5C0)]);
+    // Le PNVM s'y donne en morceaux ; avec le vrai PNVM, la part entière.
+    assert!(ucode.fragmented_pnvm);
+    if let Ok(path) = std::env::var("QUARTZ_IWL_PNVM") {
+        let pnvm = std::fs::read(path).unwrap();
+        let reserve = quartz_iwlwifi::pnvm::Pnvm::largest(&pnvm, true).unwrap();
+        let pages = layout.with_pnvm(reserve).unwrap().pages();
+        eprintln!("PNVM : réserve de {reserve} pages, part de {pages} pages");
+        assert!(pages <= 512);
+    }
+}
+
+// Les adresses des tables d'erreur que le fichier donne (0.39.0, relecture
+// du correctif, n1) : Linux les prend au fichier, masquées de
+// `FW_ADDR_CACHE_CONTROL` ; si l'ALIVE en dit d'autres, il avertit et
+// prend celles de l'ALIVE (`fw/dbg.h`) : J3, lui, ne lit alors rien.
+
+#[test]
+fn the_file_gives_where_its_error_tables_are_like_linux() {
+    assert_eq!(parse(&minimal()).unwrap().error_tables, [None, None]);
+    let file = minimal().error_tables(0xC02F_7208, 0x8024_B5C0);
+    assert_eq!(
+        parse(&file).unwrap().error_tables,
+        [Some(0x002F_7208), Some(0x0024_B5C0)]
+    );
+    // L'une sans l'autre.
+    let mut lmac = 0x2F_7208u32.to_le_bytes().to_vec();
+    lmac.resize(32, 0);
+    let file = minimal().tlv(TLV_LMAC_DEBUG_ADDRS, &lmac);
+    assert_eq!(
+        parse(&file).unwrap().error_tables,
+        [Some(0x002F_7208), None]
+    );
+}
+
+#[test]
+fn error_table_addresses_of_the_wrong_length_or_given_twice_are_refused() {
+    // Linux refuse le fichier entier (`invalid_tlv_len`).
+    for (kind, length) in [
+        (TLV_LMAC_DEBUG_ADDRS, 0),
+        (TLV_LMAC_DEBUG_ADDRS, 4),
+        (TLV_LMAC_DEBUG_ADDRS, 31),
+        (TLV_LMAC_DEBUG_ADDRS, 33),
+        (TLV_UMAC_DEBUG_ADDRS, 0),
+        (TLV_UMAC_DEBUG_ADDRS, 4),
+        (TLV_UMAC_DEBUG_ADDRS, 7),
+        (TLV_UMAC_DEBUG_ADDRS, 9),
+    ] {
+        let file = minimal().tlv(kind, &vec![0x10; length]);
+        assert_eq!(
+            parse(&file).err(),
+            Some(Error::DebugAddrs),
+            "{kind} {length}"
+        );
+    }
+    let twice = minimal().error_tables(0x10, 0x20).error_tables(0x10, 0x20);
+    assert_eq!(parse(&twice).err(), Some(Error::Duplicate));
+    let mut umac = 0x20u32.to_le_bytes().to_vec();
+    umac.resize(8, 0);
+    let twice = minimal()
+        .tlv(TLV_UMAC_DEBUG_ADDRS, &umac)
+        .tlv(TLV_UMAC_DEBUG_ADDRS, &umac);
+    assert_eq!(parse(&twice).err(), Some(Error::Duplicate));
+}
+
+#[test]
+fn the_fragmented_pnvm_capability_is_read_like_linux() {
+    // `IWL_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG` : mot 1, bit 0.
+    assert!(!parse(&minimal()).unwrap().fragmented_pnvm);
+    assert!(
+        parse(&minimal().capabilities(1, 1))
+            .unwrap()
+            .fragmented_pnvm
+    );
+    // Un autre mot, un autre bit, ou un rang trop grand : sans effet.
+    for (index, flags) in [(0, 1), (1, 2), (2, 1), (u32::MAX, u32::MAX)] {
+        let file = minimal().capabilities(index, flags);
+        assert!(!parse(&file).unwrap().fragmented_pnvm, "{index} {flags:#x}");
+    }
+    // Plusieurs mots : chacun compte.
+    let both = minimal().capabilities(0, u32::MAX).capabilities(1, 1);
+    assert!(parse(&both).unwrap().fragmented_pnvm);
+    // Linux refuse le fichier entier (`invalid_tlv_len`).
+    for length in [0, 4, 7, 9, 12] {
+        let file = minimal().tlv(TLV_ENABLED_CAPABILITIES, &vec![1; length]);
+        assert_eq!(parse(&file).err(), Some(Error::Capabilities), "{length}");
+    }
 }

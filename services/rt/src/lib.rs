@@ -29,10 +29,10 @@ use basalte_manifest::{Cap, StartWord};
 use basalte_sys::{
     BUFFER_ACCEPT, Error, Message, ObjectType, Rights, call, call_until, clock_now, debug_write,
     futex_wait, handle_close, handle_duplicate, handle_info, log_write, message_info,
-    notification_create, process_exit, spin_delay, wait,
+    notification_create, process_exit, spin_delay, thread_yield, wait,
 };
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use quartz_wire::delay::{self, Clock};
+use quartz_wire::delay::{self, Clock, Idle};
 use quartz_wire::journal::{Journal, LINE_MAX};
 use quartz_wire::screen::Granted;
 use quartz_wire::{Call, Words, input, inventory, registry, screen};
@@ -122,6 +122,24 @@ impl Clock for Kernel {
     }
 }
 
+impl Idle for Kernel {
+    fn sleep_forever(&mut self) -> Result<(), Error> {
+        futex_wait(&ASLEEP, 0, u64::MAX)
+    }
+
+    fn yield_now(&mut self) {
+        thread_yield();
+    }
+}
+
+/// Un repos d'une boucle qui ne peut que recommencer
+/// (`quartz_wire::delay::rest`) : une seconde de sommeil, sinon une
+/// attente sans échéance sur un mot que personne ne réveille, sinon un
+/// nombre borné de cessions du cœur.
+pub fn rest() -> delay::Rested {
+    delay::rest(&mut Kernel)
+}
+
 /// Attend au moins `ns` nanosecondes : activement jusqu'à 0,5 ms, en
 /// rendant le processeur au-delà (`quartz_wire::delay`) ; rend la durée
 /// attendue.
@@ -159,6 +177,45 @@ pub fn unanswered_line(who: &[u8], whom: &[u8], error: Error, waited_ms: u64) ->
     } else {
         line.text(b" is gone")
     }
+}
+
+/// Une erreur du noyau, en clair, pour le journal (`basalte_abi::Error`,
+/// toutes nommées : un manque de mémoire ne se confond avec rien).
+#[must_use]
+pub const fn kernel_why(error: Error) -> &'static [u8] {
+    match error {
+        Error::InvalidHandle => b"invalid handle",
+        Error::WrongType => b"wrong handle type",
+        Error::AccessDenied => b"access denied",
+        Error::InvalidArgument => b"invalid argument",
+        Error::BadAddress => b"bad address",
+        Error::QuotaExceeded => b"quota exceeded",
+        Error::OutOfMemory => b"out of memory",
+        Error::TimedOut => b"timed out",
+        Error::PeerClosed => b"peer closed",
+        Error::WouldBlock => b"would block",
+        Error::BadState => b"bad state",
+        Error::TableFull => b"table full",
+        Error::NotSupported => b"not supported",
+        Error::Busy => b"busy",
+        Error::Exhausted => b"exhausted",
+        Error::UnknownSyscall => b"unknown syscall",
+    }
+}
+
+/// La ligne d'un service `who` dont l'entrée `name` de l'image de
+/// démarrage est là mais pas projetée (`device::EntryRefused`) :
+/// `<who>: FAILED boot entry <name> not mapped (<raison>)`. L'appelant y
+/// ajoute ce qu'il fait sans elle, et la dit.
+#[must_use]
+pub fn entry_refused_line(who: &[u8], name: &[u8], refused: device::EntryRefused) -> Line {
+    Line::new()
+        .text(who)
+        .text(b": FAILED boot entry ")
+        .text(name)
+        .text(b" not mapped (")
+        .text(refused.why())
+        .text(b")")
 }
 
 /// Ne répond plus jamais, sans calculer : le fil attend une notification

@@ -41,6 +41,26 @@ pub const TLV_SEC_RT: u32 = 19;
 pub const TLV_PAGING: u32 = 32;
 /// Chargeur d'image (`IWL_UCODE_TLV_IML`).
 pub const TLV_IML: u32 = 52;
+/// Versions des commandes et des notifications
+/// (`IWL_UCODE_TLV_CMD_VERSIONS`, entrées `iwl_fw_cmd_version` de 4
+/// octets).
+pub const TLV_CMD_VERSIONS: u32 = 48;
+/// Adresses de mise au point de l'UMAC (`IWL_UCODE_TLV_UMAC_DEBUG_ADDRS`,
+/// `iwl_umac_debug_addrs`, 8 octets : la table d'erreur en tête).
+pub const TLV_UMAC_DEBUG_ADDRS: u32 = 54;
+/// Adresses de mise au point de la LMAC (`IWL_UCODE_TLV_LMAC_DEBUG_ADDRS`,
+/// `iwl_lmac_debug_addrs`, 32 octets : la table d'erreur en tête).
+pub const TLV_LMAC_DEBUG_ADDRS: u32 = 55;
+/// Capacités du micrologiciel (`IWL_UCODE_TLV_ENABLED_CAPABILITIES`,
+/// `iwl_ucode_capa` : rang du mot, puis 32 bits).
+pub const TLV_ENABLED_CAPABILITIES: u32 = 30;
+/// `IWL_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG`.
+pub const CAPA_FRAGMENTED_PNVM_IMG: u32 = 32;
+/// Bits de cache d'une adresse de la carte (`FW_ADDR_CACHE_CONTROL`),
+/// ôtés avant de la lire.
+pub const FW_ADDR_CACHE_CONTROL: u32 = 0xC000_0000;
+/// Version inconnue d'une entrée (`IWL_FW_CMD_VER_UNKNOWN`).
+const VERSION_UNKNOWN: u8 = 99;
 /// Séparateur des parts LMAC et UMAC (`CPU1_CPU2_SEPARATOR_SECTION`).
 pub const CPU1_CPU2_SEPARATOR: u32 = 0xFFFF_CCCC;
 /// Séparateur de la part de pagination (`PAGING_SEPARATOR_SECTION`).
@@ -69,13 +89,19 @@ pub enum Error {
     Section,
     /// Plus de [`MAX_SECTIONS`] sections dans une part.
     TooMany,
-    /// Un IML ou une taille de pagination donnés deux fois.
+    /// Un IML, une taille de pagination ou une table des versions donnés
+    /// deux fois.
     Duplicate,
     /// Taille de pagination mal formée, trop grande ou pas multiple de
     /// 4 Kio.
     Paging,
     /// Pas d'IML, de LMAC ou d'UMAC.
     Missing,
+    /// Adresses de mise au point d'une longueur autre que celle de Linux
+    /// (32 octets pour la LMAC, 8 pour l'UMAC).
+    DebugAddrs,
+    /// Un TLV de capacités qui n'a pas ses 8 octets.
+    Capabilities,
 }
 
 /// Une des trois parts du micrologiciel.
@@ -123,18 +149,29 @@ pub struct Ucode<'a> {
     pub iml: &'a [u8],
     /// Taille de la pagination annoncée, s'il y en a une.
     pub paging_size: Option<u32>,
+    /// La table des versions, vide sans elle.
+    versions: &'a [u8],
     counts: [usize; 3],
+    /// Où sont les tables d'erreur de la LMAC et de l'UMAC, d'après le
+    /// fichier (TLV 55 et 54), bits de cache ôtés ; `None` sans elles. Les
+    /// seules adresses que J3 lit après une faute : celles de l'ALIVE n'y
+    /// sont lues que si elles leur sont égales.
+    pub error_tables: [Option<u32>; 2],
+    /// Capacité `FRAGMENTED_PNVM_IMG` (32, TLV `ENABLED_CAPABILITIES`) :
+    /// le PNVM se donne en morceaux, chacun à sa place
+    /// (`iwl_pcie_load_payloads_segments`), et non bout à bout.
+    pub fragmented_pnvm: bool,
 }
 
-fn le32(bytes: &[u8], at: usize) -> Option<u32> {
+pub(crate) fn le32(bytes: &[u8], at: usize) -> Option<u32> {
     let word = bytes.get(at..at.checked_add(4)?)?;
     Some(u32::from_le_bytes(word.try_into().ok()?))
 }
 
 /// Parcourt les TLV : chaque élément est `(type, données)`, ou l'erreur
 /// qui arrête le parcours.
-struct Tlvs<'a> {
-    rest: &'a [u8],
+pub(crate) struct Tlvs<'a> {
+    pub(crate) rest: &'a [u8],
 }
 
 impl<'a> Iterator for Tlvs<'a> {
@@ -207,8 +244,12 @@ impl<'a> Ucode<'a> {
             build: le32(header, 76).ok_or(Error::Short)?,
             iml: &[],
             paging_size: None,
+            versions: &[],
             counts: [0; 3],
+            error_tables: [None, None],
+            fragmented_pnvm: false,
         };
+        let mut versions = None;
         let mut iml = None;
         // Séparateurs vus : 0, puis 1 après `CPU1_CPU2`, 2 après la
         // pagination ; c'est aussi l'indice de la part en cours.
@@ -246,15 +287,65 @@ impl<'a> Ucode<'a> {
                     }
                     ucode.paging_size = Some(size);
                 }
+                // Linux refuse une seconde table, et ne lit que les entrées
+                // entières d'une table de longueur fausse (`notif_version`
+                // les lit par 4).
+                TLV_CMD_VERSIONS if versions.replace(data).is_some() => {
+                    return Err(Error::Duplicate);
+                }
+                TLV_LMAC_DEBUG_ADDRS | TLV_UMAC_DEBUG_ADDRS => {
+                    let (index, length) = if kind == TLV_LMAC_DEBUG_ADDRS {
+                        (0, 32)
+                    } else {
+                        (1, 8)
+                    };
+                    if data.len() != length {
+                        return Err(Error::DebugAddrs);
+                    }
+                    let address = le32(data, 0).ok_or(Error::DebugAddrs)? & !FW_ADDR_CACHE_CONTROL;
+                    let slot = ucode.error_tables.get_mut(index).ok_or(Error::DebugAddrs)?;
+                    if slot.replace(address).is_some() {
+                        return Err(Error::Duplicate);
+                    }
+                }
+                // Longueur exacte comme Linux (`invalid_tlv_len`) ; un rang
+                // trop grand est sauté (`iwl_set_ucode_capabilities`).
+                TLV_ENABLED_CAPABILITIES => {
+                    if data.len() != 8 {
+                        return Err(Error::Capabilities);
+                    }
+                    let index = le32(data, 0).ok_or(Error::Capabilities)?;
+                    let flags = le32(data, 4).ok_or(Error::Capabilities)?;
+                    if index == CAPA_FRAGMENTED_PNVM_IMG / 32
+                        && flags & 1 << (CAPA_FRAGMENTED_PNVM_IMG % 32) != 0
+                    {
+                        ucode.fragmented_pnvm = true;
+                    }
+                }
                 // Les autres TLV ne servent pas au chargement.
                 _ => {}
             }
         }
         ucode.iml = iml.unwrap_or_default();
+        ucode.versions = versions.unwrap_or_default();
         if ucode.iml.is_empty() || ucode.count(Part::Lmac) == 0 || ucode.count(Part::Umac) == 0 {
             return Err(Error::Missing);
         }
         Ok(ucode)
+    }
+
+    /// Version de la notification `cmd` du groupe `group`
+    /// (`iwl_fw_lookup_notif_ver`) ; `None` si la table ne la donne pas,
+    /// ou la dit inconnue : l'appelant prend alors sa version par défaut.
+    #[must_use]
+    pub fn notif_version(&self, group: u8, cmd: u8) -> Option<u8> {
+        self.versions
+            .chunks_exact(4)
+            .find_map(|entry| match *entry {
+                [c, g, _, notif] if c == cmd && g == group => Some(notif),
+                _ => None,
+            })
+            .filter(|notif| *notif != VERSION_UNKNOWN)
     }
 
     /// Sections de la part `part`.

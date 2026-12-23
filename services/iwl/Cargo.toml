@@ -15,6 +15,16 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+# Pour le scénario du départ non confirmé seulement : la part DMA, à peine
+# prise, est tenue pour montrée à une carte qui ne s'est pas arrêtée ; le
+# pilote fait couper sa maîtrise du bus par le gestionnaire. Un service
+# livré ne ment pas sur sa carte.
+essai-depart = []
+# Avec essai-depart : la coupure est demandée pour une autre fonction,
+# refusée ; le pilote garde la part et ne sort pas.
+essai-coupure-refusee = ["essai-depart"]
+
 [dependencies]
 basalte-manifest = { path = "../../target/basalte/lib/manifest" }
 basalte-sys = { path = "../../target/basalte/user/sys" }

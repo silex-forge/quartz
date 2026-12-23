@@ -1,6 +1,6 @@
 # La carte Wi-Fi Intel AX211 : le gestionnaire de périphériques et le
-# pilote Wi-Fi d'Intel, rien d'autre (jalons J1, identification, et J2,
-# micrologiciel jusqu'à ALIVE).
+# pilote Wi-Fi d'Intel, rien d'autre (jalons J1, identification, J2,
+# micrologiciel jusqu'à ALIVE, et J3, initialisation).
 #
 # L'ordre de `caps` fixe les poignées de chaque service (à partir de 2).
 # Le nom d'une section signe les lignes que le service écrit par sa
@@ -21,15 +21,20 @@ restart = 5/30s
 # 02.80.00 ; liste `8086:7e40` dans la table du gestionnaire). Une carte
 # Wi-Fi d'un autre fabricant, la RTL8851BE comprise, ne lui est pas
 # confiée. Il en reçoit les registres (BAR 0) et une part de l'arène DMA
-# de la carte, du nombre de pages que demande le micrologiciel (469 pour
+# de la carte, du nombre de pages que demande le micrologiciel (472 pour
 # iwlwifi-ma-b0-gf-a0-89.ucode, 512 au plus). Du micrologiciel il ne tient
 # que l'entrée `iwl_ucode` de l'image de démarrage (`boot-entry:`), en
 # lecture seule, de sa longueur exacte ; sans micrologiciel,
-# `scripts/services.sh` retire cette capacité et le pilote le dit.
+# `scripts/services.sh` retire cette capacité et le pilote le dit. Le PNVM
+# (iwlwifi-ma-b0-gf-a0.pnvm) arrive de même par l'entrée `iwl_pnvm`, que
+# la carte demande après ALIVE selon son SKU : sans lui, le pilote le dit et
+# s'arrête à J2, la carte rendue (`scripts/services.sh` retire la
+# capacité). Sa plus grande partie ajoute ses pages à la part (5 pour le
+# fichier de l'AX211, en morceaux).
 [iwl]
 source = boot:quartz-iwld
 after = [devmgr]
-caps = [receive, registry:0x03028000, log, boot-entry:iwl_ucode]
+caps = [receive, registry:0x03028000, log, boot-entry:iwl_ucode, boot-entry:iwl_pnvm]
 quota = 512K
 priority = service
 restart = never
