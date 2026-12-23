@@ -5,19 +5,29 @@
 Usage : miri-tranches.py verifie
         miri-tranches.py nombre
         miri-tranches.py plafond <k>
+        miri-tranches.py juge <k> <secondes>
         miri-tranches.py commandes <k>
         miri-tranches.py essais
 
 `verifie` refuse une table qui ne couvre pas chaque cible de chaque crate
 de `crates/` exactement une fois (tout le crate, ou bien ses essais
 unitaires `lib`, ses exemples `doc` et chacun de ses fichiers de tests/),
-une tranche vide ou sans plafond, et une CI (`.github/workflows/ci.yml`)
-qui ne joue pas le même nombre de tranches. `commandes <k>` écrit, une
-par ligne, les arguments de chaque appel de `cargo miri test` de la
-tranche k (les cibles d'un crate découpé ne se mêlent pas aux crates
-entiers, et `--doc` ne se mêle à rien). `essais` joue les essais de ce
-script.
+une tranche vide ou sans plafonds, une CI (`.github/workflows/ci.yml`)
+qui ne joue pas le même nombre de tranches, et des plafonds incohérents
+avec le délai de la tâche de Miri de la CI (`timeout-minutes`) : le
+plafond de la CI au plus 60 % de ce délai, le plafond local au plus celui
+de la CI.
+
+Chaque tranche a deux plafonds : local (cette machine) et CI (l'exécuteur
+en ligne, plus lent). `plafond` et `juge` prennent celui de la CI quand la
+variable d'environnement `CI` est posée et non vide (GitHub la pose à
+`true`), le local sinon. `juge <k> <s>` échoue si la tranche k a pris plus
+que son plafond. `commandes <k>` écrit, une par ligne, les arguments de
+chaque appel de `cargo miri test` de la tranche k (les cibles d'un crate
+découpé ne se mêlent pas aux crates entiers, et `--doc` ne se mêle à
+rien). `essais` joue les essais de ce script.
 """
+import os
 import pathlib
 import re
 import sys
@@ -26,35 +36,42 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 TABLE = ROOT / "scripts" / "miri-tranches.txt"
 CI = ROOT / ".github" / "workflows" / "ci.yml"
 
+# Part du délai de la tâche de la CI qu'une tranche peut prendre au plus.
+PART_DU_DELAI = 0.60
+
 
 class Refus(Exception):
     """Table refusée, avec la raison."""
 
 
-def lire(texte: str) -> tuple[dict[int, int], dict[int, list[tuple[str, list[str]]]]]:
-    """Plafonds et contenu de chaque tranche."""
-    plafonds: dict[int, int] = {}
-    tranches: dict[int, list[tuple[str, list[str]]]] = {}
+Plafonds = dict[int, tuple[int, int]]
+Tranches = dict[int, list[tuple[str, list[str]]]]
+
+
+def lire(texte: str) -> tuple[Plafonds, Tranches]:
+    """Plafonds (local, CI) et contenu de chaque tranche."""
+    plafonds: Plafonds = {}
+    tranches: Tranches = {}
     for numero, ligne in enumerate(texte.splitlines(), 1):
         mots = ligne.split("#", 1)[0].split()
         if not mots:
             continue
         if mots[0] == "tranche":
-            if len(mots) != 3 or not mots[1].isdigit() or not mots[2].isdigit():
-                raise Refus(f"ligne {numero} : « tranche <k> <plafond> » attendu")
-            k, plafond = int(mots[1]), int(mots[2])
-            if k in plafonds or plafond == 0:
+            if len(mots) != 4 or not all(mot.isdigit() for mot in mots[1:]):
+                raise Refus(f"ligne {numero} : « tranche <k> <plafond local> <plafond CI> » attendu")
+            k, local, ci = (int(mot) for mot in mots[1:])
+            if k in plafonds or local == 0 or ci == 0:
                 raise Refus(f"ligne {numero} : tranche {k} redite ou plafond nul")
-            plafonds[k] = plafond
+            plafonds[k] = (local, ci)
             continue
         if not mots[0].isdigit() or len(mots) < 2:
             raise Refus(f"ligne {numero} : « <k> <crate> [cible…] » attendu")
         tranches.setdefault(int(mots[0]), []).append((mots[1], mots[2:]))
     n = len(plafonds)
     if n == 0 or set(plafonds) != set(range(1, n + 1)):
-        raise Refus("tranches à numéroter de 1 à n, chacune avec son plafond")
+        raise Refus("tranches à numéroter de 1 à n, chacune avec ses plafonds")
     if set(tranches) != set(plafonds):
-        raise Refus("chaque tranche doit avoir un plafond et un contenu, et rien d'autre")
+        raise Refus("chaque tranche doit avoir des plafonds et un contenu, et rien d'autre")
     return plafonds, tranches
 
 
@@ -65,6 +82,18 @@ def cibles(crate: pathlib.Path) -> set[str]:
         found.add("lib")
     found |= {test.stem for test in (crate / "tests").glob("*.rs")}
     return found
+
+
+def delai_de_miri(ci: str) -> int:
+    """Le délai de la tâche de Miri de la CI, en secondes."""
+    debut = ci.find("name: Miri (tranche")
+    if debut < 0:
+        raise Refus("la CI n'a pas de tâche « Miri (tranche …) »")
+    # Le premier délai qui suit le nom, avant la tâche suivante.
+    suite = re.search(r"^\s*timeout-minutes: (\d+)\s*$|^  [a-z-]+:\s*$", ci[debut:], re.M)
+    if not suite or suite.group(1) is None:
+        raise Refus("la tâche de Miri de la CI n'a pas de timeout-minutes")
+    return int(suite.group(1)) * 60
 
 
 def verifier(texte: str, crates: dict[str, set[str]], ci: str) -> int:
@@ -103,7 +132,32 @@ def verifier(texte: str, crates: dict[str, set[str]], ci: str) -> int:
         trouve = re.findall(motif, ci)
         if not trouve or any(int(x) != n for x in trouve):
             raise Refus(f"la CI ne découpe pas en {n} tranches ({motif})")
+    delai = delai_de_miri(ci)
+    borne = int(delai * PART_DU_DELAI)
+    for k, (local, en_ligne) in plafonds.items():
+        if en_ligne > borne:
+            raise Refus(f"tranche {k} : plafond de la CI {en_ligne} s, au-delà de 60 % du délai ({borne} s sur {delai} s)")
+        if local > en_ligne:
+            raise Refus(f"tranche {k} : plafond local {local} s au-delà de celui de la CI ({en_ligne} s)")
     return n
+
+
+def plafond(texte: str, k: int, en_ligne: bool) -> int:
+    """Le plafond de la tranche k, celui de la CI ou le local."""
+    plafonds, _ = lire(texte)
+    if k not in plafonds:
+        raise Refus(f"pas de tranche {k}")
+    local, ci = plafonds[k]
+    return ci if en_ligne else local
+
+
+def juger(texte: str, k: int, secondes: int, en_ligne: bool) -> None:
+    """`Refus` si la tranche k a pris plus que son plafond."""
+    borne = plafond(texte, k, en_ligne)
+    if secondes > borne:
+        ou = "de la CI" if en_ligne else "local"
+        raise Refus(f"tranche {k} : {secondes} s, au-delà de son plafond {ou} de {borne} s ; "
+                    "redécouper scripts/miri-tranches.txt")
 
 
 def commandes(texte: str, k: int) -> list[list[str]]:
@@ -128,40 +182,63 @@ def crates_du_depot() -> dict[str, set[str]]:
             if (crate / "Cargo.toml").exists()}
 
 
+def en_ligne() -> bool:
+    return bool(os.environ.get("CI"))
+
+
+def refuse(appel, raison: str) -> None:
+    try:
+        appel()
+    except Refus:
+        return
+    raise AssertionError(f"accepté : {raison}")
+
+
 def essais() -> None:
     crates = {"a": {"lib", "doc", "x", "y"}, "b": {"lib", "doc"}}
-    ci = ('name: Miri (tranche ${{ matrix.shard }}/2)\n        shard: [1, 2]\n'
+    ci = ('  miri:\n    name: Miri (tranche ${{ matrix.shard }}/2)\n    timeout-minutes: 30\n'
+          '        shard: [1, 2]\n'
           '          MIRI_SHARD: "${{ matrix.shard }}/2"\n')
-    bonne = "tranche 1 10\ntranche 2 10\n1 a lib doc x\n2 a y\n2 b\n"
+    bonne = "tranche 1 570 1080\ntranche 2 570 1080\n1 a lib doc x\n2 a y\n2 b\n"
     assert verifier(bonne, crates, ci) == 2
     assert commandes(bonne, 1) == [["-p", "a", "--lib", "--test", "x"], ["-p", "a", "--doc"]]
     assert commandes(bonne, 2) == [["-p", "b"], ["-p", "a", "--test", "y"]]
     mauvaises = {
-        "cible oubliée": "tranche 1 10\ntranche 2 10\n1 a lib doc\n2 a y\n2 b\n",
-        "crate oublié": "tranche 1 10\ntranche 2 10\n1 a\n2 a\n",
-        "cible deux fois": "tranche 1 10\ntranche 2 10\n1 a lib doc x y\n2 a y\n2 b\n",
-        "entier et découpé": "tranche 1 10\ntranche 2 10\n1 a\n2 a y\n2 b\n",
-        "crate inconnu": "tranche 1 10\ntranche 2 10\n1 a\n2 b\n2 c\n",
-        "cible inconnue": "tranche 1 10\ntranche 2 10\n1 a\n2 b z\n",
-        "tranche vide": "tranche 1 10\ntranche 2 10\n1 a\n1 b\n",
-        "sans plafond": "tranche 1 10\n1 a\n2 b\n",
-        "plafond nul": "tranche 1 0\ntranche 2 10\n1 a\n2 b\n",
-        "numéros troués": "tranche 1 10\ntranche 3 10\n1 a\n3 b\n",
+        "cible oubliée": "tranche 1 9 10\ntranche 2 9 10\n1 a lib doc\n2 a y\n2 b\n",
+        "crate oublié": "tranche 1 9 10\ntranche 2 9 10\n1 a\n2 a\n",
+        "cible deux fois": "tranche 1 9 10\ntranche 2 9 10\n1 a lib doc x y\n2 a y\n2 b\n",
+        "entier et découpé": "tranche 1 9 10\ntranche 2 9 10\n1 a\n2 a y\n2 b\n",
+        "crate inconnu": "tranche 1 9 10\ntranche 2 9 10\n1 a\n2 b\n2 c\n",
+        "cible inconnue": "tranche 1 9 10\ntranche 2 9 10\n1 a\n2 b z\n",
+        "tranche vide": "tranche 1 9 10\ntranche 2 9 10\n1 a\n1 b\n",
+        "sans plafond": "tranche 1 9 10\n1 a\n2 b\n",
+        "plafond nul": "tranche 1 0 10\ntranche 2 9 10\n1 a\n2 b\n",
+        "plafond de la CI nul": "tranche 1 9 0\ntranche 2 9 10\n1 a\n2 b\n",
+        "un seul plafond": "tranche 1 10\ntranche 2 10\n1 a\n2 b\n",
+        "numéros troués": "tranche 1 9 10\ntranche 3 9 10\n1 a\n3 b\n",
+        "CI au-delà de 60 % du délai": "tranche 1 570 1081\ntranche 2 570 1080\n1 a\n2 b\n",
+        "local au-delà de la CI": "tranche 1 1000 900\ntranche 2 570 1080\n1 a\n2 b\n",
     }
     for raison, texte in mauvaises.items():
-        try:
-            verifier(texte, crates, ci)
-        except Refus:
-            continue
-        raise AssertionError(f"table acceptée : {raison}")
+        refuse(lambda texte=texte: verifier(texte, crates, ci), raison)
     # La CI qui diverge : autre nombre de tranches, d'une façon ou d'une autre.
     for autre in (ci.replace("[1, 2]", "[1, 2, 3]"), ci.replace('"${{ matrix.shard }}/2"', '"${{ matrix.shard }}/3"'),
                   ci.replace("tranche ${{ matrix.shard }}/2", "tranche ${{ matrix.shard }}/6")):
-        try:
-            verifier(bonne, crates, autre)
-        except Refus:
-            continue
-        raise AssertionError("CI divergente acceptée")
+        refuse(lambda autre=autre: verifier(bonne, crates, autre), "CI divergente")
+    # Délai de la CI raccourci sous les plafonds, ou absent.
+    refuse(lambda: verifier(bonne, crates, ci.replace("timeout-minutes: 30", "timeout-minutes: 20")), "délai raccourci")
+    refuse(lambda: verifier(bonne, crates, ci.replace("    timeout-minutes: 30\n", "")), "délai absent")
+    # Le délai d'une autre tâche, plus loin, n'est pas celui de Miri.
+    refuse(lambda: verifier(bonne, crates, ci.replace("    timeout-minutes: 30\n", "") + "  mutants:\n    timeout-minutes: 60\n"),
+           "délai d'une autre tâche")
+    # Les deux plafonds, chacun là où il s'applique.
+    assert plafond(bonne, 1, False) == 570 and plafond(bonne, 1, True) == 1080
+    juger(bonne, 1, 570, False)
+    refuse(lambda: juger(bonne, 1, 571, False), "local au-dessus de 570 s")
+    juger(bonne, 2, 664, True)
+    juger(bonne, 2, 1080, True)
+    refuse(lambda: juger(bonne, 2, 1081, True), "CI au-dessus de 1 080 s")
+    refuse(lambda: juger(bonne, 3, 1, True), "tranche inconnue")
     print("miri-tranches : essais verts")
 
 
@@ -174,11 +251,13 @@ def main() -> int:
         texte = TABLE.read_text()
         if commande[0] == "verifie":
             n = verifier(texte, crates_du_depot(), CI.read_text())
-            print(f"miri-tranches : {n} tranches, chaque cible une fois, CI d'accord")
+            print(f"miri-tranches : {n} tranches, chaque cible une fois, CI d'accord, plafonds sous 60 % du délai")
         elif commande[0] == "nombre":
             print(len(lire(texte)[0]))
         elif commande[0] == "plafond" and len(commande) == 2:
-            print(lire(texte)[0][int(commande[1])])
+            print(plafond(texte, int(commande[1]), en_ligne()))
+        elif commande[0] == "juge" and len(commande) == 3:
+            juger(texte, int(commande[1]), int(commande[2]), en_ligne())
         elif commande[0] == "commandes" and len(commande) == 2:
             for appel in commandes(texte, int(commande[1])):
                 print(" ".join(appel))

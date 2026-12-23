@@ -15,7 +15,7 @@
     <p class="brand">
       <a href="index.html">Quartz</a>
       <span class="sub">Manuel</span>
-      <span class="version">0.35.0</span>
+      <span class="version">0.35.1</span>
     </p>
     <nav class="site-nav" aria-label="Pages du manuel">
       <ul>
@@ -121,7 +121,7 @@ presenter.move_cursor(&amp;frame, &amp;mut screen, x, y)?;</code></pre>
         <pre><code>./check.sh                # tout
 ./check.sh --no-miri      # sans Miri
 ./check.sh --miri-only    # Miri seul
-MIRI_SHARD=2/7 ./check.sh --miri-only    # une tranche de Miri (scripts/miri-tranches.txt, sous son plafond), comme la CI
+MIRI_SHARD=2/7 ./check.sh --miri-only    # une tranche de Miri (scripts/miri-tranches.txt, sous son plafond local ; CI=1 : celui de la CI)
 ./check.sh --mutants-only # mutants seuls
 MUTANTS=0 ./check.sh --no-miri   # pour itérer vite</code></pre>
         <p>Étapes : version identique partout (manifestes, journal, README, manuel) et liens des documents, format, clippy, tests, documentation, construction pour <code>x86_64-unknown-none</code>, aucune dépendance tierce, aucun code C, rien de personnel, fuzzing court, mutants, Miri.</p>

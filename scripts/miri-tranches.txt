@@ -6,41 +6,51 @@
 # Découpage par durée mesurée (0.35.0, porte locale de e56dda4 et d25b306, CI de
 # main) : la tranche la plus longue de l'ancien découpage (crates tour à
 # tour) prenait 1 431 s sur la CI, 80 % de ses 30 minutes, quartz-rtw89
-# seul ou presque. Visée : 60 % au plus du délai de la CI (1 080 s), soit
-# environ 570 s ici (la CI était 1,9 fois plus lente que cette machine).
+# seul ou presque. Visée : 60 % au plus du délai de la CI (1 080 s) en
+# ligne, et vers 450 s ici, sous un plafond local de 570 s.
 #
-# « tranche <k> <plafond local en s> » : la porte échoue si la tranche k
-# dépasse son plafond sur cette machine (il ne se relève pas : on
-# redécoupe).
+# « tranche <k> <plafond local> <plafond CI> », en secondes : la porte
+# échoue si la tranche k dépasse son plafond, celui de la CI quand la
+# variable CI est posée (GitHub la pose), le local sinon. Le plafond de la
+# CI est au plus 60 % du délai de la tâche de Miri de ci.yml
+# (timeout-minutes), le local au plus celui de la CI : la porte le
+# vérifie. Un plafond ne se relève pas : on redécoupe. (0.35.0 n'avait
+# qu'un plafond, le local, et la CI de 9d6a8b3 l'a dépassé en ligne :
+# 636 s et 664 s pour les tranches 5 et 6, l'exécuteur 1,3 à 1,6 fois
+# plus lent que cette machine.)
 # « <k> <crate> » : tout le crate ; « <k> <crate> <cible>… » : les cibles
 # nommées seulement, `lib` (essais unitaires), `doc` (exemples de la
 # documentation) ou le nom d'un fichier de tests/.
 
-tranche 1 570
+tranche 1 570 1080
 1 quartz-xhci
 
-tranche 2 570
+tranche 2 570 1080
 2 quartz-nvme
 2 quartz-virtio
 
-tranche 3 570
+tranche 3 570 1080
 3 quartz-rtw89 fwdl rfk_channel rfk mac_init
 
-tranche 4 570
+tranche 4 570 1080
 4 quartz-wire
 4 quartz-pci
 4 quartz-usb
 4 quartz-hid
 
-tranche 5 570
+tranche 5 570 1080
 5 quartz-rtw89 lib doc assoc chip efuse firmware phy port power scan scan_active sch sme station tssi_efuse tx txpwr wlan
 5 quartz-virtio-gpu
 
-# quartz-virtio-blk seul : un seul fichier de tests, le plus long.
-tranche 6 570
+# quartz-virtio-blk seul : un seul fichier de tests. Son banc remplissait
+# 96 Kio octet par octet, près de 20 s de l'horloge de Miri à chaque banc
+# (temps simulé, celui des « finished in ») : 1 270 s pour le fichier, puis
+# 215 s une fois recopié par motif (0.35.1) ; en temps réel, la tranche
+# passe de 506 s à 45 s.
+tranche 6 570 1080
 6 quartz-virtio-blk
 
-tranche 7 570
+tranche 7 570 1080
 7 quartz-fb
 7 quartz-ps2
 7 quartz-virtio-input

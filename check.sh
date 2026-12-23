@@ -137,7 +137,8 @@ miri() {
     fi
     # MIRI_SHARD=k/n : la tranche k de la table scripts/miri-tranches.txt
     # (découpée par durée mesurée, la même que joue la CI), qui doit
-    # compter n tranches ; la tranche échoue au-delà de son plafond local.
+    # compter n tranches ; la tranche échoue au-delà de son plafond, celui
+    # de la CI quand CI est posée (GitHub la pose), le local sinon.
     # Sans tranche, tout l'espace de travail, sans plafond.
     local started=$SECONDS
     if [[ -z "${MIRI_SHARD:-}" ]]; then
@@ -160,9 +161,10 @@ miri() {
         cargo "+$MIRI_TOOLCHAIN" miri test $call --locked
     done
     local spent=$((SECONDS - started))
-    echo "Miri : $spent s (plafond de la tranche : $ceiling s)"
-    ((spent <= ceiling)) ||
-        fail "tranche $MIRI_SHARD : $spent s, au-delà de son plafond de $ceiling s ; redécouper scripts/miri-tranches.txt"
+    local where=local
+    [[ -n "${CI:-}" ]] && where="celui de la CI"
+    echo "Miri : $spent s (plafond de la tranche : $ceiling s, $where)"
+    python3 -I scripts/miri-tranches.py juge "$shard" "$spent" || fail "tranche $MIRI_SHARD au-delà de son plafond"
 }
 
 # Mutants écrits à la main, joués sur une copie des sources : chacun doit

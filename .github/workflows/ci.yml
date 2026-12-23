@@ -57,10 +57,11 @@ jobs:
     # Sept tranches en parallèle, celles de scripts/miri-tranches.txt,
     # découpées par durée mesurée (crates entiers, ou cibles d'un crate) et
     # jouées par check.sh (MIRI_SHARD) ; check.sh refuse une table dont le
-    # nombre de tranches n'est pas celui de cette matrice. Visée : 60 % au
-    # plus du délai (l'ancien découpage, crates tour à tour, prenait 1 431 s
-    # pour la tranche de quartz-rtw89, 80 %). Le délai ne se relève pas :
-    # on redécoupe.
+    # nombre de tranches n'est pas celui de cette matrice. Chaque tranche y
+    # a un plafond pour la CI (CI posée par GitHub), au plus 60 % de ce
+    # délai, que check.sh vérifie contre timeout-minutes ci-dessous (l'ancien
+    # découpage, crates tour à tour, prenait 1 431 s pour la tranche de
+    # quartz-rtw89, 80 %). Le délai ne se relève pas : on redécoupe.
     timeout-minutes: 30
     strategy:
       fail-fast: false

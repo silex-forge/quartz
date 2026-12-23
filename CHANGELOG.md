@@ -3,6 +3,37 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.35.1 — 2026-12-23 · « Deux plafonds »
+
+- **Correctif de la CI de 9d6a8b3** : les tranches 5/7 et 6/7 de Miri,
+  tous essais verts, échouaient sur le chronomètre (636 s et 664 s pour
+  un plafond de 570 s) : ce plafond, mesuré sur la machine de
+  développement, s'appliquait aussi à l'exécuteur en ligne, 1,3 à 1,6 fois
+  plus lent.
+- **Deux plafonds par tranche** dans `scripts/miri-tranches.txt` :
+  `tranche <k> <local> <CI>`, 570 s et 1 080 s. `check.sh` prend celui de
+  la CI quand la variable `CI` est posée (GitHub la pose), le local sinon,
+  et confie le jugement à `scripts/miri-tranches.py juge`. La porte refuse
+  un plafond de la CI au-delà de 60 % du délai de la tâche de Miri
+  (`timeout-minutes` de `ci.yml`, lu dans le fichier), et un plafond local
+  au-delà de celui de la CI. Essais du script : local à 571 s refusé, CI à
+  664 s accepté, CI à 1 081 s refusé, délai raccourci, absent ou pris à une
+  autre tâche refusé ; essais rouges d'abord sur le script de la 0.35.0.
+- **Banc de virtio-blk allégé sous Miri** : chaque banc remplissait ses
+  96 Kio (pages du client, disque simulé) octet par octet, près de 20 s
+  de l'horloge de Miri à chaque fois, et les deux campagnes en montent
+  vingt chacune.
+  Le motif est désormais recopié (`client_pages`, `disk_image`), mêmes
+  octets ; un essai, `bench_contents_follow_their_formula`, les compare à
+  leur formule (tous les octets hors Miri, un sur 61 sous Miri). Le
+  fichier passe de 1 270 s à 215 s à l'horloge de Miri (le « finished in »
+  des essais, un temps simulé, pas celui de la montre), et la tranche 6/7
+  de 506 s à 45 s en temps réel (charge 7 puis 3) ; aucun plafond par
+  essai ni nombre de cas changé.
+- Aucun crate de pilote ni service ne change : les scénarios QEMU ne
+  sont pas rejoués. Le job `mutants` a pris 1 894 s sur la CI de
+  9d6a8b3, 53 % de ses 60 minutes : inchangé.
+
 ## 0.35.0 — 2026-12-22 · « Chacun sa puce »
 
 Basalte 0.33.0 épinglé, appels à échéance entre services, et le droit sur

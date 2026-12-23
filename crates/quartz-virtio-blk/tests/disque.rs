@@ -68,6 +68,24 @@ fn config(capacity: u64, features: u64) -> Config {
     Config::parse(&bytes, Features::from_bits(features)).unwrap()
 }
 
+/// Pages du client : l'octet `i` vaut `7 i` modulo 256. Le motif a une
+/// période de 256 octets ; il est recopié plutôt que calculé octet par
+/// octet : sous Miri, le calcul de 64 Kio coûtait près de 20 s (de son
+/// horloge) à chaque banc (0.35.1), et les campagnes en montent quarante.
+fn client_pages() -> Vec<u8> {
+    let period: Vec<u8> = (0..256_usize).map(|i| (i * 7) as u8).collect();
+    period.repeat(DATA_BYTES / period.len())
+}
+
+/// Disque simulé : chaque octet du secteur `s` vaut `s`.
+fn disk_image() -> Vec<u8> {
+    let mut image = Vec::with_capacity(SECTORS as usize * 512);
+    for sector in 0..SECTORS {
+        image.resize(image.len() + 512, sector as u8);
+    }
+    image
+}
+
 impl Bench {
     fn new(features: u64, event_index: bool) -> Self {
         let layout = Layout::new(16).unwrap();
@@ -83,10 +101,8 @@ impl Bench {
                 stores: 0,
             },
             device: Device::new(&layout),
-            data: (0..DATA_BYTES).map(|i| (i * 7) as u8).collect(),
-            image: (0..SECTORS as usize * 512)
-                .map(|i| (i / 512) as u8)
-                .collect(),
+            data: client_pages(),
+            image: disk_image(),
             lie: Lie::None,
             seen: Vec::new(),
         }
@@ -205,6 +221,23 @@ fn segment(offset: u64, len: u32) -> Segment {
 const ALL: u64 = FEATURE_BLOCK_SIZE | FEATURE_FLUSH;
 
 // --- Configuration ---------------------------------------------------------
+
+#[test]
+fn bench_contents_follow_their_formula() {
+    // Sous Miri, un octet sur 61 (premier avec 256 et 512) : chaque
+    // position du motif et chaque secteur sont encore vus.
+    let step = if cfg!(miri) { 61 } else { 1 };
+    let data = client_pages();
+    assert_eq!(data.len(), DATA_BYTES);
+    for i in (0..DATA_BYTES).step_by(step) {
+        assert_eq!(data[i], (i * 7) as u8, "octet {i} des pages");
+    }
+    let image = disk_image();
+    assert_eq!(image.len(), SECTORS as usize * 512);
+    for i in (0..image.len()).step_by(step) {
+        assert_eq!(image[i], (i / 512) as u8, "octet {i} du disque");
+    }
+}
 
 #[test]
 fn configuration_is_parsed_from_the_accepted_features() {
