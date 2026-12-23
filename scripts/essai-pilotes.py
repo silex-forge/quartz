@@ -1008,12 +1008,42 @@ def check_intel_wifi(esp: pathlib.Path, work: pathlib.Path) -> int:
         firmware = machine.expect(r"^iwl: (firmware file, \d+ bytes, .*|no firmware in the boot image)$")
         if "refused" in firmware.group(1) or "not loaded" in firmware.group(1):
             raise SystemExit(f"wifi-intel-absente : micrologiciel refusé : {firmware.group(1)}")
-        machine.expect(r"^iwl: no AX211 card, serving none$")
+        # Sans carte, le service s'arrête (code 0) au lieu d'attendre.
+        machine.expect(r"^iwl: no AX211 card, stopping$")
+        machine.expect(r"^init: iwl ended$")
         log = machine.log()
         if "iwl: card at" in log or "iwl: hw rev" in log:
             raise SystemExit(f"wifi-intel-absente : une carte confiée au pilote\n{log[-3000:]}")
         print("wifi-intel-absente : table de 3 droits lue, leurre rocker de classe 02.80.00 "
-              f"refusé au droit de l'AX211, le pilote le dit et ne sert rien ; {firmware.group(1)}")
+              f"refusé au droit de l'AX211, le pilote le dit et s'arrête ; {firmware.group(1)}")
+        return 0
+    finally:
+        machine.close()
+
+
+def check_intel_decoy(esp: pathlib.Path, work: pathlib.Path) -> int:
+    """`wifi-intel-leurre` (manifeste `wifi-intel`, image construite avec
+    QUARTZ_IWL_LEURRE=1 et QUARTZ_IWL_FW=<fichier de scripts/ucode-essai.py>) :
+    la table des puces donne le droit de l'AX211 au rocker de QEMU. Le
+    pilote réclame donc une carte avec la part DMA que son fichier demande,
+    la reçoit attachée, et doit l'annoncer de la MÊME taille : c'est ce que
+    `wifi-intel-absente` ne voyait pas (0.38.0 annonçait 4 pages, celles
+    des registres). Le rocker n'est pas une AX211 : l'identification
+    s'arrête là, et la carte n'est pas démarrée."""
+    machine = Machine(esp, work, devices=("rocker,name=leurre",))
+    try:
+        machine.refused = ["iwl: FAILED", "devmgr: FAILED", "panic", "iwl: firmware needs more than",
+                           "iwl: DMA pages not given", "iwl: firmware loaded up to ALIVE"]
+        machine.expect(r"^devmgr: chip table read, 3 chip rights$")
+        firmware = machine.expect(
+            r"^iwl: firmware file, \d+ bytes, version 89, IML \d+ bytes, sections 1/1/0, (\d+) DMA pages$")
+        pages = firmware.group(1)
+        attached = machine.expect(rf"^devmgr: (\S+) DMA of {pages} pages attached$")
+        address = re.escape(attached.group(1))
+        machine.expect(rf"^iwl: card at {address}, {pages} DMA pages$")
+        final = machine.expect(r"^iwl: (card not identified, .*|identification only, .*), serving none$")
+        print(f"wifi-intel-leurre : part de {pages} pages demandée, attachée et annoncée de la même "
+              f"taille ; rocker en {attached.group(1)} non identifié ({final.group(1)})")
         return 0
     finally:
         machine.close()
@@ -1586,6 +1616,7 @@ IOMMU_DMA = {
         "ecran", "entrees", "gestionnaire-mort", "gestionnaire-muet", "gestionnaire-muet-gpu",
         "gestionnaire-muet-wifi", "gpu-absente",
         "mort", "sans-controleur", "wifi-absente", "wifi-intel-absente")},
+    **{variant: (1, 0) for variant in ("wifi-intel-leurre",)},
     **{variant: (1, 0) for variant in (
         "disque", "disque-4k", "disque-ecrit", "disque-muet", "gpu-2d", "gpu-curseur",
         "gpu-repos", "gpu-tables", "gpu-taille", "livre", "partition", "partition-autre-type", "partition-chevauche",
@@ -1688,7 +1719,7 @@ def run() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "entrees"
     known = ("entrees", "mort", "ecran", "sans-controleur", "livre", "reseau", "reseau-mort", "wifi",
-             "wifi-absente", "wifi-config", "wifi-intel-absente", *USB_VARIANTS,
+             "wifi-absente", "wifi-config", "wifi-intel-absente", "wifi-intel-leurre", *USB_VARIANTS,
              *DISK_VARIANTS, *PARTITION_VARIANTS, *GPU_VARIANTS, *SILENT_VARIANTS)
     if variant not in known:
         raise SystemExit(f"variante inconnue : {variant}")
@@ -1704,6 +1735,8 @@ def run() -> int:
         return check_partition(pathlib.Path(sys.argv[1]), work, variant)
     if variant == "wifi-intel-absente":
         return check_intel_wifi(pathlib.Path(sys.argv[1]), work)
+    if variant == "wifi-intel-leurre":
+        return check_intel_decoy(pathlib.Path(sys.argv[1]), work)
     if variant in ("wifi", "wifi-absente", "wifi-config"):
         return check_wifi(pathlib.Path(sys.argv[1]), work, variant)
     if variant == "reseau":

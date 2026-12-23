@@ -3,6 +3,49 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.38.2 — 2026-12-23 · « La part DMA de sa vraie taille »
+
+Suites du premier banc VFIO sur la vraie AX211 (images de 0.38.0). Sujet
+sensible : la mémoire DMA que la carte lit et écrit.
+
+- **Cause du « 4 DMA pages »** : dans `bring_up` de `quartz-iwld`, le
+  nombre de pages des registres (16 Kio, 4 pages) prenait le nom de la
+  part DMA demandée (`pages`) ; `dma()` ne projetait donc que 4 des 469
+  pages que le gestionnaire avait attachées, et `boot` refusait (« the DMA
+  part does not hold the firmware ») avant tout DMA. La projection était
+  plus petite que la part : rien n'a été écrit hors d'elle. En J1, la
+  même faute écrivait à tort `iwl: DMA pages not given`. Corrigé
+  (`register_pages`), et `#![deny(clippy::shadow_unrelated)]` dans le
+  service.
+- **Le scénario qui le voit** : `wifi-intel-absente` refusait le leurre au
+  droit de l'AX211, il ne passait jamais par la réclamation et ne pouvait
+  pas voir ce défaut. Nouveau `wifi-intel-leurre` : `QUARTZ_IWL_LEURRE=1`
+  (`scripts/services.sh`) donne le droit `0x03028000` au rocker de QEMU
+  (1b36:0006) dans une table d'essai, `scripts/ucode-essai.py` écrit un
+  fichier `.ucode` d'essai (aucun octet d'Intel) ; le scénario exige
+  `devmgr: … DMA of N pages attached` puis `iwl: card at …, N DMA pages`
+  avec le même N que le fichier, et l'IOMMU une part attachée. Rouge sur
+  la 0.38.1 (51 pages attachées, 2 annoncées), vert ici.
+- **Ligne finale fidèle** : `load` rend l'issue du départ ;
+  `iwl: firmware loaded up to ALIVE (J2), serving none` n'est écrite que
+  si le micrologiciel s'est dit en vie, sinon
+  `iwl: firmware NOT loaded (J2 failed), serving none`. `card not
+  identified, …` finit aussi par `, serving none`.
+- **Sans carte, le service s'arrête** : `iwl: no AX211 card, stopping`
+  puis sortie de code 0 (`init: iwl ended`), au lieu d'attendre des
+  appels ; `wifi-intel-absente` l'exige.
+- `scripts/lignes-iwl.py` : 24 lignes, 23 endroits, toutes sous 120
+  octets.
+- Banc VFIO (hors dépôt) : QEMU arrêté dès que Silex a fini, par son PID ;
+  verdict écrit avant l'attente du réseau ; réseau jugé sur l'adresse et
+  la route par défaut de l'interface (la passerelle ne répond pas au
+  ping) ; chien de garde qui ne redémarre que si elles manquent ; invité
+  borné à 39 bits physiques, ce qui retire l'avertissement
+  `vfio_container_dma_map … 0x380000000000 … = -22` (fenêtre PCI 64 bits
+  au-delà des 42 bits de l'IOMMU de l'hôte, sans effet sur le DMA vers la
+  part).
+- Rapport d'audit, manuel d'administration, README à jour.
+
 ## 0.38.1 — 2026-12-23 · « Miri à 55 % au pire »
 
 Aucun changement de code ni de comportement : le découpage de Miri et un

@@ -76,6 +76,20 @@ if [[ -n "${QUARTZ_IWL_FW:-}" ]]; then
     esac
 fi
 # Chaque capacité `boot-entry:` d'un micrologiciel absent est retirée.
+# QUARTZ_IWL_LEURRE=1 (scénario `wifi-intel-leurre` seulement) : la table
+# des puces donne le droit de l'AX211 (0x03028000) au commutateur rocker de
+# QEMU (1b36:0006, classe 02.80.00), pour que le pilote d'Intel réclame une
+# carte, sa part DMA comprise, sur une machine sans AX211. Jamais dans une
+# image livrée.
+chips=services/manifests/chip_rights.txt
+if [[ "${QUARTZ_IWL_LEURRE:-}" == 1 ]]; then
+    sed 's/^0x03028000 = 8086:7e40$/0x03028000 = 1b36:0006/' "$chips" >"$work/chip_rights.txt"
+    grep -qx '0x03028000 = 1b36:0006' "$work/chip_rights.txt" || {
+        echo "QUARTZ_IWL_LEURRE : ligne de l'AX211 introuvable dans $chips" >&2
+        exit 1
+    }
+    chips="$work/chip_rights.txt"
+fi
 drop=()
 [[ -n "${QUARTZ_WIFI_FW:-}" ]] || drop+=(-e 's/, boot-entry:rtw8851b_fw\]/]/')
 [[ -n "${QUARTZ_IWL_FW:-}" ]] || drop+=(-e 's/, boot-entry:iwl_ucode\]/]/')
@@ -106,7 +120,7 @@ assemble() {
         "quartz-partd=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-partd" \
         "quartz-witness=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-witness" \
         "quartz-victim=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-victim" \
-        "data:chip_rights=services/manifests/chip_rights.txt" \
+        "data:chip_rights=$chips" \
         ${firmware[@]+"${firmware[@]}"}
 }
 assemble esp target/basalte/target/run/esp target/basalte/target/quartz-out/boot.img

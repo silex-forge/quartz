@@ -20,6 +20,9 @@
 //! (`ident::leave`). Il répond ensuite « en panne » à tout appel.
 #![no_std]
 #![no_main]
+// Un nom réemployé pour une autre valeur a donné à la part DMA la taille
+// des registres (0.38.0) : interdit dans ce service.
+#![deny(clippy::shadow_unrelated)]
 
 use basalte_manifest::Cap;
 use basalte_sys::{
@@ -125,7 +128,8 @@ impl Dma for Booting<'_> {
     }
 }
 
-/// Réclame la première carte que le droit ouvre, avec `pages` pages DMA.
+/// Réclame la première carte que le droit ouvre, avec `pages` pages DMA ;
+/// sans carte, le service s'arrête.
 fn claim(link: &mut ScreenLink<'_>, pages: u64) -> Option<Claim> {
     for rank in 0..CARDS {
         match registry::claim(link, CLASS_WIRELESS, rank, pages) {
@@ -140,8 +144,10 @@ fn claim(link: &mut ScreenLink<'_>, pages: u64) -> Option<Claim> {
             Err(_) => {}
         }
     }
-    say(b"iwl: no AX211 card, serving none\n");
-    None
+    // Rien à servir et rien de tenu : le service s'arrête (code 0, « init:
+    // iwl ended ») au lieu d'attendre des appels.
+    say(b"iwl: no AX211 card, stopping\n");
+    process_exit(0)
 }
 
 /// Réclame la carte et en projette les registres, et la part DMA si
@@ -155,8 +161,16 @@ fn bring_up(link: &mut ScreenLink<'_>, pages: u64) -> Option<(Registers, Option<
             .say();
         return None;
     };
-    let pages = (claim.registers / PAGE).min(REGISTER_PAGES);
-    let Ok(registers) = Region::map(handle, REGISTERS_VA, pages, ACCESS_READ | ACCESS_WRITE) else {
+    // Pages de registres, à part des pages DMA (`pages`) : sous un même
+    // nom, elles remplaçaient la part DMA demandée par les 4 pages du BAR
+    // (0.38.0, vu sur la vraie carte : « card at …, 4 DMA pages »).
+    let register_pages = (claim.registers / PAGE).min(REGISTER_PAGES);
+    let Ok(registers) = Region::map(
+        handle,
+        REGISTERS_VA,
+        register_pages,
+        ACCESS_READ | ACCESS_WRITE,
+    ) else {
         place(Line::new().text(b"iwl: card at "), address)
             .text(b" refused (registers not mapped)")
             .say();
@@ -282,8 +296,8 @@ fn report(identity: &Identity) {
             .text(name.as_bytes())
             .say(),
         Err(_) => {
-            let line = hex(Line::new().text(b"iwl: MAC type "), identity.mac_type());
-            hex(line.text(b", radio type "), identity.rf_type())
+            let other = hex(Line::new().text(b"iwl: MAC type "), identity.mac_type());
+            hex(other.text(b", radio type "), identity.rf_type())
                 .text(b", not served by this driver")
                 .say();
         }
@@ -341,7 +355,8 @@ fn said_left(left: Result<(), Error>) {
 }
 
 /// Démarre le micrologiciel jusqu'à ALIVE, puis rend la carte.
-fn load(registers: &mut Registers, memory: (Region, u64), ucode: &Ucode<'_>, hw_rev: u32) {
+/// Vrai si le micrologiciel s'est dit en vie (ALIVE, état bon).
+fn load(registers: &mut Registers, memory: (Region, u64), ucode: &Ucode<'_>, hw_rev: u32) -> bool {
     let (memory, physical) = memory;
     let mut booting = Booting {
         registers,
@@ -352,6 +367,7 @@ fn load(registers: &mut Registers, memory: (Region, u64), ucode: &Ucode<'_>, hw_
         Ok(alive) => {
             report_alive(&alive);
             give_back(booting.registers);
+            alive.ok()
         }
         // Le départ est déjà tenté ; il reste à le dire.
         Err(failed) => {
@@ -362,6 +378,7 @@ fn load(registers: &mut Registers, memory: (Region, u64), ucode: &Ucode<'_>, hw_
             if let Some(left) = failed.left {
                 said_left(left);
             }
+            false
         }
     }
 }
@@ -415,8 +432,13 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 give_back(&mut registers);
                 match (identity.firmware(), loaded, memory) {
                     (Ok(_), Some((ucode, _)), Some(memory)) => {
-                        load(&mut registers, memory, &ucode, identity.hw_rev);
-                        say(b"iwl: firmware loaded up to ALIVE (J2), serving none\n");
+                        // 0.38.0 l'écrivait même sans ALIVE (vu sur la vraie
+                        // carte) : la ligne suit ce que `load` a vu.
+                        if load(&mut registers, memory, &ucode, identity.hw_rev) {
+                            say(b"iwl: firmware loaded up to ALIVE (J2), serving none\n");
+                        } else {
+                            say(b"iwl: firmware NOT loaded (J2 failed), serving none\n");
+                        }
                     }
                     _ => say(b"iwl: identification only, no firmware loaded, serving none\n"),
                 }
@@ -424,6 +446,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             Err(error) => Line::new()
                 .text(b"iwl: card not identified, ")
                 .text(why(error))
+                .text(b", serving none")
                 .say(),
         }
     }

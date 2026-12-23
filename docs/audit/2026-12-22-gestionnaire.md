@@ -385,6 +385,19 @@ Ce que seule la vraie carte tranchera (pilote Intel, jalon J2) :
   du pilote ; une traduction autre ferait lire à la carte une autre
   mémoire, refusée par l'IOMMU au mieux.
 
+## Premier banc sur la vraie AX211 (2026-12-23, images de `d3cdda9`, Quartz 0.38.0)
+
+Sujet sensible (DMA). Le banc VFIO de la seconde machine a prêté la carte
+(hôte `0000:00:14.3`, CNVi, sous-système `8086:4090`) à Silex sous QEMU.
+
+| Constat | Cause | Ce qui change (0.38.2) |
+|---|---|---|
+| J1 réussi : `hw rev 0x00000441`, paire « ma » B0 / « gf » A0, carte rendue | — | rien |
+| J2 : `devmgr: 00:02.0 DMA of 469 pages attached`, puis `iwl: card at 00:02.0, 4 DMA pages` et `firmware not started, the DMA part does not hold the firmware` | dans `bring_up` du service, le nombre de pages des registres (16 Kio, 4 pages) était rangé sous le même nom que celui de la part DMA demandée (`pages`) : `dma()` ne projetait que 4 des 469 pages attachées. Aucune écriture hors de la part : la projection était plus PETITE que la part, et `boot` a refusé avant tout DMA. En J1 (zéro page demandée), la même faute écrivait à tort `DMA pages not given` | nom propre aux registres (`register_pages`) ; `#![deny(clippy::shadow_unrelated)]` dans le service ; scénario `wifi-intel-leurre` (droit de l'AX211 donné au rocker de QEMU, fichier d'essai de `scripts/ucode-essai.py`) : rouge sur la 0.38.1 (`devmgr: 00:03.0 DMA of 51 pages attached` puis `iwl: card at 00:03.0, 2 DMA pages`), vert ici |
+| `iwl: firmware loaded up to ALIVE (J2)` écrit alors que le micrologiciel n'avait pas démarré | la ligne finale ne dépendait pas de l'issue de `load` | `load` rend l'issue ; sinon `iwl: firmware NOT loaded (J2 failed), serving none` ; le banc exige ALIVE ET la ligne finale |
+| Ce que prouvait `wifi-intel-absente` | le leurre y est REFUSÉ au droit de l'AX211 : le scénario ne passait jamais par la réclamation, il prouvait seulement le refus d'une autre puce et le compte des pages du fichier | inchangé, complété par `wifi-intel-leurre` ; il vérifie aussi l'arrêt du service sans carte (`iwl: no AX211 card, stopping`, `init: iwl ended`) |
+| `vfio_container_dma_map(…, 0x380000000000, 0x2000, …) = -22` | l'invité prenait la largeur physique de l'hôte (46 bits) et OVMF plaçait la fenêtre PCI 64 bits (BAR de la carte) à 0x380000000000, au-delà des 42 bits que l'IOMMU de l'hôte traduit (MGAW de `dmar0`). Sans effet sur le DMA de la carte vers la part (mémoire basse de l'invité), seulement sur un accès pair-à-pair vers ce BAR, que rien ne fait | banc : `-cpu host,…,host-phys-bits=on,host-phys-bits-limit=39` |
+
 ## Limites
 
 - Levée à la 0.35.0 pour le pilote Wi-Fi : il ne voit plus que sa puce

@@ -67,7 +67,7 @@ DESCRIBED = FILE + [", version ", U32, ", IML ", U32, " bytes, sections ",
 LINES = [
     ("unanswered", ["iwl", ": ", "device manager", " does not answer after ", U64, " ms",
                     ", serving none"]),
-    ("no card", ["iwl: no AX211 card, serving none"]),
+    ("no card", ["iwl: no AX211 card, stopping"]),
     ("not given", ["iwl: card at ", PLACE, " refused (registers not given)"]),
     ("not mapped", ["iwl: card at ", PLACE, " refused (registers not mapped)"]),
     ("registers", ["iwl: card at ", PLACE, ", ", U64, " KiB of registers"]),
@@ -90,8 +90,9 @@ LINES = [
     ("NOT given back", ["iwl: card NOT given back, ", WHY]),
     ("not started", ["iwl: firmware not started, ", WHY]),
     ("j2", ["iwl: firmware loaded up to ALIVE (J2), serving none"]),
+    ("j2 failed", ["iwl: firmware NOT loaded (J2 failed), serving none"]),
     ("j1", ["iwl: identification only, no firmware loaded, serving none"]),
-    ("not identified", ["iwl: card not identified, ", WHY]),
+    ("not identified", ["iwl: card not identified, ", WHY, ", serving none"]),
 ]
 
 
