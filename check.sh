@@ -182,6 +182,10 @@ miri() {
     local where=local
     [[ -n "${CI:-}" ]] && where="celui de la CI"
     echo "Miri : $spent s (plafond de la tranche : $ceiling s, $where)"
+    # Le voir venir : au-delà de 80 % du plafond, il est temps de redécouper.
+    if ((spent * 100 > ceiling * 80)); then
+        echo "AVERTISSEMENT : tranche $MIRI_SHARD à $((spent * 100 / ceiling)) % de son plafond ($spent s sur $ceiling s) : redécouper scripts/miri-tranches.txt"
+    fi
     python3 -I scripts/miri-tranches.py juge "$shard" "$spent" || fail "tranche $MIRI_SHARD au-delà de son plafond"
 }
 

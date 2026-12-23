@@ -1,6 +1,6 @@
 # Intégration continue de Quartz : les mêmes étapes que ./check.sh, en trois
 # travaux parallèles (vérifications sur la chaîne stable ; mutants ; Miri sur
-# la chaîne nocturne figée, en quatre tranches de crates).
+# la chaîne nocturne figée, en huit tranches).
 name: ci
 
 # Pas de déclencheur sur les tags : un tag ne se pose que sur un SHA déjà
@@ -52,9 +52,9 @@ jobs:
         run: ./check.sh --mutants-only
 
   miri:
-    name: Miri (tranche ${{ matrix.shard }}/7)
+    name: Miri (tranche ${{ matrix.shard }}/8)
     runs-on: ubuntu-latest
-    # Sept tranches en parallèle, celles de scripts/miri-tranches.txt,
+    # Huit tranches en parallèle, celles de scripts/miri-tranches.txt,
     # découpées par durée mesurée (crates entiers, ou cibles d'un crate) et
     # jouées par check.sh (MIRI_SHARD) ; check.sh refuse une table dont le
     # nombre de tranches n'est pas celui de cette matrice. Chaque tranche y
@@ -66,7 +66,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
       - name: Chaîne nocturne et Miri
@@ -77,5 +77,5 @@ jobs:
       - name: ./check.sh --miri-only
         env:
           REQUIRE_MIRI: "1"
-          MIRI_SHARD: "${{ matrix.shard }}/7"
+          MIRI_SHARD: "${{ matrix.shard }}/8"
         run: ./check.sh --miri-only

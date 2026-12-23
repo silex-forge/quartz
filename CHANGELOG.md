@@ -3,6 +3,31 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.37.1 — 2026-12-23 · « Miri en huit tranches »
+
+La 0.37.0 n'a pas été étiquetée : une tranche Miri dépassait son plafond
+en CI ; aucun essai en défaut. Aucun changement de code.
+
+- CI de a70bcc0 : tout vert sauf la tranche 4/7 de Miri (`quartz-wire`,
+  `quartz-pci`, `quartz-usb`, `quartz-hid`), 1 143 s pour un plafond de
+  1 080 s. Durées du même run, en temps réel : `registre.rs` 608 s,
+  `blocs.rs` 206 s, `journal.rs` 195 s, `puce.rs` 75 s, le reste de la
+  tranche 60 s ; autres tranches 95 à 635 s.
+- `scripts/miri-tranches.txt` redécoupé en **huit tranches** : les essais
+  de `quartz-wire` hors `registre.rs` restent en tranche 4 (environ 535 s,
+  50 % du plafond de la CI), `registre.rs` seul part en tranche 8
+  (environ 608 s, 56 %). Aucune tranche au-delà de 70 % d'après ce run
+  (la plus longue, la 3, 635 s, 59 %). Plafonds inchangés : on redécoupe,
+  on ne relève pas.
+- `.github/workflows/ci.yml` : matrice de 8 tranches, `MIRI_SHARD=k/8` ;
+  README et manuel de développement donnent `MIRI_SHARD=2/8`.
+- `check.sh` : avertissement quand une tranche dépasse 80 % de son
+  plafond (« AVERTISSEMENT : tranche k/n à N % de son plafond… »), pour
+  voir venir le prochain redécoupage.
+- Vérifié : `scripts/miri-tranches.py verifie` et `essais` (8 tranches,
+  chaque cible une fois, CI d'accord, plafonds sous 60 % du délai) ;
+  Miri non rejoué en local.
+
 ## 0.37.0 — 2026-12-23 · « Une seconde carte Wi-Fi se présente »
 
 Premier jalon (J1) du pilote de la carte Wi-Fi Intel AX211 CNVi

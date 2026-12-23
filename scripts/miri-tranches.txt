@@ -32,8 +32,14 @@ tranche 2 570 1080
 tranche 3 570 1080
 3 quartz-rtw89 fwdl rfk_channel rfk mac_init
 
+# quartz-wire coupé en deux (0.37.1) : la CI de a70bcc0 a joué la
+# tranche 4 en 1 143 s, au-delà de son plafond de 1 080 s, aucun essai en
+# défaut ; registre.rs seul y prenait 608 s (temps réel), blocs.rs 206,
+# journal.rs 195, puce.rs 75, le reste de la tranche 60. Visée : 70 % au
+# plus du plafond de la CI (756 s) d'après ce run ; registre.rs part dans
+# la tranche 8.
 tranche 4 570 1080
-4 quartz-wire
+4 quartz-wire lib doc blocs delay ecran entrees gpu inventaire journal puce trames wifi
 4 quartz-pci
 4 quartz-usb
 4 quartz-hid
@@ -62,3 +68,7 @@ tranche 7 570 1080
 7 quartz-virtio-net
 7 quartz-banc
 7 quartz-essai
+
+# registre.rs seul (0.37.1) : 608 s dans la CI de a70bcc0, 56 % du plafond.
+tranche 8 570 1080
+8 quartz-wire registre
