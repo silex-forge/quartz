@@ -12,6 +12,7 @@ use basalte_sys::{
 use quartz_rt::block::BlockLink;
 use quartz_rt::device::{PAGE, Region};
 use quartz_rt::{Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, say};
+use quartz_wire::discreet::masked;
 use quartz_wire::frames::{Client, Error as FrameError, RECEIVE_OFFSET, SEND_OFFSET, WINDOW_BYTES};
 use quartz_wire::registry::{self, Claim, Error, Interrupt, STATUS_DENIED, What};
 
@@ -26,6 +27,10 @@ const GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
 const TRIES: u32 = 10;
 const PAUSE_NS: u64 = 50_000_000;
 const POLLS_PER_TRY: u32 = 10;
+
+/// L'adresse que le scénario donne à la carte : le journal n'en montre que
+/// la moitié, le témoin juge l'autre.
+const CARD: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 
 /// Une requête ARP de `mac` pour la passerelle.
 fn request(mac: [u8; 6]) -> [u8; 42] {
@@ -59,13 +64,6 @@ fn answer(frame: &[u8]) -> Option<[u8; 6]> {
         let mut mac = [0; 6];
         mac.copy_from_slice(sender);
         mac
-    })
-}
-
-fn mac_line(line: Line, mac: [u8; 6]) -> Line {
-    mac.iter().enumerate().fold(line, |line, (index, byte)| {
-        let line = if index > 0 { line.text(b":") } else { line };
-        line.hex(*byte)
     })
 }
 
@@ -145,7 +143,14 @@ fn attempt(endpoint: u64, buffer: &mut Buffer) -> Result<(), Lost> {
         fail(b"network card not described")
     };
     let mac = client.mac();
-    mac_line(Line::new().text(b"witness: network card "), mac)
+    Line::new()
+        .text(b"witness: network card ")
+        .text(&masked(mac))
+        .text(if mac == CARD {
+            b", the scenario's"
+        } else {
+            b""
+        })
         .text(if client.link_up() {
             b", link up" as &[u8]
         } else {
@@ -192,11 +197,10 @@ fn attempt(endpoint: u64, buffer: &mut Buffer) -> Result<(), Lost> {
                     fail(b"network receive");
                 }
                 if let Some(gateway) = answer(got) {
-                    mac_line(
-                        Line::new().text(b"witness: network ARP answered by "),
-                        gateway,
-                    )
-                    .say();
+                    Line::new()
+                        .text(b"witness: network ARP answered by ")
+                        .text(&masked(gateway))
+                        .say();
                     return Ok(());
                 }
             }

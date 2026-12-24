@@ -17,6 +17,9 @@
 //! des en-têtes reste nulle : mac80211 ne la calcule pas pour une carte
 //! qui choisit ses débits (`HAS_RATE_CONTROL`).
 
+use core::fmt;
+
+use crate::discreet::{Address, Bytes};
 use crate::{Band, Error};
 
 /// En-tête de gestion : contrôle, durée, trois adresses, séquence.
@@ -173,7 +176,7 @@ pub fn auth_request(
 }
 
 /// Ce qu'il faut pour demander l'association.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct AssocRequest<'a> {
     /// Adresse de la station.
     pub sta: [u8; 6],
@@ -201,6 +204,23 @@ pub struct AssocRequest<'a> {
     /// longueur 26 compris), annoncé avec WMM ; vide pour n'en annoncer
     /// aucune. Il est propre à la puce (flux, largeurs, A-MPDU).
     pub ht: &'a [u8],
+}
+
+impl fmt::Debug for AssocRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AssocRequest")
+            .field("sta", &Address(self.sta))
+            .field("bssid", &Address(self.bssid))
+            .field("seq", &self.seq)
+            .field("band", &self.band)
+            .field("ssid", &Bytes(self.ssid.len()))
+            .field("rates", &Bytes(self.rates.len()))
+            .field("listen_interval", &self.listen_interval)
+            .field("rsne", &self.rsne.map(|bytes| Bytes(bytes.len())))
+            .field("wmm", &self.wmm)
+            .field("ht", &Bytes(self.ht.len()))
+            .finish()
+    }
 }
 
 /// Écrit dans `out` une demande d'association telle que mac80211 la fait
@@ -280,7 +300,7 @@ pub fn assoc_request(out: &mut [u8], request: &AssocRequest<'_>) -> Result<usize
 }
 
 /// Une réponse d'authentification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AuthResponse {
     /// Émetteur (adresse 2).
     pub from: [u8; 6],
@@ -292,6 +312,18 @@ pub struct AuthResponse {
     pub transaction: u16,
     /// Code d'état (0 : réussie).
     pub status: u16,
+}
+
+impl fmt::Debug for AuthResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthResponse")
+            .field("from", &Address(self.from))
+            .field("to", &Address(self.to))
+            .field("algorithm", &self.algorithm)
+            .field("transaction", &self.transaction)
+            .field("status", &self.status)
+            .finish()
+    }
 }
 
 /// Lit une trame d'authentification ; `None` pour une autre trame ou une
@@ -311,7 +343,7 @@ pub fn parse_auth(frame: &[u8]) -> Option<AuthResponse> {
 }
 
 /// Une réponse d'association ou de réassociation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AssocResponse<'a> {
     /// Émetteur (adresse 2).
     pub from: [u8; 6],
@@ -325,6 +357,19 @@ pub struct AssocResponse<'a> {
     pub aid: u16,
     /// Les éléments qui suivent (débits, HT, paramètres WMM…).
     pub elements: &'a [u8],
+}
+
+impl fmt::Debug for AssocResponse<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AssocResponse")
+            .field("from", &Address(self.from))
+            .field("to", &Address(self.to))
+            .field("capability", &self.capability)
+            .field("status", &self.status)
+            .field("aid", &self.aid)
+            .field("elements", &Bytes(self.elements.len()))
+            .finish()
+    }
 }
 
 /// Lit une réponse d'association ou de réassociation ; `None` pour une
@@ -355,7 +400,7 @@ pub enum Leave {
 }
 
 /// Un départ reçu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Left {
     /// Désauthentification ou désassociation.
     pub kind: Leave,
@@ -365,6 +410,17 @@ pub struct Left {
     pub to: [u8; 6],
     /// Raison.
     pub reason: u16,
+}
+
+impl fmt::Debug for Left {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Left")
+            .field("kind", &self.kind)
+            .field("from", &Address(self.from))
+            .field("to", &Address(self.to))
+            .field("reason", &self.reason)
+            .finish()
+    }
 }
 
 /// Écrit dans `out` une désauthentification ou une désassociation pour
@@ -539,7 +595,7 @@ pub struct Ccmp {
 }
 
 /// Comment encadrer une trame Ethernet à émettre.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct DataHeader {
     /// Adresse du point d'accès.
     pub bssid: [u8; 6],
@@ -551,6 +607,17 @@ pub struct DataHeader {
     /// En-tête CCMP, si la trame sera chiffrée par la carte (qui ajoute le
     /// MIC).
     pub ccmp: Option<Ccmp>,
+}
+
+impl fmt::Debug for DataHeader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DataHeader")
+            .field("bssid", &Address(self.bssid))
+            .field("seq", &self.seq)
+            .field("qos", &self.qos)
+            .field("ccmp", &self.ccmp)
+            .finish()
+    }
 }
 
 /// Passe une trame Ethernet en trame de données vers le point d'accès

@@ -630,6 +630,24 @@ Le micrologiciel ne continue donc pas sans PNVM.
   après ALIVE (départ confirmé ou part gardée, comme ailleurs), au lieu
   d'un J3 voué à la faute.
 
+## Journal des pilotes réseau (Quartz 0.39.2)
+
+Sur matériel réel, le journal de `quartz-wifid`, que l'utilisateur lit dans
+le Terminal, portait le nom des réseaux et les adresses entières : de quoi
+situer une machine à partir d'une capture. Un nom venant de l'air y arrivait
+aussi. `quartz-netd` écrivait l'adresse entière de sa carte. Désormais :
+longueur du nom, trois premiers octets d'une adresse, rien du contenu d'une
+trame ; un seul module écrit au journal dans chacun des deux services ;
+sorties `Debug` écrites à la main pour toute structure qui tient un secret.
+Contrôlé par des essais sur la carte simulée, par
+`scripts/lignes-wifi.py` et par chaque scénario (journal entier).
+
+Limites : les trois premiers octets d'une adresse disent un constructeur ;
+un client du protocole reçoit le réseau complet et doit tenir la même règle
+dans son propre journal ; le balayage de `quartz-wifid` ne se joue pas sous
+QEMU, ses lignes sont jugées par les essais de leurs fonctions de
+composition, pas par un journal de la vraie carte.
+
 ## Limites
 
 - Levée à la 0.35.0 pour le pilote Wi-Fi : il ne voit plus que sa puce

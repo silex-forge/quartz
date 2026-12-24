@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 quartz-virtio.workspace = true
+quartz-wire.workspace = true
 
 [dev-dependencies]
 quartz-banc.workspace = true

@@ -79,6 +79,16 @@ fn the_configuration_gives_the_address_and_the_link() {
 }
 
 #[test]
+fn debug_of_the_configuration_shows_half_the_address() {
+    let mac = [0x02, 0x11, 0x22, 0x93, 0xA4, 0xB5];
+    let both = Features::from_bits(VERSION_1 | FEATURE_MAC | FEATURE_STATUS);
+    let config = Config::parse(&config_bytes(mac, 1), both).unwrap();
+    let text = format!("{config:?} {config:#?}");
+    assert!(text.contains("02:11:22:xx:xx:xx"), "{text}");
+    assert!(!quartz_essai::leaks(text.as_bytes(), &mac[3..]), "{text}");
+}
+
+#[test]
 fn an_address_is_required_and_must_be_individual() {
     let mac = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
     let none = Features::from_bits(VERSION_1 | FEATURE_STATUS);

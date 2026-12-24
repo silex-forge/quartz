@@ -717,7 +717,7 @@ ni segmentation, ni tampons fusionnés. Il offre 32 tampons de réception et
 
 ```text
 devmgr: 00:03.0 given to class 02.00.00, msi-x
-net: virtio-net at 00:03.0, address 52:54:00:12:34:56, link up
+net: virtio-net at 00:03.0, address 52:54:00:xx:xx:xx, link up
 ```
 
 Sans carte virtio : `net: no virtio-net card, serving none`, et toute

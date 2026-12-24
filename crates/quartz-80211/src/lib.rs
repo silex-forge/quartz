@@ -13,6 +13,7 @@
 //!   départ) et passage des données entre 802.11 et Ethernet (802.3) ;
 //! - [`networks`] : ce qu'une balise ou une réponse de sonde dit d'un
 //!   réseau (nom, canal, débits, RSN, WMM), et la liste d'un balayage ;
+//! - [`discreet`] : ce qui peut s'en écrire au journal ;
 //! - [`sme`] : conduite de l'authentification et de l'association, avec
 //!   les délais et les essais de mac80211, écrite pour Silex.
 //!
@@ -20,6 +21,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod discreet;
 pub mod networks;
 pub mod sme;
 pub mod wlan;

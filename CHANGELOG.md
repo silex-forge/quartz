@@ -3,6 +3,44 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.39.2 — 2026-12-24 · « Le journal ne dit pas où vous êtes »
+
+Constat sur matériel réel (Quartz 0.39.1, carte Realtek), classé grave par
+la relecture de l'assemblage : le journal, lisible dans le Terminal et gardé
+d'un démarrage à l'autre, portait le nom de chaque réseau et des adresses
+entières. Aucun pilote ne le fait plus, avec la forme de l'assemblage
+(`aa:bb:cc:xx:xx:xx`, « name of N bytes »).
+
+- **`quartz-wifid`** : une ligne par réseau, `wifi: network 1: name of 6
+  bytes, aa:bb:cc:xx:xx:xx, channel 40, -69 dBm, rsn` (avant : le nom et
+  l'adresse entière), et `wifi: address aa:bb:cc:xx:xx:xx, RFE type …` pour
+  l'adresse de la carte, écrite même sans micrologiciel. Un nom hostile
+  (commandes de terminal, saut de ligne) ne peut plus rien écrire.
+- **`quartz-netd`** : `net: virtio-net at 00:03.0, address
+  aa:bb:cc:xx:xx:xx, link up`. **`quartz-iwld`** masquait déjà, ses lignes
+  sont inchangées.
+- **Un module `journal.rs`** pour `quartz-wifid` et pour `quartz-netd`,
+  seule sortie de chacun : un texte libre y est `&'static`, donc jamais venu
+  de l'air ni de la carte.
+- **Lignes `eapol`** : le journal n'a pas de niveaux de détail, elles
+  restent affichées ; elles ne portent que séquence, répétition,
+  informations de clé, compteur de rejeu et longueur, et seulement la
+  longueur pour une trame qui n'est pas une clé (une réponse d'identité
+  802.1X porte un nom d'utilisateur).
+- **Sorties `Debug`** : toute structure de `crates/` qui tient un nom, une
+  adresse, une trame ou une clé l'écrit à la main, par
+  `quartz_wire::discreet` (`wifi::Bss`, `frames::Server` et `Client`
+  compris : un client qui les écrit ne dit plus rien de sensible).
+- **Numéros de série** : aucun service n'en lit (le modèle d'un disque NVMe,
+  oui ; fabricant, produit et classe d'un périphérique USB).
+- **Essais**, vus rouges sur la 0.39.1 : la carte simulée fait entendre des
+  noms ordinaires et hostiles, et ni les lignes ni aucune sortie `Debug` ne
+  les laissent voir, sous aucune écriture (`quartz_essai::leaks`) ; **chaque
+  scénario** échoue si une ligne d'un service porte une adresse entière ou
+  le numéro de série du disque d'essai ; `scripts/lignes-wifi.py`, dans
+  `check.sh`, refuse un `Debug` dérivé sur une telle structure, une ligne
+  hors de `journal.rs` et la lecture d'un nom ou d'une adresse sans masque.
+
 ## 0.39.1 — 2026-12-24 · « Les mutants en cinq tranches »
 
 Correctif de l'intégration continue seule. **La 0.39.0 (3ba6882) reste sans

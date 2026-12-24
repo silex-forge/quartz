@@ -13,6 +13,10 @@
 //! (`IEEE80211_AUTH_TIMEOUT`, `IEEE80211_AUTH_MAX_TRIES`,
 //! `IEEE80211_ASSOC_TIMEOUT`, `IEEE80211_ASSOC_MAX_TRIES`).
 
+use core::fmt;
+
+use crate::discreet::Address;
+
 /// Délai d'une demande d'authentification, en millisecondes.
 pub const AUTH_TIMEOUT_MS: u64 = 200;
 /// Délai d'une demande d'association, en millisecondes.
@@ -28,12 +32,21 @@ const AUTH_RESPONSE_SEQ: u16 = 2;
 const SUCCESS: u16 = 0;
 
 /// Le point d'accès visé.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Target {
     /// Son adresse.
     pub bssid: [u8; 6],
     /// Son canal.
     pub channel: u8,
+}
+
+impl fmt::Debug for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Target")
+            .field("bssid", &Address(self.bssid))
+            .field("channel", &self.channel)
+            .finish()
+    }
 }
 
 /// Où en est l'association.

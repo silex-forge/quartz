@@ -507,3 +507,73 @@ mod tests {
         assert_ne!(trace(5), trace(6));
     }
 }
+
+/// Ce que `text` laisse voir de `secret` (nom de réseau, clé, trame) : tel
+/// quel, échappé comme `Debug` le fait, en liste décimale ou hexadécimale,
+/// en hexadécimal collé ou séparé. Faux pour un secret vide.
+///
+/// Pour une adresse, donner ses trois derniers octets : les trois premiers
+/// (le constructeur) peuvent s'écrire.
+#[must_use]
+pub fn leaks(text: &[u8], secret: &[u8]) -> bool {
+    if secret.is_empty() {
+        return false;
+    }
+    let holds = |text: &[u8], needle: &[u8]| {
+        let needle = needle.to_ascii_lowercase();
+        text.windows(needle.len().max(1)).any(|part| part == needle)
+    };
+    let join = |separator: &str, one: fn(&u8) -> String| {
+        secret.iter().map(one).collect::<Vec<_>>().join(separator)
+    };
+    let lower = text.to_ascii_lowercase();
+    // Les listes de `Debug`, d'un seul tenant ou une valeur par ligne.
+    let tight: Vec<u8> = lower
+        .iter()
+        .copied()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    let lists: [fn(&u8) -> String; 5] = [
+        |byte| byte.to_string(),
+        |byte| format!("{byte:x}"),
+        |byte| format!("{byte:02x}"),
+        |byte| format!("{byte:#x}"),
+        |byte| format!("{byte:#04x}"),
+    ];
+    holds(&lower, secret)
+        || holds(&lower, secret.escape_ascii().to_string().as_bytes())
+        || lists
+            .iter()
+            .any(|one| holds(&tight, join(",", *one).as_bytes()))
+        || [":", "-", "", " "].iter().any(|separator| {
+            holds(
+                &lower,
+                join(separator, |byte| format!("{byte:02x}")).as_bytes(),
+            )
+        })
+}
+
+#[cfg(test)]
+mod leaks_tests {
+    use super::leaks;
+
+    #[test]
+    fn every_way_to_write_a_secret_is_seen() {
+        let secret = [0x0A, 0xBC, 0x7F];
+        for text in [
+            "x 0a:bc:7f".to_owned(),
+            "0A-BC-7F".to_owned(),
+            "0abc7f".to_owned(),
+            format!("{secret:?}"),
+            format!("{secret:x?}"),
+            format!("{secret:#x?}"),
+            format!("{secret:#?}"),
+        ] {
+            assert!(leaks(text.as_bytes(), &secret), "{text}");
+        }
+        assert!(leaks(b"network \"maison\"", b"maison"));
+        assert!(leaks(b"a\\x1b[2Jb", b"a\x1b[2Jb"));
+        assert!(!leaks(b"aa:bb:cc:xx:xx:xx, name of 6 bytes", b"maison"));
+        assert!(!leaks(b"rien", b""));
+    }
+}

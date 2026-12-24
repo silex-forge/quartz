@@ -361,3 +361,27 @@ fn the_number_of_networks_found_is_bounded() {
     );
     assert_eq!(link.asked.len(), 1);
 }
+
+/// Un client qui écrit un réseau ou sa carte en `Debug` (l'assemblage l'a
+/// fait) n'écrit ni le nom ni une adresse entière.
+#[test]
+fn debug_of_a_network_or_a_card_shows_neither_name_nor_address() {
+    let bssid = [0x02, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5];
+    for name in [&b"maison"[..], b"\x1b[2J", b"a\nwifi: x"] {
+        let mut ssid = [0; 32];
+        ssid[..name.len()].copy_from_slice(name);
+        let bss = Bss {
+            bssid,
+            ssid,
+            ssid_len: u8::try_from(name.len()).unwrap(),
+            channel: 40,
+            signal_dbm: -69,
+            security: Security::Wpa2Personal,
+        };
+        let server = quartz_wire::frames::Server::wifi(bssid);
+        let text = format!("{bss:?} {bss:#?} {server:?} {server:#?}");
+        assert!(!quartz_essai::leaks(text.as_bytes(), name), "{text}");
+        assert!(!quartz_essai::leaks(text.as_bytes(), &bssid[3..]), "{text}");
+        assert!(text.contains("02:a1:b2:xx:xx:xx"), "{text}");
+    }
+}

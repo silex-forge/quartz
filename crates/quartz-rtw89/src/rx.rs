@@ -12,6 +12,10 @@
 //! La carte est tenue pour **hostile** : toute longueur est vérifiée contre
 //! le tampon, et les octets rendus en sont des tranches.
 
+use core::fmt;
+
+use quartz_80211::discreet::Bytes;
+
 use crate::Error;
 
 /// Mot de tête de l'anneau (`rtw89_pci_rxbd_info`).
@@ -29,7 +33,7 @@ const TYPE_C2H: u8 = 10;
 const FCS: usize = 4;
 
 /// Un paquet reçu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Packet<'a> {
     /// Une trame 802.11, sans sa somme de contrôle, avec le numéro de PPDU
     /// (0 à 7) que reprendra son rapport.
@@ -54,9 +58,33 @@ pub enum Packet<'a> {
     Other,
 }
 
+impl fmt::Debug for Packet<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Frame { frame, ppdu } => f
+                .debug_struct("Frame")
+                .field("frame", &Bytes(frame.len()))
+                .field("ppdu", ppdu)
+                .finish(),
+            Self::PpduStatus {
+                report,
+                ppdu,
+                mac_info,
+            } => f
+                .debug_struct("PpduStatus")
+                .field("report", &Bytes(report.len()))
+                .field("ppdu", ppdu)
+                .field("mac_info", mac_info)
+                .finish(),
+            Self::C2h(message) => f.debug_tuple("C2h").field(message).finish(),
+            Self::Other => f.write_str("Other"),
+        }
+    }
+}
+
 /// Un message du micrologiciel : catégorie, classe, fonction, contenu
 /// (en-tête de 8 octets exclu).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct C2h<'a> {
     /// Catégorie (1 : MAC).
     pub cat: u8,
@@ -66,6 +94,17 @@ pub struct C2h<'a> {
     pub func: u8,
     /// Le contenu, après l'en-tête.
     pub body: &'a [u8],
+}
+
+impl fmt::Debug for C2h<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("C2h")
+            .field("cat", &self.cat)
+            .field("class", &self.class)
+            .field("func", &self.func)
+            .field("body", &Bytes(self.body.len()))
+            .finish()
+    }
 }
 
 fn word(bytes: &[u8], at: usize) -> Result<u32, Error> {

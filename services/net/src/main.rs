@@ -30,6 +30,8 @@
 #![no_std]
 #![no_main]
 
+mod journal;
+
 use core::sync::atomic::{Ordering, fence};
 
 use basalte_manifest::Cap;
@@ -40,9 +42,7 @@ use basalte_sys::{
 };
 use quartz_rt::device::{PAGE, Region};
 use quartz_rt::virtio::{Dma, Mmio, Slot, enable, located, reset};
-use quartz_rt::{
-    Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, rights, say, unanswered, unanswered_line,
-};
+use quartz_rt::{Buffer, REGISTRY_TIMEOUT_NS, ScreenLink, rights, unanswered};
 use quartz_virtio::features::EVENT_IDX;
 use quartz_virtio::transport::{NO_VECTOR, Registers, Transport};
 use quartz_virtio_net::{CONFIG_BYTES, Config, MAX_FRAME, Receiver, Transmitter, WANTED};
@@ -80,10 +80,8 @@ const EXIT_CARD: u64 = 2;
 /// Code de sortie : appel au noyau refusé.
 const EXIT_KERNEL: u64 = 4;
 
-fn fail(why: &[u8], code: u64) -> ! {
-    say(b"net: FAILED ");
-    say(why);
-    say(b"\n");
+fn fail(why: &'static [u8], code: u64) -> ! {
+    journal::failed(why);
     process_exit(code)
 }
 
@@ -174,9 +172,7 @@ fn claim_virtio(link: &mut ScreenLink<'_>) -> Option<(Claim, VirtioLayout)> {
             Ok(Some(claim)) => claim,
             Ok(None) => break,
             Err(registry::Error::Link(error)) if unanswered(error) => {
-                unanswered_line(b"net", b"device manager", error, link.buffer.waited_ms())
-                    .text(b", serving none")
-                    .say();
+                journal::manager_unanswered(error, link.buffer.waited_ms());
                 return None;
             }
             Err(_) => continue,
@@ -185,7 +181,7 @@ fn claim_virtio(link: &mut ScreenLink<'_>) -> Option<(Claim, VirtioLayout)> {
             return Some((claim, layout));
         }
     }
-    say(b"net: no virtio-net card, serving none\n");
+    journal::say(b"no virtio-net card, serving none");
     None
 }
 
@@ -194,13 +190,7 @@ fn claim_virtio(link: &mut ScreenLink<'_>) -> Option<(Claim, VirtioLayout)> {
 fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Card, u16)> {
     let (claim, layout) = claim_virtio(link)?;
     let address = claim.address;
-    let refuse = |why: &[u8]| {
-        place(Line::new().text(b"net: card at "), address)
-            .text(b" refused (")
-            .text(why)
-            .text(b")")
-            .say();
-    };
+    let refuse = |why| journal::refused(address, why);
     let Ok(registers) = registry::take(link, &claim, What::Registers) else {
         refuse(b"registers not given");
         return None;
@@ -502,21 +492,9 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         timeout: Some(REGISTRY_TIMEOUT_NS),
     })
     .map(|(card, address)| {
-        let mac = card.config.mac();
-        let mut line = place(Line::new().text(b"net: virtio-net at "), address).text(b", address ");
-        for (index, byte) in mac.iter().enumerate() {
-            if index > 0 {
-                line = line.text(b":");
-            }
-            line = line.hex(*byte);
-        }
-        line.text(if card.config.link_up() {
-            b", link up" as &[u8]
-        } else {
-            b", link down"
-        })
-        .say();
-        (Server::new(mac, card.config.link_up()), card)
+        let (mac, link_up) = (card.config.mac(), card.config.link_up());
+        journal::card(address, mac, link_up);
+        (Server::new(mac, link_up), card)
     });
     let mut window: Option<Window> = None;
     #[cfg(feature = "essai-mort")]
@@ -543,7 +521,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                     if let Some((server, _)) = found.as_mut() {
                         server.forget();
                     }
-                    say(b"net: client gone, its window released\n");
+                    journal::say(b"client gone, its window released");
                 }
                 continue;
             }

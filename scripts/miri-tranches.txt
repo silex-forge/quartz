@@ -55,7 +55,7 @@ tranche 4 570 1080
 4 quartz-hid
 
 tranche 5 570 1080
-5 quartz-rtw89 lib doc assoc chip efuse firmware phy port power scan scan_active sch station tssi_efuse tx txpwr
+5 quartz-rtw89 lib doc assoc chip efuse firmware phy port power journal scan scan_active sch station tssi_efuse tx txpwr
 
 # quartz-virtio-blk seul : un seul fichier de tests. Son banc remplissait
 # 96 Kio octet par octet, près de 20 s de l'horloge de Miri à chaque banc

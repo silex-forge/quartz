@@ -33,6 +33,10 @@
 //! compris, est écrit par l'hôte dans la trame, et (`hw_mgmt_tx_encrypt`
 //! faux) les trames de gestion protégées sont chiffrées par l'hôte.
 
+use core::fmt;
+
+use quartz_80211::discreet::Address;
+
 use crate::channel::Band;
 use crate::h2c;
 use crate::io::clear32;
@@ -106,7 +110,7 @@ const RA_MASK_HT_1SS_RATES: u64 = 0xF_F000;
 
 /// Le BSS à rejoindre, tel que la balise ou la réponse de sonde le
 /// décrit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Bss {
     /// Adresse du point d'accès.
     pub bssid: [u8; 6],
@@ -117,6 +121,17 @@ pub struct Bss {
     pub beacon_int: u16,
     /// Période DTIM.
     pub dtim_period: u8,
+}
+
+impl fmt::Debug for Bss {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Bss")
+            .field("bssid", &Address(self.bssid))
+            .field("band", &self.band)
+            .field("beacon_int", &self.beacon_int)
+            .field("dtim_period", &self.dtim_period)
+            .finish()
+    }
 }
 
 /// Les capacités HT du point d'accès, déjà croisées avec les nôtres (ce
@@ -176,7 +191,7 @@ struct Slot {
 
 /// L'état d'un lien avec un BSS : ce que Linux garde dans
 /// `rtw89_vif_link` et ses tables d'adresses et de clés.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Session {
     mac: [u8; 6],
     bss: Bss,
@@ -185,6 +200,19 @@ pub struct Session {
     slots: [Slot; SLOTS],
     /// `cam_info->sec_cam_map`.
     used: u128,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("mac", &Address(self.mac))
+            .field("bss", &self.bss)
+            .field("net_type", &self.net_type)
+            .field("aid", &self.aid)
+            .field("slots", &self.slots)
+            .field("used", &self.used)
+            .finish()
+    }
 }
 
 impl Session {

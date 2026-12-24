@@ -13,6 +13,8 @@
 //! l'anneau de réception : un paquet, tenu pour hostile, lu borné par son
 //! tampon.
 
+use core::fmt;
+
 /// File des commandes (`IWL_MVM_DQA_CMD_QUEUE`).
 pub const CMD_QUEUE: u8 = 0;
 /// Tampons d'un TFD au plus (`IWL_TFH_NUM_TBS`).
@@ -165,7 +167,7 @@ impl Header {
 }
 
 /// Un paquet rendu par le micrologiciel, lu dans son tampon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Packet<'a> {
     /// Numéro (`hdr.cmd`).
     pub cmd: u8,
@@ -175,6 +177,17 @@ pub struct Packet<'a> {
     pub sequence: u16,
     /// La charge, bornée par la longueur annoncée et par le tampon.
     pub payload: &'a [u8],
+}
+
+impl fmt::Debug for Packet<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Packet")
+            .field("cmd", &self.cmd)
+            .field("group", &self.group)
+            .field("sequence", &self.sequence)
+            .field("payload", &format_args!("<{} bytes>", self.payload.len()))
+            .finish()
+    }
 }
 
 impl<'a> Packet<'a> {

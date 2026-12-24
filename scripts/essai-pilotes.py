@@ -76,6 +76,23 @@ def firmware() -> tuple[str, str]:
     raise SystemExit("OVMF introuvable (QUARTZ_OVMF_CODE, QUARTZ_OVMF_VARS)")
 
 
+# Numéro de série donné aux disques d'essai : aucune ligne d'un service ne
+# doit le porter.
+DISK_SERIAL = "NUMERO-9F3A71"
+
+
+def indiscreet(log: str) -> list[str]:
+    """Les lignes des services (`nom: …`, jamais celles du micrologiciel de
+    la machine) qui portent une adresse entière ou le numéro de série d'un
+    disque (0.39.2) : le journal se lit dans le Terminal."""
+    return [line for line in re.findall(r"^[a-z][a-z0-9-]*: [^\r\n]*", log, re.M)
+            if re.search(r"(?i)\b[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}\b", line) or DISK_SERIAL in line]
+
+
+assert indiscreet("net: address 52:54:00:12:34:56\r\n") and indiscreet(f"nvme: {DISK_SERIAL}\n")
+assert not indiscreet("net: address 52:54:00:xx:xx:xx\nBdsDxe: 52:54:00:12:34:56\nnvme: at 00:03.0\n")
+
+
 class Machine:
     def __init__(self, esp: pathlib.Path, work: pathlib.Path, machine: str = "q35",
                  devices: tuple[str, ...] = (), drives: tuple[str, ...] = (),
@@ -183,6 +200,9 @@ class Machine:
     def close(self) -> None:
         self.qemu.kill()
         self.qemu.wait()
+        # Tout scénario, réussi ou non, juge aussi le journal entier.
+        if lines := indiscreet(self.log()):
+            raise SystemExit("journal indiscret (adresse entière ou numéro de série) :\n" + "\n".join(lines))
 
 
 def key(code: str, down: bool) -> dict:
@@ -541,7 +561,7 @@ def check_disk(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     geometry = rf"{DISK_BLOCKS * 512 // block} blocks of {block} bytes"
     properties = ",logical_block_size=4096,physical_block_size=4096,mdts=2" if block == 4096 else ""
     machine = Machine(esp, work, drives=(f"file={image},if=none,id=disque,format=raw",),
-                      devices=("nvme,serial=quartz,drive=disque" + properties,))
+                      devices=(f"nvme,serial={DISK_SERIAL},drive=disque" + properties,))
     try:
         machine.refused = ["witness: FAILED", "disk: FAILED", "panic"]
         machine.expect(r"^devmgr: [0-9a-f]{2}:[0-9a-f]{2}\.\d given to class 01\.08\.02, ")
@@ -712,7 +732,7 @@ def check_partition(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     granted = variant in ("partition", "partition-mort", "partition-client-mort")
     victim = variant == "partition-client-mort"
     machine = Machine(esp, work, drives=(f"file={image},if=none,id=disque,format=raw",),
-                      devices=("nvme,serial=quartz,drive=disque",))
+                      devices=(f"nvme,serial={DISK_SERIAL},drive=disque",))
     try:
         machine.refused = ["witness: FAILED", "disk: FAILED", "partition: FAILED", "victim: FAILED",
                            "panic"]
@@ -870,7 +890,7 @@ def check_silent(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     before = image.read_bytes() if image else b""
     machine = Machine(esp, work,
                       drives=(f"file={image},if=none,id=disque,format=raw",) if disk else (),
-                      devices=("nvme,serial=quartz,drive=disque",) if disk else ())
+                      devices=(f"nvme,serial={DISK_SERIAL},drive=disque",) if disk else ())
     try:
         machine.refused = ["witness: FAILED", "panic", "restarting"]
         if disk:
@@ -953,9 +973,9 @@ def check_network(esp: pathlib.Path, work: pathlib.Path) -> int:
         # l'e1000e de la machine, de la même classe.
         machine.expect(r"^witness: registry gives no card of another maker$")
         machine.expect(r"^net: virtio-net at [0-9a-f]{2}:[0-9a-f]{2}\.\d, "
-                       r"address 52:54:00:12:34:56, link up$")
-        machine.expect(r"^witness: network card 52:54:00:12:34:56, link up$")
-        machine.expect(r"^witness: network ARP answered by 52:55:0a:00:02:02$")
+                       r"address 52:54:00:xx:xx:xx, link up$")
+        machine.expect(r"^witness: network card 52:54:00:xx:xx:xx, the scenario's, link up$")
+        machine.expect(r"^witness: network ARP answered by 52:55:0a:xx:xx:xx$")
         print("réseau : carte virtio-net confiée au pilote, ARP aller et retour ; "
               "aucune carte de la classe confiée au droit d'une autre puce")
         return 0
@@ -974,12 +994,12 @@ def check_network_death(esp: pathlib.Path, work: pathlib.Path) -> int:
                                "mac=52:54:00:12:34:56",))
     try:
         machine.refused = ["witness: FAILED", "panic"]
-        card = r"^net: virtio-net at [0-9a-f]{2}:[0-9a-f]{2}\.\d, address 52:54:00:12:34:56, link up$"
+        card = r"^net: virtio-net at [0-9a-f]{2}:[0-9a-f]{2}\.\d, address 52:54:00:xx:xx:xx, link up$"
         first = machine.expect(card)
         died = machine.expect(r"^net: FAILED killed by the scenario$", first.end())
         machine.expect(r"^witness: network driver lost, opening the card again$", died.end())
         again = machine.expect(card, died.end())
-        machine.expect(r"^witness: network ARP answered by 52:55:0a:00:02:02$", again.end())
+        machine.expect(r"^witness: network ARP answered by 52:55:0a:xx:xx:xx$", again.end())
         log = machine.log()
         if log.count("net: FAILED") != 1 or len(re.findall(card.replace("$", "\r?$"), log, re.M)) != 2:
             raise SystemExit(f"reseau-mort : une mort et deux lancements attendus\n{log[-3000:]}")
@@ -1220,7 +1240,7 @@ def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         machine.expect(r"^wifi: card at [0-9a-f]{2}:[0-9a-f]{2}\.\d, 1024 KiB of registers, ")
         found = machine.expect(r"^wifi: RTL8851B, chip version (\d+), analog version (\d+)$")
         machine.expect(r"^wifi: MAC powered on, chip version \d+$")
-        address = machine.expect(r"^wifi: address ((?:[0-9a-f]{2}:){5}[0-9a-f]{2}), RFE type (\d+), crystal [0-9a-f]{2}$")
+        address = machine.expect(r"^wifi: address ((?:[0-9a-f]{2}:){3}xx:xx:xx), RFE type (\d+), crystal [0-9a-f]{2}$")
         loaded = "micrologiciel absent de l'image"
         if firmware.group(1).startswith("firmware file"):
             version = machine.expect(r"^wifi: firmware (\d+\.\d+\.\d+\.\d+), (\d+) sections$")

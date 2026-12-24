@@ -8,6 +8,10 @@
 //! registres (« DDV »), puis la carte logique qu'elle code, d'où viennent
 //! l'adresse MAC, le type de façade radio (RFE) et le réglage du quartz.
 
+use core::fmt;
+
+use quartz_80211::discreet::Address;
+
 use crate::io::{clear32, set32};
 use crate::regs::{
     EF_ADDR_MASK, EF_RDY, EFUSE_CTRL, ISO_EB2CORE, PMC_DBG_CTRL2, PWC_EV2EF_B14, PWC_EV2EF_B15,
@@ -33,7 +37,7 @@ const POLLS: u32 = 10_000;
 const POLL_US: u32 = 100;
 
 /// Ce que le pilote garde de l'efuse.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Info {
     /// Adresse MAC de la carte.
     pub mac: [u8; 6],
@@ -43,6 +47,17 @@ pub struct Info {
     pub xtal_cap: u8,
     /// Code de pays, deux lettres ou 0xFF.
     pub country: [u8; 2],
+}
+
+impl fmt::Debug for Info {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Info")
+            .field("mac", &Address(self.mac))
+            .field("rfe_type", &self.rfe_type)
+            .field("xtal_cap", &self.xtal_cap)
+            .field("country", &self.country)
+            .finish()
+    }
 }
 
 /// Lit `bytes.len()` octets de la carte physique à partir de `start`,

@@ -18,6 +18,10 @@
 //! octets de bourrage non nuls, sécurité inconnue) est refusé des deux
 //! côtés.
 
+use core::fmt;
+
+use crate::discreet::{Address, Bytes};
+
 /// Octets d'un réseau dans la fenêtre.
 pub const BSS_BYTES: usize = 48;
 /// Réseaux d'un balayage, au plus : un pilote n'en annonce pas davantage,
@@ -59,7 +63,7 @@ impl Security {
 }
 
 /// Un réseau vu au balayage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Bss {
     /// Adresse du point d'accès.
     pub bssid: [u8; 6],
@@ -73,6 +77,19 @@ pub struct Bss {
     pub signal_dbm: i8,
     /// Sécurité.
     pub security: Security,
+}
+
+impl fmt::Debug for Bss {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Bss")
+            .field("bssid", &Address(self.bssid))
+            .field("ssid", &Bytes(self.ssid().len()))
+            .field("ssid_len", &self.ssid_len)
+            .field("channel", &self.channel)
+            .field("signal_dbm", &self.signal_dbm)
+            .field("security", &self.security)
+            .finish()
+    }
 }
 
 impl Bss {

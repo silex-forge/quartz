@@ -21,8 +21,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::fmt;
+
 use quartz_virtio::features::Features;
 use quartz_virtio::{Buffer, Fault, Queue, RingMemory};
+use quartz_wire::discreet::Address;
 
 /// Fonctionnalité : l'adresse de la carte est dans la configuration.
 pub const FEATURE_MAC: u64 = 1 << 5;
@@ -55,10 +58,20 @@ pub enum ConfigError {
 }
 
 /// Ce que dit la configuration du périphérique.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     mac: [u8; 6],
     link_up: bool,
+}
+
+/// L'adresse à moitié : une sortie `Debug` finit au journal (0.39.2).
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("mac", &Address(self.mac))
+            .field("link_up", &self.link_up)
+            .finish()
+    }
 }
 
 impl Config {

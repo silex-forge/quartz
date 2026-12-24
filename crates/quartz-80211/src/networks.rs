@@ -6,6 +6,10 @@
 //! Ce qu'une balise ou une réponse de sonde dit d'un réseau, et la liste
 //! des réseaux d'un balayage.
 
+use core::fmt;
+
+use crate::discreet::{Address, Bytes};
+
 /// Longueur la plus grande d'un nom de réseau.
 pub const SSID_MAX: usize = 32;
 
@@ -94,7 +98,7 @@ fn list(bytes: &[u8]) -> Option<Option<(&[[u8; 4]], &[u8])>> {
 }
 
 /// Un réseau vu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Network {
     /// Adresse du point d'accès.
     pub bssid: [u8; 6],
@@ -121,6 +125,25 @@ pub struct Network {
     pub beacon_int: u16,
     /// Période DTIM (élément TIM), 1 à défaut.
     pub dtim_period: u8,
+}
+
+impl fmt::Debug for Network {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Network")
+            .field("bssid", &Address(self.bssid))
+            .field("ssid", &Bytes(self.ssid().len()))
+            .field("ssid_len", &self.ssid_len)
+            .field("channel", &self.channel)
+            .field("signal", &self.signal)
+            .field("security", &self.security)
+            .field("rsn", &self.rsn)
+            .field("rates", &self.rates())
+            .field("rates_len", &self.rates_len)
+            .field("wmm", &self.wmm)
+            .field("beacon_int", &self.beacon_int)
+            .field("dtim_period", &self.dtim_period)
+            .finish()
+    }
 }
 
 impl Network {

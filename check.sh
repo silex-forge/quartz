@@ -274,6 +274,9 @@ if [[ "$mode" != --miri-only ]]; then
     step "lignes du journal d'iwl (scripts/lignes-iwl.py)"
     python3 -I scripts/lignes-iwl.py
 
+    step "journal des pilotes Wi-Fi sans nom ni adresse (scripts/lignes-wifi.py)"
+    python3 -I scripts/lignes-wifi.py
+
     step "rien de personnel"
     nothing_personal
 

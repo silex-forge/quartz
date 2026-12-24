@@ -5,6 +5,7 @@
 //! conduite de l'association, tables) et se teste sur l'hôte ; ce module
 //! ne fait que relier ces pièces aux registres et au temps.
 
+use crate::journal;
 use quartz_80211::networks::{self, Network, Networks};
 use quartz_80211::sme::{Sme, State, Step, Target, Why};
 use quartz_80211::wlan::{self, AssocRequest, Ccmp, DataHeader, Leave};
@@ -453,7 +454,7 @@ impl<'f, D: Host + Dma> Card<'f, D> {
                 self.counters.sent = self.counters.sent.wrapping_add(1);
                 if eth.get(12..14) == Some(&ETH_P_PAE[..]) {
                     self.counters.sent_eapol = self.counters.sent_eapol.wrapping_add(1);
-                    eapol_line(b"wifi: eapol out", frame, eth);
+                    journal::eapol(b"eapol out", frame, eth);
                 }
                 if ccmp.is_some() {
                     self.pn = self.pn.wrapping_add(1);
@@ -567,8 +568,8 @@ impl<'f, D: Host + Dma> Card<'f, D> {
                         if eth.get(12..14) == Some(&ETH_P_PAE[..]) {
                             self.counters.received_eapol =
                                 self.counters.received_eapol.wrapping_add(1);
-                            eapol_line(
-                                b"wifi: eapol in",
+                            journal::eapol(
+                                b"eapol in",
                                 frame,
                                 eth.get(..received.len).unwrap_or(&[]),
                             );
@@ -675,34 +676,6 @@ impl<'f, D: Host + Dma> Card<'f, D> {
         }
         self.dev
     }
-}
-
-/// Une trame EAPOL au journal, sans rien de secret : numéro de séquence
-/// 802.11 et bit de répétition, informations de clé, compteur de rejeu.
-fn eapol_line(what: &[u8], frame: &[u8], eth: &[u8]) {
-    let be = |at: usize, len: usize| {
-        eth.get(at..at.saturating_add(len)).map_or(0, |bytes| {
-            bytes.iter().fold(0_u64, |acc, b| acc << 8 | u64::from(*b))
-        })
-    };
-    let seq = frame
-        .get(22..24)
-        .and_then(|b| <[u8; 2]>::try_from(b).ok())
-        .map_or(0, |b| u64::from(u16::from_le_bytes(b) >> 4));
-    let retry = frame.get(1).map_or(0, |flags| u64::from(flags >> 3 & 1));
-    quartz_rt::Line::new()
-        .text(what)
-        .text(b" seq ")
-        .decimal(seq)
-        .text(b" retry ")
-        .decimal(retry)
-        .text(b" info ")
-        .decimal(be(19, 2))
-        .text(b" replay ")
-        .decimal(be(23, 8))
-        .text(b" len ")
-        .decimal(eth.len() as u64)
-        .say();
 }
 
 /// Un réseau vu, sous la forme du protocole des trames.

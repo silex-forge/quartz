@@ -53,6 +53,10 @@
 //! une longueur possible ; le client refuse une réponse qui n'est pas
 //! exactement celle du protocole.
 
+use core::fmt;
+
+use crate::discreet::Address;
+
 use crate::{Call, Words};
 
 /// Étiquette du protocole : « QN », version 1.
@@ -208,7 +212,6 @@ fn frame_len(len: u64) -> Option<usize> {
 
 /// Le côté pilote : il décide de chaque appel, le service fait les
 /// entrées-sorties et les appels au noyau.
-#[derive(Debug)]
 pub struct Server {
     mac: [u8; 6],
     link_up: bool,
@@ -217,6 +220,18 @@ pub struct Server {
     owner: Option<u64>,
     /// Le demandeur d'une fenêtre en cours d'examen.
     pending: Option<u64>,
+}
+
+impl fmt::Debug for Server {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Server")
+            .field("mac", &Address(self.mac))
+            .field("link_up", &self.link_up)
+            .field("wifi", &self.wifi)
+            .field("owner", &self.owner)
+            .field("pending", &self.pending)
+            .finish()
+    }
 }
 
 impl Server {
@@ -436,12 +451,22 @@ fn refusal<E>(reply: Words) -> Error<E> {
 }
 
 /// Le côté client : une carte décrite, une fenêtre confiée.
-#[derive(Debug)]
 pub struct Client {
     mac: [u8; 6],
     link_up: bool,
     wifi: bool,
     attached: bool,
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("mac", &Address(self.mac))
+            .field("link_up", &self.link_up)
+            .field("wifi", &self.wifi)
+            .field("attached", &self.attached)
+            .finish()
+    }
 }
 
 impl Client {

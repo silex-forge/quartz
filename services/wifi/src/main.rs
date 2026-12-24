@@ -37,6 +37,7 @@
 
 use basalte_manifest::Cap;
 mod card;
+mod journal;
 
 use basalte_sys::{
     ACCESS_READ, ACCESS_WRITE, Error as SysError, INFO_NOTIFICATION, ObjectType, Rights, clock_now,
@@ -44,13 +45,8 @@ use basalte_sys::{
     receive, reply,
 };
 use card::{Card, News};
-use quartz_80211::networks::{Network, Security};
-use quartz_80211::sme::Why;
 use quartz_rt::device::{PAGE, Region, Sealed};
-use quartz_rt::{
-    Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, entry_refused_line, kernel_why, place, rights,
-    say, unanswered, unanswered_line,
-};
+use quartz_rt::{Buffer, REGISTRY_TIMEOUT_NS, ScreenLink, rights, unanswered};
 use quartz_rtw89::firmware::{self, Image};
 use quartz_rtw89::station::{self, Heard, Link};
 use quartz_rtw89::tssi::Track;
@@ -94,10 +90,8 @@ const SWEEP_NS: u64 = 2_000_000;
 #[cfg(feature = "essai-arret")]
 const TRIAL_MS: u64 = 40_000;
 
-fn fail(why: &[u8], code: u64) -> ! {
-    say(b"wifi: FAILED ");
-    say(why);
-    say(b"\n");
+fn fail(why: &'static [u8], code: u64) -> ! {
+    journal::failed_service(why);
     process_exit(code)
 }
 
@@ -179,15 +173,13 @@ fn claim(link: &mut ScreenLink<'_>) -> Option<Claim> {
             Ok(Some(claim)) => return Some(claim),
             Ok(None) => break,
             Err(registry::Error::Link(error)) if unanswered(error) => {
-                unanswered_line(b"wifi", b"device manager", error, link.buffer.waited_ms())
-                    .text(b", serving none")
-                    .say();
+                journal::manager_unanswered(error, link.buffer.waited_ms());
                 return None;
             }
             Err(_) => {}
         }
     }
-    say(b"wifi: no wireless card, serving none\n");
+    journal::say(b"no wireless card, serving none");
     None
 }
 
@@ -195,25 +187,8 @@ fn claim(link: &mut ScreenLink<'_>) -> Option<Claim> {
 fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Registers, u16)> {
     let claim = claim(link)?;
     let address = claim.address;
-    let refuse = |why: &[u8]| {
-        place(Line::new().text(b"wifi: card at "), address)
-            .text(b" refused (")
-            .text(why)
-            .text(b")")
-            .say();
-    };
-    // Un refus du noyau (table des poignées pleine, quota) se dit avec sa
-    // raison, jamais comme une part que le gestionnaire n'a pas donnée
-    // (0.39.0, relecture).
-    let kernel_refused = |what: &[u8], error| {
-        place(Line::new().text(b"wifi: FAILED card at "), address)
-            .text(b", ")
-            .text(what)
-            .text(b" (")
-            .text(kernel_why(error))
-            .text(b")")
-            .say();
-    };
+    let refuse = |why| journal::card_refused(address, why);
+    let kernel_refused = |what, error| journal::kernel_refused(address, what, error);
     let handle = match registry::take(link, &claim, What::Registers) {
         Ok(handle) => handle,
         Err(registry::Error::Link(error)) => {
@@ -261,15 +236,7 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Registers, u16)> {
             return None;
         }
     };
-    place(Line::new().text(b"wifi: card at "), address)
-        .text(b", ")
-        .decimal(claim.registers / 1024)
-        .text(match claim.interrupt {
-            registry::Interrupt::MsiX => b" KiB of registers, msi-x" as &[u8],
-            registry::Interrupt::Msi => b" KiB of registers, msi",
-            registry::Interrupt::Polled => b" KiB of registers, no interrupt",
-        })
-        .say();
+    journal::card(address, claim.registers, claim.interrupt);
     let mut registers = Registers {
         registers: region,
         memory,
@@ -281,41 +248,15 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Registers, u16)> {
     Some((registers, address))
 }
 
-/// Ajoute `value` en hexadécimal, sur `bytes` octets.
-fn hex(line: Line, value: u64, bytes: usize) -> Line {
-    let all = value.to_be_bytes();
-    let start = all.len().saturating_sub(bytes);
-    all.get(start..)
-        .unwrap_or(&[])
-        .iter()
-        .fold(line.text(b"0x"), |line, byte| line.hex(*byte))
-}
-
 /// Écrit au journal ce que disent les premiers registres :
 /// de quoi voir une carte qui ne répond pas.
 fn report(registers: &mut Registers) {
-    let mut line = Line::new().text(b"wifi: registers");
-    for (name, offset) in [
-        (b" ISO " as &[u8], 0x00),
-        (b" PW " as &[u8], 0x04),
-        (b" CFG1 ", 0xF0),
-        (b" PWR ", 0x3F0),
-    ] {
-        line = hex(line.text(name), u64::from(registers.read32(offset)), 4);
-    }
-    line.say();
-}
-
-fn why(error: Error) -> &'static [u8] {
-    match error {
-        Error::Absent => b"registers all ones",
-        Error::Timeout => b"chip silent",
-        Error::Corrupt => b"inconsistent data",
-        Error::Unsupported => b"unsupported",
-        Error::Rejected(2) => b"checksum refused",
-        Error::Rejected(3) => b"security refused",
-        Error::Rejected(_) => b"version refused",
-    }
+    journal::registers([
+        (b" ISO ", registers.read32(0x00)),
+        (b" PW ", registers.read32(0x04)),
+        (b" CFG1 ", registers.read32(0xF0)),
+        (b" PWR ", registers.read32(0x3F0)),
+    ]);
 }
 
 /// Identifie la puce, l'allume, lit l'efuse, démarre le micrologiciel,
@@ -325,20 +266,11 @@ fn why(error: Error) -> &'static [u8] {
 fn open(mut registers: Registers, file: Option<&[u8]>) -> Option<(Card<'_, Registers>, Chip)> {
     let chip = match identify(&mut registers) {
         Ok(chip) => {
-            Line::new()
-                .text(b"wifi: RTL8851B, chip version ")
-                .decimal(u64::from(chip.cv))
-                .text(b", analog version ")
-                .decimal(u64::from(chip.acv))
-                .say();
+            journal::chip(chip);
             chip
         }
         Err(error) => {
-            Line::new()
-                .text(b"wifi: chip not identified (")
-                .text(why(error))
-                .text(b")")
-                .say();
+            journal::missed(b"chip not identified", error);
             // Version inconnue : rien n'est allumé, l'extinction prend le
             // chemin courant.
             shut(&mut registers, Chip { cv: 1, acv: 0 });
@@ -347,18 +279,11 @@ fn open(mut registers: Registers, file: Option<&[u8]>) -> Option<(Card<'_, Regis
     };
     let chip = match power::on(&mut registers, chip) {
         Ok(chip) => {
-            Line::new()
-                .text(b"wifi: MAC powered on, chip version ")
-                .decimal(u64::from(chip.cv))
-                .say();
+            journal::powered(chip);
             chip
         }
         Err(error) => {
-            Line::new()
-                .text(b"wifi: power on failed (")
-                .text(why(error))
-                .text(b")")
-                .say();
+            journal::missed(b"power on failed", error);
             shut(&mut registers, chip);
             return None;
         }
@@ -370,34 +295,18 @@ fn open(mut registers: Registers, file: Option<&[u8]>) -> Option<(Card<'_, Regis
         shut(&mut registers, chip);
         return None;
     };
-    Line::new()
-        .text(b"wifi: firmware ")
-        .decimal(u64::from(image.version()[0]))
-        .text(b".")
-        .decimal(u64::from(image.version()[1]))
-        .text(b".")
-        .decimal(u64::from(image.version()[2]))
-        .text(b".")
-        .decimal(u64::from(image.version()[3]))
-        .text(b", ")
-        .decimal(image.sections().len() as u64)
-        .text(b" sections")
-        .say();
+    journal::firmware(image.version(), image.sections().len());
     // Le DMA sert dès que le téléchargement commence, réussi ou non.
     let opened = match fwdl::boot(&mut registers, &image) {
         Ok(commands) => {
-            say(b"wifi: firmware running\n");
+            journal::say(b"firmware running");
             match info {
                 Some((info, _)) => listen(&mut registers, Link::new(commands), file, &info, chip),
                 None => None,
             }
         }
         Err(error) => {
-            Line::new()
-                .text(b"wifi: firmware not started (")
-                .text(why(error))
-                .text(b")")
-                .say();
+            journal::missed(b"firmware not started", error);
             None
         }
     };
@@ -406,7 +315,7 @@ fn open(mut registers: Registers, file: Option<&[u8]>) -> Option<(Card<'_, Regis
         Some(((link, started, mac), (info, tssi))) => {
             let power = Power::new(file, info.rfe_type, info.country).ok();
             if power.is_none() {
-                say(b"wifi: no transmit power tables\n");
+                journal::say(b"no transmit power tables");
             }
             // La table thermique de l'élément du micrologiciel (`aid` 0 sur
             // les puces AX), sinon celle de Linux.
@@ -429,48 +338,8 @@ fn open(mut registers: Registers, file: Option<&[u8]>) -> Option<(Card<'_, Regis
 /// Arrête le DMA : la carte ne touche plus à la mémoire.
 fn stop_dma(registers: &mut Registers) {
     if let Err(error) = pci::deinit(registers) {
-        Line::new()
-            .text(b"wifi: DMA not stopped (")
-            .text(why(error))
-            .text(b")")
-            .say();
+        journal::missed(b"DMA not stopped", error);
     }
-}
-
-/// Dit au journal à quelle étape l'ouverture de la radio a échoué, et le
-/// dernier registre lu.
-fn radio_failed(registers: &Registers, failed: radio::Failed) {
-    let line = Line::new()
-        .text(b"wifi: radio start failed at ")
-        .text(failed.step.as_bytes())
-        .text(b" (")
-        .text(why(failed.error))
-        .text(b")");
-    let line = hex(
-        line.text(b", last register read "),
-        u64::from(registers.last_read),
-        4,
-    );
-    match registers.all_ones {
-        Some(offset) => hex(line.text(b", last all-ones "), u64::from(offset), 4),
-        None => line,
-    }
-    .say();
-}
-
-/// Écrit au journal un échec, avec le code d'un refus.
-fn failed(what: &[u8], error: Error) {
-    let line = Line::new()
-        .text(b"wifi: ")
-        .text(what)
-        .text(b" failed (")
-        .text(why(error))
-        .text(b")");
-    match error {
-        Error::Rejected(code) => line.text(b", code ").decimal(u64::from(code)),
-        _ => line,
-    }
-    .say();
 }
 
 /// Ouvre la radio et déclare la station.
@@ -485,20 +354,16 @@ fn listen(
     let started = match radio::start(registers, &mut link, &mut buffer, file, info, chip.cv) {
         Ok(started) => started,
         Err(failure) => {
-            radio_failed(registers, failure);
+            journal::radio_failed(registers.last_read, registers.all_ones, &failure);
             return None;
         }
     };
     if let Err(error) = started.calibration {
-        Line::new()
-            .text(b"wifi: rf calibration late (")
-            .text(why(error))
-            .text(b"), going on like Linux")
-            .say();
+        journal::calibration_late(error);
     }
-    say(b"wifi: radio listening\n");
+    journal::say(b"radio listening");
     if let Err(error) = link.open_station(registers, &mut buffer, info.mac) {
-        failed(b"station", error);
+        journal::failed("station", error);
         return None;
     }
     Some((link, started, info.mac))
@@ -509,90 +374,31 @@ fn scan(card: &mut Card<'_, Registers>) -> bool {
     let mut heard = Heard::default();
     let scanned = card.scan(&mut heard);
     if scanned == Err(Error::Unsupported) {
-        say(b"wifi: no scan while associated\n");
+        journal::say(b"no scan while associated");
         return false;
     }
-    Line::new()
-        .text(b"wifi: heard ")
-        .decimal(u64::from(heard.frames))
-        .text(b" frames, ")
-        .decimal(u64::from(heard.reports))
-        .text(b" reports, ")
-        .decimal(u64::from(heard.channels))
-        .text(b" channels")
-        .say();
+    journal::heard(&heard);
     let count = card.found().unwrap_or(0);
-    Line::new()
-        .text(b"wifi: scan ")
-        .text(if scanned.is_ok() {
-            b"done"
-        } else {
-            b"cut short"
-        })
-        .text(b", ")
-        .decimal(count as u64)
-        .text(b" networks")
-        .say();
-    for network in card.networks() {
-        print(network);
+    journal::scanned(scanned.is_ok(), count);
+    for (rank, network) in (1..).zip(card.networks()) {
+        journal::network(rank, network);
     }
     if let Err(error) = scanned {
-        failed(b"scan", error);
+        journal::failed("scan", error);
     }
     card.found().is_some()
-}
-
-/// Les compteurs des trames de données, au journal.
-fn counters(card: &Card<'_, Registers>) {
-    let (data, released) = card.counters();
-    Line::new()
-        .text(b"wifi: data heard ")
-        .decimal(u64::from(data.heard))
-        .text(b", in ")
-        .decimal(u64::from(data.received))
-        .text(b" (eapol ")
-        .decimal(u64::from(data.received_eapol))
-        .text(b", bad ")
-        .decimal(u64::from(data.refused))
-        .text(b"), out ")
-        .decimal(u64::from(data.sent))
-        .text(b" (eapol ")
-        .decimal(u64::from(data.sent_eapol))
-        .text(b", bad ")
-        .decimal(u64::from(data.not_sent))
-        .text(b"), acked ")
-        .decimal(u64::from(released.acked))
-        .text(b", lost ")
-        .decimal(u64::from(released.failed))
-        .say();
 }
 
 /// Ce que le journal dit de l'association.
 fn tell(card: &mut Card<'_, Registers>) {
     match card.news() {
-        Some(News::Associated(aid)) => Line::new()
-            .text(b"wifi: associated, aid ")
-            .decimal(u64::from(aid))
-            .say(),
+        Some(News::Associated(aid)) => journal::associated(aid),
         Some(News::Failed(why)) => {
-            counters(card);
-            let line = Line::new().text(b"wifi: association ended (");
-            match why {
-                Why::AuthTimeout => line.text(b"no authentication answer"),
-                Why::AssocTimeout => line.text(b"no association answer"),
-                Why::AuthRefused(code) => line
-                    .text(b"authentication refused ")
-                    .decimal(u64::from(code)),
-                Why::AssocRefused(code) => {
-                    line.text(b"association refused ").decimal(u64::from(code))
-                }
-                Why::BadAid => line.text(b"impossible aid"),
-                Why::SentAway(code) => line.text(b"sent away, reason ").decimal(u64::from(code)),
-            }
-            .text(b")")
-            .say();
+            let (data, released) = card.counters();
+            journal::counters(data, released);
+            journal::association_ended(why);
         }
-        Some(News::Broken(what, error)) => failed(what.as_bytes(), error),
+        Some(News::Broken(what, error)) => journal::failed(what, error),
         None => {}
     }
 }
@@ -735,7 +541,7 @@ fn serve(
                 Some(wanted) => match card.associate(&wanted, now) {
                     Ok(()) => true,
                     Err(error) => {
-                        failed(b"association", error);
+                        journal::failed("association", error);
                         false
                     }
                 },
@@ -770,11 +576,11 @@ fn serve(
                     (Ok(pairwise), Ok(group)) => {
                         match card.install_keys(pairwise, group, group_index) {
                             Ok(()) => {
-                                say(b"wifi: keys installed\n");
+                                journal::say(b"keys installed");
                                 true
                             }
                             Err(error) => {
-                                failed(b"keys", error);
+                                journal::failed("keys", error);
                                 false
                             }
                         }
@@ -793,42 +599,11 @@ fn serve(
 /// arrêté, MAC éteinte ; ensuite « en panne » à tout appel.
 fn power_down(found: &mut Option<(Server, Card<'_, Registers>, Chip)>) {
     if let Some((_, card, chip)) = found.take() {
-        counters(&card);
+        let (data, released) = card.counters();
+        journal::counters(data, released);
         let mut registers = card.stop();
         shut(&mut registers, chip);
     }
-}
-
-/// Une ligne du journal par réseau : nom (octets non imprimables
-/// remplacés), point d'accès, canal, signal, sécurité.
-fn print(network: &Network) {
-    let mut line = Line::new().text(b"wifi: network \"");
-    for byte in network.ssid() {
-        let shown = if (0x20..0x7F).contains(byte) && *byte != b'"' {
-            *byte
-        } else {
-            b'?'
-        };
-        line = line.text(&[shown]);
-    }
-    line = line.text(b"\" ");
-    for (index, byte) in network.bssid.iter().enumerate() {
-        if index > 0 {
-            line = line.text(b":");
-        }
-        line = line.hex(*byte);
-    }
-    line = line.text(b" channel ").decimal(u64::from(network.channel));
-    line = match network.signal {
-        Some(dbm) => line.text(b" ").signed(i64::from(dbm)).text(b" dBm"),
-        None => line.text(b" signal unknown"),
-    };
-    line.text(match network.security {
-        Security::Open => b" open" as &[u8],
-        Security::Legacy => b" wep-or-wpa1",
-        Security::Rsn => b" rsn",
-    })
-    .say();
 }
 
 /// Le micrologiciel de cette puce dans le fichier de l'image de
@@ -837,28 +612,20 @@ fn recognize(file: &[u8], chip: Chip) -> Option<Image<'_>> {
     match firmware::select(file, chip.cv).and_then(Image::parse) {
         Ok(image) => Some(image),
         Err(error) => {
-            Line::new()
-                .text(b"wifi: firmware refused (")
-                .text(why(error))
-                .text(b")")
-                .say();
+            journal::missed(b"firmware refused", error);
             None
         }
     }
 }
 
-/// Lit l'efuse et écrit l'adresse MAC et le type de façade radio.
+/// Lit l'efuse et écrit la moitié de l'adresse MAC et le type de façade radio.
 fn read_efuse(registers: &mut Registers) -> Option<(efuse::Info, efuse::Tssi)> {
     let mut physical = [0u8; efuse::PHYSICAL_SIZE];
     let mut logical = [0xFFu8; efuse::LOGICAL_SIZE];
     let decoded = efuse::read(registers, 0, &mut physical)
         .and_then(|()| efuse::logical(&physical, &mut logical));
     if let Err(error) = decoded {
-        Line::new()
-            .text(b"wifi: efuse not read (")
-            .text(why(error))
-            .text(b")")
-            .say();
+        journal::missed(b"efuse not read", error);
         return None;
     }
     let info = efuse::info(&logical);
@@ -867,38 +634,19 @@ fn read_efuse(registers: &mut Registers) -> Option<(efuse::Info, efuse::Tssi)> {
     let mut phycap = [0xFFu8; efuse::PHYCAP_SIZE];
     if let Err(error) = efuse::read(registers, efuse::PHYCAP_ADDR, &mut phycap) {
         phycap.fill(0xFF);
-        Line::new()
-            .text(b"wifi: phycap not read (")
-            .text(why(error))
-            .text(b")")
-            .say();
+        journal::missed(b"phycap not read", error);
     }
     let tssi = efuse::tssi(&logical, &phycap);
-    let mut line = Line::new().text(b"wifi: address ");
-    for (index, byte) in info.mac.iter().enumerate() {
-        if index > 0 {
-            line = line.text(b":");
-        }
-        line = line.hex(*byte);
-    }
-    line.text(b", RFE type ")
-        .decimal(u64::from(info.rfe_type))
-        .text(b", crystal ")
-        .hex(info.xtal_cap)
-        .say();
+    journal::efuse(&info);
     Some((info, tssi))
 }
 
 /// Laisse la MAC éteinte, toujours, avant l'arrêt du pilote.
 fn shut(registers: &mut Registers, chip: Chip) {
     match power::shutdown(registers, chip) {
-        Ok(true) => say(b"wifi: MAC was on, switched off\n"),
-        Ok(false) => say(b"wifi: MAC already off\n"),
-        Err(error) => Line::new()
-            .text(b"wifi: switch off failed (")
-            .text(why(error))
-            .text(b")")
-            .say(),
+        Ok(true) => journal::say(b"MAC was on, switched off"),
+        Ok(false) => journal::say(b"MAC already off"),
+        Err(error) => journal::missed(b"switch off failed", error),
     }
 }
 
@@ -933,21 +681,14 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let image = match Sealed::map_entry(block.entry(FIRMWARE_ENTRY), IMAGE_VA) {
         Ok(image) => image,
         Err(refused) => {
-            entry_refused_line(b"wifi", FIRMWARE_ENTRY.as_bytes(), refused)
-                .text(b", exit ")
-                .decimal(EXIT_KERNEL)
-                .say();
+            journal::entry_refused(FIRMWARE_ENTRY, refused, EXIT_KERNEL);
             process_exit(EXIT_KERNEL)
         }
     };
     let file = image.as_ref().map(Sealed::bytes);
     match file {
-        Some(file) => Line::new()
-            .text(b"wifi: firmware file, ")
-            .decimal(file.len() as u64)
-            .text(b" bytes")
-            .say(),
-        None => say(b"wifi: no firmware in the boot image\n"),
+        Some(file) => journal::firmware_file(file.len()),
+        None => journal::say(b"no firmware in the boot image"),
     }
     let Some(endpoint) = block.handle(Cap::Receive).map(u64::from) else {
         fail(b"no receive capability", EXIT_KERNEL)
@@ -960,12 +701,12 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     .map(|(registers, _)| open(registers, file));
     let mut found = match opened {
         Some(Some((card, chip))) => {
-            say(b"wifi: serving the card\n");
+            journal::say(b"serving the card");
             Some((Server::wifi(card.mac()), card, chip))
         }
         // La carte est là mais éteinte : « en panne » à tout appel.
         Some(None) => {
-            say(b"wifi: card left switched off, serving none\n");
+            journal::say(b"card left switched off, serving none");
             None
         }
         None => None,
@@ -982,7 +723,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     loop {
         #[cfg(feature = "essai-arret")]
         if now_ms() > trial_end && found.is_some() {
-            say(b"wifi: trial over, card switched off\n");
+            journal::say(b"trial over, card switched off");
             power_down(&mut found);
         }
         // Une poignée au plus est acceptée par message : la fenêtre.
@@ -1005,7 +746,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                         }
                         card.disassociate();
                         server.forget();
-                        say(b"wifi: client gone, its window released\n");
+                        journal::say(b"client gone, its window released");
                     }
                 }
                 continue;
@@ -1019,7 +760,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 Some(words) => words,
                 // Le pilote ne répond qu'une fois la carte éteinte.
                 None => {
-                    say(b"wifi: power down asked, card switched off\n");
+                    journal::say(b"power down asked, card switched off");
                     power_down(&mut found);
                     frames::done(true)
                 }
