@@ -45,6 +45,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod accel;
 pub mod block;
 pub mod chips;
 pub mod delay;

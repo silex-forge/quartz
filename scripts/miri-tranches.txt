@@ -83,7 +83,7 @@ tranche 7 570 1080
 # 8 192 trames comptées une à une ; allégé sous Miri (WORST_PAGES, raison
 # dans l'essai), 783 s puis 118 s de l'horloge de Miri ici : il rejoint la
 # tranche 7.
-7 quartz-wire registre fenetre
+7 quartz-wire registre fenetre accel
 
 # quartz-virtio-gpu seul (0.38.1) : 554 s de l'horloge de Miri dans la
 # tranche 5 de 66abee0 comme de d3cdda9 (800 s et 838 s en tout).

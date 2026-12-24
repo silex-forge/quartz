@@ -124,3 +124,41 @@ d'Opale (`OQ-n`).
 - Ce qui n'est pas prouvé : aucune projection de la fenêtre (aucun blob) ;
   rien derrière l'IOMMU ; une seule machine hôte ; Basalte 0.33.0
   (`basalte.rev`), pas 0.35.0.
+
+## OQ-5 — décalages et budget (et la logique du protocole d'OQ-4)
+
+- Nouveau module `quartz_wire::accel`, logique pure : le protocole que
+  `quartz-gpud` servira au moteur de rendu, à **un seul client** reconnu
+  par l'étiquette de sa poignée. Étiquette de protocole `LABEL`
+  (`0x5141_0001`). Quatre demandes : bonjour (`OP_HELLO` : octets du
+  capset, octets de la fenêtre, capset joint), créer un blob
+  (`OP_BLOB_CREATE` : ressource, octets, mode de cache, poignée jointe),
+  détruire un blob (`OP_BLOB_DESTROY`), soumettre (`OP_SUBMIT`, octets
+  joints au message).
+- `accel::Server` décide (`Action`) et tient la session : rien avant
+  bonjour ; bonjour redit par un client relancé fait d'abord rendre au
+  pilote ce que tenait l'ancienne session (`Action::Hello { again }`,
+  `Server::live`) ; une demande à la fois (le pilote dit l'issue par
+  `greeted`, `created`, `destroyed` avant la suivante, sinon
+  `STATUS_BUSY`).
+- Les blobs sont rangés dans la fenêtre **par le pilote** : premier
+  décalage où le blob tient sans en toucher un autre, pages entières, au
+  plus `Limits::blobs` blobs (64 au plus) et `Limits::bytes` octets (la
+  fenêtre au plus). Le client ne dit ni ne voit jamais un décalage. Seul
+  le drapeau « projetable » est servi. Un blob que la carte refuse rend
+  sa place et son budget. Les numéros de ressource partent de `0x100`
+  (au-dessus du 2D) et ne sont jamais repris, même d'une session à
+  l'autre.
+- **Écart par rapport à la demande** : une soumission tient dans les
+  octets d'un message de Basalte, `MAX_SUBMIT_BYTES` = 256 et non 4 Kio.
+  Hors de son anneau, Opale ne soumet que `vkCreateRingMESA` et
+  `vkNotifyRingMESA` (quelques dizaines d'octets, mesuré au banc) ; 4 Kio
+  demanderaient une mémoire partagée de plus entre le client et le
+  pilote. Balayage d'un blob, présentation et barrières ne sont pas
+  encore du protocole.
+- Essais : `crates/quartz-wire/tests/accel.rs` (dont la campagne
+  `accel-fenetre` : un client hostile n'obtient jamais deux blobs qui se
+  recouvrent, ni hors de la fenêtre, ni plus que son budget, ni un numéro
+  repris) ; 32 mutants ; tranche Miri 7 étendue à `accel`.
+- Ce qui n'est pas fait : le service ne sert pas encore ce protocole
+  (OQ-4) ; aucun client ne l'a parlé.
