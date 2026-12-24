@@ -518,24 +518,9 @@ mod tests {
 /// juger ses trois derniers seuls, les donner à part.
 #[must_use]
 pub fn leaks(text: &[u8], secret: &[u8]) -> bool {
-    !secret.is_empty()
-        && secret
-            .windows(secret.len().min(FRAGMENT))
-            .any(|part| shows(text, part))
-}
-
-/// Octets de suite d'un secret qui font une fuite.
-const FRAGMENT: usize = 4;
-
-/// `text` porte-t-il `secret`, sous une de ses écritures ?
-fn shows(text: &[u8], secret: &[u8]) -> bool {
-    let holds = |text: &[u8], needle: &[u8]| {
-        let needle = needle.to_ascii_lowercase();
-        text.windows(needle.len().max(1)).any(|part| part == needle)
-    };
-    let join = |separator: &str, one: fn(&u8) -> String| {
-        secret.iter().map(one).collect::<Vec<_>>().join(separator)
-    };
+    if secret.is_empty() {
+        return false;
+    }
     let lower = text.to_ascii_lowercase();
     // Les listes de `Debug`, d'un seul tenant ou une valeur par ligne.
     let tight: Vec<u8> = lower
@@ -543,6 +528,34 @@ fn shows(text: &[u8], secret: &[u8]) -> bool {
         .copied()
         .filter(|byte| !byte.is_ascii_whitespace())
         .collect();
+    secret
+        .windows(secret.len().min(FRAGMENT))
+        .any(|part| shows(&lower, &tight, part))
+}
+
+/// Octets de suite d'un secret qui font une fuite.
+const FRAGMENT: usize = 4;
+
+/// `text` porte-t-il `needle` ? Le premier octet d'abord : sous Miri, c'est
+/// ce qui coûte.
+fn holds(text: &[u8], needle: &[u8]) -> bool {
+    let Some((first, rest)) = needle.split_first() else {
+        return true;
+    };
+    text.iter().enumerate().any(|(at, byte)| {
+        byte == first
+            && text
+                .get(at.saturating_add(1)..)
+                .is_some_and(|after| after.starts_with(rest))
+    })
+}
+
+/// Le texte en minuscules `lower`, et sans blancs `tight`, porte-t-il
+/// `part`, sous une de ses écritures ?
+fn shows(lower: &[u8], tight: &[u8], part: &[u8]) -> bool {
+    let join = |separator: &str, one: fn(&u8) -> String| {
+        part.iter().map(one).collect::<Vec<_>>().join(separator)
+    };
     let lists: [fn(&u8) -> String; 5] = [
         |byte| byte.to_string(),
         |byte| format!("{byte:x}"),
@@ -550,14 +563,20 @@ fn shows(text: &[u8], secret: &[u8]) -> bool {
         |byte| format!("{byte:#x}"),
         |byte| format!("{byte:#04x}"),
     ];
-    holds(&lower, secret)
-        || holds(&lower, secret.escape_ascii().to_string().as_bytes())
+    holds(lower, &part.to_ascii_lowercase())
+        || holds(
+            lower,
+            part.escape_ascii()
+                .to_string()
+                .to_ascii_lowercase()
+                .as_bytes(),
+        )
         || lists
             .iter()
-            .any(|one| holds(&tight, join(",", *one).as_bytes()))
+            .any(|one| holds(tight, join(",", *one).as_bytes()))
         || [":", "-", "", " "].iter().any(|separator| {
             holds(
-                &lower,
+                lower,
                 join(separator, |byte| format!("{byte:02x}")).as_bytes(),
             )
         })

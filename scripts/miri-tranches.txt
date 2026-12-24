@@ -55,7 +55,7 @@ tranche 4 570 1080
 4 quartz-hid
 
 tranche 5 570 1080
-5 quartz-rtw89 lib doc assoc chip efuse firmware phy port power journal scan scan_active sch station tssi_efuse tx txpwr
+5 quartz-rtw89 lib doc assoc chip efuse firmware phy port power scan scan_active sch station tssi_efuse tx txpwr
 
 # quartz-virtio-blk seul : un seul fichier de tests. Son banc remplissait
 # 96 Kio octet par octet, près de 20 s de l'horloge de Miri à chaque banc
@@ -115,6 +115,10 @@ tranche 10 570 1080
 # arret.rs 305 s, init.rs 233 s, pnvm.rs 8 s (546 s, cœurs 9-11, 96 % du
 # plafond local ; la CI a été bien plus rapide que ces cœurs jusqu'ici).
 10 quartz-iwlwifi init pnvm
+# Les lignes du journal de rtw89 (0.39.2), 195 s de l'horloge de Miri :
+# avec elles, la tranche 5 (421 s sur la CI de la 0.39.1) dépassait son
+# plafond local (709 s). Ici, la tranche la plus courte de cette CI (179 s).
+10 quartz-rtw89 journal
 
 # Le PNVM branché (0.39.0 amendée), cœurs 9-11 : init.rs 264 s, arret.rs
 # 323 s (587 s ensemble, au-delà du plafond local de 570 s), pnvm.rs 10 s,

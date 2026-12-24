@@ -38,13 +38,18 @@ fn beacon(ssid: &[u8]) -> Vec<u8> {
     frame
 }
 
-fn names() -> [Vec<u8>; 4] {
+// Les deux premiers seulement sous Miri : tout jouer y prenait 1 198 s
+// (discret.rs), au-delà du plafond d'une tranche.
+fn names() -> Vec<Vec<u8>> {
     [
         b"maison".to_vec(),
         b"\x1b[2J\x1b]0;x\x07".to_vec(),
         b"a\nzqxj: vwkz hjqx".to_vec(),
         vec![b'%'; 32],
     ]
+    .into_iter()
+    .take(if cfg!(miri) { 2 } else { usize::MAX })
+    .collect()
 }
 
 /// Le réseau que la carte simulée rend après avoir entendu `name`.

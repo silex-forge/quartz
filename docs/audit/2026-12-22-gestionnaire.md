@@ -657,6 +657,10 @@ Trois barrières, de la plus forte à la plus faible :
    le script cherche ces écritures. Il lit du texte, pas des types : il
    peut en manquer.
 
+Un `Debug` dérivé sur une adresse compile toujours (`[u8; 6]` a le sien) :
+c'est le script, joué par `check.sh` et la CI, qui énumère tous les types et
+refuse, pas le compilateur. Un alias d'octets n'est suivi que dans sa crate.
+
 Les sorties `Debug` des types livrés de `crates/` et de `services/` qui
 tiennent des octets sont écrites à la main, ou figurent dans la liste
 motivée du script (sept : modèle de disque, souris, code de pays, files

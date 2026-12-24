@@ -47,7 +47,15 @@ entières. Aucun pilote ne le fait plus, avec la forme de l'assemblage
   échoue si une ligne d'un service porte une adresse entière ou le numéro de
   série du disque d'essai ; le scénario `wifi` (carte prêtée, hors CI, pas
   rejoué ici) exige la forme exacte de ses lignes. `scripts/lignes-wifi.py`,
-  dans `check.sh`, reste en seconde ligne.
+  dans `check.sh`, reste en seconde ligne. Il énumère tous les types qui
+  dérivent `Debug` (second `derive`, `cfg_attr`, alias d'octets compris) et
+  refuse un `derive(Debug)` qu'il ne sait pas lire.
+- **Miri** : `leaks` prépare le texte une fois ; sous Miri, les essais du
+  journal jouent deux noms au lieu de quatre ou cinq (`discret.rs` y prenait
+  1 198 s, au-delà du plafond d'une tranche). Hors Miri, tous.
+  `journal.rs` de quartz-rtw89 passe de la tranche 5 à la tranche 10 : côte
+  à côte sur les mêmes cœurs, la 5 va de 2 097 s à 910 s, la 10 de 452 s à
+  694 s. Plafonds inchangés.
 - **Fenêtres de quota** : le code de `quartz-iwld` a rétréci d'une page ;
   `wifi-intel-quota` et `wifi-intel-quota-leurre` se jouent à 424K ou 428K
   (428K ou 432K avant), `wifi-intel-quota-part` à 440K ou 444K (444K ou

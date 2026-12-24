@@ -17,6 +17,8 @@ const STATION: [u8; 6] = [0x06, 0x1A, 0x2B, 0x3C, 0x4D, 0x5E];
 /// Un nom ordinaire, et des noms hostiles : séquence d'échappement d'un
 /// terminal, saut de ligne qui imite une ligne du journal, octets nuls,
 /// UTF-8 coupé, longueur pleine.
+// Les deux premiers seulement sous Miri : tout jouer y prenait 1 198 s
+// (discret.rs), au-delà du plafond d'une tranche.
 fn names() -> Vec<Vec<u8>> {
     vec![
         b"maison".to_vec(),
@@ -25,6 +27,9 @@ fn names() -> Vec<Vec<u8>> {
         vec![0, 1, 2, 0xC3],
         vec![b'%'; 32],
     ]
+    .into_iter()
+    .take(if cfg!(miri) { 2 } else { usize::MAX })
+    .collect()
 }
 
 fn network(name: &[u8]) -> Network {

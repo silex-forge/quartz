@@ -64,16 +64,36 @@ def bare(source: str) -> str:
     return re.sub(r"//[^\n]*", "", source)
 
 
-def derived(source: str) -> list[str]:
-    """Les types de `source` qui dérivent `Debug` en tenant des octets."""
-    found = []
+ATTRIBUTES = r"((?:#\[[^\n]*\]\s*|#\[derive\([^)]*\)\]\s*)+)"
+
+
+def aliases(source: str) -> set[str]:
+    """Les alias de `source` qui nomment des octets."""
+    return {name for name, meant in re.findall(r"\btype (\w+)(?:<[^=]*>)? = ([^;]*(?:;[^;\]]*\][^;]*)*);", bare(source))
+            if BYTES.search(meant.replace("&'static [u8]", ""))}
+
+
+def derived(source: str, known: set[str] = frozenset()) -> list[str]:
+    """Les types de `source` qui dérivent `Debug` en tenant des octets, eux
+    ou un alias (`known` : ceux du reste de la crate)."""
+    found, source = [], bare(source)
+    names = known | aliases(source)
+    seen = 0
     for match in re.finditer(
-            r"#\[derive\(([^)]*)\)\]\s*(?:#\[[^\n]*\]\s*)*(?:pub(?:\([a-z]+\))? )?"
-            r"(?:struct|enum|union) (\w+)[^{;(]*(\{.*?\n *\}|\(.*?\);|;)", bare(source), re.S):
-        traits, kind, body = match.groups()
+            ATTRIBUTES + r"(?:pub(?:\([a-z]+\))? )?"
+            r"(?:struct|enum|union) (\w+)[^{;(]*(\{.*?\n *\}|\(.*?\);|;)", source, re.S):
+        attributes, kind, body = match.groups()
+        traits = re.findall(r"derive\(([^)]*)\)", attributes)
+        if not any(re.search(r"\bDebug\b", some) for some in traits):
+            continue
+        seen += 1
         body = body.replace("&'static [u8]", "")
-        if re.search(r"\bDebug\b", traits) and BYTES.search(body):
+        if BYTES.search(body) or any(re.search(rf"\b{name}\b", body) for name in names):
             found.append(kind)
+    # Tous énumérés : un `derive(Debug)` que l'expression n'a pas su lire
+    # est une erreur, pas un silence.
+    if seen != len(re.findall(r"derive\([^)]*\bDebug\b", source)):
+        found.append("(un derive(Debug) illisible)")
     return found
 
 
@@ -138,6 +158,15 @@ def trials() -> None:
         assert derived(leak.replace("bssid: [u8; 6]", field)) == ["A"], field
     assert derived("#[derive(Debug)]\npub struct A(pub [u8; 6]);\n") == ["A"]
     assert derived("#[derive(Debug)]\npub struct A(pub &'static [u8]);\n") == []
+    # La liste des points d'accès perdus de J4 (0.40.0) : un tableau
+    # d'adresses, dans un type qui n'en tenait pas la veille.
+    lost = "#[derive(Debug, Clone)]\npub struct Networks {\n    len: usize,\n    lost: [[u8; 6]; LOST_MAX],\n}\n"
+    assert derived(lost) == ["Networks"] and derived(lost.replace("[[u8; 6]; LOST_MAX]", "u32")) == []
+    # Un second `derive`, un `derive` sous condition, un alias d'octets.
+    assert derived("#[derive(Clone)]\n#[derive(Debug)]\npub struct A(pub [u8; 6]);\n") == ["A"]
+    assert derived("#[cfg_attr(test, derive(Debug))]\npub struct A(pub [u8; 6]);\n") == ["A"]
+    assert derived("pub type Mac = [u8; 6];\n#[derive(Debug)]\npub struct A {\n    at: Mac,\n}\n") == ["A"]
+    assert derived("#[derive(Debug)]\npub struct A {\n    at: Mac,\n}\n", {"Mac"}) == ["A"]
     assert derived("#[derive(Debug)]\nstruct T<'a>(&'a [u8]);\n") == ["T"]
     assert derived("#[derive(Debug)]\npub enum E {\n    A([u8; 6]),\n    B,\n}\n") == ["E"]
     assert derived("#[derive(Debug)]\npub enum P<'a> {\n    F {\n        frame: &'a [u8],\n    },\n}\n") == ["P"]
@@ -175,10 +204,13 @@ def main() -> int:
     errors, types, used = [], 0, set()
     paths = [path for path in sorted(ROOT.glob("crates/*/src/**/*.rs")) + sorted(ROOT.glob("services/*/src/**/*.rs"))
              if path.relative_to(ROOT).parts[1] not in NOT_SHIPPED + ["image"]]
+    known: dict[str, set[str]] = {}
+    for path in paths:
+        known.setdefault(str(path.relative_to(ROOT).parts[:2]), set()).update(aliases(path.read_text(encoding="utf-8")))
     for path in paths:
         source, shown = path.read_text(encoding="utf-8"), path.relative_to(ROOT)
         types += len(re.findall(r"^\s*impl.* fmt::Debug for ", source, re.M))
-        for kind in derived(source):
+        for kind in derived(source, known[str(shown.parts[:2])]):
             if (shown.parts[1], kind) in ALLOWED:
                 used.add((shown.parts[1], kind))
             else:
