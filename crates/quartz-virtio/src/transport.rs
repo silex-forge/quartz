@@ -9,6 +9,11 @@
 //!    configuration propre au type) dans les BAR. Tout est vérifié : BAR de
 //!    mémoire existant, plage dans le BAR, longueur minimale, aucun
 //!    recouvrement avec la table MSI-X.
+//!    [`locate_shared`] y ajoute, pour les périphériques qui en ont, les
+//!    régions de mémoire partagée (capacité de type 8, décalage et
+//!    longueur sur 64 bits) : de la mémoire de l'hôte, refusée si elle
+//!    sort de son BAR, n'est pas faite de pages entières, ou recouvre une
+//!    structure, la table MSI-X ou une autre région.
 //! 2. [`Transport`] conduit l'initialisation par les registres de la
 //!    configuration commune, derrière le trait [`Registers`] : remise à
 //!    zéro bornée, négociation ([`crate::features::negotiate`]), pose des
@@ -194,6 +199,187 @@ pub fn locate(
         }),
         _ => Err(LocateError::Missing),
     }
+}
+
+/// Type de capacité : région de mémoire partagée (`virtio_pci_cap64`).
+const TYPE_SHARED: u8 = 8;
+
+/// Régions de mémoire partagée gardées par périphérique, au plus.
+pub const MAX_SHARED: usize = 4;
+
+/// Une région de mémoire partagée du périphérique : de la mémoire de
+/// l'hôte, pas des registres, à une place du BAR que le périphérique dit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shared {
+    /// Identifiant de la région, propre au type de périphérique.
+    pub id: u8,
+    /// Numéro du BAR, de 0 à 5.
+    pub bar: u8,
+    /// Décalage dans le BAR, multiple de 4 096.
+    pub offset: u64,
+    /// Longueur en octets, multiple de 4 096, non nulle ;
+    /// `offset + length` tient dans le BAR.
+    pub length: u64,
+}
+
+/// Les régions de mémoire partagée d'un périphérique.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SharedRegions {
+    regions: [Option<Shared>; MAX_SHARED],
+}
+
+impl SharedRegions {
+    /// La région de cet identifiant.
+    #[must_use]
+    pub fn get(&self, id: u8) -> Option<Shared> {
+        self.iter().find(|region| region.id == id)
+    }
+
+    /// Les régions, dans l'ordre des capacités.
+    pub fn iter(&self) -> impl Iterator<Item = Shared> + '_ {
+        self.regions.iter().flatten().copied()
+    }
+}
+
+/// Raison du refus des régions de mémoire partagée d'un périphérique.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharedError {
+    /// Capacité trop courte, ou qui sort de l'espace de configuration.
+    Capability,
+    /// BAR hors de 0 à 5, absent, ou de ports.
+    Bar,
+    /// Région qui sort de son BAR.
+    Range,
+    /// Région de longueur nulle.
+    Empty,
+    /// Région qui n'est pas faite de pages entières.
+    Alignment,
+    /// Région qui recouvre une structure du périphérique ou une autre
+    /// région.
+    Overlap,
+    /// Région qui recouvre la table MSI-X ou ses bits en attente.
+    MsiX,
+    /// Deux régions du même identifiant.
+    Duplicate,
+    /// Plus de [`MAX_SHARED`] régions.
+    TooMany,
+}
+
+/// Cherche les régions de mémoire partagée d'une fonction PCI dont les
+/// structures sont déjà trouvées.
+///
+/// # Errors
+///
+/// [`SharedError`] : la mémoire partagée du périphérique est refusée en
+/// entier.
+pub fn locate_shared(
+    config: &mut impl ConfigAccess,
+    function: &Function,
+    locations: &Locations,
+) -> Result<SharedRegions, SharedError> {
+    let structures = [
+        Some(locations.common),
+        Some(locations.notify),
+        Some(locations.isr),
+        locations.device,
+    ];
+    let mut found = SharedRegions::default();
+    let mut count = 0usize;
+    for capability in function.capabilities.iter() {
+        if capability.id != CAPABILITY_VENDOR {
+            continue;
+        }
+        let [_, _, _, kind] = config.read(u16::from(capability.offset)).to_le_bytes();
+        if kind != TYPE_SHARED {
+            continue;
+        }
+        let region = read_shared(config, function, capability.offset)?;
+        for structure in structures.into_iter().flatten() {
+            if structure.bar == region.bar
+                && overlaps(
+                    region.offset,
+                    region.length,
+                    u64::from(structure.offset),
+                    u64::from(structure.length),
+                )
+            {
+                return Err(SharedError::Overlap);
+            }
+        }
+        for other in found.iter() {
+            if other.id == region.id {
+                return Err(SharedError::Duplicate);
+            }
+            if other.bar == region.bar
+                && overlaps(region.offset, region.length, other.offset, other.length)
+            {
+                return Err(SharedError::Overlap);
+            }
+        }
+        let slot = found.regions.get_mut(count).ok_or(SharedError::TooMany)?;
+        *slot = Some(region);
+        count = count.saturating_add(1);
+    }
+    Ok(found)
+}
+
+/// Taille d'une page : une région partagée se projette par pages.
+const PAGE: u64 = 4096;
+
+/// Lit une capacité de mémoire partagée à `offset` : une capacité virtio
+/// ordinaire, l'identifiant de la région dans son octet `id`, suivie des
+/// moitiés hautes du décalage et de la longueur.
+fn read_shared(
+    config: &mut impl ConfigAccess,
+    function: &Function,
+    offset: u8,
+) -> Result<Shared, SharedError> {
+    const BYTES: u8 = 24;
+    let offset = u16::from(offset);
+    let [_, _, cap_len, _] = config.read(offset).to_le_bytes();
+    if cap_len < BYTES || offset.saturating_add(u16::from(BYTES)) > 0x100 {
+        return Err(SharedError::Capability);
+    }
+    let [bar, id, ..] = config.read(offset.saturating_add(4)).to_le_bytes();
+    let wide = |low: u32, high: u32| u64::from(low) | (u64::from(high) << 32);
+    let start_low = config.read(offset.saturating_add(8));
+    let length_low = config.read(offset.saturating_add(12));
+    let start = wide(start_low, config.read(offset.saturating_add(16)));
+    let length = wide(length_low, config.read(offset.saturating_add(20)));
+    let Some(Some(memory)) = function.bars.get(usize::from(bar)) else {
+        return Err(SharedError::Bar);
+    };
+    if memory.kind == BarKind::Io {
+        return Err(SharedError::Bar);
+    }
+    let size = memory.size;
+    // Une somme qui déborde de 64 bits sort de tout BAR.
+    match start.checked_add(length) {
+        Some(end) if end <= size => {}
+        _ => return Err(SharedError::Range),
+    }
+    if length == 0 {
+        return Err(SharedError::Empty);
+    }
+    if !start.is_multiple_of(PAGE) || !length.is_multiple_of(PAGE) {
+        return Err(SharedError::Alignment);
+    }
+    if let Some(msix) = function.msix {
+        let entries = u64::from(msix.table_size);
+        let table_bytes = entries.saturating_mul(16);
+        let pending_bytes = entries.div_ceil(64).saturating_mul(8);
+        for (place, bytes) in [(msix.table, table_bytes), (msix.pending, pending_bytes)] {
+            if place.bar == bar && overlaps(start, length, u64::from(place.offset), bytes) {
+                return Err(SharedError::MsiX);
+            }
+        }
+    }
+    Ok(Shared {
+        id,
+        bar,
+        offset: start,
+        length,
+    })
 }
 
 /// Registres projetés d'une structure du périphérique (une [`Region`]).
