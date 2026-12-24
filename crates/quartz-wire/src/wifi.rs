@@ -20,7 +20,7 @@
 
 use core::fmt;
 
-use crate::discreet::{Address, Bytes};
+use crate::discreet::{Bytes, Masked};
 
 /// Octets d'un réseau dans la fenêtre.
 pub const BSS_BYTES: usize = 48;
@@ -82,7 +82,7 @@ pub struct Bss {
 impl fmt::Debug for Bss {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Bss")
-            .field("bssid", &Address(self.bssid))
+            .field("bssid", &Masked::of(self.bssid))
             .field("ssid", &Bytes(self.ssid().len()))
             .field("ssid_len", &self.ssid_len)
             .field("channel", &self.channel)

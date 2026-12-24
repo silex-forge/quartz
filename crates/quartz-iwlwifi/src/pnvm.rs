@@ -32,6 +32,8 @@
 
 use crate::boot::PAGE;
 use crate::ucode::{Error as TlvError, TLV_SEC_RT, Tlvs, le32};
+use core::fmt;
+use quartz_wire::discreet::Bytes;
 
 /// Une partie par SKU (`IWL_UCODE_TLV_PNVM_SKU`, trois mots).
 pub const TLV_PNVM_SKU: u32 = 64;
@@ -98,7 +100,7 @@ impl Card {
 
 /// Une donnée à donner à la carte : son adresse et ses octets (jamais
 /// vides), pris dans le fichier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct Chunk<'a> {
     /// L'adresse que le fichier dit (`iwl_pnvm_section.offset`) : ni Linux
     /// ni ce pilote ne s'en servent ni ne la donnent à la carte (la carte
@@ -106,6 +108,15 @@ pub struct Chunk<'a> {
     pub offset: u32,
     /// Les octets, dans le fichier.
     pub data: &'a [u8],
+}
+
+impl fmt::Debug for Chunk<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Chunk")
+            .field("offset", &self.offset)
+            .field("data", &Bytes(self.data.len()))
+            .finish()
+    }
 }
 
 /// La partie retenue.

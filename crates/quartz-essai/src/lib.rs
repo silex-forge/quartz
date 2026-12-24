@@ -512,13 +512,23 @@ mod tests {
 /// quel, échappé comme `Debug` le fait, en liste décimale ou hexadécimale,
 /// en hexadécimal collé ou séparé. Faux pour un secret vide.
 ///
-/// Pour une adresse, donner ses trois derniers octets : les trois premiers
-/// (le constructeur) peuvent s'écrire.
+/// Une fuite partielle compte : quatre octets qui se suivent
+/// suffisent (un bout de nom, quatre octets d'une adresse). Les trois
+/// premiers octets d'une adresse (le constructeur) peuvent s'écrire ; pour
+/// juger ses trois derniers seuls, les donner à part.
 #[must_use]
 pub fn leaks(text: &[u8], secret: &[u8]) -> bool {
-    if secret.is_empty() {
-        return false;
-    }
+    !secret.is_empty()
+        && secret
+            .windows(secret.len().min(FRAGMENT))
+            .any(|part| shows(text, part))
+}
+
+/// Octets de suite d'un secret qui font une fuite.
+const FRAGMENT: usize = 4;
+
+/// `text` porte-t-il `secret`, sous une de ses écritures ?
+fn shows(text: &[u8], secret: &[u8]) -> bool {
     let holds = |text: &[u8], needle: &[u8]| {
         let needle = needle.to_ascii_lowercase();
         text.windows(needle.len().max(1)).any(|part| part == needle)
@@ -575,5 +585,24 @@ mod leaks_tests {
         assert!(leaks(b"a\\x1b[2Jb", b"a\x1b[2Jb"));
         assert!(!leaks(b"aa:bb:cc:xx:xx:xx, name of 6 bytes", b"maison"));
         assert!(!leaks(b"rien", b""));
+    }
+
+    /// Une fuite partielle : quatre octets d'une adresse, un fragment de
+    /// nom. Les trois octets du fabricant, seuls permis, n'en sont pas une.
+    #[test]
+    fn a_part_of_a_secret_is_seen() {
+        let address = [0x02, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5];
+        for text in [
+            "02:a1:b2:c3:xx:xx",
+            "xx:xx:b2:c3:d4:e5",
+            "a1b2c3d4",
+            "[161, 178, 195, 212, 0]",
+        ] {
+            assert!(leaks(text.as_bytes(), &address), "{text}");
+        }
+        assert!(!leaks(b"02:a1:b2:xx:xx:xx", &address));
+        assert!(leaks(b"network \"mais...\"", b"maison"));
+        assert!(leaks(b"...ison", b"maison"));
+        assert!(!leaks(b"son", b"maison"));
     }
 }

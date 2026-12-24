@@ -4,7 +4,8 @@
 Line (quartz-rt) compose une ligne dans LINE_MAX octets, saut compris :
 un morceau qui ne tient plus est laissé, et la fin de la ligne avec lui
 (0.38.0 : le refus « needs more than 512 DMA pages » en perdait la fin).
-Ce script liste chaque ligne que services/iwl/src/main.rs écrit, la
+Ce script liste chaque ligne que services/iwl/src écrit (par journal.rs
+seul, depuis la 0.39.2 : scripts/lignes-wifi.py), la
 compose avec la largeur maximale de chaque valeur, et refuse :
 - une ligne qui ne tient pas ;
 - un texte de la liste absent des sources (liste périmée) ;
@@ -61,7 +62,9 @@ U32 = len(str(2**32 - 1))
 U64 = len(str(2**64 - 1))
 HEX32 = len("0x") + 8
 PLACE = len("bb:dd.f")
-SOURCE = MAIN.read_text(encoding="utf-8")
+JOURNAL = ROOT / "services/iwl/src/journal.rs"
+SERVICE = MAIN.read_text(encoding="utf-8")
+SOURCE = SERVICE + JOURNAL.read_text(encoding="utf-8")
 WHY = longest(SOURCE, "why")
 STEP = longest(SOURCE, "step")
 BOUND = longest(SOURCE, "bound")
@@ -95,7 +98,7 @@ LINES = [
     ("wait refused", ["iwl: wait refused by the kernel (", KERNEL, ")"]),
     # `FIRMWARE_ENTRY`, une `&str` du service.
     ("entry refused", ["iwl", ": FAILED boot entry ", len("iwl_ucode"), " not mapped (", ENTRY, ")"]),
-    ("pnvm entry refused", ["iwl", ": FAILED boot entry ", len("iwl_pnvm"), " not mapped (", ENTRY,
+    ("entry refused", ["iwl", ": FAILED boot entry ", len("iwl_pnvm"), " not mapped (", ENTRY,
                             ")"]),
     ("left untouched", ["iwl: card at ", PLACE, " left untouched, firmware not mapped, exit ", U64]),
     ("registers", ["iwl: card at ", PLACE, ", ", U64, " KiB of registers"]),
@@ -111,18 +114,18 @@ LINES = [
     # Écarté pour ne pas empêcher le micrologiciel (relecture de f4da7ed, q4).
     ("pnvm set aside", ["iwl: PNVM file, ", U32, " bytes", ", ", PAGES, " DMA pages, set aside (part over ",
                         PAGES, ")"]),
-    ("sku, no pnvm", ["iwl: SKU", " ", HEX32, " ", HEX32, " ", HEX32,
+    ("sku", ["iwl: SKU", " ", HEX32, " ", HEX32, " ", HEX32,
                       ", no PNVM in the image, J3 not tried"]),
-    ("sku, part", ["iwl: SKU", " ", HEX32, " ", HEX32, " ", HEX32, ", PNVM version ", HEX32, ", ",
+    ("sku", ["iwl: SKU", " ", HEX32, " ", HEX32, " ", HEX32, ", PNVM version ", HEX32, ", ",
                    2, " pieces, ", U32, " bytes"]),
-    ("sku, part", ["iwl: SKU", " ", HEX32, " ", HEX32, " ", HEX32, ", PNVM unversioned", ", ",
+    ("sku", ["iwl: SKU", " ", HEX32, " ", HEX32, " ", HEX32, ", PNVM unversioned", ", ",
                    2, " pieces, ", U32, " bytes"]),
-    ("sku, refused", ["iwl: SKU", " ", HEX32, " ", HEX32, " ", HEX32, ", PNVM refused (", PNVM_WHY,
+    ("sku", ["iwl: SKU", " ", HEX32, " ", HEX32, " ", HEX32, ", PNVM refused (", PNVM_WHY,
                       "), J3 not tried"]),
     # Le refus du fichier, dit avant la réclamation, rappelé avec sa raison (q2).
-    ("sku, refused before", ["iwl: SKU", " ", HEX32, " ", HEX32, " ", HEX32, ", PNVM refused (", PNVM_WHY,
+    ("sku", ["iwl: SKU", " ", HEX32, " ", HEX32, " ", HEX32, ", PNVM refused (", PNVM_WHY,
                              "), J3 not tried"]),
-    ("sku, set aside", ["iwl: SKU", " ", HEX32, " ", HEX32, " ", HEX32, ", PNVM set aside, J3 not tried"]),
+    ("sku", ["iwl: SKU", " ", HEX32, " ", HEX32, " ", HEX32, ", PNVM set aside, J3 not tried"]),
     ("too big", DESCRIBED),
     ("too big, why", ["iwl: firmware needs more than ", PAGES, " DMA pages, not loaded"]),
     ("file", DESCRIBED + [", ", PAGES, " DMA pages"]),
@@ -189,7 +192,7 @@ LINES = [
     ("bands", ["iwl: bands", " 2.4", " 5", " GHz,", " 11n", " 11ac", " 11ax", ", tx chains ",
                HEX32, ", rx chains ", HEX32, ", LAR off"]),
     # Trois octets de l'adresse, jamais les trois derniers.
-    ("mac", ["iwl: MAC address ", 2, ":", 2, ":", 2, ":xx:xx:xx"]),
+    ("mac", ["iwl: MAC address ", len("aa:bb:cc:xx:xx:xx")]),
     ("j1", ["iwl: identification only, no firmware loaded, serving none"]),
     ("not identified", ["iwl: card not identified, ", WHY, ", serving none"]),
 ]
@@ -241,7 +244,7 @@ def exits(source: str) -> list[str]:
 
 
 def main() -> int:
-    errors = exits(SOURCE)
+    errors = exits(SERVICE)
     sources = SOURCE + RT.read_text(encoding="utf-8")
     for site, pieces in LINES:
         width = sum(piece if isinstance(piece, int) else len(piece) for piece in pieces)
@@ -253,8 +256,8 @@ def main() -> int:
                 errors.append(f"« {site} » : texte « {piece} » absent des sources")
     # L'adresse MAC n'est jamais écrite entière : le service n'en lit que
     # les trois premiers octets, en un seul endroit, et jamais les six.
-    uses = re.findall(r"\w*\.mac\b[^\n]*", SOURCE)
-    if uses != ["ready.mac.manufacturer();"] or "let [a, b, c] = ready.mac.manufacturer();" not in SOURCE:
+    uses = re.findall(r"\.mac\b[^\n]*", SOURCE)
+    if uses != [".mac.masked())"]:
         errors.append(f"adresse MAC lue ailleurs qu'en ses trois premiers octets : {uses}")
     for forbidden in ("octets_for_mac_config", "mac_address(", "{ mac", "MacAddress"):
         if forbidden in SOURCE:

@@ -19,7 +19,7 @@
 
 use core::fmt;
 
-use crate::discreet::{Address, Bytes};
+use crate::discreet::{Bytes, Masked};
 use crate::{Band, Error};
 
 /// En-tête de gestion : contrôle, durée, trois adresses, séquence.
@@ -209,8 +209,8 @@ pub struct AssocRequest<'a> {
 impl fmt::Debug for AssocRequest<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AssocRequest")
-            .field("sta", &Address(self.sta))
-            .field("bssid", &Address(self.bssid))
+            .field("sta", &Masked::of(self.sta))
+            .field("bssid", &Masked::of(self.bssid))
             .field("seq", &self.seq)
             .field("band", &self.band)
             .field("ssid", &Bytes(self.ssid.len()))
@@ -317,8 +317,8 @@ pub struct AuthResponse {
 impl fmt::Debug for AuthResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthResponse")
-            .field("from", &Address(self.from))
-            .field("to", &Address(self.to))
+            .field("from", &Masked::of(self.from))
+            .field("to", &Masked::of(self.to))
             .field("algorithm", &self.algorithm)
             .field("transaction", &self.transaction)
             .field("status", &self.status)
@@ -362,8 +362,8 @@ pub struct AssocResponse<'a> {
 impl fmt::Debug for AssocResponse<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AssocResponse")
-            .field("from", &Address(self.from))
-            .field("to", &Address(self.to))
+            .field("from", &Masked::of(self.from))
+            .field("to", &Masked::of(self.to))
             .field("capability", &self.capability)
             .field("status", &self.status)
             .field("aid", &self.aid)
@@ -416,8 +416,8 @@ impl fmt::Debug for Left {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Left")
             .field("kind", &self.kind)
-            .field("from", &Address(self.from))
-            .field("to", &Address(self.to))
+            .field("from", &Masked::of(self.from))
+            .field("to", &Masked::of(self.to))
             .field("reason", &self.reason)
             .finish()
     }
@@ -612,7 +612,7 @@ pub struct DataHeader {
 impl fmt::Debug for DataHeader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DataHeader")
-            .field("bssid", &Address(self.bssid))
+            .field("bssid", &Masked::of(self.bssid))
             .field("seq", &self.seq)
             .field("qos", &self.qos)
             .field("ccmp", &self.ccmp)

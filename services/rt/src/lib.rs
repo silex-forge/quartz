@@ -34,6 +34,7 @@ use basalte_sys::{
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use quartz_wire::delay::{self, Clock, Idle};
 use quartz_wire::journal::{Journal, LINE_MAX};
+pub use quartz_wire::line::{HardwareText, Line};
 use quartz_wire::screen::Granted;
 use quartz_wire::{Call, Words, input, inventory, registry, screen};
 
@@ -58,7 +59,15 @@ static CONTINUED: AtomicBool = AtomicBool::new(false);
 /// ligne refusée (débit épuisé) est perdue ; le noyau en tient le compte.
 /// Sans cette capacité, par l'appel de développement, qu'un noyau livré
 /// refuse.
-pub fn say(text: &[u8]) {
+///
+/// `text` est du programme (`'static`) : des octets reçus ne compilent
+/// pas, une ligne à valeurs se compose par [`Line`] (0.39.2).
+pub fn say(text: &'static [u8]) {
+    emit(text);
+}
+
+/// Écrit `text` au journal : [`say`] et [`Say`] sont seuls à l'appeler.
+fn emit(text: &[u8]) {
     let log = LOG.load(Ordering::Relaxed);
     if log == 0 {
         let _ = debug_write(text);
@@ -168,7 +177,12 @@ pub fn unanswered(error: Error) -> bool {
 /// [`Buffer::call`] ; parti, `<who>: <whom> is gone`. L'appelant y ajoute
 /// ce qu'il fait sans lui, et la dit.
 #[must_use]
-pub fn unanswered_line(who: &[u8], whom: &[u8], error: Error, waited_ms: u64) -> Line {
+pub fn unanswered_line(
+    who: &'static [u8],
+    whom: &'static [u8],
+    error: Error,
+    waited_ms: u64,
+) -> Line {
     let line = Line::new().text(who).text(b": ").text(whom);
     if error == Error::TimedOut {
         line.text(b" does not answer after ")
@@ -208,7 +222,11 @@ pub const fn kernel_why(error: Error) -> &'static [u8] {
 /// `<who>: FAILED boot entry <name> not mapped (<raison>)`. L'appelant y
 /// ajoute ce qu'il fait sans elle, et la dit.
 #[must_use]
-pub fn entry_refused_line(who: &[u8], name: &[u8], refused: device::EntryRefused) -> Line {
+pub fn entry_refused_line(
+    who: &'static [u8],
+    name: &'static [u8],
+    refused: device::EntryRefused,
+) -> Line {
     Line::new()
         .text(who)
         .text(b": FAILED boot entry ")
@@ -528,90 +546,15 @@ pub fn place(line: Line, address: u16) -> Line {
         .decimal(u64::from(low & 7))
 }
 
-/// Une ligne du journal, composée sans allocation, aussi longue qu'une
-/// ligne du journal ; un morceau qui dépasse est laissé.
-#[derive(Debug)]
-pub struct Line {
-    bytes: [u8; LINE_MAX],
-    len: usize,
+/// Écrit une ligne au journal.
+pub trait Say {
+    /// Écrit la ligne au journal, suivie d'un saut, toujours
+    /// ([`Line::ended`]).
+    fn say(self);
 }
 
-impl Default for Line {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Line {
-    /// Ligne vide.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            bytes: [0; LINE_MAX],
-            len: 0,
-        }
-    }
-
-    /// Ajoute `text`.
-    #[must_use]
-    pub fn text(mut self, text: &[u8]) -> Self {
-        let end = self.len.saturating_add(text.len());
-        if let Some(slot) = self.bytes.get_mut(self.len..end) {
-            slot.copy_from_slice(text);
-            self.len = end;
-        }
-        self
-    }
-
-    /// Ajoute `value` en deux chiffres hexadécimaux.
-    #[must_use]
-    pub fn hex(self, value: u8) -> Self {
-        const DIGITS: &[u8; 16] = b"0123456789abcdef";
-        let digit = |nibble: u8| DIGITS.get(usize::from(nibble)).copied().unwrap_or(b'?');
-        self.text(&[digit(value >> 4), digit(value & 15)])
-    }
-
-    /// Ajoute `value` en décimal.
-    #[must_use]
-    pub fn decimal(self, value: u64) -> Self {
-        let mut digits = [b'0'; 20];
-        let mut rest = value;
-        let mut first = digits.len();
-        for digit in digits.iter_mut().rev() {
-            *digit = b'0'.saturating_add(u8::try_from(rest % 10).unwrap_or(0));
-            rest /= 10;
-            first = first.saturating_sub(1);
-            if rest == 0 {
-                break;
-            }
-        }
-        let digits = digits.get(first..).unwrap_or(b"?");
-        self.text(digits)
-    }
-
-    /// Ajoute `value` en décimal, avec son signe.
-    #[must_use]
-    pub fn signed(self, value: i64) -> Self {
-        self.text(if value < 0 { b"-" } else { b"+" })
-            .decimal(value.unsigned_abs())
-    }
-
-    /// Les octets de la ligne.
-    #[must_use]
-    pub fn bytes(&self) -> &[u8] {
-        self.bytes.get(..self.len).unwrap_or(&[])
-    }
-
-    /// Écrit la ligne au journal, suivie d'un saut, toujours : une ligne
-    /// pleine perd son dernier octet plutôt que son saut, sans quoi elle se
-    /// collerait à la suivante (0.38.0 : la ligne du micrologiciel d'iwl,
-    /// 96 octets sans son saut, dans un tampon de 96).
-    pub fn say(mut self) {
-        let end = self.len.min(self.bytes.len().saturating_sub(1));
-        if let Some(slot) = self.bytes.get_mut(end) {
-            *slot = b'\n';
-        }
-        self.len = end.saturating_add(1);
-        say(self.bytes.get(..self.len).unwrap_or(b"?\n"));
+impl Say for Line {
+    fn say(self) {
+        emit(self.ended().bytes());
     }
 }

@@ -44,7 +44,7 @@ use basalte_sys::{
 use quartz_hid::Transition;
 use quartz_rt::device::{PAGE, Region};
 use quartz_rt::{
-    Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, say, unanswered, unanswered_line,
+    Buffer, Line, REGISTRY_TIMEOUT_NS, Say, ScreenLink, place, say, unanswered, unanswered_line,
 };
 use quartz_wire::Call;
 use quartz_wire::input::{self, Outbox, Presence, Served};
@@ -84,14 +84,14 @@ const EXIT_CONTROLLER: u64 = 2;
 /// Basalte, 3 : le superviseur relance).
 const EXIT_KERNEL: u64 = 4;
 
-fn fail(why: &[u8], code: u64) -> ! {
+fn fail(why: &'static [u8], code: u64) -> ! {
     say(b"xhci: FAILED ");
     say(why);
     say(b"\n");
     process_exit(code)
 }
 
-fn kernel<T>(result: Result<T, SysError>, why: &[u8]) -> T {
+fn kernel<T>(result: Result<T, SysError>, why: &'static [u8]) -> T {
     match result {
         Ok(value) => value,
         Err(_) => fail(why, EXIT_KERNEL),
@@ -378,7 +378,7 @@ struct Given {
 /// en a pas à ce rang ; `Ok(None)`, avec la raison au journal : il y en a
 /// un, qui n'a pas été confié.
 fn obtain(link: &mut ScreenLink<'_>, index: u64) -> Result<Option<Given>, ()> {
-    let refuse = |why: &[u8]| {
+    let refuse = |why: &'static [u8]| {
         Line::new()
             .text(b"xhci: controller ")
             .decimal(index)
@@ -431,7 +431,7 @@ fn bring_up<'a>(
     shared: &'a RefCell<Shared>,
 ) -> Option<Unit<'a>> {
     let address = given.claim.address;
-    let refuse = |why: &[u8]| {
+    let refuse = |why: &'static [u8]| {
         place(Line::new().text(b"xhci: controller at "), address)
             .text(b" refused (")
             .text(why)

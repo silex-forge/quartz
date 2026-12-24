@@ -19,7 +19,7 @@
 
 use basalte_sys::handle_close;
 use quartz_fb::{Geometry, RawRect};
-use quartz_rt::{Buffer, Line, ScreenLink, say};
+use quartz_rt::{Buffer, Line, Say, ScreenLink, say};
 use quartz_wire::gpu::{self, Error, Scanout};
 
 use crate::{SCREEN_VA, Surface, fail, fill, map, pattern, unmap};
@@ -172,7 +172,12 @@ impl Card {
 
     /// Prend l'image, la projette, y compose tout (motif, bloc s'il a été
     /// abîmé) et présente tout ; `None` : le pilote ne la donne pas (mort, ou pas encore relancé).
-    fn take(endpoint: u64, buffer: &mut Buffer, what: &[u8], kept: Composition) -> Option<Self> {
+    fn take(
+        endpoint: u64,
+        buffer: &mut Buffer,
+        what: &'static [u8],
+        kept: Composition,
+    ) -> Option<Self> {
         let mut link = ScreenLink {
             endpoint,
             buffer,
@@ -290,7 +295,7 @@ impl Card {
     }
 
     /// Met le curseur en `(x, y)`, gardé dans l'image.
-    fn place(&mut self, buffer: &mut Buffer, (x, y): (i32, i32), what: &[u8]) {
+    fn place(&mut self, buffer: &mut Buffer, (x, y): (i32, i32), what: &'static [u8]) {
         let fit = |value: i32, limit: u32| {
             value.clamp(
                 0,

@@ -15,7 +15,7 @@
 
 use core::fmt;
 
-use crate::discreet::Address;
+use crate::discreet::Masked;
 
 /// Délai d'une demande d'authentification, en millisecondes.
 pub const AUTH_TIMEOUT_MS: u64 = 200;
@@ -43,7 +43,7 @@ pub struct Target {
 impl fmt::Debug for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Target")
-            .field("bssid", &Address(self.bssid))
+            .field("bssid", &Masked::of(self.bssid))
             .field("channel", &self.channel)
             .finish()
     }

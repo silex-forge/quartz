@@ -14,7 +14,7 @@ use quartz_wire::block::{
 use quartz_wire::{Call, Words};
 
 use crate::device::{PAGE, Region};
-use crate::{Buffer, Line, rights, unanswered, unanswered_line};
+use crate::{Buffer, Line, Say as _, rights, unanswered, unanswered_line};
 
 /// Délai d'un appel d'un relais à son pilote de disque : dix secondes.
 ///
@@ -311,7 +311,7 @@ impl Windows {
     /// faite garde ses pages, mais rien de neuf ne les atteint. Chaque
     /// départ est dit au journal, signé `who`. Rend le nombre de places
     /// libérées.
-    pub fn sweep(&mut self, server: &mut Server, who: &[u8]) -> usize {
+    pub fn sweep(&mut self, server: &mut Server, who: &'static [u8]) -> usize {
         let mut gone = 0usize;
         for slot in 0..CLIENTS {
             let dead = self
@@ -371,7 +371,7 @@ impl Windows {
         disk: &mut D,
         call: &Call,
         received: Option<u64>,
-        who: &[u8],
+        who: &'static [u8],
     ) -> Words {
         // Une place prise par un client parti n'est pas refusée au
         // suivant.

@@ -24,24 +24,22 @@
 // des registres (0.38.0) : interdit dans ce service.
 #![deny(clippy::shadow_unrelated)]
 
+mod journal;
+
 use basalte_manifest::Cap;
 use basalte_sys::{
     ACCESS_READ, ACCESS_WRITE, INFO_NOTIFICATION, handle_close, memory_physical, message_info,
     process_exit, receive, reply,
 };
+use journal::Chosen;
 use quartz_iwlwifi::boot::{self, Alive, PnvmPlan};
 use quartz_iwlwifi::ident::{self, Identity};
-use quartz_iwlwifi::init::{
-    self, Bound, ErrorLog, Head, Pnvm as Answer, Ready, Refusal, Step, Stopped, Unread,
-};
+use quartz_iwlwifi::init;
 use quartz_iwlwifi::pnvm::{self, Pnvm};
-use quartz_iwlwifi::ucode::{self, Part, Ucode};
+use quartz_iwlwifi::ucode::Ucode;
 use quartz_iwlwifi::{Dma, Error, Host};
 use quartz_rt::device::{PAGE, Region, Sealed};
-use quartz_rt::{
-    Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, entry_refused_line, kernel_why, place, say,
-    unanswered, unanswered_line,
-};
+use quartz_rt::{Buffer, REGISTRY_TIMEOUT_NS, ScreenLink, unanswered};
 use quartz_wire::delay::Rested;
 use quartz_wire::frames;
 use quartz_wire::registry::{self, Claim, What};
@@ -169,10 +167,8 @@ mod part {
 
 use part::{Clear, Settled, Shown};
 
-fn fail(why: &[u8], code: u64) -> ! {
-    say(b"iwl: FAILED ");
-    say(why);
-    say(b"\n");
+fn fail(why: &'static [u8], code: u64) -> ! {
+    journal::failed(why);
     process_exit(code)
 }
 
@@ -201,11 +197,7 @@ impl Host for Registers {
                 // ne dit pas qu'il manquait de la mémoire (0.39.0).
                 if !self.refused_wait {
                     self.refused_wait = true;
-                    Line::new()
-                        .text(b"iwl: wait refused by the kernel (")
-                        .text(kernel_why(error))
-                        .text(b")")
-                        .say();
+                    journal::wait_refused(error);
                 }
                 Error::Clock
             })?;
@@ -260,9 +252,7 @@ fn claim(link: &mut ScreenLink<'_>, pages: u64) -> Option<Claim> {
             Ok(Some(claim)) => return Some(claim),
             Ok(None) => break,
             Err(registry::Error::Link(error)) if unanswered(error) => {
-                unanswered_line(b"iwl", b"device manager", error, link.buffer.waited_ms())
-                    .text(b", serving none")
-                    .say();
+                journal::manager_unanswered(error, link.buffer.waited_ms());
                 return None;
             }
             Err(_) => {}
@@ -270,7 +260,7 @@ fn claim(link: &mut ScreenLink<'_>, pages: u64) -> Option<Claim> {
     }
     // Rien à servir et rien de tenu : le service s'arrête (code 0, « init:
     // iwl ended ») au lieu d'attendre des appels.
-    say(b"iwl: no AX211 card, stopping\n");
+    journal::say(b"iwl: no AX211 card, stopping\n");
     process_exit(0)
 }
 
@@ -286,10 +276,7 @@ fn bring_up(
     let claim = claim(link, pages)?;
     let address = claim.address;
     if entry_refused {
-        place(Line::new().text(b"iwl: card at "), address)
-            .text(b" left untouched, firmware not mapped, exit ")
-            .decimal(EXIT_KERNEL)
-            .say();
+        journal::card_untouched(address, EXIT_KERNEL);
         process_exit(EXIT_KERNEL)
     }
     let handle = match registry::take(link, &claim, What::Registers) {
@@ -298,17 +285,11 @@ fn bring_up(
         // sa raison, jamais comme des registres que le gestionnaire n'a
         // pas donnés (0.39.0, relecture).
         Err(registry::Error::Link(error)) => {
-            place(Line::new().text(b"iwl: FAILED card at "), address)
-                .text(b", registers not taken (")
-                .text(kernel_why(error))
-                .text(b")")
-                .say();
+            journal::registers_not_taken(address, error);
             return None;
         }
         Err(_) => {
-            place(Line::new().text(b"iwl: card at "), address)
-                .text(b" refused (registers not given)")
-                .say();
+            journal::registers_not_given(address);
             return None;
         }
     };
@@ -324,20 +305,12 @@ fn bring_up(
     ) {
         Ok(registers) => registers,
         Err(error) => {
-            place(Line::new().text(b"iwl: card at "), address)
-                .text(b" refused (registers not mapped, ")
-                .text(kernel_why(error))
-                .text(b")")
-                .say();
+            journal::registers_not_mapped(address, error);
             let _ = handle_close(handle);
             return None;
         }
     };
-    place(Line::new().text(b"iwl: card at "), address)
-        .text(b", ")
-        .decimal(claim.registers / 1024)
-        .text(b" KiB of registers")
-        .say();
+    journal::registers(address, claim.registers);
     // La part DMA : sans elle, la carte n'est qu'identifiée. Donnée mais
     // non projetée (quota trop court, par exemple) : dit avec la raison du
     // noyau, jamais comme une part refusée (0.39.0).
@@ -345,15 +318,11 @@ fn bring_up(
         match dma(link, &claim, pages) {
             Ok(memory) => Some(memory),
             Err(None) => {
-                say(b"iwl: DMA pages not given, identification only\n");
+                journal::say(b"iwl: DMA pages not given, identification only\n");
                 None
             }
             Err(Some(error)) => {
-                Line::new()
-                    .text(b"iwl: FAILED DMA pages not taken or mapped (")
-                    .text(kernel_why(error))
-                    .text(b"), identification only")
-                    .say();
+                journal::dma_failed(error);
                 None
             }
         }
@@ -397,27 +366,8 @@ fn dma(
             return Err(Some(error));
         }
     };
-    place(Line::new().text(b"iwl: card at "), claim.address)
-        .text(b", ")
-        .decimal(pages)
-        .text(b" DMA pages")
-        .say();
+    journal::dma(claim.address, pages);
     Ok((memory, physical))
-}
-
-const fn file_why(error: ucode::Error) -> &'static [u8] {
-    match error {
-        ucode::Error::Short => b"shorter than its header",
-        ucode::Error::Magic => b"not an iwlwifi TLV file",
-        ucode::Error::Truncated => b"a TLV runs past the end",
-        ucode::Error::Section => b"a malformed or misplaced section",
-        ucode::Error::TooMany => b"more than 64 sections in a part",
-        ucode::Error::Duplicate => b"a repeated IML, paging size or table",
-        ucode::Error::Paging => b"a bad paging size",
-        ucode::Error::Missing => b"no IML, LMAC or UMAC",
-        ucode::Error::DebugAddrs => b"error table addresses of a bad length",
-        ucode::Error::Capabilities => b"capabilities of a bad length",
-    }
 }
 
 /// Le micrologiciel vérifié et ce qui va avec : les pages DMA qu'il
@@ -428,107 +378,27 @@ struct Loaded<'a> {
     pnvm: PnvmPlan<'a>,
 }
 
-const fn pnvm_why(error: pnvm::Error) -> &'static [u8] {
-    match error {
-        pnvm::Error::Truncated => b"truncated",
-        pnvm::Error::Field => b"a field too short",
-        pnvm::Error::Orphan => b"data before any SKU",
-        pnvm::Error::TooMany => b"more than 64 pieces",
-        pnvm::Error::MemDesc => b"memory descriptors, not served",
-        pnvm::Error::TooBig => b"more than 128 KiB of data",
-        pnvm::Error::NoMatch => b"no part for this card",
-    }
-}
-
-/// Dit le sort du PNVM de l'image ([`boot::plan`]) : absent, refusé et
-/// pourquoi, écarté pour ne pas empêcher le micrologiciel, ou gardé avec
-/// les pages de sa plus grande partie (le SKU, qui la choisit, ne vient
-/// qu'avec l'ALIVE).
-fn say_pnvm(file: Option<&[u8]>, plan: PnvmPlan<'_>, fragmented: bool) {
-    let Some(file) = file else {
-        say(b"iwl: no PNVM in the boot image\n");
-        return;
-    };
-    let line = Line::new()
-        .text(b"iwl: PNVM file, ")
-        .decimal(file.len() as u64)
-        .text(b" bytes");
-    match plan {
-        PnvmPlan::Refused(error) => line
-            .text(b", refused (")
-            .text(pnvm_why(error))
-            .text(b")")
-            .say(),
-        PnvmPlan::SetAside(pages) => line
-            .text(b", ")
-            .decimal(pages as u64)
-            .text(b" DMA pages, set aside (part over ")
-            .decimal(registry::DMA_PAGES_MAX)
-            .text(b")")
-            .say(),
-        PnvmPlan::Kept(_, pages) => line
-            .text(b", up to ")
-            .decimal(pages as u64)
-            .text(if fragmented {
-                b" DMA pages, in pieces" as &[u8]
-            } else {
-                b" DMA pages, in one block"
-            })
-            .say(),
-        // Jamais : un fichier présent est toujours jugé (`boot::plan`).
-        PnvmPlan::Absent => {}
-    }
-}
-
 /// Vérifie le micrologiciel et le PNVM, et compte les pages DMA qu'ils
 /// demandent.
 fn firmware<'a>(file: Option<&'a [u8]>, pnvm: Option<&'a [u8]>) -> Option<Loaded<'a>> {
     let Some(file) = file else {
-        say(b"iwl: no firmware in the boot image\n");
+        journal::say(b"iwl: no firmware in the boot image\n");
         return None;
     };
-    let line = Line::new()
-        .text(b"iwl: firmware file, ")
-        .decimal(file.len() as u64)
-        .text(b" bytes");
     let ucode = match Ucode::parse(file) {
         Ok(ucode) => ucode,
         Err(error) => {
-            line.text(b", refused (")
-                .text(file_why(error))
-                .text(b")")
-                .say();
+            journal::firmware_refused(file.len(), error);
             return None;
         }
     };
     // Le PNVM jugé avec la borne de la part : s'il la ferait passer, lui
     // seul est écarté (relecture de f4da7ed, q4).
     let (plan, pages) = boot::plan(&ucode, pnvm, registry::DMA_PAGES_MAX);
-    say_pnvm(pnvm, plan, ucode.fragmented_pnvm);
-    let pages = pages.unwrap_or(u64::MAX);
-    let line = line
-        .text(b", version ")
-        .decimal(u64::from(ucode.version))
-        .text(b", IML ")
-        .decimal(ucode.iml.len() as u64)
-        .text(b" bytes, sections ")
-        .decimal(ucode.count(Part::Lmac) as u64)
-        .text(b"/")
-        .decimal(ucode.count(Part::Umac) as u64)
-        .text(b"/")
-        .decimal(ucode.count(Part::Paging) as u64);
-    if pages > registry::DMA_PAGES_MAX {
-        // Deux lignes : à la suite de la première, le refus passait les
-        // 120 octets d'une ligne et perdait sa fin (scripts/lignes-iwl.py).
-        line.say();
-        Line::new()
-            .text(b"iwl: firmware needs more than ")
-            .decimal(registry::DMA_PAGES_MAX)
-            .text(b" DMA pages, not loaded")
-            .say();
-        return None;
-    }
-    line.text(b", ").decimal(pages).text(b" DMA pages").say();
+    journal::said_pnvm(pnvm.map(<[u8]>::len), plan, ucode.fragmented_pnvm);
+    let pages = pages.filter(|pages| *pages <= registry::DMA_PAGES_MAX);
+    journal::firmware(file.len(), &ucode, pages);
+    let pages = pages?;
     Some(Loaded {
         ucode,
         pages,
@@ -536,93 +406,11 @@ fn firmware<'a>(file: Option<&'a [u8]>, pnvm: Option<&'a [u8]>) -> Option<Loaded
     })
 }
 
-/// Ajoute `value` en hexadécimal sur huit chiffres, après « 0x ».
-fn hex(line: Line, value: u32) -> Line {
-    hex32(line.text(b"0x"), value)
-}
-
-/// Écrit ce que la carte a dit d'elle.
-fn report(identity: &Identity) {
-    let line = hex(Line::new().text(b"iwl: hw rev "), identity.hw_rev);
-    let line = hex(line.text(b", rf id "), identity.hw_rf_id);
-    let line = hex(line.text(b", crf id "), identity.crf_id);
-    let line = hex(line.text(b", cnv id "), identity.cnv_id);
-    hex(line.text(b", wfpm "), identity.wfpm_id).say();
-    match identity.firmware() {
-        Ok(name) => Line::new()
-            .text(b"iwl: MAC ma, radio gf, firmware ")
-            .text(name.as_bytes())
-            .say(),
-        Err(_) => {
-            let other = hex(Line::new().text(b"iwl: MAC type "), identity.mac_type());
-            hex(other.text(b", radio type "), identity.rf_type())
-                .text(b", not served by this driver")
-                .say();
-        }
-    }
-}
-
-const fn why(error: Error) -> &'static [u8] {
-    match error {
-        Error::Absent => b"registers all ones, no card",
-        Error::Timeout => b"the card did not answer in time",
-        Error::Unsupported => b"unknown companion radio",
-        Error::Clock => b"a wait was refused",
-        Error::Memory => b"the DMA part does not hold the firmware",
-        Error::Firmware => b"the card answered out of bounds",
-        Error::Master => b"its bus mastering not seen stopped",
-        Error::Pnvm => b"no PNVM given for its SKU",
-        Error::PnvmReserve => b"its PNVM larger than the pages reserved",
-        Error::PnvmPieces => b"its PNVM in one block, not in two pieces",
-    }
-}
-
-/// Écrit ce que le micrologiciel a dit en démarrant.
-fn report_alive(alive: &Alive) {
-    let line = if alive.ok() {
-        Line::new().text(b"iwl: firmware ALIVE, LMAC ")
-    } else {
-        hex(
-            Line::new().text(b"iwl: firmware answered status "),
-            u32::from(alive.status),
-        )
-        .text(b", not alive, LMAC ")
-    };
-    line.decimal(u64::from(alive.major))
-        .text(b".")
-        .decimal(u64::from(alive.minor))
-        .text(if alive.iml_done {
-            b", image loader done" as &[u8]
-        } else {
-            b", image loader not seen"
-        })
-        // Où la cause ALIVE a été vue : pour trancher « image loader not
-        // seen » sur la vraie carte (0.38.3).
-        .text(match alive.seen_in {
-            (true, true) => b", via INT+MSI-X" as &[u8],
-            (true, false) => b", via INT",
-            (false, _) => b", via MSI-X",
-        })
-        .say();
-}
-
 /// Rend la carte et le dit ; rend le départ.
 fn give_back(registers: &mut Registers) -> Result<ident::Quiet, Error> {
     let left = ident::leave(registers);
-    said_left(left);
+    journal::said_left(left);
     left
-}
-
-/// Dit ce qu'a donné le départ de la carte : « NOT given back » en
-/// capitales, que le banc cherche.
-fn said_left(left: Result<ident::Quiet, Error>) {
-    match left {
-        Ok(_) => say(b"iwl: card given back (reset, MAC uninitialized)\n"),
-        Err(error) => Line::new()
-            .text(b"iwl: card NOT given back, ")
-            .text(why(error))
-            .say(),
-    }
 }
 
 /// Démarre le micrologiciel jusqu'à ALIVE, puis rend la carte.
@@ -661,28 +449,20 @@ fn choose<'a>(
     // l'adresse (relecture de f4da7ed, q1) ; la partie se choisit sur le
     // SKU entier.
     let (said, masked) = init::said_sku(registers, sku);
-    said_masked(masked);
-    let line = said
-        .iter()
-        .fold(Line::new().text(b"iwl: SKU"), |line, word| {
-            hex(line.text(b" "), *word)
-        });
+    journal::said_masked(masked);
     let file = match plan {
         PnvmPlan::Kept(file, _) => file,
         PnvmPlan::Absent => {
-            line.text(b", no PNVM in the image, J3 not tried").say();
+            journal::chosen(said, Chosen::Absent);
             return Err(());
         }
         // Le refus est déjà dit avec sa raison (q2) : rappelé tel quel.
         PnvmPlan::Refused(error) => {
-            line.text(b", PNVM refused (")
-                .text(pnvm_why(error))
-                .text(b"), J3 not tried")
-                .say();
+            journal::chosen(said, Chosen::Refused(error));
             return Err(());
         }
         PnvmPlan::SetAside(_) => {
-            line.text(b", PNVM set aside, J3 not tried").say();
+            journal::chosen(said, Chosen::SetAside);
             return Err(());
         }
     };
@@ -693,23 +473,11 @@ fn choose<'a>(
     };
     match Pnvm::parse(file, &card) {
         Ok(part) => {
-            let line = match part.version {
-                Some(version) => hex(line.text(b", PNVM version "), version),
-                None => line.text(b", PNVM unversioned"),
-            };
-            line.text(b", ")
-                .decimal(part.chunks().len() as u64)
-                .text(b" pieces, ")
-                .decimal(part.bytes() as u64)
-                .text(b" bytes")
-                .say();
+            journal::chosen(said, Chosen::Part(&part));
             Ok(Some(part))
         }
         Err(error) => {
-            line.text(b", PNVM refused (")
-                .text(pnvm_why(error))
-                .text(b"), J3 not tried")
-                .say();
+            journal::chosen(said, Chosen::Refused(error));
             Err(())
         }
     }
@@ -734,13 +502,10 @@ fn load(
         Ok(alive) => alive,
         // Le départ est déjà tenté ; il reste à le dire.
         Err(failed) => {
-            Line::new()
-                .text(b"iwl: firmware not started, ")
-                .text(why(failed.cause))
-                .say();
+            journal::not_started(failed.cause);
             let settled = match failed.left {
                 Some(left) => {
-                    said_left(left);
+                    journal::said_left(left);
                     part::settle(left, booting.memory, claim)
                 }
                 // Refusé avant de toucher la carte.
@@ -749,7 +514,7 @@ fn load(
             return (Reached::Nothing, settled);
         }
     };
-    report_alive(&alive);
+    journal::report_alive(&alive);
     if !alive.ok() {
         let left = give_back(booting.registers);
         return (Reached::Nothing, part::settle(left, booting.memory, claim));
@@ -760,19 +525,19 @@ fn load(
     };
     match init::run(&mut booting, ucode, &alive, given.as_ref()) {
         Ok(ready) => {
-            report_ready(&ready);
+            journal::report_ready(&ready);
             // Le micrologiciel tourne : la poignée de main de Linux, puis
             // le départ.
             let (shaken, left) = init::stop(booting.registers);
-            said_handshake(shaken);
-            said_left(left);
+            journal::said_handshake(shaken);
+            journal::said_left(left);
             (
                 Reached::Initialized,
                 part::settle(left, booting.memory, claim),
             )
         }
         Err(stopped) => {
-            report_stopped(&stopped);
+            journal::report_stopped(&stopped);
             (
                 Reached::Alive,
                 part::settle(stopped.left, booting.memory, claim),
@@ -787,20 +552,11 @@ fn load(
 fn cut(link: &mut ScreenLink<'_>, endpoint: u64, shown: Shown) -> ! {
     match part::cut(link, shown) {
         Ok(clear) => {
-            Line::new()
-                .text(b"iwl: bus mastering cut by the device manager, DMA part given back, exit ")
-                .decimal(EXIT_LIVE)
-                .say();
+            journal::cut(EXIT_LIVE);
             part::exit(EXIT_LIVE, clear)
         }
         Err((shown, error)) => {
-            let line = Line::new().text(b"iwl: bus mastering NOT cut (");
-            let line = match error {
-                registry::Error::Link(error) => line.text(kernel_why(error)),
-                registry::Error::Refused(_) => line.text(b"refused"),
-                registry::Error::Malformed => line.text(b"answer out of protocol"),
-            };
-            line.text(b"), DMA part kept, serving none").say();
+            journal::not_cut(error);
             park(link.buffer, endpoint, shown)
         }
     }
@@ -827,8 +583,8 @@ fn park(buffer: &mut Buffer, endpoint: u64, _shown: Shown) -> ! {
                 let rested = quartz_rt::rest();
                 if rested != Rested::Slept && !told {
                     told = true;
-                    say(if rested == Rested::Forever {
-                        b"iwl: receive and clock refused, parked without end\n" as &[u8]
+                    journal::say(if rested == Rested::Forever {
+                        b"iwl: receive and clock refused, parked without end\n" as &'static [u8]
                     } else {
                         b"iwl: receive, clock and wait refused, parked yielding\n"
                     });
@@ -850,7 +606,7 @@ fn drive(
     // est tenue pour montrée à une carte qui ne s'est pas arrêtée.
     #[cfg(feature = "essai-depart")]
     if let Some((memory, _)) = memory {
-        say(b"iwl: card at departure NOT confirmed (trial)\n");
+        journal::say(b"iwl: card at departure NOT confirmed (trial)\n");
         return Settled::Live(Shown {
             _memory: memory,
             claim: trial_claim(claim),
@@ -858,7 +614,7 @@ fn drive(
     }
     match ident::identify(&mut registers) {
         Ok(identity) => {
-            report(&identity);
+            journal::report(&identity);
             // La carte est rendue, puis reprise par le démarrage ; aucune
             // adresse de la part ne lui a encore été donnée.
             let _ = give_back(&mut registers);
@@ -870,34 +626,32 @@ fn drive(
                         load(&mut registers, memory, claim, &loaded, &identity);
                     match reached {
                         Reached::Nothing => {
-                            say(b"iwl: firmware NOT loaded (J2 failed), serving none\n");
+                            journal::say(b"iwl: firmware NOT loaded (J2 failed), serving none\n");
                         }
                         Reached::NoPnvm => {
-                            say(
+                            journal::say(
                                 b"iwl: firmware loaded (J2), no PNVM for this card, serving none\n",
                             );
                         }
                         Reached::Alive => {
-                            say(b"iwl: firmware NOT initialized (J3 failed), serving none\n");
+                            journal::say(
+                                b"iwl: firmware NOT initialized (J3 failed), serving none\n",
+                            );
                         }
                         Reached::Initialized => {
-                            say(b"iwl: firmware initialized (J3), serving none\n");
+                            journal::say(b"iwl: firmware initialized (J3), serving none\n");
                         }
                     }
                     settled
                 }
                 _ => {
-                    say(b"iwl: identification only, no firmware loaded, serving none\n");
+                    journal::say(b"iwl: identification only, no firmware loaded, serving none\n");
                     Settled::Clear(Clear::untouched())
                 }
             }
         }
         Err(error) => {
-            Line::new()
-                .text(b"iwl: card not identified, ")
-                .text(why(error))
-                .text(b", serving none")
-                .say();
+            journal::not_identified(error);
             Settled::Clear(Clear::untouched())
         }
     }
@@ -915,263 +669,6 @@ const fn trial_claim(claim: Claim) -> Claim {
     } else {
         claim
     }
-}
-
-/// Dit l'accusé de la poignée de main de l'arrêt.
-fn said_handshake(shaken: bool) {
-    if shaken {
-        say(b"iwl: reset handshake acknowledged\n");
-    } else {
-        say(b"iwl: reset handshake not acknowledged in 200 ms\n");
-    }
-}
-
-/// Ajoute `value` en hexadécimal sur quatre chiffres, sans préfixe.
-fn hex16(line: Line, value: u16) -> Line {
-    let [high, low] = value.to_be_bytes();
-    line.hex(high).hex(low)
-}
-
-/// Ajoute `value` en hexadécimal sur huit chiffres, sans préfixe.
-fn hex32(line: Line, value: u32) -> Line {
-    value
-        .to_be_bytes()
-        .iter()
-        .fold(line, |line, byte| line.hex(*byte))
-}
-
-const fn bound(bound: Bound) -> &'static [u8] {
-    match bound {
-        Bound::Short => b"shorter than a header",
-        Bound::PastBuffer => b"past its buffer",
-        Bound::PastReply => b"past the reply",
-        Bound::ShortPnvm => b"short PNVM status",
-    }
-}
-
-/// Écrit pourquoi l'initialisation s'est arrêtée, avec les valeurs que la
-/// carte a données : registres de cause et tables d'erreur, descripteur,
-/// ou en-tête de trame ; jamais une charge. Pour que le banc suivant
-/// tranche en un essai (0.39.0 : « the card answered out of bounds »
-/// couvrait aussi une faute du micrologiciel, sans dire laquelle).
-fn report_stopped(stopped: &Stopped) {
-    let fault = matches!(stopped.refusal, Some(Refusal::Fault { .. }));
-    Line::new()
-        .text(b"iwl: init stopped at ")
-        .text(step(stopped.step))
-        .text(b", ")
-        .text(if fault {
-            b"the firmware raised a fault" as &[u8]
-        } else {
-            why(stopped.cause)
-        })
-        .say();
-    match stopped.refusal {
-        Some(Refusal::Fault {
-            int,
-            msix,
-            lmac,
-            umac,
-        }) => {
-            let line = hex(Line::new().text(b"iwl: fault causes, CSR_INT "), int);
-            hex(line.text(b", MSI-X "), msix).say();
-            report_error_log(b"LMAC", lmac);
-            report_error_log(b"UMAC", umac);
-        }
-        Some(Refusal::Rbid {
-            index,
-            closed,
-            rbid,
-        }) => {
-            let line = Line::new()
-                .text(b"iwl: refused used entry 0x")
-                .hex(index)
-                .text(b" of 0x")
-                .hex(closed);
-            hex16(line.text(b", rbid 0x"), rbid).say();
-        }
-        Some(Refusal::Frame { bound: why, head }) => {
-            let line = Line::new()
-                .text(b"iwl: refused frame (")
-                .text(bound(why))
-                .text(b"), rbid 0x")
-                .hex(head.buffer);
-            let line = hex(line.text(b", len_n_flags "), head.len_n_flags)
-                .text(b", group 0x")
-                .hex(head.group)
-                .text(b", cmd 0x")
-                .hex(head.cmd);
-            hex16(line.text(b", seq 0x"), head.sequence).say();
-        }
-        None => {}
-    }
-    report_last(&stopped.last);
-    let line = match stopped.pnvm {
-        Some(status) => hex(Line::new().text(b"iwl: PNVM status "), status),
-        None => Line::new().text(b"iwl: PNVM not answered"),
-    };
-    line.text(b", ")
-        .decimal(u64::from(stopped.ignored))
-        .text(b" frames not awaited")
-        .say();
-    // Ce que la carte a pu choisir est passé au filtre de son adresse
-    // (0.39.0, relecture du correctif, n2).
-    said_masked(stopped.masked);
-    if stopped.cause != Error::Absent {
-        said_handshake(stopped.handshake);
-    }
-    said_left(stopped.left);
-}
-
-/// Dit ce que le filtre de l'adresse a effacé, ou qu'il n'a pas pu passer.
-fn said_masked(masked: Option<u8>) {
-    match masked {
-        Some(0) => {}
-        Some(count) => Line::new()
-            .text(b"iwl: ")
-            .decimal(u64::from(count))
-            .text(b" diagnostic fields cleared, they held the card's address")
-            .say(),
-        None => say(b"iwl: diagnostic not checked against the card's address (unread)\n"),
-    }
-}
-
-/// Une table d'erreur du micrologiciel : son code, son adresse, puis ses
-/// huit mots suivants ; ou pourquoi elle n'est pas lue.
-fn report_error_log(name: &[u8], log: Result<ErrorLog, Unread>) {
-    let log = match log {
-        Ok(log) => log,
-        Err(unread) => {
-            let line = Line::new().text(b"iwl: ").text(name).text(b" error table ");
-            let line = match unread {
-                Unread::NoAddress => line.text(b"not given by the ALIVE"),
-                Unread::NotInFile(alive) => {
-                    hex(line, alive).text(b" not read (the file gives none)")
-                }
-                Unread::Elsewhere { file, alive } => {
-                    hex(hex(line, alive).text(b" not read (the file gives "), file).text(b")")
-                }
-                Unread::Misaligned => line.text(b"not read (misaligned)"),
-                Unread::Access => line.text(b"not read (MAC access refused)"),
-            };
-            line.say();
-            return;
-        }
-    };
-    let [valid, id, rest @ ..] = log.words;
-    let line = hex(Line::new().text(b"iwl: ").text(name).text(b" error "), id).text(
-        if log.pnvm_missing() {
-            b" (PNVM data is missing)" as &[u8]
-        } else {
-            b""
-        },
-    );
-    let line = hex(line.text(b", table "), log.address);
-    hex(line.text(b", valid "), valid).say();
-    rest.iter()
-        .fold(
-            Line::new().text(b"iwl: ").text(name).text(b" words"),
-            |words, word| hex(words.text(b" "), *word),
-        )
-        .say();
-}
-
-/// Les en-têtes des dernières trames lues, la plus ancienne d'abord :
-/// groupe/numéro, séquence, `len_n_flags`.
-fn report_last(last: &[Option<Head>]) {
-    let mut line = Line::new().text(b"iwl: last frames");
-    let mut any = false;
-    for head in last.iter().flatten() {
-        line = line
-            .text(if any { b", " as &[u8] } else { b" " })
-            .hex(head.group)
-            .text(b"/")
-            .hex(head.cmd)
-            .text(b" ");
-        line = hex32(hex16(line, head.sequence).text(b" "), head.len_n_flags);
-        any = true;
-    }
-    if !any {
-        line = line.text(b" none");
-    }
-    line.say();
-}
-
-const fn step(step: Step) -> &'static [u8] {
-    match step {
-        Step::Alive => b"ALIVE",
-        Step::Restock => b"restock",
-        Step::Pnvm => b"PNVM",
-        Step::InitConfig => b"INIT_EXTENDED_CFG",
-        Step::NvmAccess => b"NVM_ACCESS_COMPLETE",
-        Step::InitComplete => b"INIT_COMPLETE",
-        Step::NvmInfo => b"NVM_GET_INFO",
-        Step::Address => b"MAC address",
-    }
-}
-
-/// Écrit ce que la carte a dit à son initialisation. L'adresse MAC n'est
-/// jamais écrite entière : ses trois derniers octets sont masqués.
-fn report_ready(ready: &Ready) {
-    match ready.pnvm {
-        Answer::NotAsked => say(b"iwl: PNVM not asked (no SKU)\n"),
-        // L'état n'a pas de sens connu : Linux ne le lit pas
-        // (`iwl_pnvm_complete_fn`), seule la venue de la notification compte.
-        Answer::Answered(status) => {
-            hex(
-                Line::new().text(b"iwl: PNVM given, firmware status "),
-                status,
-            )
-            .say();
-        }
-    }
-    // Passés au filtre de l'adresse avant d'être écrits (relecture, p5).
-    said_masked(ready.masked);
-    let nvm = &ready.nvm;
-    let [v0, v1] = nvm.version.to_be_bytes();
-    Line::new()
-        .text(b"iwl: INIT_COMPLETE, NVM 0x")
-        .hex(v0)
-        .hex(v1)
-        .text(b", ")
-        .decimal(u64::from(nvm.addresses))
-        .text(b" addresses, OTP ")
-        .text(if nvm.empty_otp {
-            b"empty" as &[u8]
-        } else {
-            b"filled"
-        })
-        .text(b", ")
-        .decimal(u64::from(ready.ignored))
-        .text(b" frames not awaited")
-        .say();
-    let flag = |on: bool, text: &'static [u8]| if on { text } else { b"" as &[u8] };
-    let line = Line::new()
-        .text(b"iwl: bands")
-        .text(flag(nvm.band_2ghz(), b" 2.4"))
-        .text(flag(nvm.band_5ghz(), b" 5"))
-        .text(b" GHz,")
-        .text(flag(nvm.ht(), b" 11n"))
-        .text(flag(nvm.vht(), b" 11ac"))
-        .text(flag(nvm.he(), b" 11ax"));
-    let line = hex(line.text(b", tx chains "), nvm.tx_chains);
-    hex(line.text(b", rx chains "), nvm.rx_chains)
-        .text(if nvm.lar {
-            b", LAR on" as &[u8]
-        } else {
-            b", LAR off"
-        })
-        .say();
-    let [a, b, c] = ready.mac.manufacturer();
-    Line::new()
-        .text(b"iwl: MAC address ")
-        .hex(a)
-        .text(b":")
-        .hex(b)
-        .text(b":")
-        .hex(c)
-        .text(b":xx:xx:xx")
-        .say();
 }
 
 // Le point d'entrée que `basalte-sys` appelle doit garder son nom, et le
@@ -1207,7 +704,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let (image, entry_refused) = match Sealed::map_entry(block.entry(FIRMWARE_ENTRY), IMAGE_VA) {
         Ok(image) => (image, false),
         Err(refused) => {
-            entry_refused_line(b"iwl", FIRMWARE_ENTRY.as_bytes(), refused).say();
+            journal::entry_refused(FIRMWARE_ENTRY, refused);
             (None, true)
         }
     };
@@ -1217,7 +714,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let pnvm_image = match Sealed::map_entry(block.entry(PNVM_ENTRY), PNVM_VA) {
         Ok(mapped) => mapped,
         Err(refused) => {
-            entry_refused_line(b"iwl", PNVM_ENTRY.as_bytes(), refused).say();
+            journal::entry_refused(PNVM_ENTRY, refused);
             None
         }
     };
@@ -1256,7 +753,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             Ok(message) if message.info & INFO_NOTIFICATION != 0 => continue,
             Ok(message) => message,
             Err(_) => {
-                say(b"iwl: FAILED receive\n");
+                journal::say(b"iwl: FAILED receive\n");
                 part::exit(EXIT_KERNEL, clear)
             }
         };

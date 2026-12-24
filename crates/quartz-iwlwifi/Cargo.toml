@@ -10,9 +10,11 @@ repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[dependencies]
+quartz-wire.workspace = true
+
 [dev-dependencies]
 quartz-essai.workspace = true
-quartz-wire.workspace = true
 
 [lints]
 workspace = true

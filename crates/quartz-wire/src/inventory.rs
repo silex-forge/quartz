@@ -16,7 +16,9 @@
 //! lecture est cohérente, et le pilote ne retient rien de ses appelants.
 //! Le client vérifie tout ce qu'il reçoit avant d'en rendre une ligne.
 
+use crate::discreet::Bytes;
 use crate::{Call, Words};
+use core::fmt;
 
 /// Étiquette du protocole : « QV », version 1.
 pub const LABEL: u32 = 0x5156_0001;
@@ -78,7 +80,7 @@ impl Section {
 }
 
 /// Une ligne de l'inventaire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Line {
     /// Sa section.
     pub section: Section,
@@ -86,6 +88,17 @@ pub struct Line {
     len: u8,
     /// Rang de la tabulation.
     tab: u8,
+}
+
+impl fmt::Debug for Line {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Line")
+            .field("section", &self.section)
+            .field("bytes", &Bytes(self.bytes.len()))
+            .field("len", &self.len)
+            .field("tab", &self.tab)
+            .finish()
+    }
 }
 
 impl Line {

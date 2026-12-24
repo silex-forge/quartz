@@ -81,15 +81,45 @@ def firmware() -> tuple[str, str]:
 DISK_SERIAL = "NUMERO-9F3A71"
 
 
+# Les seules formes d'une ligne de réseau et d'une ligne EAPOL : longueur,
+# moitié d'adresse, canal, niveau, sécurité ; compteurs et longueur.
+WIFI_LINES = {
+    "wifi: network": re.compile(
+        r"wifi: network \d+: name of (?:\d|[12]\d|3[0-2]) bytes, (?:[0-9a-f]{2}:){3}xx:xx:xx, channel \d{1,3}, "
+        r"(?:-?\d{1,3} dBm|signal unknown), (?:open|wep-or-wpa1|rsn)"),
+    "wifi: eapol": re.compile(
+        r"wifi: eapol (?:in|out) seq \d+ retry [01] (?:info \d+ replay \d+|not a key) len \d+"),
+    "wifi: address": re.compile(
+        r"wifi: address (?:[0-9a-f]{2}:){3}xx:xx:xx, RFE type \d+, crystal [0-9a-f]{2}"),
+}
+
+
+def loose(log: str) -> list[str]:
+    """Les lignes de quartz-wifid sur un réseau, une trame ou une adresse
+    qui portent autre chose que leur forme exacte."""
+    return [line for line in re.findall(r"^(wifi: [^\r\n]*)\r?\n", log, re.M)
+            for start, form in WIFI_LINES.items() if line.startswith(start) and not form.fullmatch(line)]
+
+
 def indiscreet(log: str) -> list[str]:
     """Les lignes des services (`nom: …`, jamais celles du micrologiciel de
     la machine) qui portent une adresse entière ou le numéro de série d'un
     disque (0.39.2) : le journal se lit dans le Terminal."""
     return [line for line in re.findall(r"^[a-z][a-z0-9-]*: [^\r\n]*", log, re.M)
-            if re.search(r"(?i)\b[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}\b", line) or DISK_SERIAL in line]
+            if re.search(r"(?i)\b[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}\b", line) or DISK_SERIAL in line] + loose(log)
 
 
 assert indiscreet("net: address 52:54:00:12:34:56\r\n") and indiscreet(f"nvme: {DISK_SERIAL}\n")
+for shown in ('wifi: network "maison" 02:a1:b2:xx:xx:xx channel 6',
+              "wifi: network 1: name of 6 bytes, 02:a1:b2:xx:xx:xx, channel 6, -40 dBm, rsn maison",
+              "wifi: network 1: name of 6 bytes, 02:a1:b2:c3:xx:xx, channel 6, -40 dBm, rsn",
+              "wifi: eapol in seq 1 retry 0 info 138 replay 1 len 99 0203005f",
+              "wifi: address 02a1b2c3d4e5, RFE type 2, crystal 3f"):
+    assert indiscreet(shown + "\r\n"), shown
+assert not indiscreet("wifi: network 1: name of 32 bytes, 02:a1:b2:xx:xx:xx, channel 149, signal unknown, open\r\n"
+                      "wifi: network 12: name of 0 bytes, 02:a1:b2:xx:xx:xx, channel 6, -40 dBm, wep-or-wpa1\n"
+                      "wifi: eapol out seq 5 retry 1 not a key len 33\n"
+                      "wifi: address 02:a1:b2:xx:xx:xx, RFE type 2, crystal 3f\n")
 assert not indiscreet("net: address 52:54:00:xx:xx:xx\nBdsDxe: 52:54:00:12:34:56\nnvme: at 00:03.0\n")
 
 
@@ -1132,7 +1162,7 @@ def check_intel_departure(esp: pathlib.Path, work: pathlib.Path, kept: bool) -> 
 
 def check_intel_quota_part(esp: pathlib.Path, work: pathlib.Path) -> int:
     """`wifi-intel-quota-part` (manifeste `wifi-intel`, QUARTZ_IWL_LEURRE=1,
-    QUARTZ_IWL_FW=<fichier d'essai>, QUARTZ_IWL_QUOTA=444K) : le quota laisse
+    QUARTZ_IWL_FW=<fichier d'essai>, QUARTZ_IWL_QUOTA=440K ou 444K) : le quota laisse
     projeter le micrologiciel et les registres du leurre, pas la part DMA
     (relecture de la 0.39.0, m2, rejoué à la relecture du correctif, n4).
     Attendu : le refus dit avec la raison du noyau, jamais « DMA pages not
@@ -1157,9 +1187,10 @@ def check_intel_quota_part(esp: pathlib.Path, work: pathlib.Path) -> int:
 def check_intel_quota(esp: pathlib.Path, work: pathlib.Path, decoy: bool) -> int:
     """`wifi-intel-quota` et `wifi-intel-quota-leurre` (manifeste
     `wifi-intel`, image construite avec QUARTZ_IWL_FW=<fichier de
-    scripts/ucode-essai.py> et QUARTZ_IWL_QUOTA=428K ou 432K, les deux
+    scripts/ucode-essai.py> et QUARTZ_IWL_QUOTA=424K ou 428K, les deux
     seuls quotas où le pilote démarre sans pouvoir projeter l'entrée depuis
-    la relecture de f4da7ed (412K et 416K avant le PNVM, 424K et 428K avant la relecture) ; le second aussi avec QUARTZ_IWL_LEURRE=1) : le quota laisse le pilote démarrer, mais pas
+    la 0.39.2 (428K et 432K avant) ; le second aussi avec
+    QUARTZ_IWL_LEURRE=1) : le quota laisse le pilote démarrer, mais pas
     projeter l'entrée du micrologiciel (ses tables de pages manquent).
     Avant la 0.39.0, le pilote disait « no firmware in the boot image » et
     finissait par « init: iwl ended » comme un arrêt normal (constat de
@@ -1253,6 +1284,10 @@ def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
                                        r"(?:radio start|station) failed .*)$")
                 loaded += f" ; {heard.group(1)}"
                 if heard.group(1).startswith("scan"):
+                    # Un réseau entendu a sa ligne, dans sa forme exacte ;
+                    # `close` refuse toute autre (`loose`).
+                    if not heard.group(1).endswith(", 0 networks"):
+                        machine.expect(r"^" + WIFI_LINES["wifi: network"].pattern + r"$", heard.end())
                     machine.expect(r"^wifi: trial over, card switched off$")
         # Le pilote ne rend la carte qu'après avoir laissé la MAC éteinte.
         power = machine.expect(r"^wifi: (MAC was on, switched off)$")

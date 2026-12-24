@@ -45,6 +45,7 @@ use basalte_sys::{
     receive, reply,
 };
 use card::{Card, News};
+use quartz_80211::discreet::Seen;
 use quartz_rt::device::{PAGE, Region, Sealed};
 use quartz_rt::{Buffer, REGISTRY_TIMEOUT_NS, ScreenLink, rights, unanswered};
 use quartz_rtw89::firmware::{self, Image};
@@ -295,7 +296,7 @@ fn open(mut registers: Registers, file: Option<&[u8]>) -> Option<(Card<'_, Regis
         shut(&mut registers, chip);
         return None;
     };
-    journal::firmware(image.version(), image.sections().len());
+    journal::firmware(&image);
     // Le DMA sert dès que le téléchargement commence, réussi ou non.
     let opened = match fwdl::boot(&mut registers, &image) {
         Ok(commands) => {
@@ -381,7 +382,7 @@ fn scan(card: &mut Card<'_, Registers>) -> bool {
     let count = card.found().unwrap_or(0);
     journal::scanned(scanned.is_ok(), count);
     for (rank, network) in (1..).zip(card.networks()) {
-        journal::network(rank, network);
+        journal::network(rank, Seen::of(network));
     }
     if let Err(error) = scanned {
         journal::failed("scan", error);
@@ -637,7 +638,7 @@ fn read_efuse(registers: &mut Registers) -> Option<(efuse::Info, efuse::Tssi)> {
         journal::missed(b"phycap not read", error);
     }
     let tssi = efuse::tssi(&logical, &phycap);
-    journal::efuse(&info);
+    journal::efuse(&info.written());
     Some((info, tssi))
 }
 

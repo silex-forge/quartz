@@ -11,8 +11,8 @@ use basalte_sys::{
 };
 use quartz_rt::block::BlockLink;
 use quartz_rt::device::{PAGE, Region};
-use quartz_rt::{Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, say};
-use quartz_wire::discreet::masked;
+use quartz_rt::{Buffer, Line, REGISTRY_TIMEOUT_NS, Say, ScreenLink, say};
+use quartz_wire::discreet::Masked;
 use quartz_wire::frames::{Client, Error as FrameError, RECEIVE_OFFSET, SEND_OFFSET, WINDOW_BYTES};
 use quartz_wire::registry::{self, Claim, Error, Interrupt, STATUS_DENIED, What};
 
@@ -145,7 +145,7 @@ fn attempt(endpoint: u64, buffer: &mut Buffer) -> Result<(), Lost> {
     let mac = client.mac();
     Line::new()
         .text(b"witness: network card ")
-        .text(&masked(mac))
+        .address(Masked::of(mac))
         .text(if mac == CARD {
             b", the scenario's"
         } else {
@@ -199,7 +199,7 @@ fn attempt(endpoint: u64, buffer: &mut Buffer) -> Result<(), Lost> {
                 if let Some(gateway) = answer(got) {
                     Line::new()
                         .text(b"witness: network ARP answered by ")
-                        .text(&masked(gateway))
+                        .address(Masked::of(gateway))
                         .say();
                     return Ok(());
                 }

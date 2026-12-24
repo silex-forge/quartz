@@ -43,8 +43,8 @@ use basalte_sys::{
 use quartz_fb::Geometry;
 use quartz_hid::Transition;
 use quartz_rt::{
-    Buffer, InputLink, InventoryLink, Line, REGISTRY_TIMEOUT_NS, ScreenLink, say, unanswered,
-    unanswered_line,
+    Buffer, HardwareText, InputLink, InventoryLink, Line, REGISTRY_TIMEOUT_NS, Say, ScreenLink,
+    say, unanswered, unanswered_line,
 };
 use quartz_wire::input::{Client, Error, Event};
 use quartz_wire::registry::{self, Claim, Interrupt, What};
@@ -81,7 +81,7 @@ const HEARTBEAT_NS: u64 = 200_000_000;
 pub const SCREEN_VA: u64 = 344 << 30;
 const PAGE: u64 = 4096;
 
-fn fail(why: &[u8]) -> ! {
+fn fail(why: &'static [u8]) -> ! {
     say(b"witness: FAILED ");
     say(why);
     say(b"\n");
@@ -242,7 +242,7 @@ fn screen(buffer: &mut Buffer) -> Option<Geometry> {
     }
 }
 
-fn trace(source: &[u8], event: Event) {
+fn trace(source: &'static [u8], event: Event) {
     let line = Line::new().text(b"witness: ").text(source);
     match event {
         Event::Key { usage, transition } => line.text(b"key ").hex(usage).text(match transition {
@@ -282,7 +282,7 @@ fn trace(source: &[u8], event: Event) {
 /// celui du service d'inventaire (`name` vide) ou celui d'un pilote, dont
 /// la liste peut changer entre deux lectures (une ligne qui manque finit
 /// la lecture sans faute).
-fn list_inventory(endpoint: u64, name: &[u8]) {
+fn list_inventory(endpoint: u64, name: &'static [u8]) {
     let mut link = InventoryLink { endpoint };
     let Ok(count) = inventory::count(&mut link) else {
         fail(b"inventory count")
@@ -299,9 +299,9 @@ fn list_inventory(endpoint: u64, name: &[u8]) {
             .text(b"inventory ")
             .decimal(line.section as u64)
             .text(b" ")
-            .text(line.label().as_bytes())
+            .hardware(HardwareText::label(&line))
             .text(b" = ")
-            .text(line.value().as_bytes())
+            .hardware(HardwareText::value(&line))
             .say();
     }
     Line::new()

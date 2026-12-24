@@ -73,6 +73,7 @@ version = "0.39.2"
 dependencies = [
  "quartz-80211",
  "quartz-essai",
+ "quartz-wire",
 ]
 
 [[package]]

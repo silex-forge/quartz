@@ -262,7 +262,7 @@ fn nothing_formatted_shows_the_whole_mac_address() {
         }
         assert!(lower.contains("02:1b:2c:xx:xx:xx"), "{text}");
     }
-    assert_eq!(ready.mac.manufacturer(), [0x02, 0x1B, 0x2C]);
+    assert_eq!(&ready.mac.masked().text(), b"02:1b:2c:xx:xx:xx");
 }
 
 // Relecture du correctif (n1, n2, n4).

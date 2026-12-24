@@ -62,7 +62,7 @@ const EXIT_KILLED: u64 = 9;
 const POLLS: u32 = 6000;
 const POLL_NS: u64 = 100_000_000;
 
-fn fail(why: &[u8]) -> ! {
+fn fail(why: &'static [u8]) -> ! {
     say(b"victim: FAILED ");
     say(why);
     say(b"\n");

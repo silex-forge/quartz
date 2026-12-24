@@ -466,7 +466,7 @@ réponses dans les tampons de réception, qu'on lui redonne au fil de l'eau.
   carte peut réécrire (m4).
 - **Le journal** : l'adresse MAC n'y va jamais entière. Elle est tenue
   dans un type opaque (`nvm::MacAddress`, sans `Debug` ni `Display`) : le
-  journal n'en lit que les trois premiers octets (`manufacturer`), et les
+  journal n'en lit que les trois premiers octets (`manufacturer`, `masked` depuis la 0.39.2), et les
   six ne se lisent que par `octets_for_mac_config`, que le service
   n'appelle pas ; le `Debug` de `Ready` est écrit à la main et masque
   l'adresse (essai qui formate tout et la cherche). `scripts/lignes-iwl.py`
@@ -636,17 +636,41 @@ Sur matériel réel, le journal de `quartz-wifid`, que l'utilisateur lit dans
 le Terminal, portait le nom des réseaux et les adresses entières : de quoi
 situer une machine à partir d'une capture. Un nom venant de l'air y arrivait
 aussi. `quartz-netd` écrivait l'adresse entière de sa carte. Désormais :
-longueur du nom, trois premiers octets d'une adresse, rien du contenu d'une
-trame ; un seul module écrit au journal dans chacun des deux services ;
-sorties `Debug` écrites à la main pour toute structure qui tient un secret.
-Contrôlé par des essais sur la carte simulée, par
-`scripts/lignes-wifi.py` et par chaque scénario (journal entier).
+longueur du nom, trois premiers octets d'une adresse ; d'une trame EAPOL,
+séquence, répétition, longueur et, pour une trame de clé, informations de
+clé et compteur de rejeu.
+
+Trois barrières, de la plus forte à la plus faible :
+
+1. **Les types.** `quartz_wire::line::Line`, la ligne de tous les services,
+   n'accepte qu'un texte du programme (`&'static [u8]`), des nombres, une
+   adresse déjà masquée (`Masked`, construite à un seul endroit, qui en a
+   perdu trois octets) et un texte du matériel nommé (`HardwareText` :
+   modèle de disque, signature ACPI, fabricant d'écran, ligne
+   d'inventaire). Un nom ou une trame passés à une ligne ne compilent pas ;
+   deux exemples `compile_fail` le tiennent. `quartz-wifid`, `quartz-netd`
+   et `quartz-iwld` écrivent par un seul module, qui ne reçoit aucun octet.
+2. **Les essais**, joués en CI : les lignes exactes de `wifi: network`,
+   `wifi: eapol` et `wifi: address`, de ce que la carte simulée entend et de
+   son efuse ; le journal entier de chaque scénario.
+3. **`scripts/lignes-wifi.py`** : un nombre peut encore porter un octet, et
+   le script cherche ces écritures. Il lit du texte, pas des types : il
+   peut en manquer.
+
+Les sorties `Debug` des types livrés de `crates/` et de `services/` qui
+tiennent des octets sont écrites à la main, ou figurent dans la liste
+motivée du script (sept : modèle de disque, souris, code de pays, files
+graphiques, fabricant d'écran, signatures ACPI). La première rédaction de
+la 0.39.2 l'affirmait déjà, à tort : la requête de sonde
+(`quartz_rtw89::probe::Frame`), qui porte l'adresse de la carte, dérivait
+`Debug` (relecture de c9dccd8, M1). Aucun service ne l'écrivait.
 
 Limites : les trois premiers octets d'une adresse disent un constructeur ;
 un client du protocole reçoit le réseau complet et doit tenir la même règle
-dans son propre journal ; le balayage de `quartz-wifid` ne se joue pas sous
-QEMU, ses lignes sont jugées par les essais de leurs fonctions de
-composition, pas par un journal de la vraie carte.
+dans son propre journal ; le balayage de `quartz-wifid` ne se joue ni en CI
+ni sans carte prêtée. Le scénario `wifi`, lancé à la main avec la vraie
+carte, exige maintenant la forme exacte de ces lignes ; il n'a pas été
+rejoué pour cette version.
 
 ## Limites
 

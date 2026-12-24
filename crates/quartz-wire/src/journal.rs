@@ -15,6 +15,9 @@
 // Indices bornés par `LINE_MAX` et par les longueurs vérifiées ; pas de
 // panique possible, chaque accès passe par `get`.
 
+use crate::discreet::Bytes;
+use core::fmt;
+
 /// Octets d'une ligne, au plus (`LOG_LINE_MAX` de Basalte).
 pub const LINE_MAX: usize = 120;
 
@@ -22,11 +25,21 @@ pub const LINE_MAX: usize = 120;
 const NAME_MAX: usize = 16;
 
 /// Une ligne en cours d'assemblage.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Journal {
     bytes: [u8; LINE_MAX],
     len: usize,
     continued: bool,
+}
+
+impl fmt::Debug for Journal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Journal")
+            .field("bytes", &Bytes(self.bytes.len()))
+            .field("len", &self.len)
+            .field("continued", &self.continued)
+            .finish()
+    }
 }
 
 impl Default for Journal {

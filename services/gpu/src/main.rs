@@ -63,7 +63,8 @@ use quartz_fb::Damage;
 use quartz_rt::device::{PAGE, Region};
 use quartz_rt::virtio::{Dma, Mmio, Slot, enable, located, reset};
 use quartz_rt::{
-    Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, rights, say, unanswered, unanswered_line,
+    Buffer, HardwareText, Line, REGISTRY_TIMEOUT_NS, Say, ScreenLink, place, rights, say,
+    unanswered, unanswered_line,
 };
 use quartz_virtio::RingMemory;
 use quartz_virtio::features::EVENT_IDX;
@@ -133,7 +134,7 @@ const EXIT_CARD: u64 = 2;
 /// Code de sortie : appel au noyau refusé.
 const EXIT_KERNEL: u64 = 4;
 
-fn fail(why: &[u8], code: u64) -> ! {
+fn fail(why: &'static [u8], code: u64) -> ! {
     say(b"gpu: FAILED ");
     say(why);
     say(b"\n");
@@ -180,7 +181,7 @@ mod wakes {
     mod counted {
         use core::sync::atomic::{AtomicU64, Ordering};
 
-        use quartz_rt::Line;
+        use quartz_rt::{Line, Say};
 
         /// Marque lue dans l'image de démarrage : cette construction n'est
         /// pas livrable.
@@ -752,7 +753,7 @@ fn claim_virtio(link: &mut ScreenLink<'_>) -> Option<(Claim, VirtioLayout)> {
 fn bring_up(link: &mut ScreenLink<'_>, endpoint: u64) -> Option<(Card, u16, bool)> {
     let (claim, layout) = claim_virtio(link)?;
     let address = claim.address;
-    let refuse = |why: &[u8]| {
+    let refuse = |why: &'static [u8]| {
         place(Line::new().text(b"gpu: card at "), address)
             .text(b" refused (")
             .text(why)
@@ -1188,7 +1189,9 @@ fn start(buffer: &mut Buffer, manager: u64, endpoint: u64) -> Option<Driver> {
     if edid {
         match card.run(&[Command::GetEdid { scanout: SCANOUT }], false) {
             Ok(Some(Reply::Edid(Some(read)))) => {
-                line = line.text(b", screen ").text(&read.maker());
+                line = line
+                    .text(b", screen ")
+                    .hardware(HardwareText::maker(read.maker()));
             }
             Ok(_) | Err(Fault::Refused) => line = line.text(b", screen unreadable"),
             Err(Fault::Broken) => fail(b"edid", EXIT_CARD),

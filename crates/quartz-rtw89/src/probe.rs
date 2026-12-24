@@ -18,6 +18,8 @@ use crate::channel::Band;
 use crate::rx::C2h;
 use crate::scan::{CHANNEL_ENTRY, CHANNELS};
 use crate::{Error, h2c};
+use core::fmt;
+use quartz_wire::discreet::Bytes;
 
 /// `H2C_FUNC_PACKET_OFLD` (fw.h:4843), classe `H2C_CL_MAC_FW_OFLD`.
 pub const FUNC_PACKET_OFLD: u8 = 0x1;
@@ -75,10 +77,18 @@ const HT_CAP: [u8; 28] = [
 ];
 
 /// Une requête de sonde.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Frame {
     bytes: [u8; PROBE_MAX],
     len: usize,
+}
+
+impl fmt::Debug for Frame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Frame")
+            .field("bytes", &Bytes(self.len))
+            .finish()
+    }
 }
 
 impl Frame {

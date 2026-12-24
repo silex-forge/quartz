@@ -8,7 +8,7 @@
 
 use core::fmt;
 
-use crate::discreet::{Address, Bytes};
+use crate::discreet::{Bytes, Masked};
 
 /// Longueur la plus grande d'un nom de réseau.
 pub const SSID_MAX: usize = 32;
@@ -130,7 +130,7 @@ pub struct Network {
 impl fmt::Debug for Network {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Network")
-            .field("bssid", &Address(self.bssid))
+            .field("bssid", &Masked::of(self.bssid))
             .field("ssid", &Bytes(self.ssid().len()))
             .field("ssid_len", &self.ssid_len)
             .field("channel", &self.channel)

@@ -4,8 +4,8 @@
 //! `'static`, donc jamais venu de la carte ni du réseau.
 
 use basalte_sys::Error as SysError;
-use quartz_rt::{Line, place, unanswered_line};
-use quartz_wire::discreet::masked;
+use quartz_rt::{Line, Say, place, unanswered_line};
+use quartz_wire::discreet::Masked;
 
 /// Une phrase fixe.
 pub fn say(text: &'static [u8]) {
@@ -34,10 +34,10 @@ pub fn refused(at: u16, why: &'static [u8]) {
 }
 
 /// La carte en service : sa place, la moitié de son adresse, son lien.
-pub fn card(at: u16, mac: [u8; 6], link_up: bool) {
+pub fn card(at: u16, address: Masked, link_up: bool) {
     place(Line::new().text(b"net: virtio-net at "), at)
         .text(b", address ")
-        .text(&masked(mac))
+        .address(address)
         .text(if link_up {
             b", link up" as &[u8]
         } else {

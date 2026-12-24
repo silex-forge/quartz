@@ -35,7 +35,8 @@ use basalte_sys::{
     Error as SysError, handle_close, message_info, process_exit, receive, reply, system_memory,
 };
 use quartz_rt::{
-    Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, say, unanswered, unanswered_line,
+    Buffer, HardwareText, Line, REGISTRY_TIMEOUT_NS, Say, ScreenLink, place, say, unanswered,
+    unanswered_line,
 };
 use quartz_wire::Call;
 use quartz_wire::inventory::{Catalog, LABEL, Section};
@@ -44,7 +45,7 @@ use quartz_wire::registry::{self, FUNCTIONS, Function, TABLES};
 /// Code de sortie : appel au noyau refusé (le superviseur relance).
 const EXIT_KERNEL: u64 = 4;
 
-fn fail(why: &[u8]) -> ! {
+fn fail(why: &'static [u8]) -> ! {
     say(b"inventory: FAILED ");
     say(why);
     say(b"\n");
@@ -119,7 +120,7 @@ struct Silent;
 fn asked<T>(
     answer: Result<T, registry::Error<SysError>>,
     waited_ms: u64,
-    what: &[u8],
+    what: &'static [u8],
 ) -> Result<T, Silent> {
     match answer {
         Ok(value) => Ok(value),
@@ -145,7 +146,7 @@ fn tables(catalog: &mut Catalog, link: &mut ScreenLink<'_>) -> Result<(), Silent
         else {
             break;
         };
-        line = line.text(&signature).text(b" ");
+        line = line.hardware(HardwareText::signature(signature)).text(b" ");
         held = held.saturating_add(1);
         if held == 15 {
             catalog.push(Section::Acpi, b"tables", line.bytes().trim_ascii());

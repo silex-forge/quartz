@@ -25,7 +25,7 @@ use core::fmt;
 
 use quartz_virtio::features::Features;
 use quartz_virtio::{Buffer, Fault, Queue, RingMemory};
-use quartz_wire::discreet::Address;
+use quartz_wire::discreet::Masked;
 
 /// Fonctionnalité : l'adresse de la carte est dans la configuration.
 pub const FEATURE_MAC: u64 = 1 << 5;
@@ -68,7 +68,7 @@ pub struct Config {
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Config")
-            .field("mac", &Address(self.mac))
+            .field("mac", &Masked::of(self.mac))
             .field("link_up", &self.link_up)
             .finish()
     }

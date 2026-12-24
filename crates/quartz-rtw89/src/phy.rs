@@ -31,6 +31,8 @@ use crate::gain::Gains;
 use crate::io::{self, shifted};
 use crate::phy_regs::*;
 use crate::{Error, Host, tables, xtal};
+use core::fmt;
+use quartz_wire::discreet::Bytes;
 
 // --- Accès BB (phy.h) -----------------------------------------------------
 //
@@ -399,11 +401,21 @@ const PAGES_WORDS: usize = RTW89_H2C_RF_PAGE_SIZE * RTW89_H2C_RF_PAGE_NUM;
 /// Les réglages RF que le micrologiciel garde pour changer lui-même de
 /// canal (`struct rtw89_fw_h2c_rf_reg_info`, fw.h:4741) : au plus trois
 /// pages de 500 mots `le32(addr << 20 | data)`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RfPages {
     bytes: [u8; PAGES_BYTES],
     count: usize,
     dropped: u32,
+}
+
+impl fmt::Debug for RfPages {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RfPages")
+            .field("bytes", &Bytes(self.bytes.len()))
+            .field("count", &self.count)
+            .field("dropped", &self.dropped)
+            .finish()
+    }
 }
 
 impl Default for RfPages {
@@ -415,7 +427,7 @@ impl Default for RfPages {
 /// Une commande H2C de pages RF : catégorie `H2C_CAT_OUTSRC`, classe
 /// `H2C_CL_OUTSRC_RF_REG_A`, fonction = numéro de page, sans demande
 /// d'accusé (`rtw89_fw_h2c_rf_reg`, fw.c:8653).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RfH2c<'a> {
     /// Catégorie (`H2C_CAT_OUTSRC`).
     pub cat: u8,
@@ -425,6 +437,17 @@ pub struct RfH2c<'a> {
     pub func: u8,
     /// Les mots de la page, petit-boutistes ; `len` = 4 × mots.
     pub payload: &'a [u8],
+}
+
+impl fmt::Debug for RfH2c<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RfH2c")
+            .field("cat", &self.cat)
+            .field("class", &self.class)
+            .field("func", &self.func)
+            .field("payload", &Bytes(self.payload.len()))
+            .finish()
+    }
 }
 
 impl RfPages {

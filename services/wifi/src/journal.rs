@@ -10,15 +10,14 @@
 
 use crate::card::Counters;
 use basalte_sys::Error as SysError;
-use quartz_80211::discreet;
-use quartz_80211::networks::Network;
+use quartz_80211::discreet::{Eapol, Seen};
 use quartz_80211::sme::Why;
 use quartz_rt::device::EntryRefused;
-use quartz_rt::{Line, entry_refused_line, kernel_why, place, unanswered_line};
+use quartz_rt::{Line, Say, entry_refused_line, kernel_why, place, unanswered_line};
+use quartz_rtw89::firmware::Image;
 use quartz_rtw89::station::Heard;
 use quartz_rtw89::tx::Released;
 use quartz_rtw89::{Chip, Error, efuse, radio};
-use quartz_wire::discreet::masked;
 use quartz_wire::registry::Interrupt;
 
 fn line(text: &'static [u8]) -> Line {
@@ -160,8 +159,8 @@ pub fn powered(chip: Chip) {
 }
 
 /// Le micrologiciel choisi dans son fichier.
-pub fn firmware(version: [u8; 4], sections: usize) {
-    let [a, b, c, d] = version;
+pub fn firmware(image: &Image<'_>) {
+    let [a, b, c, d] = image.version();
     line(b"firmware ")
         .decimal(u64::from(a))
         .text(b".")
@@ -171,20 +170,14 @@ pub fn firmware(version: [u8; 4], sections: usize) {
         .text(b".")
         .decimal(u64::from(d))
         .text(b", ")
-        .decimal(sections as u64)
+        .decimal(image.sections().len() as u64)
         .text(b" sections")
         .say();
 }
 
 /// Ce que l'efuse dit de la carte : la moitié de son adresse seulement.
-pub fn efuse(info: &efuse::Info) {
-    line(b"address ")
-        .text(&masked(info.mac))
-        .text(b", RFE type ")
-        .decimal(u64::from(info.rfe_type))
-        .text(b", crystal ")
-        .hex(info.xtal_cap)
-        .say();
+pub fn efuse(card: &efuse::Written) {
+    card.write(line(b"")).say();
 }
 
 /// L'étape où l'ouverture de la radio a échoué, et le dernier registre lu.
@@ -232,21 +225,16 @@ pub fn scanned(done: bool, networks: usize) {
         .say();
 }
 
-/// Ajoute à `line` ce qu'écrit une fonction de [`discreet`].
-fn with(mut line: Line, write: impl FnOnce(&mut dyn FnMut(&[u8]))) -> Line {
-    write(&mut |piece| line = core::mem::take(&mut line).text(piece));
-    line
-}
-
 /// Un réseau du balayage, au rang `rank` : la longueur de son nom, la
-/// moitié de l'adresse de son point d'accès.
-pub fn network(rank: usize, seen: &Network) {
-    with(line(b""), |mut out| discreet::network(rank, seen, &mut out)).say();
+/// moitié de l'adresse de son point d'accès ([`Seen`]).
+pub fn network(rank: usize, seen: Seen) {
+    seen.write(line(b""), rank).say();
 }
 
-/// Une trame EAPOL, sans rien de secret ([`discreet::eapol`]).
-pub fn eapol(what: &'static [u8], frame: &[u8], eth: &[u8]) {
-    with(line(what), |mut out| discreet::eapol(frame, eth, &mut out)).say();
+/// Une trame EAPOL : séquence, répétition, longueur et, pour une trame de
+/// clé, informations de clé et compteur de rejeu ([`Eapol`]).
+pub fn eapol(what: &'static [u8], frame: Eapol) {
+    frame.write(line(what)).say();
 }
 
 /// Associé, sous ce numéro.

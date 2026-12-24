@@ -1,97 +1,127 @@
 // SPDX-License-Identifier: BSD-3-Clause
-//! Ce qu'un pilote Wi-Fi peut écrire d'un réseau, d'une adresse ou d'une
-//! trame : le journal se lit dans le Terminal, et une sortie `Debug` finit
-//! tôt ou tard au journal (essai sur matériel réel du 2026-12-24).
+//! Ce qu'un pilote Wi-Fi peut écrire d'un réseau ou d'une trame : le
+//! journal se lit dans le Terminal (essai sur matériel réel du
+//! 2026-12-24).
 //!
-//! La règle, pour tous les pilotes : d'un nom, sa **longueur** ; d'une
-//! adresse, ses **trois premiers octets** ; d'une trame ou d'une clé, rien
-//! de son contenu.
-//!
-//! Les lignes se composent en morceaux donnés à une fonction, sans
-//! allocation ni `core::fmt` : les services les ajoutent à leur ligne, les
-//! essais les lisent.
+//! [`Seen`] et [`Eapol`] ne gardent que ce qui peut s'écrire : le module du
+//! journal d'un service les reçoit, jamais le réseau ni la trame. D'un nom,
+//! sa **longueur** ; d'une adresse, ses **trois premiers octets** ; d'une
+//! trame, des compteurs et sa longueur.
 
-pub use quartz_wire::discreet::{Address, Bytes, masked};
+pub use quartz_wire::discreet::{Bytes, Masked};
+use quartz_wire::line::Line;
 
 use crate::networks::{Network, Security};
 
-/// Écrit un nombre en décimal.
-fn decimal(value: u64, out: &mut impl FnMut(&[u8])) {
-    let mut digits = [b'0'; 20];
-    let mut rest = value;
-    let mut first = digits.len();
-    for digit in digits.iter_mut().rev() {
-        *digit = b'0'.saturating_add(u8::try_from(rest % 10).unwrap_or(0));
-        rest /= 10;
-        first = first.saturating_sub(1);
-        if rest == 0 {
-            break;
-        }
-    }
-    out(digits.get(first..).unwrap_or(b"?"));
+/// Ce qui peut s'écrire d'un réseau entendu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    name_len: usize,
+    access_point: Masked,
+    channel: u8,
+    signal: Option<i8>,
+    security: Security,
 }
 
-/// Écrit un réseau vu, au rang `rank` du balayage : longueur de son nom,
-/// moitié de l'adresse de son point d'accès, canal, signal, sécurité.
-pub fn network(rank: usize, network: &Network, out: &mut impl FnMut(&[u8])) {
-    out(b"network ");
-    decimal(rank as u64, out);
-    out(b": name of ");
-    decimal(network.ssid().len() as u64, out);
-    out(b" bytes, ");
-    out(&masked(network.bssid));
-    out(b", channel ");
-    decimal(u64::from(network.channel), out);
-    match network.signal {
-        Some(dbm) => {
-            out(if dbm < 0 { b", -" } else { b", " });
-            decimal(u64::from(dbm.unsigned_abs()), out);
-            out(b" dBm, ");
+impl Seen {
+    /// Ce qui peut s'écrire de `network`.
+    #[must_use]
+    pub fn of(network: &Network) -> Self {
+        Self {
+            name_len: network.ssid().len(),
+            access_point: Masked::of(network.bssid),
+            channel: network.channel,
+            signal: network.signal,
+            security: network.security,
         }
-        None => out(b", signal unknown, "),
     }
-    out(match network.security {
-        Security::Open => b"open",
-        Security::Legacy => b"wep-or-wpa1",
-        Security::Rsn => b"rsn",
-    });
+
+    /// Ajoute à `line` le réseau, au rang `rank` du balayage : `network 1:
+    /// name of 6 bytes, aa:bb:cc:xx:xx:xx, channel 40, -69 dBm, rsn`.
+    #[must_use]
+    pub fn write(&self, line: Line, rank: usize) -> Line {
+        let line = line
+            .text(b"network ")
+            .decimal(rank as u64)
+            .text(b": name of ")
+            .decimal(self.name_len as u64)
+            .text(b" bytes, ")
+            .address(self.access_point)
+            .text(b", channel ")
+            .decimal(u64::from(self.channel));
+        match self.signal {
+            Some(dbm) => line
+                .text(if dbm < 0 { b", -" } else { b", " })
+                .decimal(u64::from(dbm.unsigned_abs()))
+                .text(b" dBm, "),
+            None => line.text(b", signal unknown, "),
+        }
+        .text(match self.security {
+            Security::Open => b"open",
+            Security::Legacy => b"wep-or-wpa1",
+            Security::Rsn => b"rsn",
+        })
+    }
 }
 
 /// Type EAPOL d'une trame de clé.
 const EAPOL_KEY: u8 = 3;
 
-/// Écrit une trame EAPOL (`frame` en 802.11, `eth` la même en Ethernet) :
-/// numéro de séquence, répétition et, pour une trame de **clé** seulement,
-/// informations de clé et compteur de rejeu. Les autres (une réponse
-/// d'identité 802.1X porte un nom d'utilisateur) ne donnent que leur
-/// longueur.
-pub fn eapol(frame: &[u8], eth: &[u8], out: &mut impl FnMut(&[u8])) {
-    let be = |from: usize, len: usize| {
-        eth.get(from..from.saturating_add(len)).map_or(0, |bytes| {
-            bytes
-                .iter()
-                .fold(0_u64, |value, byte| value << 8 | u64::from(*byte))
-        })
-    };
-    let seq = match frame.get(22..24) {
-        Some([low, high]) => u64::from(u16::from_le_bytes([*low, *high]) >> 4),
-        _ => 0,
-    };
-    out(b" seq ");
-    decimal(seq, out);
-    out(b" retry ");
-    decimal(
-        frame.get(1).map_or(0, |flags| u64::from(flags >> 3 & 1)),
-        out,
-    );
-    if eth.get(15) == Some(&EAPOL_KEY) {
-        out(b" info ");
-        decimal(be(19, 2), out);
-        out(b" replay ");
-        decimal(be(23, 8), out);
-    } else {
-        out(b" not a key");
+/// Ce qui peut s'écrire d'une trame EAPOL : numéro de séquence 802.11, bit
+/// de répétition et longueur ; pour une trame de **clé** seulement, les
+/// informations de clé et le compteur de rejeu. Les autres (une réponse
+/// d'identité 802.1X porte un nom d'utilisateur) n'ont pas ces deux-là.
+/// Jamais une adresse, un aléa, un code d'intégrité ni des données de clé.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Eapol {
+    sequence: u16,
+    retry: bool,
+    key: Option<(u16, u64)>,
+    len: usize,
+}
+
+impl Eapol {
+    /// Ce qui peut s'écrire de la trame `frame` (802.11), `eth` la même en
+    /// Ethernet.
+    #[must_use]
+    pub fn of(frame: &[u8], eth: &[u8]) -> Self {
+        let be = |from: usize, len: usize| {
+            eth.get(from..from.saturating_add(len)).map_or(0, |bytes| {
+                bytes
+                    .iter()
+                    .fold(0_u64, |value, byte| value << 8 | u64::from(*byte))
+            })
+        };
+        Self {
+            sequence: match frame.get(22..24) {
+                Some([low, high]) => u16::from_le_bytes([*low, *high]) >> 4,
+                _ => 0,
+            },
+            retry: frame.get(1).is_some_and(|flags| flags >> 3 & 1 != 0),
+            key: (eth.get(15) == Some(&EAPOL_KEY))
+                .then(|| (u16::try_from(be(19, 2)).unwrap_or(0), be(23, 8))),
+            len: eth.len(),
+        }
     }
-    out(b" len ");
-    decimal(eth.len() as u64, out);
+
+    /// Ajoute à `line` ` seq 5 retry 1 info 138 replay 7 len 113`, ou
+    /// ` seq 5 retry 1 not a key len 33`.
+    #[must_use]
+    pub fn write(&self, line: Line) -> Line {
+        let line = line
+            .text(b" seq ")
+            .decimal(u64::from(self.sequence))
+            .text(b" retry ")
+            .decimal(u64::from(self.retry));
+        match self.key {
+            Some((info, replay)) => line
+                .text(b" info ")
+                .decimal(u64::from(info))
+                .text(b" replay ")
+                .decimal(replay),
+            None => line.text(b" not a key"),
+        }
+        .text(b" len ")
+        .decimal(self.len as u64)
+    }
 }

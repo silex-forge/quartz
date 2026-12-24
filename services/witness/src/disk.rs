@@ -13,7 +13,7 @@
 use basalte_sys::{ACCESS_READ, ACCESS_WRITE, memory_create};
 use quartz_rt::block::BlockLink;
 use quartz_rt::device::{PAGE, Region};
-use quartz_rt::{Buffer, Line, say};
+use quartz_rt::{Buffer, Line, Say, say};
 #[cfg(not(feature = "ecriture"))]
 use quartz_wire::block::Link;
 use quartz_wire::block::{self, Client, Error};

@@ -35,7 +35,7 @@
 
 use core::fmt;
 
-use quartz_80211::discreet::Address;
+use quartz_80211::discreet::Masked;
 
 use crate::channel::Band;
 use crate::h2c;
@@ -126,7 +126,7 @@ pub struct Bss {
 impl fmt::Debug for Bss {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Bss")
-            .field("bssid", &Address(self.bssid))
+            .field("bssid", &Masked::of(self.bssid))
             .field("band", &self.band)
             .field("beacon_int", &self.beacon_int)
             .field("dtim_period", &self.dtim_period)
@@ -205,7 +205,7 @@ pub struct Session {
 impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
-            .field("mac", &Address(self.mac))
+            .field("mac", &Masked::of(self.mac))
             .field("bss", &self.bss)
             .field("net_type", &self.net_type)
             .field("aid", &self.aid)

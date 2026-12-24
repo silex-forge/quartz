@@ -6,6 +6,7 @@
 //! ne fait que relier ces pièces aux registres et au temps.
 
 use crate::journal;
+use quartz_80211::discreet::Eapol;
 use quartz_80211::networks::{self, Network, Networks};
 use quartz_80211::sme::{Sme, State, Step, Target, Why};
 use quartz_80211::wlan::{self, AssocRequest, Ccmp, DataHeader, Leave};
@@ -454,7 +455,7 @@ impl<'f, D: Host + Dma> Card<'f, D> {
                 self.counters.sent = self.counters.sent.wrapping_add(1);
                 if eth.get(12..14) == Some(&ETH_P_PAE[..]) {
                     self.counters.sent_eapol = self.counters.sent_eapol.wrapping_add(1);
-                    journal::eapol(b"eapol out", frame, eth);
+                    journal::eapol(b"eapol out", Eapol::of(frame, eth));
                 }
                 if ccmp.is_some() {
                     self.pn = self.pn.wrapping_add(1);
@@ -570,8 +571,7 @@ impl<'f, D: Host + Dma> Card<'f, D> {
                                 self.counters.received_eapol.wrapping_add(1);
                             journal::eapol(
                                 b"eapol in",
-                                frame,
-                                eth.get(..received.len).unwrap_or(&[]),
+                                Eapol::of(frame, eth.get(..received.len).unwrap_or(&[])),
                             );
                         }
                         self.queue.push(eth.get(..received.len).unwrap_or(&[]));

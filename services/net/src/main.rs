@@ -47,6 +47,7 @@ use quartz_virtio::features::EVENT_IDX;
 use quartz_virtio::transport::{NO_VECTOR, Registers, Transport};
 use quartz_virtio_net::{CONFIG_BYTES, Config, MAX_FRAME, Receiver, Transmitter, WANTED};
 use quartz_wire::Call;
+use quartz_wire::discreet::Masked;
 use quartz_wire::frames::{self, Action, RECEIVE_OFFSET, SEND_OFFSET, Sent, Server, WINDOW_BYTES};
 use quartz_wire::registry::{self, Claim, VirtioLayout, What};
 
@@ -493,7 +494,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     })
     .map(|(card, address)| {
         let (mac, link_up) = (card.config.mac(), card.config.link_up());
-        journal::card(address, mac, link_up);
+        journal::card(address, Masked::of(mac), link_up);
         (Server::new(mac, link_up), card)
     });
     let mut window: Option<Window> = None;

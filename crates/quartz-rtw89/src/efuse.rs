@@ -10,7 +10,8 @@
 
 use core::fmt;
 
-use quartz_80211::discreet::Address;
+use quartz_80211::discreet::Masked;
+use quartz_wire::line::Line;
 
 use crate::io::{clear32, set32};
 use crate::regs::{
@@ -49,10 +50,44 @@ pub struct Info {
     pub country: [u8; 2],
 }
 
+/// Ce qui peut s'écrire de l'efuse au journal : la moitié de l'adresse de
+/// la carte, sa façade radio, le réglage de son quartz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Written {
+    address: Masked,
+    rfe_type: u8,
+    crystal: u8,
+}
+
+impl Written {
+    /// Ajoute à `line` `address aa:bb:cc:xx:xx:xx, RFE type 2, crystal 40`.
+    #[must_use]
+    pub fn write(&self, line: Line) -> Line {
+        line.text(b"address ")
+            .address(self.address)
+            .text(b", RFE type ")
+            .decimal(u64::from(self.rfe_type))
+            .text(b", crystal ")
+            .hex(self.crystal)
+    }
+}
+
+impl Info {
+    /// Ce qui peut s'en écrire au journal.
+    #[must_use]
+    pub const fn written(&self) -> Written {
+        Written {
+            address: Masked::of(self.mac),
+            rfe_type: self.rfe_type,
+            crystal: self.xtal_cap,
+        }
+    }
+}
+
 impl fmt::Debug for Info {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Info")
-            .field("mac", &Address(self.mac))
+            .field("mac", &Masked::of(self.mac))
             .field("rfe_type", &self.rfe_type)
             .field("xtal_cap", &self.xtal_cap)
             .field("country", &self.country)

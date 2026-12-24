@@ -1,5 +1,7 @@
 //! Rapports du protocole de démarrage (HID 1.11, annexe B).
 
+use core::fmt;
+
 /// Une touche qui change d'état.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Key {
@@ -25,11 +27,17 @@ const fn is_key(usage: u8) -> bool {
 
 /// Clavier de démarrage : garde les touches tenues et rend les
 /// changements d'un rapport à l'autre.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct Keyboard {
     modifiers: u8,
     /// Touches tenues, sans double ; 0 pour une case vide.
     held: [u8; SLOTS],
+}
+
+impl fmt::Debug for Keyboard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Keyboard").finish_non_exhaustive()
+    }
 }
 
 impl Keyboard {

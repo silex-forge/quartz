@@ -46,6 +46,8 @@ use crate::channel::{Band, Channel};
 use crate::io;
 use crate::phy::{phy_write32_mask, txpwr_write32, write_rf};
 use crate::{Error, Host};
+use core::fmt;
+use quartz_wire::discreet::Bytes;
 
 /// `RTW89_FW_ELEMENT_ID_TXPWR_BYRATE` (fw.h:4468).
 pub const ID_TXPWR_BYRATE: u32 = 9;
@@ -260,11 +262,21 @@ fn elements(file: &[u8], start: usize) -> impl Iterator<Item = Element<'_>> {
 
 /// Une table de puissance du fichier (`struct rtw89_txpwr_conf`) : le
 /// type de façade radio visé, la taille d'une entrée et les entrées.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Conf<'a> {
     rfe_type: u8,
     ent_sz: usize,
     data: &'a [u8],
+}
+
+impl fmt::Debug for Conf<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Conf")
+            .field("rfe_type", &self.rfe_type)
+            .field("ent_sz", &self.ent_sz)
+            .field("data", &Bytes(self.data.len()))
+            .finish()
+    }
 }
 
 impl<'a> Conf<'a> {

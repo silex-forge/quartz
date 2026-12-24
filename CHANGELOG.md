@@ -19,27 +19,45 @@ entières. Aucun pilote ne le fait plus, avec la forme de l'assemblage
 - **`quartz-netd`** : `net: virtio-net at 00:03.0, address
   aa:bb:cc:xx:xx:xx, link up`. **`quartz-iwld`** masquait déjà, ses lignes
   sont inchangées.
-- **Un module `journal.rs`** pour `quartz-wifid` et pour `quartz-netd`,
-  seule sortie de chacun : un texte libre y est `&'static`, donc jamais venu
-  de l'air ni de la carte.
+- **Les types d'abord** (`quartz_wire::line::Line`, `discreet::Masked`) :
+  une ligne du journal, dans tous les services, n'accepte qu'un texte du
+  programme (`&'static [u8]`), des nombres, une adresse masquée et un texte
+  du matériel nommé (`HardwareText`). Des octets reçus ne compilent pas.
+  Une adresse se masque à un seul endroit, qui en perd trois octets.
+- **Un module `journal.rs`** pour `quartz-wifid`, `quartz-netd` et
+  `quartz-iwld`, seule sortie de chacun, qui ne reçoit aucun octet
+  (`discreet::Seen`, `discreet::Eapol`, `efuse::Written`).
 - **Lignes `eapol`** : le journal n'a pas de niveaux de détail, elles
-  restent affichées ; elles ne portent que séquence, répétition,
-  informations de clé, compteur de rejeu et longueur, et seulement la
-  longueur pour une trame qui n'est pas une clé (une réponse d'identité
-  802.1X porte un nom d'utilisateur).
-- **Sorties `Debug`** : toute structure de `crates/` qui tient un nom, une
-  adresse, une trame ou une clé l'écrit à la main, par
-  `quartz_wire::discreet` (`wifi::Bss`, `frames::Server` et `Client`
-  compris : un client qui les écrit ne dit plus rien de sensible).
+  restent affichées. Elles portent le numéro de séquence, le bit de
+  répétition et la longueur ; pour une trame de clé, aussi les informations
+  de clé et le compteur de rejeu ; sinon « not a key » (une réponse
+  d'identité 802.1X porte un nom d'utilisateur, dont ces deux champs
+  pouvaient montrer des octets).
+- **Sorties `Debug`** : tout type livré qui tient des octets (nom, adresse,
+  trame, clé, micrologiciel, touches tenues) l'écrit à la main, ou figure
+  dans une liste d'exceptions motivées. La requête de sonde de la RTL8851B
+  montrait encore l'adresse entière de la carte dans la première rédaction
+  de cette version (relecture de c9dccd8, M1) ; aucun service ne l'écrivait.
 - **Numéros de série** : aucun service n'en lit (le modèle d'un disque NVMe,
   oui ; fabricant, produit et classe d'un périphérique USB).
-- **Essais**, vus rouges sur la 0.39.1 : la carte simulée fait entendre des
-  noms ordinaires et hostiles, et ni les lignes ni aucune sortie `Debug` ne
-  les laissent voir, sous aucune écriture (`quartz_essai::leaks`) ; **chaque
-  scénario** échoue si une ligne d'un service porte une adresse entière ou
-  le numéro de série du disque d'essai ; `scripts/lignes-wifi.py`, dans
-  `check.sh`, refuse un `Debug` dérivé sur une telle structure, une ligne
-  hors de `journal.rs` et la lecture d'un nom ou d'une adresse sans masque.
+- **Essais** : la carte simulée fait entendre des noms ordinaires et
+  hostiles et donne son efuse ; les lignes `wifi: network`, `wifi: eapol` et
+  `wifi: address` sont jugées à l'octet, et une fuite partielle compte
+  (`quartz_essai::leaks` : quatre octets de suite). **Chaque scénario**
+  échoue si une ligne d'un service porte une adresse entière ou le numéro de
+  série du disque d'essai ; le scénario `wifi` (carte prêtée, hors CI, pas
+  rejoué ici) exige la forme exacte de ses lignes. `scripts/lignes-wifi.py`,
+  dans `check.sh`, reste en seconde ligne.
+- **Fenêtres de quota** : le code de `quartz-iwld` a rétréci d'une page ;
+  `wifi-intel-quota` et `wifi-intel-quota-leurre` se jouent à 424K ou 428K
+  (428K ou 432K avant), `wifi-intel-quota-part` à 440K ou 444K (444K ou
+  448K avant). Mesuré ; 420K, 432K, 436K et 448K sortent des fenêtres. Aucun
+  manifeste ne change.
+- **Vus rouges** : sur le code de la 0.39.1, le scénario `reseau` (ligne de
+  `quartz-netd`) et les essais des sorties `Debug` ; les essais des lignes
+  `wifi:` n'y compilent pas, leurs fonctions n'existaient pas. Sur c9dccd8,
+  l'essai de la requête de sonde, celui de la fuite partielle, et
+  `lignes-wifi.py` avec, un à un, les trous de la relecture.
 
 ## 0.39.1 — 2026-12-24 · « Les mutants en cinq tranches »
 

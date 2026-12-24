@@ -31,6 +31,9 @@
 //! vide, plus de 64 sections dans une part, un fichier sans IML, sans
 //! LMAC ou sans UMAC aussi.
 
+use core::fmt;
+use quartz_wire::discreet::Bytes;
+
 /// Signature de l'en-tête (`IWL_TLV_UCODE_MAGIC`, « IWL\n »).
 pub const MAGIC: u32 = 0x0A4C_5749;
 /// Octets de l'en-tête (`struct iwl_tlv_ucode_header` sans les données).
@@ -128,7 +131,7 @@ impl Part {
 
 /// Une section : où la carte la place, et ses octets, pris dans le
 /// fichier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Section<'a> {
     /// Adresse de destination dans la carte.
     pub offset: u32,
@@ -136,8 +139,17 @@ pub struct Section<'a> {
     pub data: &'a [u8],
 }
 
+impl fmt::Debug for Section<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Section")
+            .field("offset", &self.offset)
+            .field("data", &Bytes(self.data.len()))
+            .finish()
+    }
+}
+
 /// Un fichier `.ucode` vérifié.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Ucode<'a> {
     /// Les TLV, en-tête ôté, déjà parcourus sans faute.
     tlvs: &'a [u8],
@@ -161,6 +173,22 @@ pub struct Ucode<'a> {
     /// le PNVM se donne en morceaux, chacun à sa place
     /// (`iwl_pcie_load_payloads_segments`), et non bout à bout.
     pub fragmented_pnvm: bool,
+}
+
+impl fmt::Debug for Ucode<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ucode")
+            .field("tlvs", &Bytes(self.tlvs.len()))
+            .field("version", &self.version)
+            .field("build", &self.build)
+            .field("iml", &Bytes(self.iml.len()))
+            .field("paging_size", &self.paging_size)
+            .field("versions", &Bytes(self.versions.len()))
+            .field("counts", &self.counts)
+            .field("error_tables", &self.error_tables)
+            .field("fragmented_pnvm", &self.fragmented_pnvm)
+            .finish()
+    }
 }
 
 pub(crate) fn le32(bytes: &[u8], at: usize) -> Option<u32> {

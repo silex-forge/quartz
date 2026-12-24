@@ -4,11 +4,12 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use quartz_80211::Band;
-use quartz_80211::discreet;
+use quartz_80211::discreet::{Eapol, Seen};
 use quartz_80211::networks::{Network, Networks, Security};
 use quartz_80211::sme::{Sme, Target};
 use quartz_80211::wlan::{AssocRequest, AssocResponse, AuthResponse, DataHeader, Leave, Left};
 use quartz_essai::leaks;
+use quartz_wire::line::Line;
 
 const BSSID: [u8; 6] = [0x02, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5];
 const STATION: [u8; 6] = [0x06, 0x1A, 0x2B, 0x3C, 0x4D, 0x5E];
@@ -20,7 +21,7 @@ fn names() -> Vec<Vec<u8>> {
     vec![
         b"maison".to_vec(),
         b"\x1b[2J\x1b]0;x\x07".to_vec(),
-        b"a\nwifi: keys installed".to_vec(),
+        b"a\nzqxj: vwkz hjqx".to_vec(),
         vec![0, 1, 2, 0xC3],
         vec![b'%'; 32],
     ]
@@ -41,7 +42,7 @@ fn network(name: &[u8]) -> Network {
 }
 
 fn silent(text: &str, name: &[u8]) {
-    for secret in [name, &BSSID[3..], &STATION[3..]] {
+    for secret in [name, &BSSID[3..], &BSSID, &STATION[3..], &STATION] {
         assert!(!leaks(text.as_bytes(), secret), "{text}");
     }
 }
@@ -115,14 +116,12 @@ fn debug_never_shows_a_name_nor_a_whole_address() {
     }
 }
 
-fn written(write: impl Fn(&mut dyn FnMut(&[u8]))) -> Vec<u8> {
-    let mut line = Vec::new();
-    write(&mut |piece| line.extend_from_slice(piece));
-    line
+fn network_line(seen: &Network) -> Vec<u8> {
+    Seen::of(seen).write(Line::new(), 7).bytes().to_vec()
 }
 
-fn network_line(seen: &Network) -> Vec<u8> {
-    written(|mut out| discreet::network(7, seen, &mut out))
+fn eapol_line(frame: &[u8], eth: &[u8]) -> Vec<u8> {
+    Eapol::of(frame, eth).write(Line::new()).bytes().to_vec()
 }
 
 #[test]
@@ -130,6 +129,7 @@ fn the_line_of_a_network_is_silent_and_printable() {
     for name in names() {
         let line = network_line(&network(&name));
         silent(&String::from_utf8(line.clone()).unwrap(), &name);
+        silent(&format!("{:?}", Seen::of(&network(&name))), &name);
         // Aucun octet de l'air : rien qu'un terminal interprète.
         assert!(line.iter().all(|byte| (0x20..0x7F).contains(byte)));
         let expected = format!(
@@ -180,12 +180,14 @@ fn a_key_frame_gives_its_counters_and_never_its_contents() {
     frame.extend_from_slice(&[0; 20]);
     frame.extend_from_slice(&(5u16 << 4).to_le_bytes());
     let eth = ethernet(&body);
-    let line = written(|mut out| discreet::eapol(&frame, &eth, &mut out));
+    let line = eapol_line(&frame, &eth);
     assert_eq!(
         String::from_utf8(line.clone()).unwrap(),
         format!(" seq 5 retry 1 info 138 replay 7 len {}", eth.len())
     );
     silent(&String::from_utf8(line).unwrap(), &nonce);
+    // Ni `Debug` de ce que le journal reçoit.
+    silent(&format!("{:?}", Eapol::of(&frame, &eth)), &nonce);
 }
 
 #[test]
@@ -194,10 +196,10 @@ fn an_identity_answer_gives_only_its_length() {
     let mut body = vec![2, 0, 0, 13, 2, 1, 0, 13, 1];
     body.extend_from_slice(b"prenom.nom");
     let eth = ethernet(&body);
-    let line = written(|mut out| discreet::eapol(&[0; 24], &eth, &mut out));
+    let line = eapol_line(&[0; 24], &eth);
     assert_eq!(line, b" seq 0 retry 0 not a key len 33");
     // Trames tronquées à toute longueur : jamais de panique.
     for cut in 0..eth.len() {
-        let _ = written(|mut out| discreet::eapol(&eth[..cut], &eth[..cut], &mut out));
+        let _ = eapol_line(&eth[..cut], &eth[..cut]);
     }
 }

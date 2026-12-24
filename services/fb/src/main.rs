@@ -25,7 +25,7 @@ use basalte_sys::{
     receive, reply,
 };
 use quartz_fb::{Geometry, RawFormat, RawMode};
-use quartz_rt::{Buffer, Line, rights, say};
+use quartz_rt::{Buffer, Line, Say, rights, say};
 use quartz_wire::screen::{self, Mode, Offer, Served};
 use quartz_wire::{Call, Words};
 
@@ -39,7 +39,7 @@ const BASALTE_BGR: u32 = 1;
 /// Code de sortie : appel au noyau refusé (le superviseur relance).
 const EXIT_KERNEL: u64 = 4;
 
-fn fail(why: &[u8]) -> ! {
+fn fail(why: &'static [u8]) -> ! {
     say(b"fb: FAILED ");
     say(why);
     say(b"\n");

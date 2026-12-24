@@ -156,6 +156,9 @@ dependencies = [
 [[package]]
 name = "quartz-iwlwifi"
 version = "0.39.2"
+dependencies = [
+ "quartz-wire",
+]
 
 [[package]]
 name = "quartz-netd"
@@ -235,6 +238,7 @@ name = "quartz-rtw89"
 version = "0.39.2"
 dependencies = [
  "quartz-80211",
+ "quartz-wire",
 ]
 
 [[package]]

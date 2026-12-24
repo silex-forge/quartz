@@ -41,7 +41,7 @@ use basalte_sys::{
 };
 use quartz_pci::{Address, Bar, BarKind, ConfigAccess, Function, inspect, scan};
 use quartz_rt::device::{Config, Functions, PAGE, Sealed, Tables, attach, device, ecam};
-use quartz_rt::{Buffer, Line, entry_refused_line, kernel_why, place, rights, say};
+use quartz_rt::{Buffer, Line, Say, entry_refused_line, kernel_why, place, rights, say};
 use quartz_virtio::transport::locate;
 use quartz_wire::chips::{self, Chips};
 use quartz_wire::registry::{
@@ -76,7 +76,7 @@ const CHIPS_VA: u64 = 347 << 30;
 /// Code de sortie : appel au noyau refusé (le superviseur relance).
 const EXIT_KERNEL: u64 = 4;
 
-fn fail(why: &[u8]) -> ! {
+fn fail(why: &'static [u8]) -> ! {
     say(b"devmgr: FAILED ");
     say(why);
     say(b"\n");
@@ -226,7 +226,7 @@ fn lend(roots: &Roots, device: &mut Device, rank: usize, lent: u64, held: u64) -
 
 /// Dit au journal une mémoire prêtée par un pilote :
 /// `devmgr: 00:03.0 lent memory of 1000 pages pinned and attached`.
-fn lent_line(address: u16, pages: u64, outcome: &[u8]) {
+fn lent_line(address: u16, pages: u64, outcome: &'static [u8]) {
     place(Line::new().text(b"devmgr: "), address)
         .text(b" lent memory of ")
         .decimal(pages)
@@ -237,7 +237,7 @@ fn lent_line(address: u16, pages: u64, outcome: &[u8]) {
 
 /// Dit au journal la mémoire DMA ouverte (ou refusée) à une fonction :
 /// `devmgr: 02:00.0 DMA of 256 pages attached`.
-fn dma_line(address: u16, pages: u64, outcome: &[u8]) {
+fn dma_line(address: u16, pages: u64, outcome: &'static [u8]) {
     place(Line::new().text(b"devmgr: "), address)
         .text(b" DMA of ")
         .decimal(pages)
@@ -333,7 +333,7 @@ fn bring_up(
     address: u16,
     previous: Option<Device>,
 ) -> Option<(Device, Interrupt, Option<VirtioLayout>)> {
-    let refuse = |why: &[u8]| {
+    let refuse = |why: &'static [u8]| {
         place(Line::new().text(b"devmgr: "), address)
             .text(b" refused (")
             .text(why)
@@ -514,7 +514,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let Some(block) = buffer.start_block() else {
         fail(b"start block")
     };
-    let handle = |cap, why: &[u8]| match block.handle(cap) {
+    let handle = |cap, why: &'static [u8]| match block.handle(cap) {
         Some(handle) => u64::from(handle),
         None => fail(why),
     };

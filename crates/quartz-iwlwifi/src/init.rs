@@ -389,12 +389,11 @@ pub struct Ready {
 /// L'adresse MAC masquée : ses trois derniers octets ne sont jamais écrits.
 impl fmt::Debug for Ready {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let [a, b, c] = self.mac.manufacturer();
         formatter
             .debug_struct("Ready")
             .field("pnvm", &self.pnvm)
             .field("nvm", &self.nvm)
-            .field("mac", &format_args!("{a:02x}:{b:02x}:{c:02x}:xx:xx:xx"))
+            .field("mac", &self.mac.masked())
             .field("ignored", &self.ignored)
             .field("masked", &self.masked)
             .finish()

@@ -49,7 +49,7 @@ tranche 3 570 1080
 # plus du plafond de la CI (756 s) d'après ce run ; registre.rs part dans
 # la tranche 8.
 tranche 4 570 1080
-4 quartz-wire lib doc blocs delay ecran entrees gpu inventaire journal puce trames wifi
+4 quartz-wire lib doc blocs delay ecran entrees gpu inventaire journal ligne puce trames wifi
 4 quartz-pci
 4 quartz-usb
 4 quartz-hid
@@ -96,7 +96,7 @@ tranche 8 570 1080
 # CI de d3cdda9 : 174 s. Rejoint par trois fichiers de rtw89 sortis de la
 # tranche 3 (0.38.1).
 tranche 9 570 1080
-9 quartz-iwlwifi lib doc boot hcmd ident ucode
+9 quartz-iwlwifi lib doc boot hcmd ident journal ucode
 9 quartz-rtw89 rfk_channel rfk mac_init
 
 # Les essais de J3 (0.39.0, tests/init.rs) à part : chacun démarre la carte

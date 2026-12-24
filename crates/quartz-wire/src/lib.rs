@@ -54,6 +54,7 @@ pub mod gpu;
 pub mod input;
 pub mod inventory;
 pub mod journal;
+pub mod line;
 pub mod registry;
 pub mod screen;
 pub mod wifi;

@@ -15,6 +15,8 @@
 
 use core::fmt;
 
+use quartz_wire::discreet::Bytes;
+
 /// File des commandes (`IWL_MVM_DQA_CMD_QUEUE`).
 pub const CMD_QUEUE: u8 = 0;
 /// Tampons d'un TFD au plus (`IWL_TFH_NUM_TBS`).
@@ -185,7 +187,7 @@ impl fmt::Debug for Packet<'_> {
             .field("cmd", &self.cmd)
             .field("group", &self.group)
             .field("sequence", &self.sequence)
-            .field("payload", &format_args!("<{} bytes>", self.payload.len()))
+            .field("payload", &Bytes(self.payload.len()))
             .finish()
     }
 }

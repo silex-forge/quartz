@@ -11,6 +11,9 @@
 //! à partir de l'octet 32 de l'élément (`u.reg2.regs`, après `idx` et
 //! `rsvd[7]`). Rien n'est copié : [`Pairs`] lit le fichier en place.
 
+use core::fmt;
+use quartz_wire::discreet::Bytes;
+
 /// `RTW89_FW_ELEMENT_ALIGN` (fw.h:4456).
 pub const RTW89_FW_ELEMENT_ALIGN: usize = 0x10;
 /// `RTW89_FW_ELEMENT_ID_BB_REG` (fw.h:4461).
@@ -57,9 +60,17 @@ impl Iterator for Pairs<'_> {
 }
 
 /// Une table reg2 trouvée dans le fichier.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Reg2<'a> {
     body: &'a [u8],
+}
+
+impl fmt::Debug for Reg2<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reg2")
+            .field("body", &Bytes(self.body.len()))
+            .finish()
+    }
 }
 
 impl<'a> Reg2<'a> {
@@ -85,7 +96,7 @@ impl<'a> Reg2<'a> {
 }
 
 /// Un élément du fichier, lu en place.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(crate) struct Element<'a> {
     /// `hdr->id`.
     pub id: u32,
@@ -94,6 +105,16 @@ pub(crate) struct Element<'a> {
     /// L'union qui suit la partie fixe de l'en-tête (octet 24), avec le
     /// corps : `size + 8` octets.
     pub body: &'a [u8],
+}
+
+impl fmt::Debug for Element<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Element")
+            .field("id", &self.id)
+            .field("aid", &self.aid)
+            .field("body", &Bytes(self.body.len()))
+            .finish()
+    }
 }
 
 /// Les éléments à partir de `start`, dans l'ordre de

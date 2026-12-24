@@ -367,7 +367,7 @@ fn the_number_of_networks_found_is_bounded() {
 #[test]
 fn debug_of_a_network_or_a_card_shows_neither_name_nor_address() {
     let bssid = [0x02, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5];
-    for name in [&b"maison"[..], b"\x1b[2J", b"a\nwifi: x"] {
+    for name in [&b"maison"[..], b"\x1b[2J", b"a\nzqxj: vw"] {
         let mut ssid = [0; 32];
         ssid[..name.len()].copy_from_slice(name);
         let bss = Bss {

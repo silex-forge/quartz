@@ -13,6 +13,8 @@
 //! toujours des tranches du fichier.
 
 use crate::Error;
+use core::fmt;
+use quartz_wire::discreet::Bytes;
 
 /// Octets d'une section envoyés par paquet (`FWDL_SECTION_PER_PKT_LEN`).
 pub const PART_SIZE: usize = 2020;
@@ -136,13 +138,24 @@ pub struct Section {
 
 /// Une entrée analysée : en-tête et sections, au format d'en-tête 0
 /// (celui du RTL8851B).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Image<'a> {
     bytes: &'a [u8],
     /// Octets de l'en-tête envoyés à la puce (en-tête dynamique exclu).
     sent_header: usize,
     sections: [Section; MAX_SECTIONS],
     count: usize,
+}
+
+impl fmt::Debug for Image<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Image")
+            .field("bytes", &Bytes(self.bytes.len()))
+            .field("sent_header", &self.sent_header)
+            .field("sections", &self.sections)
+            .field("count", &self.count)
+            .finish()
+    }
 }
 
 impl<'a> Image<'a> {

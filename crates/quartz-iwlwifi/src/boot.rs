@@ -37,6 +37,10 @@
 //! plus) ; aucun micrologiciel de débogage, aucun PNVM (jalon J3) ; tout
 //! échec rend la carte ([`crate::ident::leave`]).
 
+use core::fmt;
+
+use quartz_wire::discreet::Bytes;
+
 use crate::csr::{
     AUTO_FUNC_BOOT_ENA, CSR_CTXT_INFO_ADDR, CSR_CTXT_INFO_BOOT_CTRL, CSR_DBG_HPET_MEM_REG,
     CSR_FH_INT_STATUS, CSR_GIO_CHICKEN_BITS, CSR_GIO_REG, CSR_HW_IF_CONFIG_REG, CSR_IML_DATA_ADDR,
@@ -261,7 +265,7 @@ impl Layout {
 
 /// Ce que devient le PNVM de l'image, jugé avant la réclamation de la
 /// carte (relecture de f4da7ed, q2 et q4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PnvmPlan<'a> {
     /// Aucun PNVM dans l'image.
     Absent,
@@ -273,6 +277,21 @@ pub enum PnvmPlan<'a> {
     SetAside(usize),
     /// Gardé : le fichier, et les pages réservées à sa plus grande partie.
     Kept(&'a [u8], usize),
+}
+
+impl fmt::Debug for PnvmPlan<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Absent => f.write_str("Absent"),
+            Self::Refused(error) => f.debug_tuple("Refused").field(error).finish(),
+            Self::SetAside(pages) => f.debug_tuple("SetAside").field(pages).finish(),
+            Self::Kept(file, pages) => f
+                .debug_tuple("Kept")
+                .field(&Bytes(file.len()))
+                .field(pages)
+                .finish(),
+        }
+    }
 }
 
 impl<'a> PnvmPlan<'a> {

@@ -12,6 +12,7 @@ publish.workspace = true
 
 [dependencies]
 quartz-80211.workspace = true
+quartz-wire.workspace = true
 
 [dev-dependencies]
 quartz-essai.workspace = true

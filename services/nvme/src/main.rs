@@ -42,7 +42,8 @@ use quartz_nvme::{Controller, Error, Host, Info, PAGE_DATA, PAGES};
 use quartz_rt::block::{Disk, Piece, Windows, copy, pieces};
 use quartz_rt::device::{PAGE, Region};
 use quartz_rt::{
-    Buffer, Line, REGISTRY_TIMEOUT_NS, ScreenLink, place, say, unanswered, unanswered_line,
+    Buffer, HardwareText, Line, REGISTRY_TIMEOUT_NS, Say, ScreenLink, place, say, unanswered,
+    unanswered_line,
 };
 use quartz_wire::Call;
 use quartz_wire::block::{self, Geometry, Server, Span};
@@ -69,14 +70,14 @@ const EXIT_CONTROLLER: u64 = 2;
 /// Code de sortie : appel au noyau refusé.
 const EXIT_KERNEL: u64 = 4;
 
-fn fail(why: &[u8], code: u64) -> ! {
+fn fail(why: &'static [u8], code: u64) -> ! {
     say(b"nvme: FAILED ");
     say(why);
     say(b"\n");
     process_exit(code)
 }
 
-fn kernel<T>(result: Result<T, SysError>, why: &[u8]) -> T {
+fn kernel<T>(result: Result<T, SysError>, why: &'static [u8]) -> T {
     match result {
         Ok(value) => value,
         Err(_) => fail(why, EXIT_KERNEL),
@@ -245,7 +246,7 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Nvme, u16)> {
         }
     };
     let address = claim.address;
-    let refuse = |why: &[u8]| {
+    let refuse = |why: &'static [u8]| {
         place(Line::new().text(b"nvme: controller at "), address)
             .text(b" refused (")
             .text(why)
@@ -299,16 +300,6 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Nvme, u16)> {
     }
 }
 
-/// Le modèle annoncé, sans les espaces qui le complètent.
-fn model(info: &Info) -> &[u8] {
-    let len = info
-        .model
-        .iter()
-        .rposition(|byte| *byte != b' ')
-        .map_or(0, |last| last.saturating_add(1));
-    info.model.get(..len).unwrap_or(b"")
-}
-
 /// Taille du disque en mébioctets.
 fn mebibytes(info: &Info) -> u64 {
     info.blocks.saturating_mul(u64::from(info.block_bytes)) >> 20
@@ -322,7 +313,7 @@ fn describe(nvme: &mut Nvme, address: u16) {
     let info = nvme.info;
     place(Line::new().text(b"nvme: controller at "), address)
         .text(b", ")
-        .text(model(&info))
+        .hardware(HardwareText::model(&info.model))
         .say();
     Line::new()
         .text(b"nvme: ")
@@ -478,7 +469,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             return None;
         };
         let value = Line::new()
-            .text(model(&info))
+            .hardware(HardwareText::model(&info.model))
             .text(b", ")
             .decimal(mebibytes(&info))
             .text(b" MiB, ")

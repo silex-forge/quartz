@@ -83,14 +83,14 @@ impl Port for Ports {
     }
 }
 
-fn fail(why: &[u8], code: u64) -> ! {
+fn fail(why: &'static [u8], code: u64) -> ! {
     say(b"ps2: FAILED ");
     say(why);
     say(b"\n");
     process_exit(code)
 }
 
-fn kernel<T>(result: Result<T, SysError>, why: &[u8]) -> T {
+fn kernel<T>(result: Result<T, SysError>, why: &'static [u8]) -> T {
     match result {
         Ok(value) => value,
         Err(_) => fail(why, EXIT_KERNEL),

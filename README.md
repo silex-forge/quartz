@@ -352,8 +352,8 @@ python3 -I scripts/essai-pilotes.py target/essai/wifi-intel/esp target/essai/wif
 # sans carte, il s'arrête proprement (code 0) ; avec le leurre
 # (QUARTZ_IWL_LEURRE=1, variante wifi-intel-quota-leurre), il laisse la
 # carte intacte et sort avec le code 4.
-# 428K et 432K sont les seuls quotas où le pilote démarre sans projeter
-# l'entrée (depuis la relecture de f4da7ed) ; à 444K avec le leurre
+# 424K et 428K sont les seuls quotas où le pilote démarre sans projeter
+# l'entrée (depuis la 0.39.2) ; à 440K ou 444K avec le leurre
 # (wifi-intel-quota-part), la part DMA est refusée et dite avec sa raison.
 QUARTZ_IWL_QUOTA=428K QUARTZ_IWL_FW=target/essai/ucode-essai.ucode scripts/services.sh wifi-intel
 python3 -I scripts/essai-pilotes.py target/essai/wifi-intel/esp target/essai/wifi-intel/travail wifi-intel-quota

@@ -9,22 +9,22 @@
 
 use crate::csr::{CSR_MAC_ADDR0_OTP, CSR_MAC_ADDR0_STRAP, CSR_MAC_ADDR1_OTP, CSR_MAC_ADDR1_STRAP};
 use crate::{Error, Host};
+use quartz_wire::discreet::Masked;
 
 /// Une adresse MAC, opaque : ni `Debug` ni `Display`, pour qu'aucun
 /// formatage ne l'écrive entière par mégarde. Seuls ses trois premiers
 /// octets (le fabricant) se lisent pour le journal
-/// ([`MacAddress::manufacturer`]) ; les six ne se lisent que par
+/// ([`MacAddress::masked`]) ; les six ne se lisent que par
 /// [`MacAddress::octets_for_mac_config`], réservé à la configuration de
 /// la MAC de la carte.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MacAddress([u8; 6]);
 
 impl MacAddress {
-    /// Les trois premiers octets (OUI), les seuls que le journal voit.
+    /// Ce que le journal en voit : ses trois premiers octets.
     #[must_use]
-    pub const fn manufacturer(&self) -> [u8; 3] {
-        let [a, b, c, ..] = self.0;
-        [a, b, c]
+    pub const fn masked(&self) -> Masked {
+        Masked::of(self.0)
     }
 
     /// Les six octets, pour configurer la MAC de la carte et rien d'autre :

@@ -55,7 +55,7 @@
 
 use core::fmt;
 
-use crate::discreet::Address;
+use crate::discreet::Masked;
 
 use crate::{Call, Words};
 
@@ -225,7 +225,7 @@ pub struct Server {
 impl fmt::Debug for Server {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Server")
-            .field("mac", &Address(self.mac))
+            .field("mac", &Masked::of(self.mac))
             .field("link_up", &self.link_up)
             .field("wifi", &self.wifi)
             .field("owner", &self.owner)
@@ -461,7 +461,7 @@ pub struct Client {
 impl fmt::Debug for Client {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Client")
-            .field("mac", &Address(self.mac))
+            .field("mac", &Masked::of(self.mac))
             .field("link_up", &self.link_up)
             .field("wifi", &self.wifi)
             .field("attached", &self.attached)

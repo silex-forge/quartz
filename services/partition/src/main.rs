@@ -37,7 +37,7 @@ use gres_gpt::{
 };
 use quartz_rt::block::{BlockLink, DRIVER_TIMEOUT_NS, Disk, Upstream, Windows, copy, pieces};
 use quartz_rt::device::{PAGE, Region};
-use quartz_rt::{Buffer, Line, say};
+use quartz_rt::{Buffer, Line, Say, say};
 use quartz_wire::Call;
 use quartz_wire::block::{self, Geometry, Server, Span};
 
@@ -67,7 +67,7 @@ const WINDOWS_VA: u64 = 373 << 30;
 /// Code de sortie : appel au noyau refusé.
 const EXIT_KERNEL: u64 = 4;
 
-fn fail(why: &[u8]) -> ! {
+fn fail(why: &'static [u8]) -> ! {
     say(b"partition: FAILED ");
     say(why);
     say(b"\n");

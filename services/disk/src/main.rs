@@ -31,7 +31,7 @@ use basalte_sys::{
 };
 use quartz_rt::block::{DRIVER_TIMEOUT_NS, Disk, Upstream, Windows, copy, pieces};
 use quartz_rt::device::{PAGE, Region};
-use quartz_rt::{Buffer, Line, say};
+use quartz_rt::{Buffer, Line, Say, say};
 use quartz_wire::block::{self, CLIENTS, Geometry, Server, Span};
 use quartz_wire::inventory::{self, Catalog};
 use quartz_wire::{Call, Words};
@@ -46,7 +46,7 @@ const WINDOWS_VA: u64 = 369 << 30;
 /// Code de sortie : appel au noyau refusé.
 const EXIT_KERNEL: u64 = 4;
 
-fn fail(why: &[u8]) -> ! {
+fn fail(why: &'static [u8]) -> ! {
     say(b"disk: FAILED ");
     say(why);
     say(b"\n");
