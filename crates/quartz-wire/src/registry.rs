@@ -692,13 +692,23 @@ impl Registry {
                     {
                         refuse(STATUS_NONE)
                     }
-                    Some((slot, entry)) => Action::Take {
-                        slot,
-                        address: entry.function.address,
-                        what,
-                        first: entry.first,
-                        pages: entry.pages,
-                    },
+                    Some((slot, entry)) => {
+                        // La fenêtre ne se prend qu'une fois par
+                        // réclamation : une seule poignée en dérive des
+                        // blobs.
+                        if what == What::HostWindow
+                            && let Some(Some(kept)) = self.entries.get_mut(slot)
+                        {
+                            kept.window = 0;
+                        }
+                        Action::Take {
+                            slot,
+                            address: entry.function.address,
+                            what,
+                            first: entry.first,
+                            pages: entry.pages,
+                        }
+                    }
                 }
             }
             [OP_VIRTIO, address, part, 0] => {

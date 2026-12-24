@@ -263,3 +263,41 @@ fn a_driver_keeps_nothing_of_a_window_that_is_not_of_the_protocol() {
         assert_eq!(take_window(&mut link, &CLAIM), Err(Error::Refused(refusal)));
     }
 }
+
+#[test]
+fn the_window_is_taken_once_per_claim() {
+    let mut registry = machine();
+    claim(&mut registry, SCREEN, DISPLAY);
+    registry.claimed(0, Interrupt::MsiX, 0x4000);
+    assert!(registry.window(0, MIB256));
+    assert!(matches!(
+        take_of(&mut registry, SCREEN, 0x0018),
+        Action::Take { .. }
+    ));
+    // Une seconde poignée sur la même fenêtre ne se prend pas : celle du
+    // pilote est la seule dont des blobs sont dérivés.
+    assert_eq!(
+        take_of(&mut registry, SCREEN, 0x0018),
+        Action::Reply(status(STATUS_NONE))
+    );
+    // Les registres, eux, se reprennent comme avant.
+    for _ in 0..2 {
+        assert!(matches!(
+            registry.decide(&call(SCREEN, [OP_TAKE, 0x0018, What::Registers as u64, 0])),
+            Action::Take { .. }
+        ));
+    }
+    // Un pilote relancé réclame de nouveau : la fenêtre, annoncée de
+    // nouveau, se prend une fois.
+    claim(&mut registry, SCREEN, DISPLAY);
+    registry.claimed(0, Interrupt::MsiX, 0x4000);
+    assert!(registry.window(0, MIB256));
+    assert!(matches!(
+        take_of(&mut registry, SCREEN, 0x0018),
+        Action::Take { .. }
+    ));
+    assert_eq!(
+        take_of(&mut registry, SCREEN, 0x0018),
+        Action::Reply(status(STATUS_NONE))
+    );
+}

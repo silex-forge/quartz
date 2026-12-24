@@ -14,7 +14,8 @@ use quartz_banc::pci::Sim;
 use quartz_essai::{XorShift, campaign};
 use quartz_pci::inspect;
 use quartz_virtio::transport::{
-    MAX_SHARED, Shared, SharedError, SharedRegions, locate, locate_shared,
+    MAX_SHARED, Shared, SharedError, SharedRegions, locate, locate_shared, memory_bases,
+    window_clear, window_clear_of,
 };
 
 /// Corps d'une capacité virtio ordinaire (après l'identifiant et le lien).
@@ -428,4 +429,140 @@ fn hostile_capabilities_never_give_a_region_outside_its_bar() {
             }
         }
     });
+}
+
+#[test]
+fn bar_bases_are_read_without_writing_anything() {
+    // Emplacements 0x10 à 0x24 : mémoire 32 bits, ports, mémoire 64 bits
+    // (deux emplacements), vide, mémoire 32 bits préchargeable.
+    let registers = [
+        0xFEB0_0000_u32,
+        0x0000_C001,
+        0x0000_000C,
+        0x0000_0008,
+        0,
+        0xE000_0008,
+    ];
+    let mut asked = Vec::new();
+    let bases = memory_bases(
+        |offset| {
+            asked.push(offset);
+            registers[usize::from(offset - 0x10) / 4]
+        },
+        6,
+    );
+    assert_eq!(
+        bases,
+        [
+            Some(0xFEB0_0000),
+            None,
+            Some(0x8_0000_0000),
+            None,
+            None,
+            Some(0xE000_0000)
+        ]
+    );
+    // Chaque registre lu une fois, dans l'ordre, et rien d'autre.
+    assert_eq!(asked, [0x10, 0x14, 0x18, 0x1C, 0x20, 0x24]);
+    // Un pont n'a que deux BAR : les registres suivants ne sont pas lus.
+    let mut asked = Vec::new();
+    let bases = memory_bases(
+        |offset| {
+            asked.push(offset);
+            0xC000_0000
+        },
+        2,
+    );
+    assert_eq!(asked, [0x10, 0x14]);
+    assert_eq!(bases[..2], [Some(0xC000_0000), Some(0xC000_0000)]);
+    assert_eq!(bases[2..], [None; 4]);
+    // Un BAR de 64 bits au dernier emplacement : sa moitié haute n'existe
+    // pas, rien n'est lu au-delà.
+    let mut asked = Vec::new();
+    let bases = memory_bases(
+        |offset| {
+            asked.push(offset);
+            if offset == 0x24 { 0xD000_0004 } else { 0 }
+        },
+        6,
+    );
+    assert_eq!(asked.last(), Some(&0x24));
+    assert_eq!(bases[5], Some(0xD000_0000));
+    // Rien ne répond (tout à un) : aucun BAR ; plus de six : six.
+    assert_eq!(memory_bases(|_| u32::MAX, 6), [None; 6]);
+    assert_eq!(memory_bases(|_| 0x1000, 9), [Some(0x1000); 6]);
+    assert_eq!(memory_bases(|_| 0x1000, 0), [None; 6]);
+    // Les bits bas (genre, préchargeable) ne sont pas de l'adresse.
+    assert_eq!(memory_bases(|_| 0xF000_000A, 1)[0], Some(0xF000_0000));
+}
+
+#[test]
+fn a_window_over_the_bar_of_a_neighbour_is_not_clear() {
+    // Fenêtre de 16 pages à 0x8000_0000.
+    let frames = (0x8_0000, 16);
+    let (start, end) = (0x8000_0000_u64, 0x8001_0000_u64);
+    assert!(window_clear(frames, []));
+    assert!(window_clear(frames, [start - 0x1000, end, end + 0x1000, 0]));
+    // La base d'un autre BAR dans la fenêtre : au début, au milieu, à la
+    // dernière page, même pas au début d'une page.
+    for base in [start, start + 0x4000, end - 0x1000, end - 1, start + 1] {
+        assert!(!window_clear(frames, [base]), "{base:#x}");
+        assert!(!window_clear(frames, [end, base, 0]), "{base:#x}");
+    }
+    // Une fenêtre démesurée ne fait pas déborder le calcul.
+    assert!(!window_clear((1, u64::MAX), [0x5000]));
+    assert!(window_clear((1, u64::MAX), [0xFFF]));
+    assert!(window_clear((u64::MAX, 4), [0x5000]));
+}
+
+#[test]
+fn the_bar_that_holds_the_window_is_the_only_one_forgiven() {
+    let frames = (0x8_0000, 16);
+    let start = 0x8000_0000_u64;
+    let bars = |list: &[u64]| {
+        let mut bases = [None; 6];
+        for (slot, base) in bases.iter_mut().zip(list) {
+            *slot = Some(*base);
+        }
+        bases
+    };
+    // La fenêtre au début de son BAR, ou plus loin dedans.
+    assert!(window_clear_of(frames, bars(&[start]), true));
+    assert!(window_clear_of(frames, bars(&[start - 0x10_0000]), true));
+    assert!(window_clear_of(
+        frames,
+        bars(&[0xFEB0_0000, start, 0x1000]),
+        true
+    ));
+    // La même base chez une autre fonction : c'est un recouvrement.
+    assert!(!window_clear_of(frames, bars(&[start]), false));
+    assert!(window_clear_of(frames, bars(&[start - 0x10_0000]), false));
+    // Un autre BAR de la même fonction, dans la fenêtre.
+    assert!(!window_clear_of(
+        frames,
+        bars(&[start, start + 0x2000]),
+        true
+    ));
+    assert!(!window_clear_of(
+        frames,
+        bars(&[start + 0x2000, start]),
+        true
+    ));
+    // Le BAR de la fenêtre est celui dont la base est la plus proche sous
+    // son début : un BAR plus bas ne fait pas pardonner celui du début.
+    assert!(window_clear_of(
+        frames,
+        bars(&[start - 0x1000, start]),
+        true
+    ));
+    assert!(!window_clear_of(
+        frames,
+        bars(&[start - 0x1000, start + 0x1000]),
+        true
+    ));
+    // Deux BAR à la même base : un seul est pardonné.
+    assert!(!window_clear_of(frames, bars(&[start, start]), true));
+    // Aucun BAR sous la fenêtre : rien n'est pardonné.
+    assert!(!window_clear_of(frames, bars(&[start + 0x1000]), true));
+    assert!(window_clear_of(frames, [None; 6], true));
 }

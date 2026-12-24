@@ -56,7 +56,7 @@ export CARGO_TARGET_DIR="$PWD/target/services"
 sep=$'\x1f'
 CARGO_ENCODED_RUSTFLAGS="-C${sep}relocation-model=pie${sep}-C${sep}link-arg=-zseparate-loadable-segments" \
     cargo build --manifest-path services/Cargo.toml --locked --release \
-    --target x86_64-unknown-none -p quartz-ps2d -p quartz-fbd -p quartz-inventory -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-netd -p quartz-gpud -p quartz-wifid -p quartz-iwld -p quartz-diskd -p quartz-partd -p quartz-witness -p quartz-victim \
+    --target x86_64-unknown-none -p quartz-ps2d -p quartz-fbd -p quartz-inventory -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-netd -p quartz-gpud -p quartz-wifid -p quartz-iwld -p quartz-diskd -p quartz-partd -p quartz-witness -p quartz-victim -p quartz-render \
     ${features:+--features "$features"}
 
 work="target/essai/$name"
@@ -145,6 +145,7 @@ assemble() {
         "quartz-partd=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-partd" \
         "quartz-witness=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-witness" \
         "quartz-victim=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-victim" \
+        "quartz-render=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-render" \
         "data:chip_rights=$chips" \
         ${firmware[@]+"${firmware[@]}"}
 }

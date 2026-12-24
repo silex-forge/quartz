@@ -251,7 +251,8 @@ const SWEEP_NS: u64 = 1_000_000_000;
 /// Vrai si la mémoire `handle` rend `PeerClosed` : son payeur est mort.
 /// Le double qui le vérifie est refermé aussitôt ; tout autre refus (droit
 /// absent) laisse la fenêtre à son client.
-fn peer_gone(handle: u64) -> bool {
+#[must_use]
+pub fn peer_gone(handle: u64) -> bool {
     match handle_duplicate(handle, rights(Rights::READ), 0, 0) {
         Ok(double) => {
             let _ = handle_close(double);

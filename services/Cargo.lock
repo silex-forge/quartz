@@ -221,6 +221,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "quartz-render"
+version = "0.39.2"
+dependencies = [
+ "basalte-sys",
+ "quartz-rt",
+ "quartz-wire",
+]
+
+[[package]]
 name = "quartz-rt"
 version = "0.39.2"
 dependencies = [

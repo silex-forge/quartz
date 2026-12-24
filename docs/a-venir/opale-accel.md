@@ -165,6 +165,11 @@ d'Opale (`OQ-n`).
 
 ## OQ-4 — `quartz-gpud` sert le protocole de l'accélération
 
+> **Remplacé en partie par « Corrections de la relecture » plus bas** : le
+> client n'est plus « le premier qui parle », les commandes ne sont plus
+> attendues, le témoin n'est plus le client de l'accélération, et le
+> protocole (`LABEL` 0x5141_0002) n'est plus celui décrit ici.
+
 - `quartz-gpud` sert `quartz_wire::accel` à côté du 2D, par la même file
   de contrôle, une commande à la fois (`Card::accel`, échéance d'une
   seconde, comme un lot du 2D) :
@@ -219,3 +224,179 @@ d'Opale (`OQ-n`).
   - rien derrière l'IOMMU ; pas de mutants de services
     (`scripts/mutants-services.py`) pour ces chemins ; manifeste, README
     et manuel à mettre à jour par l'intégrateur.
+
+## Corrections de la relecture (`ba9975e..`)
+
+Relecture indépendante des cinq commits : 2 graves, 5 moyens, 6 mineurs
+(`scratch/audits/quartz-accel/relecture.md`). Tout est corrigé ici, sauf
+la révocation (M3), que le noyau ne permet pas : elle est demandée à
+Basalte (OB-6) et contenue en attendant.
+
+### Protocole `quartz_wire::accel`, version 2 (`LABEL` 0x5141_0002)
+
+- **Qui parle (G1, M2)** : le moteur de rendu est **nommé par le
+  manifeste du pilote** (`caps = [receive, registry:0x038000, log,
+  endpoint:<moteur>]`). Le pilote n'en retient que l'étiquette (l'indice
+  du service, posé par `init`) et ne se sert jamais du point d'appel.
+  `accel::route(renderer, caller, label)` juge chaque appel **avant toute
+  lecture** : le moteur de rendu ne parle que l'accélération, tout autre
+  appelant ne parle que l'écran ; le reste reçoit `STATUS_DENIED`
+  (`quartz_wire::gpu::STATUS_DENIED` = 6 est nouveau). Sans moteur nommé,
+  personne ne parle l'accélération. Le moteur de rendu ne peut donc ni
+  prendre l'image de balayage, ni le curseur, ni les figer ; le
+  compositeur ne peut ni ouvrir de session, ni la fermer. Le moteur de
+  rendu doit avoir `receive` (Basalte ne nomme que des serveurs).
+- **Rien n'attend la carte (G2, M1)** : toute demande reçoit aussitôt
+  `STATUS_PENDING` ; le client vient chercher l'issue par `OP_RESULT`.
+  Une demande à la fois (`STATUS_BUSY`). `accel::Server` est une machine
+  pure : `step()` rend la prochaine commande à envoyer, `answered()`
+  reçoit sa réponse, `expired()` son délai passé. Le capset de Venus est
+  cherché par les mêmes pas, après le départ du pilote.
+- **Délai passé** : la **session** est fermée (toute demande reçoit
+  `STATUS_DEVICE`, plus aucune commande ne part), pas le pilote. Quand la
+  réponse tardive vient, tout ce que la session tenait est rendu à la
+  carte et un bonjour repasse. Si elle ne vient jamais, l'accélération
+  reste fermée jusqu'à la relance du pilote. Une carte qui refuse de
+  rendre (UNMAP, DETACH, UNREF, CTX_DESTROY : m1, m5) ou répond autre
+  chose que ce qui est attendu condamne l'accélération de la même façon
+  (`broken`) : on ne sait plus ce que la fenêtre porte.
+- **Témoin de vie (M4)** : `OP_HELLO` exige une poignée, une mémoire que
+  le client paie. Le pilote la regarde une fois par seconde
+  (`quartz_rt::block::peer_gone`, rendu public) : `PeerClosed`, et tout
+  est rendu à la carte (`Server::client_gone`). Limite dite : un client
+  qui joint une mémoire qu'il ne paie pas n'est pas vu mort ; il ne nuit
+  qu'à lui-même (il est le seul client), et son prochain bonjour rend
+  tout.
+- **Fenêtre (M3)** : une plage n'est **jamais reprise pendant une
+  session** (rangement à la suite), les numéros de ressource ne sont
+  jamais repris. La projection gardée d'un blob détruit ne donne donc sur
+  aucun autre blob. Conséquence : une session ne range, en tout, que la
+  taille de la fenêtre (256 Mio sous QEMU) ; un bonjour repart du début.
+  Une poignée dont la réponse n'a pas pu partir rend son blob à la carte
+  (m2, `Server::granted(slot, false)`).
+
+### `quartz-gpud`
+
+- Une seule commande accélérée en vol, jamais attendue : sa réponse est
+  reprise entre deux appels (`Card::poll`), ou par un lot du 2D qui la
+  croise (`Card::drain` n'attend plus que les commandes du 2D). Délai
+  d'une seconde par commande (`ACCEL_NS`). Le fil principal se réveille
+  sur l'interruption, à l'échéance de la commande, ou une fois par
+  milliseconde sans MSI-X.
+- Les octets d'une soumission ont **leur page DMA** (47 pages réclamées
+  au lieu de 46) : la zone des listes sert aux lots du 2D pendant qu'une
+  soumission est en vol.
+- Une poignée au plus est acceptée par message (le témoin de vie) ;
+  toute autre est refermée sitôt reçue.
+- Journal (m3) : chaque état une fois (`gpu: acceleration kept for the
+  renderer the manifest names`, `gpu: venus capset version V, N bytes`,
+  `gpu: accelerated command unanswered, acceleration suspended`, `gpu:
+  late answer taken, acceleration resumes`, `gpu: card does not give
+  back, acceleration closed`, `gpu: renderer gone, N blobs taken back`,
+  `gpu: accelerated session closed, nothing held`) ; les refus de la
+  carte et les appels refusés sont dits au premier, puis à chaque
+  décuple.
+- m6 : le commentaire des ressources du 2D est revenu sur `SCANOUT_ID`.
+
+### `quartz-devmgr`, `quartz-virtio`, `quartz_wire::registry`
+
+- **M5** : `quartz_virtio::transport::memory_bases` relit les bases des
+  BAR d'une fonction **sans rien écrire** ; `window_clear_of` refuse une
+  fenêtre dont les trames couvrent la base d'un BAR d'une autre fonction
+  de la machine, ou d'un autre BAR de la sienne. Le gestionnaire retient
+  au départ où sont toutes les fonctions (96 au plus ; au-delà, aucune
+  fenêtre n'est confiée) et juge la fenêtre à la réclamation (`devmgr:
+  … host window over another BAR, refused`). Limite dite : seules les
+  bases sont comparées (les tailles des BAR des voisines ne sont pas
+  mesurées, cela demanderait d'écrire dans leur configuration pendant
+  qu'un pilote les tient) ; un BAR voisin qui commencerait sous la
+  fenêtre et finirait dedans n'est pas vu, ce que le micrologiciel ne
+  pose pas.
+- **m4** : la fenêtre ne se prend qu'une fois par réclamation
+  (`OP_TAKE` rend ensuite `STATUS_NONE`).
+
+### Essais
+
+- Hôte : `crates/quartz-wire/tests/accel.rs` réécrit (20 essais, dont
+  une campagne client hostile + carte lente ou qui refuse + mort du
+  client + délais, contre une carte simulée qui juge chaque commande :
+  aucune plage reprise dans une session, aucun recouvrement, ressources
+  uniques, démontage dans l'ordre) ; `tests/fenetre.rs` (fenêtre prise
+  une fois) ; `quartz-virtio/tests/partage.rs` (bases des BAR, fenêtre
+  et BAR voisins). C'est là qu'est jugée la logique du service : le
+  pilote ne fait plus que traduire les pas en commandes.
+- Mutants : les 34 de l'ancien protocole remplacés par 58 pour le
+  nouveau, 1 de plus pour le registre, 14 de plus pour `transport.rs` ;
+  tous tués (`mutants.py quartz-wire/src/accel.rs
+  quartz-wire/src/registry.rs quartz-virtio/src/transport.rs`). Cinq
+  survivants au premier passage montraient des contrôles redondants : ils
+  ont été retirés du code, pas de la liste.
+- `quartz-render` (`services/render`, programme d'essai) : le moteur de
+  rendu que `gpu.silex` nomme. Il vérifie que l'écran lui est refusé,
+  que chaque poignée de blob a **exactement** la taille du blob et les
+  droits lire, écrire, projeter (`handle_info`), qu'elle ne se duplique
+  pas, ne se dérive pas plus grande, ne se projette pas une page plus
+  loin ; que deux blobs sont à part ; qu'une projection gardée ne voit
+  pas le blob suivant ; qu'une soumission part. Le témoin, lui, vérifie
+  que l'accélération lui est refusée, même malformée, même avec une
+  poignée.
+- Scénarios QEMU nouveaux : `gpu-rendu-mort` (le moteur de rendu meurt
+  avec deux blobs : rendus, écran servi) et `gpu-lent` (pilote d'essai
+  qui retient le capset trois secondes, une soumission trois secondes,
+  une autre toujours : seule la session en pâtit, l'écran est servi à
+  chaque étape par une présentation de plus, pilote jamais relancé).
+
+### Revue de sécurité — à reprendre telle quelle
+
+- **La soumission est relayée sans filtrage.** `quartz-gpud` ne lit pas
+  les octets qu'il soumet et ne sait pas ce qu'est Venus : il borne leur
+  longueur (256 octets, des mots entiers) et le contexte où ils vont (le
+  seul contexte du seul moteur de rendu). **La frontière est le contexte
+  Venus de l'hôte** (virglrenderer et la carte de l'hôte) : un moteur de
+  rendu hostile y fait ce que Venus lui permet, et rien dans Silex ne
+  l'en protège. Vu sous QEMU : des octets qui ne sont pas du Venus sont
+  pris par la carte (`SUBMIT_3D` répond OK), refusés par le serveur de
+  rendu de l'hôte, et le contexte ne crée plus rien ensuite.
+- Le moteur de rendu ne reçoit de Silex que des poignées réduites à ses
+  blobs ; ni la fenêtre, ni un décalage, ni une adresse, ni le DMA, ni
+  l'écran.
+- **Non révocable aujourd'hui (M3)** : une poignée de blob et ses
+  projections survivent à la destruction du blob, à la fermeture de la
+  session et à la mort du pilote (Basalte 0.33 à 0.35 : une mémoire
+  dérivée vit tant qu'une poignée ou une projection la tient ; rien ne
+  retire une projection à un autre processus). Ce qui le contient : un
+  seul client, nommé par le manifeste ; aucune plage reprise pendant une
+  session ; à la session suivante **du même client**, les plages
+  repartent du début, et ses anciennes projections donnent alors sur ses
+  propres nouveaux blobs. Ce qui reste ouvert : après la **mort du
+  pilote**, le pilote relancé ne sait rien des anciennes poignées ; le
+  même moteur de rendu garde des projections sur la fenêtre. Tant qu'un
+  seul moteur de rendu existe, il ne lit que sa propre mémoire de l'hôte.
+  Demande OB-6 à Basalte.
+- **Une commande que l'hôte ne finit pas** : si QEMU lui-même cesse de
+  servir la file de contrôle (ce qui n'est ni montré ni infirmé, voir
+  plus bas), les commandes du 2D ne reviennent pas non plus ; le pilote
+  meurt alors sur son lot (une seconde) et son superviseur le relance,
+  carte remise à zéro. Le pilote ne peut pas distinguer ce cas.
+- `quartz-gpud` tient un point d'appel vers le moteur de rendu dont il
+  n'a pas l'usage : c'est le seul moyen de nommer un service dans un
+  manifeste. Demande à Basalte : une capacité qui nomme sans donner.
+
+### Prouvé, non prouvé
+
+- Prouvé sous QEMU 11.1.4 (Venus, sans IOMMU) : `gpu-venus`,
+  `gpu-rendu-mort`, `gpu-lent` ; rejoués : `gpu-2d`, `gpu-curseur`,
+  `gpu-taille`, `gpu-absente`, `gpu-tables`, `gpu-mort`, `gpu-repos`.
+- **Non prouvé** : qu'une commande de Venus puisse retenir la file de
+  contrôle de QEMU. Le pilote d'essai retient lui-même la commande ; il
+  faut un client qui parle Venus (Opale, `opaled`) pour soumettre une
+  attente réelle (`vkWaitForFences` hors anneau) et regarder si le 2D
+  répond encore. À faire avec la première image.
+- Non prouvé : M5 sous QEMU (aucune carte de QEMU ne ment sur la taille
+  de son BAR : essais d'hôte seulement) ; rien derrière l'IOMMU ; pas de
+  mutants de services pour ces chemins.
+- Reste : balayage d'un blob, présentation et barrières (le moteur de
+  rendu n'ayant pas l'écran, la présentation passera par le détenteur de
+  l'écran : à concevoir avec Jaspe) ; mode de cache (OQ-7) ; manifeste de
+  l'assemblage, README et manuel à mettre à jour par l'intégrateur.
+

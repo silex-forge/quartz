@@ -142,10 +142,12 @@ services() {
         "quartz-nvmed/ecriture quartz-nvmed/essai-lent" quartz-nvmed/essai-muet \
         "quartz-devmgr/essai-muet quartz-witness/sans-gestionnaire" \
         "quartz-devmgr/essai-mort quartz-witness/sans-gestionnaire" \
-        "quartz-devmgr/essai-tables quartz-witness/gpu"; do
+        "quartz-devmgr/essai-tables quartz-witness/gpu" \
+        "quartz-witness/gpu quartz-render/essai-mort" \
+        "quartz-witness/gpu quartz-gpud/essai-lent quartz-render/essai-lent"; do
         CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
             --locked -p quartz-rt -p quartz-ps2d -p quartz-fbd -p quartz-inventory \
-            -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-netd -p quartz-gpud -p quartz-diskd -p quartz-partd -p quartz-witness -p quartz-victim -p quartz-wifid -p quartz-iwld \
+            -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-netd -p quartz-gpud -p quartz-diskd -p quartz-partd -p quartz-witness -p quartz-victim -p quartz-render -p quartz-wifid -p quartz-iwld \
             --target x86_64-unknown-none --features "$features" -- -D warnings
     done
 }

@@ -253,6 +253,85 @@ impl Shared {
     }
 }
 
+/// Les adresses de base des BAR de mémoire d'une fonction, telles que le
+/// micrologiciel les a posées, lues par `read` (registre de l'espace de
+/// configuration à ce décalage) **sans rien écrire** : aucune taille n'est
+/// mesurée. `bars` : 6 pour un point final, 2 pour un pont. Un BAR de
+/// ports, ou sans adresse, ne compte pas ; un BAR de 64 bits prend deux
+/// emplacements.
+pub fn memory_bases(mut read: impl FnMut(u16) -> u32, bars: usize) -> [Option<u64>; 6] {
+    let mut bases = [None; 6];
+    let mut index = 0_usize;
+    while index < bars.min(6) {
+        let register = |index: usize| {
+            u16::try_from(index)
+                .ok()
+                .and_then(|index| index.checked_mul(4))
+                .and_then(|offset| offset.checked_add(0x10))
+        };
+        let Some(low) = register(index).map(&mut read) else {
+            break;
+        };
+        let wide = low & 0b111 == 0b100;
+        let high = if wide {
+            index
+                .checked_add(1)
+                .filter(|next| *next < bars.min(6))
+                .and_then(register)
+                .map(&mut read)
+        } else {
+            None
+        };
+        // Bit 0 : ports. Rien ne répond : tout à un, bit 0 compris.
+        if low & 1 == 0 {
+            let base = u64::from(low & !0xF) | u64::from(high.unwrap_or(0)) << 32;
+            if let (true, Some(slot)) = (base != 0, bases.get_mut(index)) {
+                *slot = Some(base);
+            }
+        }
+        index = index.saturating_add(if wide { 2 } else { 1 });
+    }
+    bases
+}
+
+/// Les trames `frames` (première, nombre) d'une fenêtre de l'hôte ne
+/// couvrent-elles la base d'aucun de ces BAR ? Le micrologiciel pose les
+/// BAR sans recouvrement d'après leur vraie taille : une fenêtre qui en
+/// couvre un autre vient d'une carte qui ment sur la taille du sien, et
+/// donnerait à son client les registres d'une voisine.
+#[must_use]
+pub fn window_clear(frames: (u64, u64), bases: impl IntoIterator<Item = u64>) -> bool {
+    let (first, pages) = frames;
+    let start = first.saturating_mul(PAGE);
+    let end = first.saturating_add(pages).saturating_mul(PAGE);
+    bases.into_iter().all(|base| base < start || base >= end)
+}
+
+/// La même question pour les BAR d'une fonction entière ([`memory_bases`]).
+/// `own` : c'est la fonction de la fenêtre ; son BAR, celui dont la base
+/// est la plus haute sans dépasser le début de la fenêtre, ne compte pas.
+#[must_use]
+pub fn window_clear_of(frames: (u64, u64), bases: [Option<u64>; 6], own: bool) -> bool {
+    let start = frames.0.saturating_mul(PAGE);
+    let holder = bases
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|base| own && *base <= start)
+        .max();
+    let mut skipped = false;
+    window_clear(
+        frames,
+        bases.into_iter().flatten().filter(|base| {
+            // Une seule fois : deux BAR à la même base ne se cachent pas
+            // l'un l'autre.
+            let skip = !skipped && Some(*base) == holder;
+            skipped |= skip;
+            !skip
+        }),
+    )
+}
+
 /// Les régions de mémoire partagée d'un périphérique.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SharedRegions {

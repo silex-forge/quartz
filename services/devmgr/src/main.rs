@@ -42,7 +42,7 @@ use basalte_sys::{
 use quartz_pci::{Address, Bar, BarKind, ConfigAccess, Function, inspect, scan};
 use quartz_rt::device::{Config, Functions, PAGE, Sealed, Tables, attach, device, ecam};
 use quartz_rt::{Buffer, Line, Say, entry_refused_line, kernel_why, place, rights, say};
-use quartz_virtio::transport::{locate, locate_shared};
+use quartz_virtio::transport::{locate, locate_shared, memory_bases, window_clear_of};
 use quartz_wire::chips::{self, Chips};
 use quartz_wire::registry::{
     self, Action, FUNCTIONS, Interrupt, LABEL, PIN_PAGES_MAX, PIN_TABLES_MAX, PINS, REGISTERS_MAX,
@@ -504,6 +504,47 @@ fn virtio_layout(
     ))
 }
 
+/// Fonctions dont les BAR sont relus pour juger une fenêtre, au plus.
+const SEEN: usize = 96;
+
+/// Les fonctions trouvées au départ : où elles sont, et combien de BAR
+/// leur en-tête porte.
+struct Seen {
+    functions: [Option<(Address, usize)>; SEEN],
+    /// Il y en avait plus que de places : aucune fenêtre n'est jugée sûre.
+    overflowed: bool,
+}
+
+impl Seen {
+    const fn new() -> Self {
+        Self {
+            functions: [None; SEEN],
+            overflowed: false,
+        }
+    }
+
+    fn push(&mut self, address: Address, bars: usize) {
+        match self.functions.iter_mut().find(|place| place.is_none()) {
+            Some(place) => *place = Some((address, bars)),
+            None => self.overflowed = true,
+        }
+    }
+}
+
+/// La fenêtre `frames` de la fonction à `address` ne couvre-t-elle la base
+/// d'aucun BAR de la machine, hors le sien ? Les bases sont relues dans
+/// l'espace de configuration, sans rien écrire.
+fn neighbours_clear(functions: &mut Functions, seen: &Seen, address: u16, frames: Frames) -> bool {
+    use quartz_pci::Segment as _;
+    let [bus, low] = address.to_be_bytes();
+    let own = Address::new(bus, low >> 3, low & 7);
+    !seen.overflowed
+        && seen.functions.iter().flatten().all(|(place, bars)| {
+            let bases = memory_bases(|offset| functions.read(*place, offset), *bars);
+            window_clear_of(frames, bases, Some(*place) == own)
+        })
+}
+
 /// Processeurs logiques en service d'après la MADT (ACPI 6.5, 5.2.12 :
 /// 44 octets d'en-tête, puis des entrées « genre, longueur » ; genre 0,
 /// APIC local, drapeaux à 4 ; genre 9, x2APIC local, drapeaux à 8).
@@ -637,6 +678,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         }
         ecam(&mut view)
     });
+    let mut seen = Seen::new();
     let mut functions = window.map(|(ecam, first, last)| {
         let mut functions = Functions::new(roots.device, ecam, CONFIG_VA);
         let mut count = 0u64;
@@ -657,6 +699,12 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             if registry.push(function) {
                 count = count.saturating_add(1);
             }
+            // Tous les BAR de la machine, pour juger une fenêtre de l'hôte.
+            let bars = match found.header.kind {
+                quartz_pci::Kind::Endpoint { .. } => 6,
+                _ => 2,
+            };
+            seen.push(found.address, bars);
         });
         functions.release();
         Line::new()
@@ -735,6 +783,23 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                         // registre l'admet (fonction d'affichage en
                         // service, taille bornée).
                         if let Some(kept) = kept.as_mut() {
+                            // Une fenêtre qui couvre le BAR d'une voisine
+                            // (carte qui ment sur la taille du sien) n'est
+                            // pas confiée : ses pages iraient au client du
+                            // pilote.
+                            let clear = kept.window.is_none_or(|frames| {
+                                functions.as_mut().is_some_and(|functions| {
+                                    let clear = neighbours_clear(functions, &seen, address, frames);
+                                    functions.release();
+                                    clear
+                                })
+                            });
+                            if !clear {
+                                place(Line::new().text(b"devmgr: "), address)
+                                    .text(b" host window over another BAR, refused")
+                                    .say();
+                                kept.window = None;
+                            }
                             kept.window = kept.window.filter(|(_, pages)| {
                                 registry.window(slot, pages.saturating_mul(PAGE))
                             });

@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! caps = [receive, registry:0x038000, log]
+//! caps = [receive, registry:0x038000, log, endpoint:<moteur de rendu>]
 //! ```
 //!
 //! Il ne tient aucune racine du matériel. Il réclame au gestionnaire de
@@ -45,6 +46,17 @@
 //! nouvelle image, la montre, défait l'ancienne, et la génération avance :
 //! le compositeur reprend l'image.
 //!
+//! **Accélération** (`quartz_wire::accel`) : quand la carte l'offre et que
+//! le gestionnaire confie la fenêtre de l'hôte, le pilote sert au moteur
+//! de rendu un contexte de l'hôte, des soumissions et des blobs. Le moteur
+//! de rendu est celui que le manifeste du pilote nomme (`endpoint:<nom>`,
+//! dont le pilote ne retient que l'étiquette) : lui seul parle ce
+//! protocole, et l'écran lui est refusé ; sans lui, personne. Aucune
+//! commande accélérée n'est attendue : une seule est en vol, sa réponse
+//! est reprise entre les appels, et son délai passé ne coûte que la
+//! session (`quartz_wire::accel::Server`), jamais l'écran. Le pilote ne
+//! lit pas ce qu'il soumet : la frontière est le contexte de l'hôte.
+//!
 //! Sans carte il reste en vie et répond « pas de carte ». Une carte qui
 //! ment ou ne répond plus finit le processus : son superviseur le relance,
 //! la carte est remise à zéro, le compositeur reprend l'image.
@@ -60,6 +72,7 @@ use basalte_sys::{
     memory_pin_page, message_info, process_exit, receive, reply, spin_delay,
 };
 use quartz_fb::Damage;
+use quartz_rt::block::peer_gone;
 use quartz_rt::device::{PAGE, Region};
 use quartz_rt::virtio::{Dma, Mmio, Slot, enable, located, reset};
 use quartz_rt::{
@@ -97,15 +110,16 @@ const SLOTS_PAGES: u64 = 11;
 const CURSOR_AREA_PAGE: u64 = SLOTS_PAGE + SLOTS_PAGES;
 const ENTRIES_PAGE: u64 = CURSOR_AREA_PAGE + 1;
 const ENTRIES_PAGES: u64 = 32;
+/// La page des octets d'une soumission : à l'accélération seule (la zone
+/// des listes sert aux lots du 2D pendant qu'une soumission est en vol).
+const SUBMIT_PAGE: u64 = ENTRIES_PAGE + ENTRIES_PAGES;
 /// Pages de l'arène DMA demandées.
-const PAGES: u64 = ENTRIES_PAGE + ENTRIES_PAGES;
+const PAGES: u64 = SUBMIT_PAGE + 1;
 /// Entrées d'une liste de pages, au plus.
 const MAX_ENTRIES: u64 = ENTRIES_PAGES * PAGE / ENTRY_BYTES as u64;
 /// Octets d'une entrée, en `u32`.
 const ENTRY_BYTES_U32: u32 = 16;
 const _: () = assert!(ENTRY_BYTES_U32 as usize == ENTRY_BYTES);
-/// Ressources : les deux de l'image de balayage (double tampon, sur les
-/// mêmes pages), le curseur.
 /// Le contexte de rendu du client de l'accélération : un seul.
 const CONTEXT: u32 = 1;
 /// Ce qu'une session de l'accélération peut tenir : 64 blobs, 128 Mio.
@@ -113,6 +127,8 @@ const ACCEL_LIMITS: wire_accel::Limits = wire_accel::Limits {
     blobs: wire_accel::MAX_BLOBS,
     bytes: 128 << 20,
 };
+/// Ressources : les deux de l'image de balayage (double tampon, sur les
+/// mêmes pages), le curseur.
 const SCANOUT_ID: u32 = 1;
 const CURSOR_ID: u32 = 2;
 const BACK_ID: u32 = 3;
@@ -132,6 +148,14 @@ const DMA_VA: u64 = REGISTERS_VA + (512 << 20);
 const REGISTER_PAGES: u64 = 16;
 /// Borne de l'attente d'un lot de commandes : une seconde.
 const BATCH_NS: u64 = 1_000_000_000;
+/// Délai d'une commande accélérée : au-delà, sa session est fermée, et
+/// rien d'autre.
+const ACCEL_NS: u64 = 1_000_000_000;
+/// Sans interruption, délai entre deux relectures de la file tant qu'une
+/// commande accélérée est en vol.
+const ACCEL_POLL_NS: u64 = 1_000_000;
+/// Délai entre deux regards au témoin de vie du moteur de rendu.
+const SWEEP_NS: u64 = 1_000_000_000;
 /// Pause entre deux relectures de la file, sans interruption.
 const POLL_NS: u64 = 20_000;
 /// Intervalle de la relecture des événements de la carte, sans
@@ -147,6 +171,23 @@ fn fail(why: &'static [u8], code: u64) -> ! {
     say(why);
     say(b"\n");
     process_exit(code)
+}
+
+/// Une carte lente, pour le scénario `gpu-lent` : le premier capset et
+/// les soumissions dont le premier mot est [`LATE`](slow::LATE) ne partent
+/// vers la carte qu'après [`DELAY_NS`](slow::DELAY_NS), celles dont c'est
+/// [`NEVER`](slow::NEVER) ne partent jamais. Pour la session, c'est une
+/// commande partie dont la réponse tarde ou ne vient pas.
+#[cfg(feature = "essai-lent")]
+mod slow {
+    /// « LATE », « NEVR » en petit-boutiste.
+    pub const LATE: u32 = 0x4554_414C;
+    pub const NEVER: u32 = 0x5256_454E;
+    /// Trois secondes : trois fois le délai d'une commande accélérée.
+    pub const DELAY_NS: u64 = 3_000_000_000;
+    /// Une commande retenue : elle, sa charge (adresse, octets), et quand
+    /// la lâcher.
+    pub type Held = (quartz_virtio_gpu::accel::Command, Option<(u64, u32)>, u64);
 }
 
 #[cfg(feature = "essai-mort")]
@@ -466,16 +507,30 @@ struct Card {
     /// l'accélération entière et que le gestionnaire a confié la fenêtre :
     /// le pilote en dérivera un blob à la fois. Jamais projetée ici.
     window: Option<Granted>,
-    /// Le capset de Venus, si la carte accélérée en a un.
-    venus: Option<Venus>,
-}
-
-/// Le capset de Venus tel que la carte le donne : des octets bruts, que le
-/// pilote ne lit pas (c'est le client du rendu qui les jugera).
-struct Venus {
-    version: u32,
-    len: u32,
-    bytes: [u8; accel::MAX_CAPSET_BYTES as usize],
+    /// Capsets que la carte annonce ; 0 sans fenêtre : pas d'accélération.
+    capsets: u32,
+    /// Les octets du capset de Venus, tels que la carte les donne : le
+    /// pilote ne les lit pas (c'est le moteur de rendu qui les jugera).
+    capset: [u8; accel::MAX_CAPSET_BYTES as usize],
+    /// La page des octets d'une soumission, et son adresse pour la carte.
+    submit: Dma,
+    submit_address: u64,
+    /// Vrai tant qu'une commande accélérée est dans la file : une seule à
+    /// la fois, que les lots du 2D n'attendent pas.
+    flying: bool,
+    /// L'échéance de la commande accélérée partie.
+    deadline: u64,
+    /// Sa réponse, reprise pendant un lot du 2D ou entre deux appels, pas
+    /// encore dite à la session.
+    landed: Option<wire_accel::Answer>,
+    /// Une commande retenue pour l'essai, et quand la lâcher.
+    #[cfg(feature = "essai-lent")]
+    held: Option<slow::Held>,
+    /// Premier mot de la dernière soumission, et capset déjà retenu.
+    #[cfg(feature = "essai-lent")]
+    first: u32,
+    #[cfg(feature = "essai-lent")]
+    slowed: bool,
 }
 
 /// Pourquoi un lot n'est pas fait.
@@ -501,22 +556,27 @@ impl Card {
         Ok(())
     }
 
-    /// Attend toutes les commandes en vol ; rend la dernière réponse
-    /// d'information rencontrée.
+    /// Attend toutes les commandes du 2D en vol ; rend la dernière réponse
+    /// d'information rencontrée. La commande accélérée en vol, s'il y en
+    /// a une, n'est pas attendue : sa réponse est rangée si elle passe.
     fn drain(&mut self, info: &mut Option<Reply>) -> Result<(), Fault> {
         let end = clock_now(0).map_or(0, |now| now.saturating_add(BATCH_NS));
         let mut refused = false;
-        while self.control.in_flight() > 0 {
+        while self.control.in_flight() > u32::from(self.flying) {
             // La séquence avant la relecture : une interruption qui arrive
             // entre les deux réveille aussitôt.
             let seen = irq::seen();
             fence(Ordering::SeqCst);
-            match self.control.complete(&mut self.control_ring, &self.slots) {
-                Ok(Some(done)) => match done.outcome {
+            match self
+                .control
+                .complete_any(&mut self.control_ring, &self.slots, &mut self.capset)
+            {
+                Ok(Some(Finished::Flat(done))) => match done.outcome {
                     Ok(Reply::NoData) => {}
                     Ok(other) => *info = Some(other),
                     Err(_) => refused = true,
                 },
+                Ok(Some(Finished::Accel { outcome, .. })) => self.land(outcome),
                 Ok(None) => self.idle(seen, end)?,
                 Err(_) => return Err(Fault::Broken),
             }
@@ -524,36 +584,108 @@ impl Card {
         if refused { Err(Fault::Refused) } else { Ok(()) }
     }
 
-    /// Envoie une commande de l'accélération et attend sa réponse, au
-    /// plus [`BATCH_NS`] ; rien d'autre n'est en vol. Les octets d'un
-    /// capset vont dans `capset`.
-    fn accel(
-        &mut self,
-        command: &accel::Command,
-        capset: &mut [u8],
-    ) -> Result<accel::Reply, Fault> {
-        self.accel_with(command, None, capset)
+    /// Range la réponse de la commande accélérée, pour la session.
+    fn land<E>(&mut self, outcome: Result<accel::Reply, E>) {
+        self.flying = false;
+        self.landed = Some(match outcome {
+            Ok(accel::Reply::NoData) => wire_accel::Answer::Done,
+            Ok(accel::Reply::CapsetInfo(info)) => wire_accel::Answer::Info {
+                id: info.id,
+                version: info.max_version,
+                bytes: info.max_size,
+            },
+            Ok(accel::Reply::Capset { bytes }) => wire_accel::Answer::Capset { bytes },
+            Ok(accel::Reply::MapInfo(info)) => wire_accel::Answer::Mapped { info: info.0 },
+            Err(_) => wire_accel::Answer::Refused,
+        });
     }
 
-    /// La même, avec la charge d'une soumission (adresse et octets).
-    fn accel_with(
+    /// Relit la file sans attendre : la réponse de la commande accélérée
+    /// en vol, si elle est venue. Hors d'un lot, rien du 2D n'est en vol.
+    fn poll(&mut self) -> Result<(), Fault> {
+        if !self.flying {
+            return Ok(());
+        }
+        fence(Ordering::SeqCst);
+        match self
+            .control
+            .complete_any(&mut self.control_ring, &self.slots, &mut self.capset)
+        {
+            Ok(Some(Finished::Accel { outcome, .. })) => {
+                self.land(outcome);
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Ok(Some(Finished::Flat(_))) | Err(_) => Err(Fault::Broken),
+        }
+    }
+
+    /// Met dans la file la commande de `step`, sans l'attendre.
+    fn send(&mut self, step: wire_accel::Step, now: u64) -> Result<(), Fault> {
+        use wire_accel::Step;
+        let context = CONTEXT;
+        let command = match step {
+            Step::CapsetInfo { index } => accel::Command::CapsetInfo { index },
+            Step::Capset { version, bytes } => accel::Command::Capset {
+                id: accel::CAPSET_VENUS,
+                version,
+                bytes,
+            },
+            Step::ContextCreate => accel::Command::ContextCreate {
+                context,
+                capset: accel::CAPSET_VENUS,
+            },
+            Step::ContextDestroy => accel::Command::ContextDestroy { context },
+            Step::Create {
+                resource,
+                blob,
+                bytes,
+            } => accel::Command::CreateBlob {
+                context,
+                resource,
+                memory: accel::BLOB_MEM_HOST3D,
+                flags: accel::BLOB_FLAG_MAPPABLE,
+                blob,
+                size: bytes,
+            },
+            Step::Attach { resource } => accel::Command::ContextAttach { context, resource },
+            Step::Map { resource, offset } => accel::Command::MapBlob { resource, offset },
+            Step::Unmap { resource } => accel::Command::UnmapBlob { resource },
+            Step::Detach { resource } => accel::Command::ContextDetach { context, resource },
+            Step::Unref { resource } => accel::Command::Unref { resource },
+            Step::Submit { bytes } => accel::Command::Submit {
+                context,
+                bytes: u32::from(bytes),
+            },
+        };
+        let payload = match step {
+            Step::Submit { bytes } => Some((self.submit_address, u32::from(bytes))),
+            _ => None,
+        };
+        self.deadline = now.saturating_add(ACCEL_NS);
+        #[cfg(feature = "essai-lent")]
+        {
+            let delay = match step {
+                Step::Capset { .. } if !core::mem::replace(&mut self.slowed, true) => {
+                    Some(slow::DELAY_NS)
+                }
+                Step::Submit { .. } if self.first == slow::LATE => Some(slow::DELAY_NS),
+                Step::Submit { .. } if self.first == slow::NEVER => Some(u64::MAX),
+                _ => None,
+            };
+            if let Some(delay) = delay {
+                self.held = Some((command, payload, now.saturating_add(delay)));
+                return Ok(());
+            }
+        }
+        self.launch(&command, payload)
+    }
+
+    fn launch(
         &mut self,
         command: &accel::Command,
         payload: Option<(u64, u32)>,
-        capset: &mut [u8],
-    ) -> Result<accel::Reply, Fault> {
-        irq::begin();
-        let result = self.accel_wait(command, payload, capset);
-        irq::end();
-        result
-    }
-
-    fn accel_wait(
-        &mut self,
-        command: &accel::Command,
-        payload: Option<(u64, u32)>,
-        capset: &mut [u8],
-    ) -> Result<accel::Reply, Fault> {
+    ) -> Result<(), Fault> {
         let sent = self.control.submit_accel(
             &mut self.control_ring,
             &mut self.slots,
@@ -562,26 +694,38 @@ impl Card {
             None,
             payload,
         );
+        // Hors d'un lot, toutes les cases sont libres sauf une au plus.
         if !matches!(sent, Ok(true)) {
             return Err(Fault::Broken);
         }
-        self.kick()?;
-        let end = clock_now(0).map_or(0, |now| now.saturating_add(BATCH_NS));
-        loop {
-            let seen = irq::seen();
-            fence(Ordering::SeqCst);
-            match self
-                .control
-                .complete_any(&mut self.control_ring, &self.slots, capset)
-            {
-                Ok(Some(Finished::Accel { outcome, .. })) => {
-                    return outcome.map_err(|_| Fault::Refused);
-                }
-                Ok(None) => self.idle(seen, end)?,
-                // Une réponse 2D ici : rien d'autre n'était en vol.
-                Ok(Some(Finished::Flat(_))) | Err(_) => return Err(Fault::Broken),
-            }
+        self.flying = true;
+        self.kick()
+    }
+
+    /// Quand une commande retenue pour l'essai sera lâchée.
+    #[cfg(feature = "essai-lent")]
+    fn held_until(&self) -> u64 {
+        self.held.map_or(u64::MAX, |(_, _, at)| at)
+    }
+
+    #[cfg(not(feature = "essai-lent"))]
+    #[allow(clippy::unused_self)]
+    const fn held_until(&self) -> u64 {
+        u64::MAX
+    }
+
+    /// Les capsets que la carte annonce ; 0 sans fenêtre de l'hôte.
+    fn capsets(&mut self) -> u32 {
+        let mut bytes = [0_u8; CONFIG_BYTES];
+        if self.window.is_none()
+            || self
+                .transport
+                .read_device_config(&mut self.common, &mut self.device, 0, &mut bytes)
+                .is_err()
+        {
+            return 0;
         }
+        Config::parse(&bytes).map_or(0, |config| config.capsets())
     }
 
     /// Attend le prochain retour de la file : par l'interruption si elle
@@ -604,158 +748,6 @@ impl Card {
         }
         count(Wake::Poll);
         spin_delay(POLL_NS).map_err(|_| Fault::Broken)
-    }
-
-    /// Fait `command`, qui n'attend aucune donnée : vrai si la carte l'a
-    /// faite, faux si elle l'a refusée.
-    fn accel_done(&mut self, command: &accel::Command) -> Result<bool, Fault> {
-        match self.accel(command, &mut []) {
-            Ok(_) => Ok(true),
-            Err(Fault::Refused) => Ok(false),
-            Err(Fault::Broken) => Err(Fault::Broken),
-        }
-    }
-
-    /// Rend à la carte un blob : hors de la fenêtre, hors du contexte,
-    /// libéré. Les refus sont ignorés (il n'y a rien d'autre à faire).
-    fn blob_release(&mut self, resource: u32) -> Result<(), Fault> {
-        self.accel_done(&accel::Command::UnmapBlob { resource })?;
-        self.accel_done(&accel::Command::ContextDetach {
-            context: CONTEXT,
-            resource,
-        })?;
-        self.accel_done(&accel::Command::Unref { resource })?;
-        Ok(())
-    }
-
-    /// Crée le blob chez l'hôte, le donne au contexte, le projette à
-    /// `offset` de la fenêtre et en dérive la poignée du client, réduite
-    /// à ce blob. `None` : la carte ou le noyau refuse, rien ne reste.
-    fn blob_create(
-        &mut self,
-        resource: u32,
-        blob: u64,
-        offset: u64,
-        bytes: u64,
-    ) -> Result<Option<(u64, u32)>, Fault> {
-        let Some(window) = self.window else {
-            return Ok(None);
-        };
-        let create = accel::Command::CreateBlob {
-            context: CONTEXT,
-            resource,
-            memory: accel::BLOB_MEM_HOST3D,
-            flags: accel::BLOB_FLAG_MAPPABLE,
-            blob,
-            size: bytes,
-        };
-        if !self.accel_done(&create)? {
-            say(b"gpu: blob refused by the card (create)\n");
-            return Ok(None);
-        }
-        let attach = accel::Command::ContextAttach {
-            context: CONTEXT,
-            resource,
-        };
-        if !self.accel_done(&attach)? {
-            say(b"gpu: blob refused by the card (attach)\n");
-            self.accel_done(&accel::Command::Unref { resource })?;
-            return Ok(None);
-        }
-        let map = match self.accel(&accel::Command::MapBlob { resource, offset }, &mut []) {
-            Ok(accel::Reply::MapInfo(info)) => info.0 & 0x0F,
-            Ok(_) | Err(Fault::Refused) => {
-                say(b"gpu: blob refused by the card (map)\n");
-                self.accel_done(&accel::Command::ContextDetach {
-                    context: CONTEXT,
-                    resource,
-                })?;
-                self.accel_done(&accel::Command::Unref { resource })?;
-                return Ok(None);
-            }
-            Err(Fault::Broken) => return Err(Fault::Broken),
-        };
-        // Sans cache, quel que soit le mode que l'hôte dit : le noyau ne
-        // sait pas encore projeter une mémoire de périphérique en cache
-        // normal (le mode de l'hôte est rendu au client, qui le sait).
-        let wanted = Rights::READ
-            .union(Rights::WRITE)
-            .union(Rights::MAP)
-            .union(Rights::TRANSFER);
-        match memory_derive(
-            window.handle,
-            offset / PAGE,
-            bytes / PAGE,
-            rights(wanted),
-            0,
-        ) {
-            Ok(handle) => Ok(Some((handle, map))),
-            Err(_) => {
-                say(b"gpu: blob not derived from the host window\n");
-                self.blob_release(resource)?;
-                Ok(None)
-            }
-        }
-    }
-
-    /// Soumet au contexte les `bytes` premiers octets de `data`, recopiés
-    /// dans la zone des listes (libre hors d'un lot).
-    fn submit(&mut self, data: &[u8], bytes: u16) -> Result<bool, Fault> {
-        let Some(data) = data.get(..usize::from(bytes)) else {
-            return Ok(false);
-        };
-        if self.entries.store(0, data) == Err(quartz_virtio::Fault) {
-            return Err(Fault::Broken);
-        }
-        let command = accel::Command::Submit {
-            context: CONTEXT,
-            bytes: u32::from(bytes),
-        };
-        let payload = Some((self.entries_address, u32::from(bytes)));
-        match self.accel_with(&command, payload, &mut []) {
-            Ok(_) => Ok(true),
-            Err(Fault::Refused) => Ok(false),
-            Err(Fault::Broken) => Err(Fault::Broken),
-        }
-    }
-
-    /// Cherche le capset de Venus parmi ceux que la carte annonce (au plus
-    /// [`MAX_CAPSETS`](quartz_virtio_gpu::display::MAX_CAPSETS)) et le
-    /// recopie. `None` : pas de Venus, capset vide ou de plus de
-    /// [`accel::MAX_CAPSET_BYTES`], ou carte qui refuse.
-    fn venus(&mut self) -> Option<Venus> {
-        let mut bytes = [0_u8; CONFIG_BYTES];
-        self.transport
-            .read_device_config(&mut self.common, &mut self.device, 0, &mut bytes)
-            .ok()?;
-        let capsets = Config::parse(&bytes).ok()?.capsets();
-        for index in 0..capsets {
-            let Ok(accel::Reply::CapsetInfo(info)) =
-                self.accel(&accel::Command::CapsetInfo { index }, &mut [])
-            else {
-                return None;
-            };
-            if info.id != accel::CAPSET_VENUS {
-                continue;
-            }
-            let mut venus = Venus {
-                version: info.max_version,
-                len: 0,
-                bytes: [0; accel::MAX_CAPSET_BYTES as usize],
-            };
-            let command = accel::Command::Capset {
-                id: info.id,
-                version: info.max_version,
-                bytes: info.max_size,
-            };
-            // Un capset vide ou trop grand n'est pas encodé : refusé ici.
-            let Ok(accel::Reply::Capset { bytes }) = self.accel(&command, &mut venus.bytes) else {
-                return None;
-            };
-            venus.len = bytes;
-            return Some(venus);
-        }
-        None
     }
 
     /// Envoie `commands`, la dernière avec une barrière si `fenced`, et
@@ -1154,7 +1146,19 @@ fn bring_up(link: &mut ScreenLink<'_>, endpoint: u64) -> Option<(Card, u16, bool
         interrupts: false,
         fence: 0,
         window,
-        venus: None,
+        capsets: 0,
+        capset: [0; accel::MAX_CAPSET_BYTES as usize],
+        submit: Dma::new(memory, SUBMIT_PAGE, 1),
+        submit_address: area(SUBMIT_PAGE),
+        flying: false,
+        deadline: 0,
+        landed: None,
+        #[cfg(feature = "essai-lent")]
+        held: None,
+        #[cfg(feature = "essai-lent")]
+        first: 0,
+        #[cfg(feature = "essai-lent")]
+        slowed: false,
     };
     if card.transport.driver_ok(&mut card.common).is_err() {
         refuse(b"does not start");
@@ -1163,25 +1167,10 @@ fn bring_up(link: &mut ScreenLink<'_>, endpoint: u64) -> Option<(Card, u16, bool
     // Le second fil ne part qu'une fois la carte en marche ; s'il ne part
     // pas, la file est relue.
     card.interrupts = msix && vector.is_some_and(|vector| irq::start(vector, endpoint));
-    // Le capset de Venus : sans lui, l'accélération ne sert à personne.
-    if accel::offered(features) {
-        card.venus = card.venus();
-        let found = card.venus.as_ref().map(|venus| (venus.version, venus.len));
-        match found {
-            Some((version, len)) => Line::new()
-                .text(b"gpu: venus capset version ")
-                .decimal(u64::from(version))
-                .text(b", ")
-                .decimal(u64::from(len))
-                .text(b" bytes")
-                .say(),
-            None if card.broken() => {
-                refuse(b"capsets");
-                return None;
-            }
-            None => say(b"gpu: no venus capset: 2D only\n"),
-        }
-    }
+    // Le capset de Venus sera cherché sans retenir le pilote
+    // (`quartz_wire::accel::Server`) : une carte lente à le donner ne
+    // retarde que l'accélération.
+    card.capsets = card.capsets();
     Some((card, address, features.bits() & FEATURE_EDID != 0))
 }
 
@@ -1453,73 +1442,277 @@ fn serve(
     }
 }
 
-/// Sert une demande du protocole de l'accélération ; rend la réponse à
-/// faire (`[u64::MAX; 4]` : déjà faite), ou la carte en faute. Les refus
-/// de la carte sont rendus au client par un code, jamais par la mort du
-/// pilote.
-fn serve_accel(
-    server: &mut wire_accel::Server,
-    card: &mut Card,
-    buffer: &mut Buffer,
-    call: &Call,
-) -> Result<Words, Fault> {
-    match server.decide(call) {
-        wire_accel::Action::Reply(words) => Ok(words),
-        wire_accel::Action::Hello { again } => {
-            if again {
-                // Ce que tenait la session d'avant est rendu à la carte.
-                for (resource, _, _) in server.clone().live() {
-                    card.blob_release(resource)?;
+/// Ce que le pilote a déjà dit au journal de l'accélération : chaque état
+/// une fois, les refus comptés.
+#[derive(Default)]
+struct Told {
+    capset: bool,
+    stuck: bool,
+    broken: bool,
+    held: bool,
+    /// Refus de la carte au-delà desquels le compte est redit.
+    refusals: u32,
+    /// Appels refusés avant toute lecture ([`wire_accel::Route::Denied`]).
+    denied: u32,
+}
+
+/// L'accélération côté pilote : la session, le témoin de vie du moteur de
+/// rendu, ce qui a été dit au journal.
+struct Accel {
+    server: wire_accel::Server,
+    /// La mémoire que le moteur de rendu paie : elle rend `PeerClosed`
+    /// quand il est mort.
+    lifeline: Option<u64>,
+    next_sweep: u64,
+    /// La carte offre-t-elle l'accélération ?
+    offered: bool,
+    told: Told,
+}
+
+impl Accel {
+    /// Regarde, une fois par [`SWEEP_NS`], si le moteur de rendu vit
+    /// encore ; mort, tout ce que sa session tient sera rendu à la carte.
+    fn sweep(&mut self, now: u64) {
+        let Some(handle) = self.lifeline else {
+            return;
+        };
+        if now < self.next_sweep {
+            return;
+        }
+        self.next_sweep = now.saturating_add(SWEEP_NS);
+        if peer_gone(handle) {
+            let blobs = self.server.live().count();
+            self.server.client_gone();
+            let _ = handle_close(handle);
+            self.lifeline = None;
+            Line::new()
+                .text(b"gpu: renderer gone, ")
+                .decimal(blobs as u64)
+                .text(b" blobs taken back")
+                .say();
+        }
+    }
+
+    /// Fait avancer la session sans jamais attendre la carte : reprend la
+    /// réponse de la commande en vol si elle est là, constate son délai
+    /// passé, envoie la suivante.
+    fn pump(&mut self, card: &mut Card, now: u64) -> Result<(), Fault> {
+        loop {
+            card.poll()?;
+            #[cfg(feature = "essai-lent")]
+            if let Some((command, payload, at)) = card.held
+                && now >= at
+            {
+                card.held = None;
+                card.launch(&command, payload)?;
+            }
+            if let Some(answer) = card.landed.take() {
+                self.server.answered(answer);
+            } else if self.server.flying() {
+                if now >= card.deadline {
+                    self.server.expired();
                 }
-                card.accel_done(&accel::Command::ContextDestroy { context: CONTEXT })?;
+                return Ok(());
             }
-            let create = accel::Command::ContextCreate {
-                context: CONTEXT,
-                capset: accel::CAPSET_VENUS,
-            };
-            let done = card.accel_done(&create)?;
-            let words = server.greeted(done);
-            let Some(venus) = card.venus.as_ref().filter(|_| done) else {
-                return Ok(words);
-            };
-            // Le capset part en octets joints, tel que la carte l'a donné.
-            let len = usize::try_from(venus.len).unwrap_or(0);
-            buffer.set_data(venus.bytes.get(..len).unwrap_or(&[]));
-            let info = message_info(u64::from(venus.len), 0, wire_accel::LABEL, false);
-            let _ = reply(info, words);
-            Ok([u64::MAX; 4])
-        }
-        wire_accel::Action::Create {
-            slot,
-            resource,
-            blob,
-            offset,
-            bytes,
-        } => {
-            let Some((handle, map)) = card.blob_create(resource, blob, offset, bytes)? else {
-                return Ok(server.created(slot, None));
-            };
-            let words = server.created(slot, Some(map));
-            let kept = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
-            buffer.attach(handle, kept);
-            if reply(message_info(0, 1, wire_accel::LABEL, false), words).is_err() {
-                // Le client est mort entre-temps : la poignée n'est pas
-                // partie ; le blob sera rendu à son prochain bonjour.
-                let _ = handle_close(handle);
+            match self.server.step() {
+                Some(step) => card.send(step, now)?,
+                None => return Ok(()),
             }
-            Ok([u64::MAX; 4])
         }
-        wire_accel::Action::Destroy { slot, resource } => {
-            card.blob_release(resource)?;
-            Ok(server.destroyed(slot))
+    }
+
+    /// Dit au journal ce qui a changé : chaque état une fois, les refus de
+    /// la carte au premier puis à chaque décuple.
+    fn tell(&mut self) {
+        let server = &self.server;
+        if self.offered && !self.told.capset && !server.probing() {
+            self.told.capset = true;
+            match server.capset() {
+                Some((version, bytes)) => Line::new()
+                    .text(b"gpu: venus capset version ")
+                    .decimal(u64::from(version))
+                    .text(b", ")
+                    .decimal(u64::from(bytes))
+                    .text(b" bytes")
+                    .say(),
+                None => say(b"gpu: no venus capset: 2D only\n"),
+            }
         }
-        wire_accel::Action::Submit { bytes } => {
-            let data = buffer.data();
-            Ok(wire_accel::status(if card.submit(&data, bytes)? {
-                wire_accel::STATUS_OK
+        if server.stuck() != self.told.stuck {
+            self.told.stuck = server.stuck();
+            say(if server.stuck() {
+                b"gpu: accelerated command unanswered, acceleration suspended\n" as &[u8]
             } else {
-                wire_accel::STATUS_DEVICE
-            }))
+                b"gpu: late answer taken, acceleration resumes\n"
+            });
+        }
+        if server.broken() && !self.told.broken {
+            self.told.broken = true;
+            say(b"gpu: card does not give back, acceleration closed\n");
+        }
+        if server.refusals() > self.told.refusals {
+            Line::new()
+                .text(b"gpu: accelerated commands refused by the card: ")
+                .decimal(u64::from(server.refusals()))
+                .say();
+            self.told.refusals = server.refusals().saturating_mul(10).saturating_sub(1);
+        }
+        let held = server.held();
+        if self.told.held && !held {
+            say(b"gpu: accelerated session closed, nothing held\n");
+        }
+        self.told.held = held;
+    }
+
+    /// Un appel refusé avant toute lecture : dit au premier, puis à chaque
+    /// décuple.
+    fn denied(&mut self) {
+        self.told.denied = self.told.denied.saturating_add(1);
+        let count = self.told.denied;
+        if is_power_of_ten(count) {
+            Line::new()
+                .text(b"gpu: calls denied (screen and acceleration are held apart): ")
+                .decimal(u64::from(count))
+                .say();
+        }
+    }
+
+    /// Jusqu'à quand le pilote peut dormir sans rien manquer de
+    /// l'accélération.
+    fn wake(&self, card: Option<&Card>, now: u64, interrupts: bool) -> u64 {
+        let sweep = if self.lifeline.is_some() {
+            self.next_sweep
+        } else {
+            u64::MAX
+        };
+        let Some(card) = card else {
+            return sweep;
+        };
+        let flight = if !self.server.flying() {
+            u64::MAX
+        } else if self.server.stuck() {
+            // Plus de délai à constater : seule la réponse tardive compte.
+            if interrupts {
+                u64::MAX
+            } else {
+                now.saturating_add(EVENTS_NS)
+            }
+        } else if interrupts {
+            card.deadline
+        } else {
+            card.deadline.min(now.saturating_add(ACCEL_POLL_NS))
+        };
+        sweep.min(flight).min(card.held_until())
+    }
+
+    /// Sert une demande du moteur de rendu, et y répond. Rien n'attend la
+    /// carte ici. `handle` : la poignée jointe à l'appel, prise si elle
+    /// est gardée.
+    fn serve(
+        &mut self,
+        card: Option<&mut Card>,
+        buffer: &mut Buffer,
+        call: &Call,
+        handle: &mut Option<u64>,
+    ) -> Result<(), Fault> {
+        let answer = |words: Words| {
+            // Un client mort entre-temps n'attend plus de réponse.
+            let _ = reply(message_info(0, 0, wire_accel::LABEL, false), words);
+        };
+        let pending = wire_accel::status(wire_accel::STATUS_PENDING);
+        let device = wire_accel::status(wire_accel::STATUS_DEVICE);
+        match (self.server.decide(call), card) {
+            (wire_accel::Action::Reply(words), _) => answer(words),
+            (wire_accel::Action::Hello, _) => {
+                if let Some(old) = core::mem::replace(&mut self.lifeline, handle.take()) {
+                    let _ = handle_close(old);
+                }
+                self.next_sweep = 0;
+                answer(pending);
+            }
+            (wire_accel::Action::Started, _) => answer(pending),
+            (wire_accel::Action::Submit { bytes }, Some(card)) => {
+                let data = buffer.data();
+                let data = data.get(..usize::from(bytes)).unwrap_or(&[]);
+                if card.submit.store(0, data).is_err() {
+                    return Err(Fault::Broken);
+                }
+                #[cfg(feature = "essai-lent")]
+                if let Some(first) = data.first_chunk::<4>() {
+                    card.first = u32::from_le_bytes(*first);
+                }
+                answer(pending);
+            }
+            (wire_accel::Action::Greet(words), Some(card)) => {
+                // Le capset part en octets joints, tel que la carte l'a
+                // donné.
+                let len = self.server.capset().map_or(0, |(_, bytes)| bytes);
+                let bytes = usize::try_from(len).unwrap_or(0);
+                buffer.set_data(card.capset.get(..bytes).unwrap_or(&[]));
+                let info = message_info(u64::from(len), 0, wire_accel::LABEL, false);
+                let _ = reply(info, words);
+            }
+            (
+                wire_accel::Action::Grant {
+                    slot,
+                    offset,
+                    bytes,
+                    words,
+                },
+                Some(card),
+            ) => {
+                // La poignée du client : ce blob de la fenêtre, rien de
+                // plus, sans cache quel que soit le mode que l'hôte dit
+                // (le noyau ne sait pas encore projeter une mémoire de
+                // périphérique en cache normal ; le mode est rendu au
+                // client, qui le sait).
+                let wanted = Rights::READ
+                    .union(Rights::WRITE)
+                    .union(Rights::MAP)
+                    .union(Rights::TRANSFER);
+                let derived = card.window.and_then(|window| {
+                    memory_derive(
+                        window.handle,
+                        offset / PAGE,
+                        bytes / PAGE,
+                        rights(wanted),
+                        0,
+                    )
+                    .ok()
+                });
+                let given = derived.is_some_and(|derived| {
+                    let kept = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
+                    buffer.attach(derived, kept);
+                    let sent = reply(message_info(0, 1, wire_accel::LABEL, false), words).is_ok();
+                    if !sent {
+                        // Tout ou rien : la poignée n'est pas partie.
+                        let _ = handle_close(derived);
+                    }
+                    sent
+                });
+                // Pas confié : le blob est rendu à la carte.
+                self.server.granted(slot, given);
+                if derived.is_none() {
+                    answer(device);
+                }
+            }
+            // Sans carte, la session ne commence rien.
+            (_, None) => answer(device),
+        }
+        Ok(())
+    }
+}
+
+/// `count` est-il une puissance de dix ?
+const fn is_power_of_ten(count: u32) -> bool {
+    let mut power = 1_u32;
+    loop {
+        if power == count {
+            return true;
+        }
+        match power.checked_mul(10) {
+            Some(next) if next <= count => power = next,
+            _ => return false,
         }
     }
 }
@@ -1645,10 +1838,37 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         CAP_SCANOUT | CAP_CURSOR,
     )
     .starting_at(clock_now(0).unwrap_or(1));
-    // Le client de l'accélération : le premier qui dit bonjour à ce
-    // protocole, et lui seul tant que le pilote vit. (Provisoire : c'est
-    // au manifeste de le nommer.)
-    let mut accel_server: Option<wire_accel::Server> = None;
+    // Le moteur de rendu : celui que le manifeste du pilote nomme
+    // (`endpoint:<nom>`), connu avant tout message. Son étiquette est son
+    // indice de service, posée par `init` ; lui seul parle le protocole de
+    // l'accélération, et il ne parle que celui-là. Le pilote ne se sert
+    // jamais du point d'appel reçu : seul le nom compte.
+    let renderer = block
+        .find(|cap| matches!(cap, Cap::Endpoint(_)))
+        .and_then(|grant| match grant.cap {
+            Cap::Endpoint(index) => Some(u64::from(index)),
+            _ => None,
+        });
+    let (window, capsets) = driver.as_ref().map_or((0, 0), |driver| {
+        (
+            driver.card.window.map_or(0, |window| window.bytes),
+            driver.card.capsets,
+        )
+    });
+    let mut accel = Accel {
+        server: wire_accel::Server::new(renderer, window, capsets, ACCEL_LIMITS),
+        lifeline: None,
+        next_sweep: 0,
+        offered: window != 0 && capsets != 0,
+        told: Told::default(),
+    };
+    if accel.offered {
+        say(if renderer.is_some() {
+            b"gpu: acceleration kept for the renderer the manifest names\n" as &[u8]
+        } else {
+            b"gpu: no renderer named by the manifest, acceleration closed to all\n"
+        });
+    }
     let mut next_check = 0_u64;
     #[cfg(feature = "essai-reveils")]
     let mut next_report = clock_now(0).unwrap_or(0).saturating_add(wakes::WINDOW_NS);
@@ -1659,9 +1879,17 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     };
 
     loop {
-        // Aucune poignée n'est acceptée.
-        buffer.accept(0);
+        // Une poignée au plus : le témoin de vie d'un « bonjour ». Toute
+        // autre est refermée sitôt reçue.
+        buffer.accept(1);
         let now = clock_now(0).unwrap_or(0);
+        accel.sweep(now);
+        if let Some(driver) = driver.as_mut()
+            && accel.pump(&mut driver.card, now).is_err()
+        {
+            fail(b"card broken", EXIT_CARD);
+        }
+        accel.tell();
         if !interrupts && now >= next_check {
             next_check = now.saturating_add(EVENTS_NS);
             follow(driver.as_mut(), &mut server, &mut buffer);
@@ -1671,6 +1899,8 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         } else {
             u64::MAX
         };
+        let card = driver.as_ref().map(|driver| &driver.card);
+        let deadline = deadline.min(accel.wake(card, now, interrupts));
         #[cfg(feature = "essai-reveils")]
         let deadline = {
             if now >= next_report {
@@ -1699,44 +1929,35 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             Err(_) => fail(b"receive", EXIT_KERNEL),
         };
         let call = Call::from_info(message.label, message.info, message.words);
-        #[cfg(feature = "essai-mort")]
-        death.check(&call);
-        if call.label == wire_accel::LABEL {
-            let (window, capset) = driver.as_ref().map_or((0, 0), |driver| {
-                (
-                    driver.card.window.map_or(0, |window| window.bytes),
-                    driver.card.venus.as_ref().map_or(0, |venus| venus.len),
-                )
-            });
-            let serving = accel_server.get_or_insert_with(|| {
-                wire_accel::Server::new(call.caller, window, capset, ACCEL_LIMITS)
-            });
-            let words = match driver.as_mut() {
-                Some(driver) => match serve_accel(serving, &mut driver.card, &mut buffer, &call) {
-                    Ok(words) => words,
-                    Err(_) => {
-                        let _ = reply(
-                            message_info(0, 0, wire_accel::LABEL, false),
-                            wire_accel::status(wire_accel::STATUS_DEVICE),
-                        );
-                        fail(b"card broken", EXIT_CARD)
-                    }
-                },
-                None => wire_accel::status(wire_accel::STATUS_NONE),
-            };
-            if words != [u64::MAX; 4] {
-                let _ = reply(message_info(0, 0, wire_accel::LABEL, false), words);
+        let mut handle = (call.handles != 0).then(|| buffer.received());
+        let route = wire_accel::route(renderer, call.caller, call.label);
+        if route != wire_accel::Route::Display {
+            if route == wire_accel::Route::Accel {
+                let card = driver.as_mut().map(|driver| &mut driver.card);
+                if accel.serve(card, &mut buffer, &call, &mut handle).is_err() {
+                    fail(b"card broken", EXIT_CARD);
+                }
+            } else {
+                // Le moteur de rendu demande l'écran, ou un autre demande
+                // l'accélération : refusé avant toute lecture.
+                let words = if call.label == wire_accel::LABEL {
+                    wire_accel::status(wire_accel::STATUS_DENIED)
+                } else {
+                    gpu::status(gpu::STATUS_DENIED)
+                };
+                let _ = reply(message_info(0, 0, call.label, false), words);
+                accel.denied();
             }
-            if driver.as_mut().is_some_and(|driver| driver.card.broken()) {
-                fail(b"card broken", EXIT_CARD);
-            }
-            // Comme après un lot du 2D : une interruption arrivée pendant
-            // ces commandes était peut-être un changement de définition.
-            if interrupts && irq::take() {
-                settle(driver.as_mut(), &mut server, &mut buffer);
+            if let Some(handle) = handle {
+                let _ = handle_close(handle);
             }
             continue;
         }
+        if let Some(handle) = handle.take() {
+            let _ = handle_close(handle);
+        }
+        #[cfg(feature = "essai-mort")]
+        death.check(&call);
         let words = match driver.as_mut() {
             Some(driver) => match serve(&mut server, driver, &mut buffer, &call) {
                 Ok(words) => words,

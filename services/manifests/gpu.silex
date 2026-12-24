@@ -83,11 +83,13 @@ restart = 5/30s
 # le gestionnaire, dont le droit ne permet que la classe 03.80.00
 # (affichage « autre »). Son quota paie l'image de balayage épinglée (2560 × 1600 :
 # 16 Mio) et celle du curseur. Seul le compositeur (ici, le témoin) en
-# reçoit le point d'appel.
+# reçoit le point d'appel de l'écran. `endpoint:render` nomme le moteur de
+# rendu : le pilote ne sert l'accélération qu'à lui, et ne lui sert
+# qu'elle (il ne se sert jamais de ce point d'appel, seul le nom compte).
 [gpu]
 source = boot:quartz-gpud
 after = [devmgr]
-caps = [receive, registry:0x038000, log]
+caps = [receive, registry:0x038000, log, endpoint:render]
 quota = 24M
 priority = service
 restart = 5/30s
@@ -102,6 +104,19 @@ caps = [receive, endpoint:nvme, log]
 quota = 1M
 priority = service
 restart = 5/30s
+
+# Le moteur de rendu d'essai : son point de réception (personne ne
+# l'appelle ; il faut qu'il en ait un pour être nommé) et le point d'appel
+# du pilote virtio-gpu, où il ne parle que l'accélération. Il ne tient ni
+# l'écran, ni le gestionnaire, ni le journal (programme d'essai : il écrit
+# par l'appel de développement).
+[render]
+source = boot:quartz-render
+after = [gpu]
+caps = [receive, endpoint:gpu]
+quota = 1M
+priority = session
+restart = never
 
 # Le témoin tient la place du compositeur : lui seul peut appeler les
 # pilotes. Son point d'appel vers le gestionnaire porte le droit du

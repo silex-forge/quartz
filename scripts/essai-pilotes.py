@@ -177,6 +177,9 @@ class Machine:
         self.end = time.monotonic() + DEADLINE_S
         # Lignes qui arrêtent l'attente : rien de bon ne viendra après.
         self.refused = ["FAILED", "panic"]
+        # Fonctionnalités d'essai des services de l'image, pour les attentes
+        # qui en dépendent.
+        self.features = ""
 
     def command(self, name: str, **arguments) -> dict:
         self.stream.write(json.dumps({"execute": name, "arguments": arguments}) + "\n")
@@ -1307,7 +1310,7 @@ def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
 # --- Carte graphique (virtio-gpu 2D) ---------------------------------------
 
 GPU_VARIANTS = ("gpu-2d", "gpu-absente", "gpu-curseur", "gpu-taille", "gpu-mort", "gpu-repos",
-                "gpu-tables", "gpu-venus")
+                "gpu-tables", "gpu-venus", "gpu-rendu-mort", "gpu-lent")
 # Fenêtre de l'hôte de la carte accélérée de `gpu-venus`, en Mio.
 VENUS_WINDOW_MIB = 256
 # La flèche du curseur du témoin (`quartz-witness`, `gpu::arrow`) : haute
@@ -1561,6 +1564,8 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         return check_gpu_idle(esp, work)
     if variant == "gpu-tables":
         return check_gpu_tables(esp, work)
+    if variant in ("gpu-rendu-mort", "gpu-lent"):
+        return check_gpu_accel(esp, work, variant)
     if variant == "gpu-absente":
         machine = Machine(esp, work, memory="512M")
         try:
@@ -1576,15 +1581,18 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     venus = variant == "gpu-venus"
     machine = (venus_machine if venus else gpu_machine)(esp, work, width, height)
     try:
-        machine.refused = ["witness: FAILED", "gpu: FAILED", "panic"]
+        machine.refused = ["witness: FAILED", "render: FAILED", "gpu: FAILED", "panic"]
         machine.expect(rf"^fb: screen {width}x{height} ready$")
         machine.expect(r"^devmgr: 00:03\.0 given to class 03\.80\.00, ")
         if venus:
             pages = VENUS_WINDOW_MIB * 256
             machine.expect(rf"^devmgr: 00:03\.0 host window, {pages} pages$")
             machine.expect(rf"^gpu: acceleration offered, host window of {pages} pages$")
+            machine.expect(r"^gpu: acceleration kept for the renderer the manifest names$")
             # Le capset de Venus de virglrenderer : 160 octets à ce jour ;
             # sa taille est celle que la carte dit, bornée par le pilote.
+            # Il est cherché sans retenir le pilote : après la première
+            # image, pas avant.
             machine.expect(r"^gpu: venus capset version \d+, \d+ bytes$")
         machine.expect(rf"^gpu: virtio-gpu at 00:03\.0, display {width}x{height}, screen [A-Z?]{{3}}$")
         machine.expect(rf"^gpu: scanout {width}x{height} shown, \d+ pages pinned$")
@@ -1592,18 +1600,17 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         whole = width * height
         machine.expect(rf"^witness: gpu {width}x{height} painted, presented 1 rects {whole} pixels$")
         machine.expect(r"^witness: gpu damage, presented 1 rects 2048 pixels$")
+        # L'écran et l'accélération sont tenus à part : le témoin
+        # (compositeur) n'a pas l'accélération, le moteur de rendu que le
+        # manifeste nomme n'a pas l'écran.
+        machine.expect(r"^witness: acceleration denied to the compositor$")
+        machine.expect(r"^render: screen denied to the renderer$")
         if venus:
-            # Le témoin à la place du moteur de rendu : session ouverte
-            # (contexte créé chez l'hôte, capset reçu), deux blobs créés,
-            # projetés dans la fenêtre, confiés, écrits et relus, puis
-            # détruits ; session rouverte.
-            machine.expect(rf"^witness: accel hello, capset of \d+ bytes, first word \d+, "
-                           rf"window of {pages} pages$")
-            machine.expect(r"^witness: accel blobs 256 and 257 mapped apart, cache mode \d, "
-                           r"written and read back$")
-            machine.expect(r"^witness: accel blobs destroyed, session reopened$")
+            renderer_session(machine, pages)
+            if "gpu: accelerated commands refused" in machine.log():
+                raise SystemExit("gpu-venus : la carte a refusé une commande accélérée")
         else:
-            machine.expect(r"^witness: no acceleration$")
+            machine.expect(r"^render: no acceleration$")
         machine.expect(r"^witness: registry denies what the right does not allow$")
         firmware = machine.screen(work / "gop.ppm")
         card = (venus_capture(work, width, height) if venus
@@ -1619,8 +1626,11 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         digest = hashlib.sha256(card[2]).hexdigest()[:16]
         if venus:
             print(f"gpu-venus : fenêtre de l'hôte de {VENUS_WINDOW_MIB} Mio trouvée par le "
-                  "gestionnaire et confiée au pilote, accélération négociée, capset de Venus "
-                  "rendu au témoin, deux blobs projetés, écrits et relus par lui")
+                  "gestionnaire et confiée au pilote, accélération négociée, refusée au témoin "
+                  "(compositeur), écran refusé au moteur de rendu nommé par le manifeste ; "
+                  "capset de Venus rendu à lui seul, poignées de blob de taille et de droits "
+                  "exacts, blobs écrits et relus, soumission relayée, projection gardée d'un "
+                  "blob détruit sans vue sur le suivant, session rouverte")
         print(f"{variant} : capture virtio-gpu {width}x{height} identique au pixel à celle du GOP "
               f"et à l'image attendue (sha256 {digest}) ; transférés : {whole} pixels puis "
               "les seuls 2048 du bloc abîmé")
@@ -1736,13 +1746,119 @@ def check_gpu_idle(esp: pathlib.Path, work: pathlib.Path) -> int:
 def gpu_started(machine: Machine, width: int, height: int) -> None:
     """Le pilote montre la carte, le témoin la prend, la peint, présente
     tout puis le bloc abîmé, et montre le curseur au centre."""
-    machine.refused = ["witness: FAILED", "gpu: FAILED", "panic"]
+    machine.refused = ["witness: FAILED", "render: FAILED", "gpu: FAILED", "panic"]
     machine.expect(rf"^gpu: virtio-gpu at 00:03\.0, display {width}x{height}, screen [A-Z?]{{3}}$")
     machine.expect(rf"^gpu: scanout {width}x{height} shown, \d+ pages pinned$")
     machine.expect(rf"^witness: gpu {width}x{height} painted, presented 1 rects {width * height} pixels$")
     machine.expect(r"^witness: gpu damage, presented 1 rects 2048 pixels$")
     machine.expect(r"^gpu: cursor 64x64 shown, hot 0,0$")
     machine.expect(rf"^witness: gpu cursor 64x64 shown at {width // 2},{height // 2}$")
+
+
+def renderer_session(machine: Machine, pages: int) -> None:
+    """Le moteur de rendu d'essai (`quartz-render`) ouvre une session :
+    contexte créé chez l'hôte, capset reçu ; chaque poignée de blob jugée
+    (taille et droits exacts, ni double, ni morceau plus grand, ni page de
+    plus) ; deux blobs à part, écrits et relus ; une soumission relayée ;
+    blobs détruits, et la projection gardée du premier ne voit pas le blob
+    créé ensuite."""
+    machine.expect(rf"^render: hello, capset of \d+ bytes, first word \d+, "
+                   rf"window of {pages} pages$")
+    machine.expect(r"^render: blob handles of the exact size, rights read, write, map$")
+    machine.expect(r"^render: blobs 256 and 257 mapped apart, cache mode \d, "
+                   r"written and read back$")
+    if "essai-mort" not in machine.features:
+        machine.expect(r"^render: submission relayed, (taken|refused) by the card$")
+        machine.expect(r"^render: blobs destroyed, a kept mapping does not see the next blob$")
+        machine.expect(r"^render: session reopened$")
+
+
+def screen_served(machine: Machine, why: str) -> None:
+    """L'écran est toujours servi : un clic fait présenter de nouveau le
+    bloc au témoin (une commande de plus à la file de contrôle, attendue
+    jusqu'à sa barrière), et le pilote n'a pas été relancé."""
+    start = machine.mark()
+    machine.events(button("left", True))
+    machine.events(button("left", False))
+    machine.expect(r"^witness: gpu again, presented 1 rects 2048 pixels$", start)
+    if machine.log().count("gpu: virtio-gpu at") != 1:
+        raise SystemExit(f"{why} : le pilote a été relancé")
+
+
+def check_gpu_accel(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
+    """Sur la carte accélérée de `gpu-venus`.
+
+    `gpu-rendu-mort` (moteur de rendu construit avec `essai-mort`) : il
+    meurt en tenant deux blobs, sans rien rendre. Le pilote le voit à son
+    témoin de vie, rend à la carte les blobs et le contexte, et l'écran
+    reste servi.
+
+    `gpu-lent` (pilote et moteur de rendu construits avec `essai-lent`) :
+    le pilote retient trois secondes la lecture du capset, puis une
+    soumission, et n'envoie jamais une autre : pour la session, des
+    commandes dont la réponse tarde ou ne vient pas. Le capset tardif ne
+    retarde que l'accélération ; la commande sans réponse ferme la session
+    et rien d'autre ; la réponse tardive venue, tout est rendu à la carte
+    et un bonjour repasse ; sans réponse, l'accélération reste fermée.
+    L'écran est servi à chaque étape, et le pilote n'est jamais relancé.
+
+    Ce que cela ne prouve pas : la commande retenue l'est par le pilote
+    d'essai, pas par l'hôte ; qu'une commande de Venus puisse retenir la
+    file de contrôle de QEMU elle-même n'est ni montré ni infirmé ici."""
+    width, height = 1280, 800
+    pages = VENUS_WINDOW_MIB * 256
+    machine = venus_machine(esp, work, width, height)
+    machine.features = "essai-mort" if variant == "gpu-rendu-mort" else "essai-lent"
+    try:
+        gpu_started(machine, width, height)
+        machine.expect(r"^gpu: acceleration kept for the renderer the manifest names$")
+        machine.expect(r"^witness: acceleration denied to the compositor$")
+        machine.expect(r"^render: screen denied to the renderer$")
+        if variant == "gpu-rendu-mort":
+            machine.expect(r"^gpu: venus capset version \d+, \d+ bytes$")
+            renderer_session(machine, pages)
+            machine.expect(r"^render: dying with two blobs held$")
+            machine.expect(r"^gpu: renderer gone, 2 blobs taken back$")
+            machine.expect(r"^gpu: accelerated session closed, nothing held$")
+            screen_served(machine, variant)
+            for line in ("gpu: accelerated commands refused", "gpu: card does not give back",
+                         "gpu: accelerated command unanswered"):
+                if line in machine.log():
+                    raise SystemExit(f"{variant} : « {line} » dans le journal")
+            print("gpu-rendu-mort : moteur de rendu mort avec deux blobs ; le pilote l'a vu à "
+                  "son témoin de vie, a rendu blobs et contexte à la carte sans un refus, et "
+                  "l'écran est resté servi, pilote jamais relancé")
+            return 0
+        # Le capset tarde : l'accélération attend, l'écran non (le témoin
+        # a déjà peint et présenté, `gpu_started`).
+        late = machine.expect(r"^gpu: accelerated command unanswered, acceleration suspended$")
+        if "gpu: venus capset version" in machine.log()[:late.start()]:
+            raise SystemExit("gpu-lent : le capset n'a pas été retenu")
+        screen_served(machine, "capset tardif")
+        resumed = machine.expect(r"^gpu: late answer taken, acceleration resumes$", late.end())
+        machine.expect(r"^gpu: venus capset version \d+, \d+ bytes$", late.end())
+        renderer_session(machine, pages)
+        # Une soumission dont la réponse tarde : la session seule est
+        # fermée, puis rendue quand la réponse vient.
+        closed = machine.expect(r"^render: command unanswered, session closed$")
+        machine.expect(r"^gpu: accelerated command unanswered, acceleration suspended$",
+                       resumed.end())
+        screen_served(machine, "soumission tardive")
+        again = machine.expect(r"^render: late answer taken, session reopened$", closed.end())
+        screen_served(machine, "session rouverte")
+        # Une soumission sans réponse : l'accélération reste fermée.
+        machine.expect(r"^render: command never answered, acceleration stays closed$",
+                       again.end())
+        screen_served(machine, "soumission sans réponse")
+        if "gpu: card does not give back" in machine.log():
+            raise SystemExit("gpu-lent : la carte n'a pas rendu ce qu'elle tenait")
+        print("gpu-lent : capset rendu après trois secondes, pris ; soumission sans réponse en "
+              "une seconde, session fermée et elle seule ; réponse tardive, tout rendu à la "
+              "carte, session rouverte ; soumission jamais répondue, accélération fermée ; "
+              "écran servi à chaque étape, pilote jamais relancé")
+        return 0
+    finally:
+        machine.close()
 
 
 def check_gpu_capture(machine: Machine, work: pathlib.Path, name: str,

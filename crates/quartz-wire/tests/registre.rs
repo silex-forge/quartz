@@ -180,7 +180,7 @@ fn a_request_that_is_not_exactly_one_of_the_protocol_is_refused() {
         [OP_CLAIM, u64::from(XHCI), 0, DMA_PAGES_MAX + 1],
         [OP_CLAIM, u64::from(XHCI), 0, u64::MAX],
         [OP_TAKE, 0x0018, 0, 0],
-        [OP_TAKE, 0x0018, 4, 0],
+        [OP_TAKE, 0x0018, 5, 0],
         [OP_TAKE, 0x0018, 1, 1],
     ] {
         assert_eq!(registry.decide(&call(SERIAL, words)), bad, "{words:?}");

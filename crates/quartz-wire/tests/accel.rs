@@ -1,5 +1,7 @@
-//! Protocole de l'accélération : un seul client, des blobs rangés dans la
-//! fenêtre de l'hôte par le pilote, un budget ; le client est hostile.
+//! Protocole de l'accélération : un seul client nommé par le manifeste,
+//! des blobs rangés dans la fenêtre de l'hôte par le pilote, un budget,
+//! aucune attente de la carte ; le client est hostile, la carte lente ou
+//! menteuse.
 // Code de test : il peut paniquer, indexer et calculer sans garde.
 #![allow(
     clippy::arithmetic_side_effects,
@@ -9,11 +11,14 @@
     clippy::cast_possible_truncation
 )]
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use quartz_essai::campaign;
 use quartz_wire::accel::{
-    Action, FLAG_MAPPABLE, LABEL, Limits, MAX_BLOBS, MAX_SUBMIT_BYTES, OP_BLOB_CREATE,
-    OP_BLOB_DESTROY, OP_HELLO, OP_SUBMIT, RESOURCE_FIRST, STATUS_BAD_REQUEST, STATUS_BUSY,
-    STATUS_DENIED, STATUS_DEVICE, STATUS_NONE, STATUS_OK, Server, status,
+    Action, Answer, CAPSET_VENUS, FLAG_MAPPABLE, LABEL, Limits, MAX_BLOBS, MAX_CAPSET_BYTES,
+    MAX_SUBMIT_BYTES, OP_BLOB_CREATE, OP_BLOB_DESTROY, OP_HELLO, OP_RESULT, OP_SUBMIT,
+    RESOURCE_FIRST, Route, STATUS_BAD_REQUEST, STATUS_BUSY, STATUS_DENIED, STATUS_DEVICE,
+    STATUS_NONE, STATUS_OK, STATUS_PENDING, Server, Step, route, status,
 };
 use quartz_wire::{Call, Words};
 
@@ -30,7 +35,7 @@ fn call(caller: u64, words: Words, bytes: u16) -> Call {
         caller,
         label: LABEL,
         bytes,
-        handles: 0,
+        handles: u8::from(words[0] == OP_HELLO),
         words,
     }
 }
@@ -43,373 +48,1147 @@ fn refused(refusal: u64) -> Action {
     Action::Reply(status(refusal))
 }
 
+const PENDING: Action = Action::Reply([STATUS_PENDING, 0, 0, 0]);
+const RESULT: Words = [OP_RESULT, 0, 0, 0];
+const HELLO: Words = [OP_HELLO, 0, 0, 0];
+
+/// La carte d'essai : elle tient ce que l'hôte tiendrait, refuse ce qu'on
+/// lui dit de refuser, et juge chaque commande (une commande qui n'a pas
+/// de sens fait échouer l'essai).
+#[derive(Default)]
+struct Card {
+    /// Rang du capset de Venus parmi ceux annoncés, et sa taille.
+    venus: Option<(u32, u32)>,
+    context: bool,
+    created: BTreeSet<u32>,
+    attached: BTreeSet<u32>,
+    /// Ressource → (décalage, octets).
+    mapped: BTreeMap<u32, (u64, u64)>,
+    sizes: BTreeMap<u32, u64>,
+    /// Toutes les ressources jamais créées.
+    ever: BTreeSet<u32>,
+    /// Fin de la plus haute plage projetée depuis la création du contexte.
+    high: u64,
+    /// Toutes les commandes reçues.
+    steps: Vec<Step>,
+    /// Les commandes à refuser : chacune une fois.
+    refuse: Vec<fn(&Step) -> bool>,
+    submitted: Vec<u16>,
+}
+
+impl Card {
+    fn venus() -> Self {
+        Self {
+            venus: Some((1, 160)),
+            ..Self::default()
+        }
+    }
+
+    fn answer(&mut self, step: Step) -> Answer {
+        self.steps.push(step);
+        if let Some(at) = self.refuse.iter().position(|refuse| refuse(&step)) {
+            self.refuse.remove(at);
+            return Answer::Refused;
+        }
+        match step {
+            Step::CapsetInfo { index } => match self.venus {
+                Some((rank, bytes)) if rank == index => Answer::Info {
+                    id: CAPSET_VENUS,
+                    version: 3,
+                    bytes,
+                },
+                _ => Answer::Info {
+                    id: 1 + index % 3,
+                    version: 1,
+                    bytes: 80,
+                },
+            },
+            Step::Capset { version, bytes } => {
+                assert_eq!(version, 3);
+                assert_eq!(Some(bytes), self.venus.map(|(_, bytes)| bytes));
+                Answer::Capset { bytes }
+            }
+            Step::ContextCreate => {
+                assert!(!self.context, "contexte créé deux fois");
+                assert!(self.created.is_empty(), "contexte créé sur des restes");
+                self.context = true;
+                self.high = 0;
+                Answer::Done
+            }
+            Step::ContextDestroy => {
+                assert!(self.context, "contexte détruit sans exister");
+                assert!(self.created.is_empty(), "contexte détruit avant ses blobs");
+                self.context = false;
+                Answer::Done
+            }
+            Step::Create {
+                resource, bytes, ..
+            } => {
+                assert!(self.context);
+                assert!(self.ever.insert(resource), "numéro de ressource repris");
+                assert!(resource >= RESOURCE_FIRST);
+                assert!(bytes != 0 && bytes.is_multiple_of(PAGE));
+                self.created.insert(resource);
+                self.sizes.insert(resource, bytes);
+                Answer::Done
+            }
+            Step::Attach { resource } => {
+                assert!(self.created.contains(&resource));
+                assert!(self.attached.insert(resource));
+                Answer::Done
+            }
+            Step::Map { resource, offset } => {
+                assert!(self.attached.contains(&resource));
+                let bytes = self.sizes[&resource];
+                assert!(offset.is_multiple_of(PAGE));
+                assert!(
+                    offset >= self.high,
+                    "plage reprise pendant la session : {offset} sous {}",
+                    self.high
+                );
+                for (other, size) in self.mapped.values() {
+                    assert!(offset + bytes <= *other || other + size <= offset);
+                }
+                self.high = offset + bytes;
+                assert!(self.mapped.insert(resource, (offset, bytes)).is_none());
+                Answer::Mapped { info: 0x31 }
+            }
+            Step::Unmap { resource } => {
+                assert!(
+                    self.mapped.remove(&resource).is_some(),
+                    "retrait sans projection"
+                );
+                Answer::Done
+            }
+            Step::Detach { resource } => {
+                assert!(!self.mapped.contains_key(&resource));
+                assert!(self.attached.remove(&resource), "reprise sans don");
+                Answer::Done
+            }
+            Step::Unref { resource } => {
+                assert!(!self.attached.contains(&resource));
+                assert!(self.created.remove(&resource), "libération sans création");
+                Answer::Done
+            }
+            Step::Submit { bytes } => {
+                assert!(self.context);
+                self.submitted.push(bytes);
+                Answer::Done
+            }
+        }
+    }
+
+    /// Fait tout ce que le serveur a à faire.
+    fn pump(&mut self, server: &mut Server) {
+        while let Some(step) = server.step() {
+            let answer = self.answer(step);
+            server.answered(answer);
+        }
+    }
+
+    /// Les commandes reçues depuis le dernier appel.
+    fn take(&mut self) -> Vec<Step> {
+        std::mem::take(&mut self.steps)
+    }
+}
+
+/// Un serveur dont le capset est lu.
+fn probed() -> (Server, Card) {
+    let mut server = Server::new(Some(CLIENT), WINDOW, 3, LIMITS);
+    let mut card = Card::venus();
+    card.pump(&mut server);
+    assert_eq!(server.capset(), Some((3, 160)));
+    card.take();
+    (server, card)
+}
+
 /// Un serveur dont le client a dit bonjour.
-fn greeted() -> Server {
-    let mut server = Server::new(CLIENT, WINDOW, 160, LIMITS);
+fn greeted() -> (Server, Card) {
+    let (mut server, mut card) = probed();
+    assert_eq!(ask(&mut server, HELLO), Action::Hello);
+    card.pump(&mut server);
     assert_eq!(
-        ask(&mut server, [OP_HELLO, 0, 0, 0]),
-        Action::Hello { again: false }
+        ask(&mut server, RESULT),
+        Action::Greet([STATUS_OK, 160, WINDOW, 0])
     );
-    assert_eq!(server.greeted(true), [STATUS_OK, 160, WINDOW, 0]);
-    server
+    card.take();
+    (server, card)
 }
 
-/// Crée un blob et le dit fait ; rend (ressource, décalage).
-fn create(server: &mut Server, bytes: u64, blob: u64) -> (u32, u64) {
-    let Action::Create {
+/// Crée un blob et le confie ; rend (ressource, décalage).
+fn blob(server: &mut Server, card: &mut Card, bytes: u64) -> (u32, u64) {
+    assert_eq!(
+        ask(server, [OP_BLOB_CREATE, bytes, 0, FLAG_MAPPABLE]),
+        Action::Started
+    );
+    card.pump(server);
+    let Action::Grant {
         slot,
-        resource,
-        blob: carried,
         offset,
-        bytes: kept,
-    } = ask(server, [OP_BLOB_CREATE, bytes, blob, FLAG_MAPPABLE])
+        bytes: granted,
+        words,
+    } = ask(server, RESULT)
     else {
-        panic!("création de {bytes} octets refusée");
+        panic!("création refusée")
     };
-    assert_eq!((carried, kept), (blob, bytes));
+    assert_eq!(granted, bytes);
+    assert_eq!(words[0], STATUS_OK);
+    assert_eq!(words[2], bytes);
+    server.granted(slot, true);
+    (words[1] as u32, offset)
+}
+
+fn destroy(server: &mut Server, card: &mut Card, resource: u32) {
     assert_eq!(
-        server.created(slot, Some(3)),
-        [STATUS_OK, u64::from(resource), bytes, 3]
+        ask(server, [OP_BLOB_DESTROY, u64::from(resource), 0, 0]),
+        Action::Started
     );
-    (resource, offset)
+    card.pump(server);
+    assert_eq!(ask(server, RESULT), refused(STATUS_OK));
 }
 
 #[test]
-fn only_the_client_named_by_the_driver_is_served() {
-    let mut server = Server::new(CLIENT, WINDOW, 160, LIMITS);
-    for other in [0, CLIENT + 1, u64::MAX] {
-        assert_eq!(
-            server.decide(&call(other, [OP_HELLO, 0, 0, 0], 0)),
-            refused(STATUS_DENIED)
-        );
-    }
-    // Un autre protocole, une poignée jointe, des octets sans objet.
-    let mut wrong = call(CLIENT, [OP_HELLO, 0, 0, 0], 0);
-    wrong.label = LABEL + 1;
-    assert_eq!(server.decide(&wrong), refused(STATUS_BAD_REQUEST));
-    let mut wrong = call(CLIENT, [OP_HELLO, 0, 0, 0], 0);
-    wrong.handles = 1;
-    assert_eq!(server.decide(&wrong), refused(STATUS_BAD_REQUEST));
+fn the_renderer_speaks_acceleration_only_and_nobody_else_does() {
+    let display = 0x5147_0001;
+    assert_eq!(route(Some(7), 7, LABEL), Route::Accel);
+    // Le moteur de rendu ne prend pas l'écran, quelle que soit l'étiquette
+    // de protocole qu'il choisit.
+    assert_eq!(route(Some(7), 7, display), Route::Denied);
+    assert_eq!(route(Some(7), 7, 0), Route::Denied);
+    // Un autre ne parle pas l'accélération.
+    assert_eq!(route(Some(7), 6, LABEL), Route::Denied);
+    assert_eq!(route(Some(7), 6, display), Route::Display);
+    // Sans moteur de rendu nommé : personne.
+    assert_eq!(route(None, 7, LABEL), Route::Denied);
+    assert_eq!(route(None, 0, LABEL), Route::Denied);
+    assert_eq!(route(None, 7, display), Route::Display);
+}
+
+#[test]
+fn the_capset_of_venus_is_looked_for_before_anyone_is_served() {
+    let mut server = Server::new(Some(CLIENT), WINDOW, 3, LIMITS);
+    let mut card = Card::venus();
+    assert!(server.probing());
+    // Avant la fin de la recherche : revenir plus tard.
+    assert_eq!(ask(&mut server, HELLO), refused(STATUS_BUSY));
+    assert_eq!(server.step(), Some(Step::CapsetInfo { index: 0 }));
+    assert!(server.flying());
+    // Une seule commande à la fois.
+    assert_eq!(server.step(), None);
+    server.answered(card.answer(Step::CapsetInfo { index: 0 }));
+    assert!(!server.flying());
+    card.pump(&mut server);
     assert_eq!(
-        server.decide(&call(CLIENT, [OP_HELLO, 0, 0, 0], 4)),
-        refused(STATUS_BAD_REQUEST)
+        card.take(),
+        [
+            Step::CapsetInfo { index: 0 },
+            Step::CapsetInfo { index: 1 },
+            Step::Capset {
+                version: 3,
+                bytes: 160
+            }
+        ]
     );
-    for words in [
-        [0, 0, 0, 0],
-        [OP_HELLO, 1, 0, 0],
-        [OP_HELLO, 0, 0, 1],
-        [99, 0, 0, 0],
-    ] {
-        assert_eq!(
-            ask(&mut server, words),
-            refused(STATUS_BAD_REQUEST),
-            "{words:?}"
-        );
-    }
+    assert_eq!(server.capset(), Some((3, 160)));
+    assert!(!server.probing());
+    assert_eq!(server.step(), None);
 }
 
 #[test]
-fn a_card_without_acceleration_serves_no_one() {
-    // Pas de fenêtre, ou pas de capset : rien, même au bon client.
-    for (window, capset) in [(0, 160), (WINDOW, 0)] {
-        let mut server = Server::new(CLIENT, window, capset, LIMITS);
-        assert_eq!(ask(&mut server, [OP_HELLO, 0, 0, 0]), refused(STATUS_NONE));
-        assert_eq!(
-            ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]),
-            refused(STATUS_NONE)
-        );
-    }
-}
-
-#[test]
-fn a_capset_that_no_message_carries_is_no_acceleration() {
-    use quartz_wire::accel::MAX_CAPSET_BYTES;
-    assert_eq!(MAX_CAPSET_BYTES, 256);
-    let mut server = Server::new(CLIENT, WINDOW, MAX_CAPSET_BYTES + 1, LIMITS);
-    assert_eq!(ask(&mut server, [OP_HELLO, 0, 0, 0]), refused(STATUS_NONE));
-    let mut server = Server::new(CLIENT, WINDOW, MAX_CAPSET_BYTES, LIMITS);
+fn without_a_window_or_a_capset_a_message_can_carry_there_is_no_acceleration() {
+    let none = |mut server: Server, mut card: Card| {
+        card.pump(&mut server);
+        assert_eq!(server.capset(), None);
+        assert_eq!(ask(&mut server, HELLO), refused(STATUS_NONE));
+        assert_eq!(ask(&mut server, RESULT), refused(STATUS_NONE));
+        card.pump(&mut server);
+        card.take()
+    };
+    // Ni fenêtre, ni capset annoncé : rien n'est demandé à la carte.
+    let steps = none(Server::new(Some(CLIENT), 0, 3, LIMITS), Card::venus());
+    assert_eq!(steps, []);
+    let steps = none(Server::new(Some(CLIENT), WINDOW, 0, LIMITS), Card::venus());
+    assert_eq!(steps, []);
+    // Pas de Venus parmi les capsets : tous sont regardés, pas un de plus.
+    let steps = none(
+        Server::new(Some(CLIENT), WINDOW, 3, LIMITS),
+        Card::default(),
+    );
+    assert_eq!(steps.len(), 3);
+    // Venus au-delà de ce que la carte annonce.
+    let mut card = Card::venus();
+    card.venus = Some((3, 160));
     assert_eq!(
-        ask(&mut server, [OP_HELLO, 0, 0, 0]),
-        Action::Hello { again: false }
+        none(Server::new(Some(CLIENT), WINDOW, 3, LIMITS), card).len(),
+        3
     );
-    assert_eq!(server.greeted(true), [STATUS_OK, 256, WINDOW, 0]);
+    // Capset vide, ou trop grand pour un message : pas lu.
+    for bytes in [0, MAX_CAPSET_BYTES + 1] {
+        let mut card = Card::venus();
+        card.venus = Some((0, bytes));
+        let steps = none(Server::new(Some(CLIENT), WINDOW, 3, LIMITS), card);
+        assert_eq!(steps, [Step::CapsetInfo { index: 0 }]);
+    }
+    // À la limite : lu.
+    let mut card = Card::venus();
+    card.venus = Some((0, MAX_CAPSET_BYTES));
+    let mut server = Server::new(Some(CLIENT), WINDOW, 3, LIMITS);
+    card.pump(&mut server);
+    assert_eq!(server.capset(), Some((3, MAX_CAPSET_BYTES)));
+    // La carte refuse, ou répond autre chose : pas d'accélération.
+    let mut card = Card::venus();
+    card.refuse.push(|_| true);
+    none(Server::new(Some(CLIENT), WINDOW, 3, LIMITS), card);
+    let mut card = Card::venus();
+    card.refuse.push(|step| matches!(step, Step::Capset { .. }));
+    none(Server::new(Some(CLIENT), WINDOW, 3, LIMITS), card);
+    let mut server = Server::new(Some(CLIENT), WINDOW, 3, LIMITS);
+    server.step();
+    server.answered(Answer::Done);
+    assert!(!server.probing());
+    assert_eq!(ask(&mut server, HELLO), refused(STATUS_NONE));
+    // Une lecture qui dit plus qu'un message ne porte, ou rien.
+    for bytes in [0, MAX_CAPSET_BYTES + 1] {
+        let mut server = Server::new(Some(CLIENT), WINDOW, 3, LIMITS);
+        server.step();
+        server.answered(Answer::Info {
+            id: CAPSET_VENUS,
+            version: 1,
+            bytes: 100,
+        });
+        server.step();
+        server.answered(Answer::Capset { bytes });
+        assert_eq!(server.capset(), None);
+    }
 }
 
 #[test]
-fn nothing_is_done_before_hello_and_hello_again_starts_over() {
-    let mut server = Server::new(CLIENT, WINDOW, 160, LIMITS);
+fn hello_opens_a_session_without_waiting_for_the_card() {
+    let (mut server, mut card) = probed();
+    assert!(!server.held());
+    assert_eq!(ask(&mut server, HELLO), Action::Hello);
+    // Rien n'a attendu la carte : l'issue se cherche.
+    assert_eq!(ask(&mut server, RESULT), PENDING);
+    assert_eq!(server.step(), Some(Step::ContextCreate));
+    assert_eq!(ask(&mut server, RESULT), PENDING);
+    // Une demande à la fois.
+    assert_eq!(ask(&mut server, HELLO), refused(STATUS_BUSY));
+    assert_eq!(
+        ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]),
+        refused(STATUS_BUSY)
+    );
+    server.answered(card.answer(Step::ContextCreate));
+    // L'issue n'est pas encore cherchée : toujours une à la fois.
+    assert_eq!(ask(&mut server, HELLO), refused(STATUS_BUSY));
+    assert_eq!(
+        ask(&mut server, RESULT),
+        Action::Greet([STATUS_OK, 160, WINDOW, 0])
+    );
+    assert!(server.held());
+    // Cherchée une fois.
+    assert_eq!(ask(&mut server, RESULT), refused(STATUS_BAD_REQUEST));
+    assert_eq!(server.step(), None);
+}
+
+#[test]
+fn a_card_that_refuses_the_context_opens_nothing() {
+    let (mut server, mut card) = probed();
+    card.refuse.push(|step| *step == Step::ContextCreate);
+    assert_eq!(ask(&mut server, HELLO), Action::Hello);
+    card.pump(&mut server);
+    assert_eq!(ask(&mut server, RESULT), refused(STATUS_DEVICE));
+    assert_eq!(server.refusals(), 1);
+    assert!(!server.held());
     assert_eq!(
         ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]),
         refused(STATUS_BAD_REQUEST)
     );
+    // Rien n'est condamné : bonjour se redit.
+    assert_eq!(ask(&mut server, HELLO), Action::Hello);
+    card.pump(&mut server);
+    assert!(matches!(ask(&mut server, RESULT), Action::Greet(_)));
+}
+
+#[test]
+fn only_the_named_client_is_served() {
+    let (mut server, _) = greeted();
+    for words in [
+        HELLO,
+        RESULT,
+        [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE],
+        [OP_BLOB_DESTROY, 0x100, 0, 0],
+        [OP_SUBMIT, 0, 0, 0],
+        [99, 0, 0, 0],
+    ] {
+        assert_eq!(
+            server.decide(&call(CLIENT + 1, words, 8)),
+            refused(STATUS_DENIED)
+        );
+    }
+    // Sans client nommé : personne, pas même l'étiquette 0.
+    let mut nobody = Server::new(None, WINDOW, 3, LIMITS);
+    Card::venus().pump(&mut nobody);
+    for caller in [0, CLIENT] {
+        assert_eq!(
+            nobody.decide(&call(caller, HELLO, 0)),
+            refused(STATUS_DENIED)
+        );
+    }
+    // Un autre protocole.
+    let mut other = call(CLIENT, HELLO, 0);
+    other.label = LABEL + 1;
+    assert_eq!(server.decide(&other), refused(STATUS_BAD_REQUEST));
+}
+
+#[test]
+fn a_request_that_is_not_of_the_protocol_is_refused() {
+    let (mut server, mut card) = greeted();
+    let shaped = |words: Words, bytes: u16, handles: u8| Call {
+        caller: CLIENT,
+        label: LABEL,
+        bytes,
+        handles,
+        words,
+    };
+    let bad = [
+        // Bonjour sans témoin de vie, avec deux, avec des mots ou des octets.
+        shaped(HELLO, 0, 0),
+        shaped(HELLO, 0, 2),
+        shaped([OP_HELLO, 1, 0, 0], 0, 1),
+        shaped([OP_HELLO, 0, 0, 1], 0, 1),
+        shaped(HELLO, 4, 1),
+        // Une poignée là où il n'en faut pas.
+        shaped(RESULT, 0, 1),
+        shaped([OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE], 0, 1),
+        shaped([OP_BLOB_DESTROY, 0x100, 0, 0], 0, 1),
+        shaped([OP_SUBMIT, 0, 0, 0], 8, 1),
+        shaped([OP_RESULT, 1, 0, 0], 0, 0),
+        shaped([OP_RESULT, 0, 0, 1], 0, 0),
+        shaped(RESULT, 4, 0),
+        // Blob vide, hors pages, sans le drapeau, plus grand que la fenêtre.
+        shaped([OP_BLOB_CREATE, 0, 0, FLAG_MAPPABLE], 0, 0),
+        shaped([OP_BLOB_CREATE, PAGE + 1, 0, FLAG_MAPPABLE], 0, 0),
+        shaped([OP_BLOB_CREATE, PAGE, 0, 0], 0, 0),
+        shaped([OP_BLOB_CREATE, PAGE, 0, 3], 0, 0),
+        shaped([OP_BLOB_CREATE, WINDOW + PAGE, 0, FLAG_MAPPABLE], 0, 0),
+        shaped([OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE], 4, 0),
+        shaped([OP_BLOB_DESTROY, 0x100, 1, 0], 0, 0),
+        shaped([OP_BLOB_DESTROY, 0x100, 0, 1], 0, 0),
+        shaped([OP_BLOB_DESTROY, 0x100, 0, 0], 4, 0),
+        // Soumission vide, hors mots entiers, trop longue, avec des mots.
+        shaped([OP_SUBMIT, 0, 0, 0], 0, 0),
+        shaped([OP_SUBMIT, 0, 0, 0], 6, 0),
+        shaped([OP_SUBMIT, 0, 0, 0], MAX_SUBMIT_BYTES + 4, 0),
+        shaped([OP_SUBMIT, 1, 0, 0], 8, 0),
+        shaped([OP_SUBMIT, 0, 0, 1], 8, 0),
+        shaped([0, 0, 0, 0], 0, 0),
+        shaped([6, 0, 0, 0], 0, 0),
+    ];
+    for call in bad {
+        assert_eq!(
+            server.decide(&call),
+            refused(STATUS_BAD_REQUEST),
+            "{call:?}"
+        );
+    }
+    card.pump(&mut server);
+    assert_eq!(card.take(), []);
+    // Un blob de toute la fenêtre a la bonne forme (le budget le refuse).
+    assert_eq!(
+        ask(&mut server, [OP_BLOB_CREATE, WINDOW, 0, FLAG_MAPPABLE]),
+        refused(STATUS_BUSY)
+    );
+    // Avant bonjour : rien d'autre que bonjour.
+    let (mut server, _) = probed();
+    for words in [
+        [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE],
+        [OP_BLOB_DESTROY, 0x100, 0, 0],
+        RESULT,
+    ] {
+        assert_eq!(ask(&mut server, words), refused(STATUS_BAD_REQUEST));
+    }
     assert_eq!(
         server.decide(&call(CLIENT, [OP_SUBMIT, 0, 0, 0], 8)),
         refused(STATUS_BAD_REQUEST)
     );
-    assert_eq!(
-        ask(&mut server, [OP_BLOB_DESTROY, 0x100, 0, 0]),
-        refused(STATUS_BAD_REQUEST)
-    );
-    // Le contexte que la carte refuse : pas de session.
-    assert_eq!(
-        ask(&mut server, [OP_HELLO, 0, 0, 0]),
-        Action::Hello { again: false }
-    );
-    assert_eq!(server.greeted(false), status(STATUS_DEVICE));
-    assert_eq!(
-        ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]),
-        refused(STATUS_BAD_REQUEST)
-    );
-    // Un client relancé redit bonjour : tout ce que tenait l'ancien est à
-    // rendre par le pilote (`again`), et la session repart de rien.
-    let mut server = greeted();
-    let (first, _) = create(&mut server, PAGE, 0);
-    assert_eq!(server.live().count(), 1);
-    assert_eq!(
-        ask(&mut server, [OP_HELLO, 0, 0, 0]),
-        Action::Hello { again: true }
-    );
-    // Tant que le pilote n'a pas répondu, l'ancienne session se laisse
-    // encore lire (il lui faut ses ressources pour les rendre).
-    assert_eq!(server.live().collect::<Vec<_>>(), [(first, 0, PAGE)]);
-    assert_eq!(server.greeted(true), [STATUS_OK, 160, WINDOW, 0]);
-    assert_eq!(server.live().count(), 0);
-    assert_eq!(
-        ask(&mut server, [OP_BLOB_DESTROY, u64::from(first), 0, 0]),
-        refused(STATUS_NONE)
-    );
-    // Les numéros de ressource ne sont pas repris d'une session à l'autre.
-    let (second, offset) = create(&mut server, PAGE, 0);
-    assert!(second > first);
-    assert_eq!(offset, 0);
 }
 
 #[test]
-fn blobs_are_laid_in_the_window_by_the_driver_without_overlap() {
-    let mut server = greeted();
-    let (a, at_a) = create(&mut server, 2 * PAGE, 0);
-    let (b, at_b) = create(&mut server, 32 * PAGE, 0x55);
-    let (c, at_c) = create(&mut server, PAGE, 0);
-    assert_eq!(
-        (a, b, c),
-        (RESOURCE_FIRST, RESOURCE_FIRST + 1, RESOURCE_FIRST + 2)
-    );
-    assert_eq!((at_a, at_b, at_c), (0, 2 * PAGE, 34 * PAGE));
-    // Un trou rendu est repris par le premier blob qui y tient.
-    assert_eq!(
-        ask(&mut server, [OP_BLOB_DESTROY, u64::from(b), 0, 0]),
-        Action::Destroy {
-            slot: 1,
-            resource: b
-        }
-    );
-    assert_eq!(server.destroyed(1), status(STATUS_OK));
-    let (_, at_d) = create(&mut server, 33 * PAGE, 0);
-    assert_eq!(at_d, 35 * PAGE);
-    let (_, at_e) = create(&mut server, 32 * PAGE, 0);
-    assert_eq!(at_e, 2 * PAGE);
-    // Détruire deux fois, ou une ressource d'ailleurs (le 2D en tient de
-    // 1 à 3) : rien.
-    for resource in [u64::from(b), 1, 2, 3, 0, u64::MAX, 1 << 32 | u64::from(a)] {
-        assert_eq!(
-            ask(&mut server, [OP_BLOB_DESTROY, resource, 0, 0]),
-            refused(STATUS_NONE),
-            "{resource:#x}"
-        );
-    }
-}
-
-#[test]
-fn a_blob_must_be_whole_pages_mappable_and_within_the_budget() {
-    let mut server = greeted();
-    for (bytes, flags) in [
-        (0, FLAG_MAPPABLE),
-        (PAGE - 1, FLAG_MAPPABLE),
-        (PAGE + 1, FLAG_MAPPABLE),
-        (!0xFFF_u64, FLAG_MAPPABLE),
-        // Seul « projetable » est servi : ni partage, ni autre carte.
-        (PAGE, 0),
-        (PAGE, FLAG_MAPPABLE | 2),
-        (PAGE, FLAG_MAPPABLE | 4),
-        (PAGE, u64::MAX),
-    ] {
-        assert_eq!(
-            ask(&mut server, [OP_BLOB_CREATE, bytes, 0, flags]),
-            refused(STATUS_BAD_REQUEST),
-            "{bytes:#x} {flags:#x}"
-        );
-    }
-    // Le budget d'octets, juste, puis dépassé d'une page.
+fn a_blob_is_created_given_to_the_context_mapped_then_granted() {
+    let (mut server, mut card) = greeted();
     assert_eq!(
         ask(
             &mut server,
-            [OP_BLOB_CREATE, LIMITS.bytes + PAGE, 0, FLAG_MAPPABLE]
+            [OP_BLOB_CREATE, 3 * PAGE, 0xABCD, FLAG_MAPPABLE]
         ),
-        refused(STATUS_BUSY)
+        Action::Started
     );
-    create(&mut server, LIMITS.bytes - PAGE, 0);
-    create(&mut server, PAGE, 0);
+    assert_eq!(ask(&mut server, RESULT), PENDING);
+    card.pump(&mut server);
     assert_eq!(
-        ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]),
-        refused(STATUS_BUSY)
+        card.take(),
+        [
+            Step::Create {
+                resource: RESOURCE_FIRST,
+                blob: 0xABCD,
+                bytes: 3 * PAGE
+            },
+            Step::Attach {
+                resource: RESOURCE_FIRST
+            },
+            Step::Map {
+                resource: RESOURCE_FIRST,
+                offset: 0
+            },
+        ]
     );
-    // Le nombre de blobs.
-    let mut server = greeted();
-    for _ in 0..LIMITS.blobs {
-        create(&mut server, PAGE, 0);
-    }
-    assert_eq!(
-        ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]),
-        refused(STATUS_BUSY)
-    );
-    // Une fenêtre plus petite que le budget borne aussi.
-    let mut small = Server::new(CLIENT, 4 * PAGE, 160, LIMITS);
-    ask(&mut small, [OP_HELLO, 0, 0, 0]);
-    small.greeted(true);
-    create(&mut small, 3 * PAGE, 0);
-    assert_eq!(
-        ask(&mut small, [OP_BLOB_CREATE, 2 * PAGE, 0, FLAG_MAPPABLE]),
-        refused(STATUS_BUSY)
-    );
-    create(&mut small, PAGE, 0);
-    // Des bornes démesurées sont ramenées à ce que le pilote sait tenir.
-    let huge = Limits {
-        blobs: usize::MAX,
-        bytes: u64::MAX,
-    };
-    let mut server = Server::new(CLIENT, WINDOW, 160, huge);
-    ask(&mut server, [OP_HELLO, 0, 0, 0]);
-    server.greeted(true);
-    for _ in 0..MAX_BLOBS {
-        create(&mut server, PAGE, 0);
-    }
-    assert_eq!(
-        ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]),
-        refused(STATUS_BUSY)
-    );
-}
-
-#[test]
-fn a_blob_the_card_refuses_leaves_nothing_behind() {
-    let mut server = greeted();
-    let Action::Create { slot, resource, .. } =
-        ask(&mut server, [OP_BLOB_CREATE, 8 * PAGE, 0, FLAG_MAPPABLE])
-    else {
-        panic!()
-    };
-    // Une seule demande à la fois : le pilote répond avant d'en recevoir
-    // une autre ; s'il ne l'a pas fait, la suivante est refusée.
-    assert_eq!(
-        ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]),
-        refused(STATUS_BUSY)
-    );
-    assert_eq!(server.created(slot, None), status(STATUS_DEVICE));
+    // Pas encore confié : il n'est pas « en vie » tant que la poignée
+    // n'est pas partie.
     assert_eq!(server.live().count(), 0);
-    // La place et le budget sont rendus, pas le numéro.
-    let (next, offset) = create(&mut server, LIMITS.bytes, 0);
-    assert_eq!((next, offset), (resource + 1, 0));
-    // Dire fait ce qui n'est pas en cours : rien.
-    assert_eq!(server.created(slot, Some(1)), status(STATUS_BAD_REQUEST));
     assert_eq!(
-        server.created(usize::MAX, Some(1)),
-        status(STATUS_BAD_REQUEST)
+        ask(&mut server, RESULT),
+        Action::Grant {
+            slot: 0,
+            offset: 0,
+            bytes: 3 * PAGE,
+            // Le mode de cache : les quatre bits bas de ce que dit la carte.
+            words: [STATUS_OK, u64::from(RESOURCE_FIRST), 3 * PAGE, 1],
+        }
     );
-    assert_eq!(server.destroyed(5), status(STATUS_BAD_REQUEST));
-    assert_eq!(server.destroyed(usize::MAX), status(STATUS_BAD_REQUEST));
+    server.granted(0, true);
+    assert_eq!(
+        server.live().collect::<Vec<_>>(),
+        [(RESOURCE_FIRST, 0, 3 * PAGE)]
+    );
+    // Dit deux fois, ou d'une autre case : sans effet.
+    server.granted(0, false);
+    server.granted(5, false);
+    server.granted(MAX_BLOBS, true);
+    card.pump(&mut server);
+    assert_eq!(card.take(), []);
+    assert_eq!(server.live().count(), 1);
 }
 
 #[test]
-fn a_submission_is_whole_words_within_the_message() {
-    let mut server = greeted();
-    for bytes in [4, 8, 96, MAX_SUBMIT_BYTES] {
-        assert_eq!(
-            server.decide(&call(CLIENT, [OP_SUBMIT, 0, 0, 0], bytes)),
-            Action::Submit { bytes }
-        );
+fn a_range_is_never_used_again_during_a_session_nor_a_number_ever() {
+    let (mut server, mut card) = greeted();
+    let (first, at_first) = blob(&mut server, &mut card, 2 * PAGE);
+    let (second, at_second) = blob(&mut server, &mut card, PAGE);
+    assert_eq!((at_first, at_second), (0, 2 * PAGE));
+    destroy(&mut server, &mut card, first);
+    // La plage du blob détruit n'est pas redonnée : le client peut en
+    // garder la projection.
+    let (third, at_third) = blob(&mut server, &mut card, PAGE);
+    assert_eq!(at_third, 3 * PAGE);
+    assert_eq!([first, second, third], [0x100, 0x101, 0x102]);
+    // Bonjour redit : la fenêtre repart du début, pas les numéros.
+    assert_eq!(ask(&mut server, HELLO), Action::Hello);
+    card.pump(&mut server);
+    assert!(matches!(ask(&mut server, RESULT), Action::Greet(_)));
+    let (fourth, at_fourth) = blob(&mut server, &mut card, PAGE);
+    assert_eq!((fourth, at_fourth), (0x103, 0));
+}
+
+#[test]
+fn a_session_holds_no_more_than_its_budget_and_ranges_no_more_than_the_window() {
+    let (mut server, mut card) = greeted();
+    let create = [OP_BLOB_CREATE, 16 << 20, 0, FLAG_MAPPABLE];
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(blob(&mut server, &mut card, 16 << 20).0);
     }
-    for bytes in [
-        0,
-        1,
-        2,
-        3,
-        6,
-        MAX_SUBMIT_BYTES + 1,
-        MAX_SUBMIT_BYTES + 3,
-        511,
-    ] {
-        assert_eq!(
-            server.decide(&call(CLIENT, [OP_SUBMIT, 0, 0, 0], bytes)),
-            refused(STATUS_BAD_REQUEST),
-            "{bytes}"
-        );
+    // 64 Mio tenus : plus rien.
+    assert_eq!(ask(&mut server, create), refused(STATUS_BUSY));
+    assert_eq!(
+        ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]),
+        refused(STATUS_BUSY)
+    );
+    // Détruire rend du budget.
+    destroy(&mut server, &mut card, held[0]);
+    held[0] = blob(&mut server, &mut card, 16 << 20).0;
+    // Huit blobs au plus.
+    destroy(&mut server, &mut card, held[1]);
+    for _ in 0..5 {
+        blob(&mut server, &mut card, PAGE);
     }
     assert_eq!(
-        server.decide(&call(CLIENT, [OP_SUBMIT, 1, 0, 0], 8)),
+        ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]),
+        refused(STATUS_BUSY)
+    );
+    // La fenêtre entière a été rangée une fois : plus de place, même vide.
+    let small = Limits {
+        blobs: 64,
+        bytes: 64 << 20,
+    };
+    let mut server = Server::new(Some(CLIENT), 4 * PAGE, 3, small);
+    let mut card = Card::venus();
+    card.pump(&mut server);
+    assert_eq!(ask(&mut server, HELLO), Action::Hello);
+    card.pump(&mut server);
+    ask(&mut server, RESULT);
+    // Le budget est ramené à la fenêtre.
+    assert_eq!(
+        ask(&mut server, [OP_BLOB_CREATE, 8 * PAGE, 0, FLAG_MAPPABLE]),
         refused(STATUS_BAD_REQUEST)
     );
-    // Ce qu'un message de Basalte porte (`MESSAGE_MAX_BYTES`).
-    assert_eq!(MAX_SUBMIT_BYTES, 256);
+    let (a, _) = blob(&mut server, &mut card, 3 * PAGE);
+    destroy(&mut server, &mut card, a);
+    let (_, at) = blob(&mut server, &mut card, PAGE);
+    assert_eq!(at, 3 * PAGE);
+    assert_eq!(
+        ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]),
+        refused(STATUS_BUSY)
+    );
+    // Les bornes ne dépassent pas ce que le serveur sait tenir.
+    let wide = Limits {
+        blobs: 1000,
+        bytes: u64::MAX,
+    };
+    let mut server = Server::new(Some(CLIENT), WINDOW, 3, wide);
+    let mut card = Card::venus();
+    card.pump(&mut server);
+    assert_eq!(ask(&mut server, HELLO), Action::Hello);
+    card.pump(&mut server);
+    ask(&mut server, RESULT);
+    for _ in 0..MAX_BLOBS {
+        blob(&mut server, &mut card, PAGE);
+    }
+    assert_eq!(
+        ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]),
+        refused(STATUS_BUSY)
+    );
+}
+
+/// Une étape que la carte refuse, et les commandes attendues alors.
+type RefusedAt = (fn(&Step) -> bool, &'static [&'static str]);
+
+#[test]
+fn a_blob_the_card_refuses_is_undone_step_by_step() {
+    let cases: [RefusedAt; 3] = [
+        (|s| matches!(s, Step::Create { .. }), &["create"]),
+        (
+            |s| matches!(s, Step::Attach { .. }),
+            &["create", "attach", "unref"],
+        ),
+        (
+            |s| matches!(s, Step::Map { .. }),
+            &["create", "attach", "map", "detach", "unref"],
+        ),
+    ];
+    for (refuse, expected) in cases {
+        let (mut server, mut card) = greeted();
+        card.refuse.push(refuse);
+        assert_eq!(
+            ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]),
+            Action::Started
+        );
+        card.pump(&mut server);
+        let names: Vec<&str> = card
+            .take()
+            .iter()
+            .map(|step| match step {
+                Step::Create { .. } => "create",
+                Step::Attach { .. } => "attach",
+                Step::Map { .. } => "map",
+                Step::Detach { .. } => "detach",
+                Step::Unref { .. } => "unref",
+                _ => "?",
+            })
+            .collect();
+        assert_eq!(names, expected);
+        assert_eq!(ask(&mut server, RESULT), refused(STATUS_DEVICE));
+        assert!(card.created.is_empty() && card.attached.is_empty());
+        assert!(!server.broken());
+        // La case et le budget sont rendus ; le suivant a un autre numéro.
+        let (resource, _) = blob(&mut server, &mut card, 64 << 20);
+        assert_eq!(resource, RESOURCE_FIRST + 1);
+    }
 }
 
 #[test]
-fn a_hostile_client_never_gets_overlapping_blobs_nor_more_than_its_budget() {
+fn a_card_that_refuses_to_give_back_condemns_acceleration_for_good() {
+    let refusals: [fn(&Step) -> bool; 5] = [
+        |s| matches!(s, Step::Unmap { .. }),
+        |s| matches!(s, Step::Detach { .. }),
+        |s| matches!(s, Step::Unref { .. }),
+        |s| matches!(s, Step::ContextDestroy),
+        |s| matches!(s, Step::Unmap { .. }),
+    ];
+    for (rank, refuse) in refusals.into_iter().enumerate() {
+        let (mut server, mut card) = greeted();
+        let (resource, _) = blob(&mut server, &mut card, PAGE);
+        card.refuse.push(refuse);
+        if rank == 4 {
+            // À la destruction demandée par le client.
+            assert_eq!(
+                ask(&mut server, [OP_BLOB_DESTROY, u64::from(resource), 0, 0]),
+                Action::Started
+            );
+        } else {
+            // À la fermeture de la session d'avant.
+            assert_eq!(ask(&mut server, HELLO), Action::Hello);
+        }
+        card.pump(&mut server);
+        assert!(server.broken(), "rang {rank}");
+        // La plage n'est redonnée à personne : plus rien n'est servi.
+        for words in [
+            HELLO,
+            RESULT,
+            [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE],
+            [OP_BLOB_DESTROY, u64::from(resource), 0, 0],
+        ] {
+            assert_eq!(ask(&mut server, words), refused(STATUS_DEVICE));
+        }
+        card.take();
+        server.client_gone();
+        card.pump(&mut server);
+        assert_eq!(card.take(), []);
+    }
+    // Le recul d'une création refusé de même.
+    for refuse in [
+        (|s| matches!(s, Step::Detach { .. })) as fn(&Step) -> bool,
+        |s| matches!(s, Step::Unref { .. }),
+    ] {
+        let (mut server, mut card) = greeted();
+        card.refuse.push(|s| matches!(s, Step::Map { .. }));
+        card.refuse.push(refuse);
+        ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]);
+        card.pump(&mut server);
+        assert!(server.broken());
+        assert_eq!(ask(&mut server, RESULT), refused(STATUS_DEVICE));
+    }
+}
+
+#[test]
+fn an_answer_that_is_not_the_commands_condemns_acceleration() {
+    let wrong = [
+        (HELLO, Answer::Mapped { info: 0 }),
+        (
+            [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE],
+            Answer::Mapped { info: 0 },
+        ),
+        (
+            [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE],
+            Answer::Capset { bytes: 4 },
+        ),
+        (
+            [OP_BLOB_DESTROY, 0x100, 0, 0],
+            Answer::Info {
+                id: 4,
+                version: 0,
+                bytes: 4,
+            },
+        ),
+    ];
+    for (words, answer) in wrong {
+        let (mut server, mut card) = greeted();
+        blob(&mut server, &mut card, PAGE);
+        assert!(matches!(
+            ask(&mut server, words),
+            Action::Hello | Action::Started
+        ));
+        assert!(server.step().is_some());
+        server.answered(answer);
+        assert!(server.broken(), "{words:?}");
+        assert_eq!(server.step(), None);
+    }
+    // Projeter sans dire le mode : pas une réponse de projection.
+    let (mut server, mut card) = greeted();
+    ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]);
+    for _ in 0..2 {
+        let step = server.step().unwrap();
+        server.answered(card.answer(step));
+    }
+    assert!(matches!(server.step(), Some(Step::Map { .. })));
+    server.answered(Answer::Done);
+    assert!(server.broken());
+    // Une réponse quand rien n'est parti : ignorée.
+    let (mut server, _) = greeted();
+    server.answered(Answer::Refused);
+    assert!(!server.broken());
+    assert_eq!(server.refusals(), 0);
+}
+
+#[test]
+fn a_blob_is_destroyed_by_its_number_once() {
+    let (mut server, mut card) = greeted();
+    let (first, _) = blob(&mut server, &mut card, PAGE);
+    let (second, _) = blob(&mut server, &mut card, PAGE);
+    card.take();
+    assert_eq!(
+        ask(&mut server, [OP_BLOB_DESTROY, u64::from(second), 0, 0]),
+        Action::Started
+    );
+    assert_eq!(ask(&mut server, RESULT), PENDING);
+    card.pump(&mut server);
+    assert_eq!(
+        card.take(),
+        [
+            Step::Unmap { resource: second },
+            Step::Detach { resource: second },
+            Step::Unref { resource: second },
+        ]
+    );
+    assert_eq!(ask(&mut server, RESULT), refused(STATUS_OK));
+    assert_eq!(
+        server
+            .live()
+            .map(|(resource, ..)| resource)
+            .collect::<Vec<_>>(),
+        [first]
+    );
+    for resource in [u64::from(second), 0, 0x1FF, u64::from(first) | 1 << 32] {
+        assert_eq!(
+            ask(&mut server, [OP_BLOB_DESTROY, resource, 0, 0]),
+            refused(STATUS_NONE)
+        );
+    }
+    // Un blob pas encore confié ne se détruit pas par son numéro.
+    ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]);
+    card.pump(&mut server);
+    let Action::Grant { slot, words, .. } = ask(&mut server, RESULT) else {
+        panic!()
+    };
+    assert_eq!(
+        ask(&mut server, [OP_BLOB_DESTROY, words[1], 0, 0]),
+        refused(STATUS_NONE)
+    );
+    // La poignée n'est pas partie : le blob est rendu à la carte.
+    card.take();
+    server.granted(slot, false);
+    card.pump(&mut server);
+    assert_eq!(card.take().len(), 3);
+    assert_eq!(card.created.len(), 1);
+    assert_eq!(ask(&mut server, RESULT), refused(STATUS_BAD_REQUEST));
+}
+
+#[test]
+fn a_submission_is_relayed_and_its_fate_told() {
+    let (mut server, mut card) = greeted();
+    assert_eq!(
+        server.decide(&call(CLIENT, [OP_SUBMIT, 0, 0, 0], 64)),
+        Action::Submit { bytes: 64 }
+    );
+    assert_eq!(
+        server.decide(&call(CLIENT, [OP_SUBMIT, 0, 0, 0], 8)),
+        refused(STATUS_BUSY)
+    );
+    card.pump(&mut server);
+    assert_eq!(card.take(), [Step::Submit { bytes: 64 }]);
+    assert_eq!(ask(&mut server, RESULT), refused(STATUS_OK));
+    // À la limite, et refusée par la carte.
+    card.refuse.push(|_| true);
+    assert_eq!(
+        server.decide(&call(CLIENT, [OP_SUBMIT, 0, 0, 0], MAX_SUBMIT_BYTES)),
+        Action::Submit {
+            bytes: MAX_SUBMIT_BYTES
+        }
+    );
+    card.pump(&mut server);
+    assert_eq!(ask(&mut server, RESULT), refused(STATUS_DEVICE));
+    assert!(!server.broken());
+    assert_eq!(card.submitted, [64]);
+}
+
+#[test]
+fn hello_said_again_gives_back_everything_first() {
+    let (mut server, mut card) = greeted();
+    let (first, _) = blob(&mut server, &mut card, PAGE);
+    let (second, _) = blob(&mut server, &mut card, 2 * PAGE);
+    // Un troisième, créé chez l'hôte mais jamais cherché.
+    ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]);
+    card.pump(&mut server);
+    assert_eq!(ask(&mut server, RESULT).clone(), ask_grant(&card));
+    card.take();
+    assert_eq!(ask(&mut server, HELLO), Action::Hello);
+    assert_eq!(ask(&mut server, RESULT), PENDING);
+    card.pump(&mut server);
+    let steps = card.take();
+    assert_eq!(steps.len(), 3 * 3 + 2);
+    assert_eq!(steps[0], Step::Unmap { resource: first });
+    assert_eq!(steps[3], Step::Unmap { resource: second });
+    assert_eq!(steps[9..], [Step::ContextDestroy, Step::ContextCreate]);
+    assert!(card.created.is_empty() && card.context);
+    assert_eq!(
+        ask(&mut server, RESULT),
+        Action::Greet([STATUS_OK, 160, WINDOW, 0])
+    );
+    assert_eq!(server.live().count(), 0);
+}
+
+/// L'issue attendue du troisième blob de l'essai ci-dessus.
+fn ask_grant(card: &Card) -> Action {
+    let (resource, (offset, bytes)) = card.mapped.iter().next_back().unwrap();
+    Action::Grant {
+        slot: 2,
+        offset: *offset,
+        bytes: *bytes,
+        words: [STATUS_OK, u64::from(*resource), *bytes, 1],
+    }
+}
+
+#[test]
+fn a_dead_client_leaves_nothing_at_the_card() {
+    // Mort au repos, avec des blobs.
+    let (mut server, mut card) = greeted();
+    blob(&mut server, &mut card, PAGE);
+    blob(&mut server, &mut card, PAGE);
+    card.take();
+    server.client_gone();
+    card.pump(&mut server);
+    assert_eq!(card.take().len(), 7);
+    assert!(card.created.is_empty() && !card.context);
+    assert!(!server.held());
+    // La session est fermée : rien d'autre que bonjour.
+    assert_eq!(ask(&mut server, RESULT), refused(STATUS_BAD_REQUEST));
+    assert_eq!(
+        ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]),
+        refused(STATUS_BAD_REQUEST)
+    );
+    assert_eq!(ask(&mut server, HELLO), Action::Hello);
+    card.pump(&mut server);
+    assert!(matches!(ask(&mut server, RESULT), Action::Greet(_)));
+
+    // Mort pendant une création : elle finit, puis tout est rendu ; son
+    // issue n'est donnée à personne.
+    let (mut server, mut card) = greeted();
+    ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]);
+    let step = server.step().unwrap();
+    server.client_gone();
+    server.answered(card.answer(step));
+    // Le client relancé attend la fin de la fermeture.
+    assert_eq!(ask(&mut server, HELLO), refused(STATUS_BUSY));
+    card.pump(&mut server);
+    assert!(card.created.is_empty() && !card.context);
+    assert!(!server.held());
+    assert_eq!(ask(&mut server, RESULT), refused(STATUS_BAD_REQUEST));
+
+    // Mort pendant bonjour : le contexte créé est détruit.
+    let (mut server, mut card) = probed();
+    ask(&mut server, HELLO);
+    let step = server.step().unwrap();
+    server.client_gone();
+    server.answered(card.answer(step));
+    card.pump(&mut server);
+    assert!(!card.context);
+    assert!(!server.held());
+    assert_eq!(ask(&mut server, RESULT), refused(STATUS_BAD_REQUEST));
+
+    // Mort avec une issue non cherchée : le blob prêt est rendu aussi.
+    let (mut server, mut card) = greeted();
+    ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]);
+    card.pump(&mut server);
+    server.client_gone();
+    card.pump(&mut server);
+    assert!(card.created.is_empty() && !card.context);
+
+    // Mort sans session : rien à faire.
+    let (mut server, mut card) = probed();
+    server.client_gone();
+    card.pump(&mut server);
+    assert_eq!(card.take(), []);
+    assert_eq!(ask(&mut server, HELLO), Action::Hello);
+}
+
+#[test]
+fn a_command_the_card_never_answers_costs_the_session_only() {
+    let (mut server, mut card) = greeted();
+    let (kept, _) = blob(&mut server, &mut card, PAGE);
+    card.take();
+    assert_eq!(
+        server.decide(&call(CLIENT, [OP_SUBMIT, 0, 0, 0], 8)),
+        Action::Submit { bytes: 8 }
+    );
+    let step = server.step().unwrap();
+    // Sans commande partie, un délai n'a pas de sens ; ici il en a un.
+    server.expired();
+    assert!(server.stuck() && server.flying());
+    // La session est condamnée : le client l'apprend à sa prochaine
+    // demande, quelle qu'elle soit ; plus rien ne part.
+    for words in [
+        RESULT,
+        HELLO,
+        [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE],
+        [OP_BLOB_DESTROY, u64::from(kept), 0, 0],
+    ] {
+        assert_eq!(ask(&mut server, words), refused(STATUS_DEVICE));
+    }
+    assert_eq!(server.step(), None);
+    server.expired();
+    // La réponse vient enfin : tout ce que la session tenait est rendu.
+    server.answered(card.answer(step));
+    assert!(!server.stuck());
+    card.pump(&mut server);
+    assert_eq!(card.take().len(), 1 + 3 + 1);
+    assert!(card.created.is_empty() && !card.context);
+    assert!(!server.held() && !server.broken());
+    // L'issue de la soumission n'est plus due ; bonjour est permis.
+    assert_eq!(ask(&mut server, RESULT), refused(STATUS_BAD_REQUEST));
+    assert_eq!(ask(&mut server, HELLO), Action::Hello);
+    card.pump(&mut server);
+    assert!(matches!(ask(&mut server, RESULT), Action::Greet(_)));
+
+    // Un délai sans rien de parti : sans effet.
+    let (mut server, _) = greeted();
+    server.expired();
+    assert!(!server.stuck());
+    assert_eq!(
+        ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]),
+        Action::Started
+    );
+
+    // Une création coupée par le délai : la réponse tardive la laisse
+    // finir, puis le blob est rendu.
+    let (mut server, mut card) = greeted();
+    ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]);
+    let step = server.step().unwrap();
+    server.expired();
+    server.answered(card.answer(step));
+    card.pump(&mut server);
+    assert!(card.created.is_empty() && !card.context);
+    assert_eq!(card.ever.len(), 1);
+    assert!(!server.held());
+}
+
+#[test]
+fn a_slow_capset_only_delays_acceleration() {
+    let mut server = Server::new(Some(CLIENT), WINDOW, 3, LIMITS);
+    let mut card = Card::venus();
+    let step = server.step().unwrap();
+    server.expired();
+    assert!(server.stuck());
+    // Pas d'accélération pour l'instant : « plus tard », pas « jamais »,
+    // et rien n'est cassé.
+    assert_eq!(ask(&mut server, HELLO), refused(STATUS_BUSY));
+    assert!(!server.broken());
+    // La réponse tardive : la recherche reprend où elle en était.
+    server.answered(card.answer(step));
+    assert!(!server.stuck());
+    card.pump(&mut server);
+    assert_eq!(server.capset(), Some((3, 160)));
+    assert_eq!(card.take().len(), 3);
+    assert_eq!(ask(&mut server, HELLO), Action::Hello);
+}
+
+#[test]
+fn a_hostile_client_and_a_slow_card_never_break_the_window() {
     campaign("accel-fenetre", |rng| {
         let window = (1 + rng.below(64)) * PAGE;
         let limits = Limits {
             blobs: 1 + rng.below(12) as usize,
             bytes: (1 + rng.below(80)) * PAGE,
         };
-        let mut server = Server::new(CLIENT, window, 160, limits);
-        ask(&mut server, [OP_HELLO, 0, 0, 0]);
-        server.greeted(true);
-        let mut seen = Vec::new();
-        for _ in 0..200 {
-            let words = match rng.below(8) {
-                0..=3 => [
-                    OP_BLOB_CREATE,
-                    rng.below(12) * PAGE,
-                    rng.next_u64(),
-                    FLAG_MAPPABLE,
-                ],
-                4..=5 => {
+        let mut server = Server::new(Some(CLIENT), window, 2, limits);
+        let mut card = Card::venus();
+        // La commande partie, que la carte n'a pas encore vue.
+        let mut flying: Option<Step> = None;
+        let mut seen: Vec<u64> = Vec::new();
+        for _ in 0..300 {
+            match rng.below(16) {
+                0..=4 => {
+                    let words = [
+                        OP_BLOB_CREATE,
+                        rng.below(12) * PAGE,
+                        rng.next_u64(),
+                        FLAG_MAPPABLE,
+                    ];
+                    ask(&mut server, words);
+                }
+                5..=6 => {
                     let known = seen.len() as u64;
                     let resource = if known != 0 && rng.below(4) != 0 {
                         seen[rng.below(known) as usize]
                     } else {
                         rng.below(0x200)
                     };
-                    [OP_BLOB_DESTROY, resource, 0, 0]
+                    ask(&mut server, [OP_BLOB_DESTROY, resource, 0, 0]);
                 }
-                6 => [OP_HELLO, 0, 0, 0],
-                _ => [rng.below(6), rng.next_u64(), rng.below(3), rng.below(3)],
-            };
-            match ask(&mut server, words) {
-                Action::Create { slot, resource, .. } => {
-                    assert!(!seen.contains(&u64::from(resource)), "numéro repris");
-                    seen.push(u64::from(resource));
-                    let done = (rng.below(5) != 0).then_some(1);
-                    server.created(slot, done);
+                7 => {
+                    ask(&mut server, HELLO);
                 }
-                Action::Destroy { slot, .. } => {
-                    server.destroyed(slot);
+                8..=11 => match ask(&mut server, RESULT) {
+                    Action::Grant {
+                        slot,
+                        offset,
+                        bytes,
+                        words,
+                    } => {
+                        // Ce qui est confié est ce que l'hôte projette là.
+                        let resource = words[1] as u32;
+                        assert_eq!(card.mapped.get(&resource), Some(&(offset, bytes)));
+                        assert!(offset + bytes <= window);
+                        seen.push(words[1]);
+                        server.granted(slot, rng.below(6) != 0);
+                    }
+                    Action::Greet(words) => assert_eq!(words, [STATUS_OK, 160, window, 0]),
+                    Action::Reply(_) => {}
+                    other => panic!("issue impossible : {other:?}"),
+                },
+                12 => {
+                    server.decide(&call(
+                        CLIENT,
+                        [OP_SUBMIT, 0, 0, 0],
+                        4 * rng.below(70) as u16,
+                    ));
                 }
-                Action::Hello { .. } => {
-                    server.greeted(rng.below(6) != 0);
+                13 => {
+                    let words = [rng.below(7), rng.next_u64(), rng.below(3), rng.below(3)];
+                    server.decide(&call(CLIENT, words, rng.below(3) as u16));
                 }
-                Action::Submit { .. } | Action::Reply(_) => {}
+                14 => match rng.below(4) {
+                    0 => server.client_gone(),
+                    1 => server.expired(),
+                    _ => {}
+                },
+                _ => {
+                    if rng.below(8) == 0 {
+                        card.refuse.push(|_| true);
+                    }
+                }
             }
+            // La carte avance, ou pas.
+            for _ in 0..rng.below(4) {
+                if flying.is_none() {
+                    flying = server.step();
+                }
+                assert_eq!(server.flying(), flying.is_some());
+                if rng.below(5) != 0
+                    && let Some(step) = flying.take()
+                {
+                    let answer = card.answer(step);
+                    server.answered(answer);
+                }
+            }
+            // Ce que le client tient est projeté chez l'hôte, sans
+            // recouvrement, dans la fenêtre et dans le budget.
             let live: Vec<_> = server.live().collect();
-            assert!(live.len() <= limits.blobs.min(MAX_BLOBS));
-            assert!(live.iter().map(|blob| blob.2).sum::<u64>() <= limits.bytes.min(window));
-            for (index, (resource, offset, bytes)) in live.iter().enumerate() {
-                assert!(*resource >= RESOURCE_FIRST);
-                assert!(*bytes != 0 && bytes % PAGE == 0 && offset % PAGE == 0);
-                assert!(offset + bytes <= window);
-                for (other, at, len) in &live[index + 1..] {
-                    assert_ne!(other, resource);
-                    assert!(offset + bytes <= *at || at + len <= *offset, "recouvrement");
-                }
+            for (resource, offset, bytes) in &live {
+                assert_eq!(card.mapped.get(resource), Some(&(*offset, *bytes)));
             }
+            let held: u64 = card.mapped.values().map(|(_, bytes)| bytes).sum();
+            assert!(held <= limits.bytes.min(window));
+            assert!(card.mapped.len() <= limits.blobs);
+            for (offset, bytes) in card.mapped.values() {
+                assert!(offset + bytes <= window);
+            }
+            if server.broken() {
+                assert_eq!(server.step(), None);
+            }
+        }
+        // À la fin, un client mort ne laisse rien, sauf carte condamnée.
+        if let Some(step) = flying.take() {
+            let answer = card.answer(step);
+            server.answered(answer);
+        }
+        card.refuse.clear();
+        server.client_gone();
+        card.pump(&mut server);
+        if !server.broken() {
+            assert!(
+                card.created.is_empty() && !card.context,
+                "restes chez l'hôte"
+            );
+            assert!(!server.held());
         }
     });
 }

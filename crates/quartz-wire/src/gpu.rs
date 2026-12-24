@@ -84,6 +84,9 @@ pub const STATUS_BUSY: u64 = 3;
 pub const STATUS_STALE: u64 = 4;
 /// État : l'appelant ne tient pas l'image (pilote relancé) : la prendre.
 pub const STATUS_NOT_HELD: u64 = 5;
+/// État : l'écran n'est pas à cet appelant (le moteur de rendu, à qui le
+/// pilote ne sert que l'accélération).
+pub const STATUS_DENIED: u64 = 6;
 
 /// Rectangles d'un message, au plus.
 pub const RECTS_PER_CALL: usize = 3;

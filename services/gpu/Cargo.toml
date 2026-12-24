@@ -29,6 +29,10 @@ essai-mort = []
 # Réveils comptés par cause et dits toutes les dix secondes, pour le
 # scénario `gpu-repos` : jamais livré.
 essai-reveils = []
+# Commandes accélérées retenues (le premier capset trois secondes, les
+# soumissions marquées trois secondes ou toujours), pour le scénario
+# `gpu-lent` : jamais livré.
+essai-lent = []
 
 [lints]
 workspace = true

@@ -399,7 +399,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     #[cfg(feature = "gpu")]
     let mut card = gpu::Card::start(GPU, &mut buffer, firmware);
     #[cfg(feature = "gpu")]
-    gpu::accel(GPU, &mut buffer);
+    gpu::accel_denied(GPU, &mut buffer);
     #[cfg(not(feature = "gpu"))]
     let _ = firmware;
     list_inventory(INVENTORY, b"");
@@ -436,9 +436,17 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                         events = true;
                         trace(name, event);
                         #[cfg(feature = "gpu")]
-                        if let (Some(card), Event::Pointer { dx, dy, .. }) = (card.as_mut(), event)
+                        if let (
+                            Some(card),
+                            Event::Pointer {
+                                dx, dy, buttons, ..
+                            },
+                        ) = (card.as_mut(), event)
                         {
                             card.pointer(link.buffer, dx, dy);
+                            if buttons & 1 != 0 {
+                                card.again(link.buffer);
+                            }
                         }
                         changed |= matches!(event, Event::Present(_));
                     }
