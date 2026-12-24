@@ -778,6 +778,20 @@ F	virtio_gpu_resource_create_3d.last_level	56	4
 F	virtio_gpu_resource_create_3d.nr_samples	60	4
 F	virtio_gpu_resource_create_3d.flags	64	4
 F	virtio_gpu_resource_create_3d.padding	68	4
+S	virtio_gpu_resource_create_blob	56
+F	virtio_gpu_resource_create_blob.hdr	0	24
+F	virtio_gpu_resource_create_blob.hdr.type	0	4
+F	virtio_gpu_resource_create_blob.hdr.flags	4	4
+F	virtio_gpu_resource_create_blob.hdr.fence_id	8	8
+F	virtio_gpu_resource_create_blob.hdr.ctx_id	16	4
+F	virtio_gpu_resource_create_blob.hdr.ring_idx	20	1
+F	virtio_gpu_resource_create_blob.hdr.padding	21	3
+F	virtio_gpu_resource_create_blob.resource_id	24	4
+F	virtio_gpu_resource_create_blob.blob_mem	28	4
+F	virtio_gpu_resource_create_blob.blob_flags	32	4
+F	virtio_gpu_resource_create_blob.nr_entries	36	4
+F	virtio_gpu_resource_create_blob.blob_id	40	8
+F	virtio_gpu_resource_create_blob.size	48	8
 S	virtio_gpu_resource_detach_backing	32
 F	virtio_gpu_resource_detach_backing.hdr	0	24
 F	virtio_gpu_resource_detach_backing.hdr.type	0	4
@@ -1067,6 +1081,111 @@ S	virtio_net_rss_config_trailer	4
 F	virtio_net_rss_config_trailer.max_tx_vq	0	2
 F	virtio_net_rss_config_trailer.hash_key_length	2	1
 F	virtio_net_rss_config_trailer.hash_key_data	3	0
+S	virtio_net_stats_capabilities	8
+F	virtio_net_stats_capabilities.supported_stats_types	0	8
+S	virtio_net_stats_cvq	24
+F	virtio_net_stats_cvq.hdr	0	8
+F	virtio_net_stats_cvq.hdr.type	0	1
+F	virtio_net_stats_cvq.hdr.reserved	1	1
+F	virtio_net_stats_cvq.hdr.vq_index	2	2
+F	virtio_net_stats_cvq.hdr.reserved1	4	2
+F	virtio_net_stats_cvq.hdr.size	6	2
+F	virtio_net_stats_cvq.command_num	8	8
+F	virtio_net_stats_cvq.ok_num	16	8
+S	virtio_net_stats_reply_hdr	8
+F	virtio_net_stats_reply_hdr.type	0	1
+F	virtio_net_stats_reply_hdr.reserved	1	1
+F	virtio_net_stats_reply_hdr.vq_index	2	2
+F	virtio_net_stats_reply_hdr.reserved1	4	2
+F	virtio_net_stats_reply_hdr.size	6	2
+S	virtio_net_stats_rx_basic	56
+F	virtio_net_stats_rx_basic.hdr	0	8
+F	virtio_net_stats_rx_basic.hdr.type	0	1
+F	virtio_net_stats_rx_basic.hdr.reserved	1	1
+F	virtio_net_stats_rx_basic.hdr.vq_index	2	2
+F	virtio_net_stats_rx_basic.hdr.reserved1	4	2
+F	virtio_net_stats_rx_basic.hdr.size	6	2
+F	virtio_net_stats_rx_basic.rx_notifications	8	8
+F	virtio_net_stats_rx_basic.rx_packets	16	8
+F	virtio_net_stats_rx_basic.rx_bytes	24	8
+F	virtio_net_stats_rx_basic.rx_interrupts	32	8
+F	virtio_net_stats_rx_basic.rx_drops	40	8
+F	virtio_net_stats_rx_basic.rx_drop_overruns	48	8
+S	virtio_net_stats_rx_csum	40
+F	virtio_net_stats_rx_csum.hdr	0	8
+F	virtio_net_stats_rx_csum.hdr.type	0	1
+F	virtio_net_stats_rx_csum.hdr.reserved	1	1
+F	virtio_net_stats_rx_csum.hdr.vq_index	2	2
+F	virtio_net_stats_rx_csum.hdr.reserved1	4	2
+F	virtio_net_stats_rx_csum.hdr.size	6	2
+F	virtio_net_stats_rx_csum.rx_csum_valid	8	8
+F	virtio_net_stats_rx_csum.rx_needs_csum	16	8
+F	virtio_net_stats_rx_csum.rx_csum_none	24	8
+F	virtio_net_stats_rx_csum.rx_csum_bad	32	8
+S	virtio_net_stats_rx_gso	40
+F	virtio_net_stats_rx_gso.hdr	0	8
+F	virtio_net_stats_rx_gso.hdr.type	0	1
+F	virtio_net_stats_rx_gso.hdr.reserved	1	1
+F	virtio_net_stats_rx_gso.hdr.vq_index	2	2
+F	virtio_net_stats_rx_gso.hdr.reserved1	4	2
+F	virtio_net_stats_rx_gso.hdr.size	6	2
+F	virtio_net_stats_rx_gso.rx_gso_packets	8	8
+F	virtio_net_stats_rx_gso.rx_gso_bytes	16	8
+F	virtio_net_stats_rx_gso.rx_gso_packets_coalesced	24	8
+F	virtio_net_stats_rx_gso.rx_gso_bytes_coalesced	32	8
+S	virtio_net_stats_rx_speed	24
+F	virtio_net_stats_rx_speed.hdr	0	8
+F	virtio_net_stats_rx_speed.hdr.type	0	1
+F	virtio_net_stats_rx_speed.hdr.reserved	1	1
+F	virtio_net_stats_rx_speed.hdr.vq_index	2	2
+F	virtio_net_stats_rx_speed.hdr.reserved1	4	2
+F	virtio_net_stats_rx_speed.hdr.size	6	2
+F	virtio_net_stats_rx_speed.rx_ratelimit_packets	8	8
+F	virtio_net_stats_rx_speed.rx_ratelimit_bytes	16	8
+S	virtio_net_stats_tx_basic	56
+F	virtio_net_stats_tx_basic.hdr	0	8
+F	virtio_net_stats_tx_basic.hdr.type	0	1
+F	virtio_net_stats_tx_basic.hdr.reserved	1	1
+F	virtio_net_stats_tx_basic.hdr.vq_index	2	2
+F	virtio_net_stats_tx_basic.hdr.reserved1	4	2
+F	virtio_net_stats_tx_basic.hdr.size	6	2
+F	virtio_net_stats_tx_basic.tx_notifications	8	8
+F	virtio_net_stats_tx_basic.tx_packets	16	8
+F	virtio_net_stats_tx_basic.tx_bytes	24	8
+F	virtio_net_stats_tx_basic.tx_interrupts	32	8
+F	virtio_net_stats_tx_basic.tx_drops	40	8
+F	virtio_net_stats_tx_basic.tx_drop_malformed	48	8
+S	virtio_net_stats_tx_csum	24
+F	virtio_net_stats_tx_csum.hdr	0	8
+F	virtio_net_stats_tx_csum.hdr.type	0	1
+F	virtio_net_stats_tx_csum.hdr.reserved	1	1
+F	virtio_net_stats_tx_csum.hdr.vq_index	2	2
+F	virtio_net_stats_tx_csum.hdr.reserved1	4	2
+F	virtio_net_stats_tx_csum.hdr.size	6	2
+F	virtio_net_stats_tx_csum.tx_csum_none	8	8
+F	virtio_net_stats_tx_csum.tx_needs_csum	16	8
+S	virtio_net_stats_tx_gso	56
+F	virtio_net_stats_tx_gso.hdr	0	8
+F	virtio_net_stats_tx_gso.hdr.type	0	1
+F	virtio_net_stats_tx_gso.hdr.reserved	1	1
+F	virtio_net_stats_tx_gso.hdr.vq_index	2	2
+F	virtio_net_stats_tx_gso.hdr.reserved1	4	2
+F	virtio_net_stats_tx_gso.hdr.size	6	2
+F	virtio_net_stats_tx_gso.tx_gso_packets	8	8
+F	virtio_net_stats_tx_gso.tx_gso_bytes	16	8
+F	virtio_net_stats_tx_gso.tx_gso_segments	24	8
+F	virtio_net_stats_tx_gso.tx_gso_segments_bytes	32	8
+F	virtio_net_stats_tx_gso.tx_gso_packets_noseg	40	8
+F	virtio_net_stats_tx_gso.tx_gso_bytes_noseg	48	8
+S	virtio_net_stats_tx_speed	24
+F	virtio_net_stats_tx_speed.hdr	0	8
+F	virtio_net_stats_tx_speed.hdr.type	0	1
+F	virtio_net_stats_tx_speed.hdr.reserved	1	1
+F	virtio_net_stats_tx_speed.hdr.vq_index	2	2
+F	virtio_net_stats_tx_speed.hdr.reserved1	4	2
+F	virtio_net_stats_tx_speed.hdr.size	6	2
+F	virtio_net_stats_tx_speed.tx_ratelimit_packets	8	8
+F	virtio_net_stats_tx_speed.tx_ratelimit_bytes	16	8
 S	virtio_pci_cap	16
 F	virtio_pci_cap.cap_vndr	0	1
 F	virtio_pci_cap.cap_next	1	1

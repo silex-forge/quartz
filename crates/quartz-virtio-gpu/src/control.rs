@@ -5,7 +5,10 @@
 //! place de sa réponse) et part en une chaîne de deux tampons, trois pour
 //! `Attach` (la liste des pages, dans une zone à part). Plusieurs commandes
 //! peuvent être en vol ; chacune revient avec sa réponse, vérifiée contre
-//! ce qu'elle attend.
+//! ce qu'elle attend. Les commandes de l'accélération ([`accel`]) passent
+//! par la même file ([`Control::submit_accel`]) : deux tampons, trois pour
+//! une soumission (ses octets, dans une zone à part) ; les deux sortes de
+//! réponses reviennent par [`Control::complete_any`].
 //!
 //! [`Cursor`] tient la file du curseur : une commande par case, lue par le
 //! périphérique, sans réponse.
@@ -16,9 +19,11 @@
 
 use quartz_virtio::{Buffer, Fault, Queue, RingMemory};
 
+use crate::accel;
+
 use crate::command::{
-    Command, ENTRY_BYTES, Expect, MAX_COMMAND_BYTES, MAX_RESPONSE_BYTES, Malformed, Refusal, Reply,
-    decode,
+    Command, ENTRY_BYTES, Expect, HEADER_BYTES, MAX_COMMAND_BYTES, MAX_RESPONSE_BYTES, Malformed,
+    Refusal, Reply, decode,
 };
 
 /// Octets d'une case de la file de contrôle.
@@ -34,6 +39,10 @@ const _: () = assert!(MAX_SLOTS_U32 as usize == MAX_SLOTS);
 pub const CURSOR_SLOT_BYTES: u32 = 64;
 
 const _: () = assert!(MAX_COMMAND_BYTES <= RESPONSE_OFFSET as usize);
+const _: () = assert!(accel::MAX_COMMAND_BYTES <= RESPONSE_OFFSET as usize);
+// La réponse la plus longue de l'accélération, un capset entier, tient dans
+// la place d'une réponse.
+const _: () = assert!(HEADER_BYTES + accel::MAX_CAPSET_BYTES as usize <= MAX_RESPONSE_BYTES);
 const _: () = assert!(RESPONSE_OFFSET as usize + MAX_RESPONSE_BYTES <= SLOT_BYTES as usize);
 
 /// Échec d'une file.
@@ -47,12 +56,35 @@ pub enum Error {
     Broken,
     /// La liste des pages est vide ou ne tient pas dans `u32`.
     Entries,
+    /// Commande accélérée qui n'a pas de sens, charge d'une soumission
+    /// absente ou d'une autre taille que dite, place insuffisante pour un
+    /// capset, ou réponse accélérée reprise par [`Control::complete`] : la
+    /// file reste saine.
+    Payload,
+}
+
+/// La réponse qu'une case attend : celle d'une commande 2D ou celle d'une
+/// commande de l'accélération.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Awaited {
+    Flat(Expect),
+    Accel(accel::Expect),
+}
+
+impl Awaited {
+    /// Octets de la place donnée à la réponse.
+    const fn bytes(self) -> usize {
+        match self {
+            Self::Flat(expect) => expect.bytes(),
+            Self::Accel(expect) => expect.bytes(),
+        }
+    }
 }
 
 /// Ce qu'une case attend de sa réponse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Pending {
-    expect: Expect,
+    expect: Awaited,
     fence: Option<u64>,
 }
 
@@ -63,6 +95,20 @@ pub struct Done {
     pub kind: u32,
     /// La réponse, ou le refus du périphérique.
     pub outcome: Result<Reply, Refusal>,
+}
+
+/// Un retour de la file de contrôle, du 2D ou de l'accélération.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Finished {
+    /// Une commande 2D.
+    Flat(Done),
+    /// Une commande de l'accélération.
+    Accel {
+        /// Type de la commande faite.
+        kind: u32,
+        /// La réponse, ou le refus du périphérique.
+        outcome: Result<accel::Reply, Refusal>,
+    },
 }
 
 /// La file de contrôle d'au plus `N` descripteurs.
@@ -167,27 +213,103 @@ impl<const N: usize> Control<N> {
         if self.free == 0 {
             return Ok(false);
         }
-        let slot = self.free.trailing_zeros();
-        let start = slot.saturating_mul(SLOT_BYTES);
         let mut bytes = [0_u8; MAX_COMMAND_BYTES];
         let Some(len) = command.encode(fence, &mut bytes) else {
             return Err(self.fail(Error::Device));
         };
         let encoded = bytes.get(..len).unwrap_or(&[]);
+        let expect = Awaited::Flat(command.expects());
+        self.send(
+            ring,
+            area,
+            encoded,
+            list,
+            Pending { expect, fence },
+            command.kind(),
+        )
+    }
+
+    /// Met une commande de l'accélération en file, avec la barrière
+    /// `fence`, sur la ligne de temps `timeline` si elle en a une. Pour
+    /// [`accel::Command::Submit`], `payload` donne l'adresse et la longueur
+    /// des octets soumis (déjà écrits par l'appelant, que le périphérique
+    /// lit). `Ok(false)` : toutes les cases sont en vol, rien n'est envoyé.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Payload`] : commande qui n'a pas de sens, charge absente
+    /// ou d'une autre taille que dite pour une soumission, charge donnée à
+    /// une autre commande ; rien n'est envoyé, la file reste saine.
+    /// [`Error::Queue`] : la file est cassée. [`Error::Broken`].
+    pub fn submit_accel(
+        &mut self,
+        ring: &mut impl RingMemory,
+        area: &mut impl RingMemory,
+        command: &accel::Command,
+        fence: Option<u64>,
+        timeline: Option<u8>,
+        payload: Option<(u64, u32)>,
+    ) -> Result<bool, Error> {
+        if self.broken {
+            return Err(Error::Broken);
+        }
+        let mut bytes = [0_u8; accel::MAX_COMMAND_BYTES];
+        let Some(len) = command.encode(fence, timeline, &mut bytes) else {
+            return Err(Error::Payload);
+        };
+        let carried = match (command, payload) {
+            (accel::Command::Submit { bytes: said, .. }, Some((address, len))) if len == *said => {
+                Some(Buffer {
+                    address,
+                    len,
+                    writable: false,
+                })
+            }
+            (accel::Command::Submit { .. }, _) | (_, Some(_)) => return Err(Error::Payload),
+            (_, None) => None,
+        };
+        if self.free == 0 {
+            return Ok(false);
+        }
+        let encoded = bytes.get(..len).unwrap_or(&[]);
+        let expect = Awaited::Accel(command.expects());
+        self.send(
+            ring,
+            area,
+            encoded,
+            carried,
+            Pending { expect, fence },
+            command.kind(),
+        )
+    }
+
+    /// Envoie une commande encodée dans la première case libre (il y en a
+    /// une) : la commande, un tampon lu de plus s'il y en a un, la place
+    /// de la réponse.
+    fn send(
+        &mut self,
+        ring: &mut impl RingMemory,
+        area: &mut impl RingMemory,
+        encoded: &[u8],
+        list: Option<Buffer>,
+        awaited: Pending,
+        kind: u32,
+    ) -> Result<bool, Error> {
+        let slot = self.free.trailing_zeros();
+        let start = slot.saturating_mul(SLOT_BYTES);
         if area.store(start, encoded) == Err(Fault) {
             return Err(self.fail(Error::Queue(quartz_virtio::Error::Memory)));
         }
-        let expect = command.expects();
         let request = Buffer {
             address: self.area.saturating_add(u64::from(start)),
-            len: u32::try_from(len).unwrap_or(0),
+            len: u32::try_from(encoded.len()).unwrap_or(0),
             writable: false,
         };
         let response = Buffer {
             address: self
                 .area
                 .saturating_add(u64::from(start.saturating_add(RESPONSE_OFFSET))),
-            len: u32::try_from(expect.bytes()).unwrap_or(0),
+            len: u32::try_from(awaited.expect.bytes()).unwrap_or(0),
             writable: true,
         };
         let added = match list {
@@ -202,7 +324,7 @@ impl<const N: usize> Control<N> {
             *entry = u8::try_from(slot.saturating_add(1)).unwrap_or(0);
         }
         if let Some(pending) = self.pending.get_mut(slot as usize) {
-            *pending = Some((Pending { expect, fence }, command.kind()));
+            *pending = Some((awaited, kind));
         }
         self.free &= !1_u32.checked_shl(slot).unwrap_or(0);
         Ok(true)
@@ -220,6 +342,33 @@ impl<const N: usize> Control<N> {
         ring: &mut impl RingMemory,
         area: &impl RingMemory,
     ) -> Result<Option<Done>, Error> {
+        // Un pilote sans accélération n'a que des commandes 2D en vol. La
+        // réponse d'une commande accélérée reprise par ici ne peut pas
+        // être rendue : elle est dite, pas prise pour une réponse 2D.
+        match self.complete_any(ring, area, &mut [])? {
+            None => Ok(None),
+            Some(Finished::Flat(done)) => Ok(Some(done)),
+            Some(Finished::Accel { .. }) => Err(Error::Payload),
+        }
+    }
+
+    /// Reprend une commande faite, 2D ou accélérée, s'il y en a une, et
+    /// rend sa réponse vérifiée. Les octets d'un capset sont copiés dans
+    /// `capset` : autant que le périphérique dit en avoir écrit, jamais
+    /// plus que demandé.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Device`] : réponse fausse. [`Error::Queue`] : la file est
+    /// cassée. [`Error::Broken`]. [`Error::Payload`] : `capset` est trop
+    /// court pour le capset rendu ; rien n'est copié, la commande est
+    /// faite et la file reste saine.
+    pub fn complete_any(
+        &mut self,
+        ring: &mut impl RingMemory,
+        area: &impl RingMemory,
+        capset: &mut [u8],
+    ) -> Result<Option<Finished>, Error> {
         if self.broken {
             return Err(Error::Broken);
         }
@@ -256,10 +405,28 @@ impl<const N: usize> Control<N> {
         if area.load(at, read) == Err(Fault) {
             return Err(self.fail(Error::Queue(quartz_virtio::Error::Memory)));
         }
-        match decode(read, pending.expect, pending.fence) {
-            Ok(outcome) => Ok(Some(Done { kind, outcome })),
-            Err(Malformed) => Err(self.fail(Error::Device)),
+        let expect = match pending.expect {
+            Awaited::Flat(expect) => {
+                return match decode(read, expect, pending.fence) {
+                    Ok(outcome) => Ok(Some(Finished::Flat(Done { kind, outcome }))),
+                    Err(Malformed) => Err(self.fail(Error::Device)),
+                };
+            }
+            Awaited::Accel(expect) => expect,
+        };
+        let Ok(outcome) = accel::decode(read, expect, pending.fence) else {
+            return Err(self.fail(Error::Device));
+        };
+        if let Ok(accel::Reply::Capset { bytes }) = outcome {
+            // `decode` garantit que ces octets ont été écrits.
+            let len = usize::try_from(bytes).unwrap_or(usize::MAX);
+            let source = read.get(HEADER_BYTES..HEADER_BYTES.saturating_add(len));
+            match (source, capset.get_mut(..len)) {
+                (Some(source), Some(target)) => target.copy_from_slice(source),
+                _ => return Err(Error::Payload),
+            }
         }
+        Ok(Some(Finished::Accel { kind, outcome }))
     }
 
     /// Faut-il prévenir le périphérique ?

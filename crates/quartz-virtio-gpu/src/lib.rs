@@ -23,6 +23,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod accel;
 pub mod command;
 pub mod control;
 pub mod display;

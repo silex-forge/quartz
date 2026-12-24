@@ -124,8 +124,11 @@ def main() -> int:
                 depth -= text[index] == "}"
                 index += 1
             tail = text[index:text.index(";", index)]
+            # Des `#define` écrits au milieu d'une structure (leurs
+            # constantes sont déjà relevées plus haut) ne sont pas des champs.
+            body = re.sub(r"^[ \t]*#define[^\n]*$", "", text[found.end():index - 1], flags=re.M)
             try:
-                structs[found.group(1)] = layout(text[found.end():index - 1], False, "packed" in tail)
+                structs[found.group(1)] = layout(body, False, "packed" in tail)
             except ValueError as error:
                 # Structure laissée de côté, dite : un test qui en a besoin
                 # échouera en ne la trouvant pas.
