@@ -95,6 +95,18 @@ fi
 # QEMU (1b36:0006, classe 02.80.00), pour que le pilote d'Intel réclame une
 # carte, sa part DMA comprise, sur une machine sans AX211. Jamais dans une
 # image livrée.
+# QUARTZ_OPALE : le dossier des binaires d'Opale pour Silex (`opaled`,
+# `opale-presente`), pour le manifeste `opale` ; ils ne sont pas de ce dépôt.
+opale=()
+if [[ -n "${QUARTZ_OPALE:-}" ]]; then
+    for binary in opaled opale-presente; do
+        [[ -f "$QUARTZ_OPALE/$binary" ]] || {
+            echo "QUARTZ_OPALE : $QUARTZ_OPALE/$binary absent" >&2
+            exit 1
+        }
+        opale+=("$binary=$QUARTZ_OPALE/$binary")
+    done
+fi
 chips=services/manifests/chip_rights.txt
 if [[ "${QUARTZ_IWL_LEURRE:-}" == 1 ]]; then
     sed 's/^0x03028000 = 8086:7e40$/0x03028000 = 1b36:0006/' "$chips" >"$work/chip_rights.txt"
@@ -147,6 +159,7 @@ assemble() {
         "quartz-victim=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-victim" \
         "quartz-render=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-render" \
         "data:chip_rights=$chips" \
+        ${opale[@]+"${opale[@]}"} \
         ${firmware[@]+"${firmware[@]}"}
 }
 assemble esp target/basalte/target/run/esp target/basalte/target/quartz-out/boot.img

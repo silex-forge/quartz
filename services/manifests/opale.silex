@@ -1,0 +1,41 @@
+# Le moteur de rendu d'Opale sur le banc : la première image accélérée par
+# le chemin complet de Silex (scénarios `gpu-opale` et `gpu-opale-sans`).
+#
+# `opaled` est le moteur de rendu que le pilote graphique nomme
+# (`endpoint:opaled`) : lui seul parle l'accélération, et il n'a pas
+# l'écran. `presente` tient l'écran par le chemin 2D et demande l'image à
+# `opaled`. Les deux binaires viennent du dépôt d'Opale :
+# `QUARTZ_OPALE=<dossier des binaires> scripts/services.sh opale`.
+[system]
+reserve = 128M
+
+[devmgr]
+source = boot:quartz-devmgr
+caps = [receive, acpi, device-root, dma, irq-root, log, boot-entry:chip_rights]
+quota = 1M
+priority = service
+restart = 5/30s
+
+[gpu]
+source = boot:quartz-gpud
+after = [devmgr]
+caps = [receive, registry:0x038000, log, endpoint:opaled]
+quota = 24M
+priority = service
+restart = 5/30s
+
+[opaled]
+source = boot:opaled
+after = [gpu]
+caps = [receive, endpoint:gpu, log]
+quota = 48M
+priority = session
+restart = never
+
+[presente]
+source = boot:opale-presente
+after = [gpu, opaled]
+caps = [endpoint:gpu, endpoint:opaled, log]
+quota = 48M
+priority = session
+restart = never

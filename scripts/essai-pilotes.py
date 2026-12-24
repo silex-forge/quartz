@@ -1310,7 +1310,8 @@ def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
 # --- Carte graphique (virtio-gpu 2D) ---------------------------------------
 
 GPU_VARIANTS = ("gpu-2d", "gpu-absente", "gpu-curseur", "gpu-taille", "gpu-mort", "gpu-repos",
-                "gpu-tables", "gpu-venus", "gpu-rendu-mort", "gpu-lent")
+                "gpu-tables", "gpu-venus", "gpu-rendu-mort", "gpu-lent", "gpu-opale",
+                "gpu-opale-sans")
 # Fenêtre de l'hôte de la carte accélérée de `gpu-venus`, en Mio.
 VENUS_WINDOW_MIB = 256
 # La flèche du curseur du témoin (`quartz-witness`, `gpu::arrow`) : haute
@@ -1566,6 +1567,8 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         return check_gpu_tables(esp, work)
     if variant in ("gpu-rendu-mort", "gpu-lent"):
         return check_gpu_accel(esp, work, variant)
+    if variant in ("gpu-opale", "gpu-opale-sans"):
+        return check_gpu_opale(esp, work, variant)
     if variant == "gpu-absente":
         machine = Machine(esp, work, memory="512M")
         try:
@@ -1856,6 +1859,78 @@ def check_gpu_accel(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
               "une seconde, session fermée et elle seule ; réponse tardive, tout rendu à la "
               "carte, session rouverte ; soumission jamais répondue, accélération fermée ; "
               "écran servi à chaque étape, pilote jamais relancé")
+        return 0
+    finally:
+        machine.close()
+
+
+def check_gpu_opale(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
+    """La première image d'Opale (image du manifeste `opale`, binaires
+    d'Opale donnés par `QUARTZ_OPALE`).
+
+    `gpu-opale`, sur la carte accélérée : `opaled`, le moteur de rendu que
+    le manifeste nomme, ouvre une session, partage un anneau de Venus avec
+    l'hôte dans un blob, fait rendre l'image par la carte de l'hôte, la
+    relit et la remet à `presente`, qui tient l'écran et la présente par le
+    chemin 2D. La capture de l'écran est comparée, au pixel, à l'image de
+    référence `QUARTZ_OPALE_REFERENCE` (un PPM rendu par Opale sur l'hôte).
+
+    `gpu-opale-sans`, sur la carte sans accélération : `opaled` le dit,
+    `presente` compose la même image par la carte logicielle ; la capture
+    est identique à la même référence.
+
+    Ce que cela ne prouve pas : rien derrière IOMMU ; une seule image, une
+    seule taille ; l'image passe par la mémoire du processeur (relue, puis
+    copiée dans l'image de balayage), pas par le balayage d'un blob."""
+    width, height = 1280, 800
+    path = os.environ.get("QUARTZ_OPALE_REFERENCE", "")
+    if not path:
+        raise SystemExit(f"{variant} : QUARTZ_OPALE_REFERENCE (PPM de référence) absent")
+    magic, size, depth, reference = pathlib.Path(path).read_bytes().split(b"\n", 3)
+    if (magic, size.split(), depth) != (b"P6", [b"1280", b"800"], b"255"):
+        raise SystemExit(f"{variant} : référence illisible")
+    venus = variant == "gpu-opale"
+    machine = (venus_machine if venus else gpu_machine)(esp, work, width, height)
+    try:
+        machine.refused = ["opaled: FAILED", "presente: FAILED", "gpu: FAILED", "panic"]
+        machine.expect(r"^opaled: ready$")
+        if venus:
+            machine.expect(r"^gpu: acceleration kept for the renderer the manifest names$")
+            machine.expect(r"^opaled: session opened, capset \d+ bytes$")
+            machine.expect(r"^opaled: venus ring shared with the host$")
+            rendered = machine.expect(
+                rf"^opaled: frame {width}x{height} rendered by the card, (\d+) venus commands$")
+            machine.expect(r"^presente: image rendered by opaled, \d+ venus commands$")
+            machine.expect(
+                rf"^presente: accelerated image {width}x{height} presented, {width * height} pixels$")
+        else:
+            machine.expect(r"^opaled: no acceleration on this machine$")
+            machine.expect(r"^presente: no acceleration, software card$")
+            machine.expect(
+                rf"^presente: software image {width}x{height} presented, {width * height} pixels$")
+        card = (venus_capture(work, width, height) if venus
+                else machine.screen(work / "ecran.ppm", "gpu0"))
+        (work / "ecran-capture.ppm").write_bytes(
+            b"P6\n%d %d\n255\n" % card[:2] + card[2])
+        if card[:2] != (width, height):
+            raise SystemExit(f"{variant} : capture de {card[0]}x{card[1]}")
+        if card[2] != reference:
+            differ = sum(1 for at in range(0, len(reference), 3)
+                         if card[2][at:at + 3] != reference[at:at + 3])
+            raise SystemExit(f"{variant} : {differ} pixels diffèrent de la référence")
+        for line in ("gpu: accelerated command unanswered", "gpu: accelerated commands refused"):
+            if line in machine.log():
+                raise SystemExit(f"{variant} : « {line} » dans le journal")
+        digest = hashlib.sha256(card[2]).hexdigest()[:16]
+        if venus:
+            print(f"gpu-opale : image rendue par la carte de l'hôte en {rendered.group(1)} "
+                  f"commandes Venus passées par un anneau dans un blob, relue, présentée par le "
+                  f"chemin 2D ; capture {width}x{height} identique au pixel à la référence "
+                  f"(sha256 {digest})")
+        else:
+            print(f"gpu-opale-sans : sans accélération, la même image composée par la carte "
+                  f"logicielle ; capture {width}x{height} identique au pixel à la référence "
+                  f"(sha256 {digest})")
         return 0
     finally:
         machine.close()

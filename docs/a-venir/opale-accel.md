@@ -400,3 +400,17 @@ Basalte (OB-6) et contenue en attendant.
   l'écran : à concevoir avec Jaspe) ; mode de cache (OQ-7) ; manifeste de
   l'assemblage, README et manuel à mettre à jour par l'intégrateur.
 
+
+## La première image d'Opale sur le banc
+
+- Manifeste `services/manifests/opale.silex` : `gpu` nomme `opaled`
+  (`endpoint:opaled`), `opaled` tient l'accélération, `presente` l'écran.
+- `scripts/services.sh opale` avec `QUARTZ_OPALE=<dossier>` : les binaires
+  `opaled` et `opale-presente` viennent du dépôt d'Opale (`silex/`), ils
+  ne sont pas construits ici.
+- Scénarios `gpu-opale` (carte accélérée : image rendue par la carte de
+  l'hôte à travers Venus, anneau dans un blob, relue, présentée par le
+  chemin 2D) et `gpu-opale-sans` (même image par la carte logicielle) :
+  capture comparée au pixel à `QUARTZ_OPALE_REFERENCE`, un PPM rendu par
+  Opale sur l'hôte. Verts le 2026-12-24. Ils ne sont pas dans la CI : ils
+  demandent le dépôt d'Opale, non publié.
