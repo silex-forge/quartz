@@ -15,7 +15,7 @@
     <p class="brand">
       <a href="index.html">Quartz</a>
       <span class="sub">Manuel</span>
-      <span class="version">0.39.0</span>
+      <span class="version">0.39.1</span>
     </p>
     <nav class="site-nav" aria-label="Pages du manuel">
       <ul>
@@ -125,6 +125,7 @@ presenter.move_cursor(&amp;frame, &amp;mut screen, x, y)?;</code></pre>
 ./check.sh --miri-only    # Miri seul
 MIRI_SHARD=2/10 ./check.sh --miri-only    # une tranche de Miri (scripts/miri-tranches.txt, sous son plafond local ; CI=1 : celui de la CI)
 ./check.sh --mutants-only # mutants seuls
+MUTANTS_SHARD=3/5 ./check.sh --mutants-only   # une tranche des mutants
 MUTANTS=0 ./check.sh --no-miri   # pour itérer vite</code></pre>
         <p>Étapes : version identique partout (manifestes, journal, README, manuel) et liens des documents, format, clippy, tests, documentation, construction pour <code>x86_64-unknown-none</code>, aucune dépendance tierce, aucun code C, rien de personnel, fuzzing court, mutants, Miri.</p>
       </section>
@@ -155,6 +156,7 @@ MUTANTS=0 ./check.sh --no-miri   # pour itérer vite</code></pre>
       <section id="mutants" aria-labelledby="mutants-titre">
         <h2 id="mutants-titre">Mutants</h2>
         <p><code>scripts/mutants.py</code> tient une liste de défauts écrits à la main : une borne retirée, un refus neutralisé, une ligne de table faussée. Chacun est joué sur une copie des sources, dans <code>target/mutants/</code> ; les tests de sa crate doivent échouer. La porte échoue si un mutant survit, si son motif a disparu des sources, s'il ne compile pas ou si sa compilation dépasse le délai (dit à part : « DÉLAI DÉPASSÉ À LA COMPILATION », pour ne pas prendre un hôte chargé pour une erreur de la liste).</p>
+        <p>L'intégration continue joue la liste en cinq tranches parallèles (<code>MUTANTS_SHARD=k/5</code>), celles de <code>scripts/mutants-tranches.txt</code>, découpées par la durée mesurée de chaque fichier : d'un seul tenant, la liste a dépassé les 60 minutes du travail (0.39.0). La table se vérifie comme celle de Miri (<code>scripts/mutants.py tranches verifie</code>) : chaque fichier qui porte un mutant dans une seule tranche, la matrice de la CI d'accord, chaque plafond de la CI au plus 60 % du délai, et chaque durée mesurée ou plafond local, multiplié par le facteur entre la machine de travail et un exécuteur GitHub (<code>facteur 80</code>, mesuré sur les journaux horodatés de la CI), sous 75 % du plafond de la CI. Une tranche au-delà de son plafond fait échouer la porte : on redécoupe, sans relever le délai ni retirer de mutant. Un fichier qui reçoit son premier mutant doit entrer dans la table.</p>
         <p>Tout contrôle nouveau face au périphérique vient avec son mutant.</p>
       </section>
 
@@ -175,7 +177,7 @@ MUTANTS=0 ./check.sh --no-miri   # pour itérer vite</code></pre>
         <ul>
           <li>La créer sous <code>crates/</code>, l'inscrire dans <code>Cargo.toml</code> et dans <code>LIBRARIES</code> de <code>check.sh</code>.</li>
           <li>Écrire son périphérique simulé (honnête et adversaire) et ses campagnes dans <code>tests/</code>.</li>
-          <li>Ajouter ses mutants à <code>scripts/mutants.py</code>.</li>
+          <li>Ajouter ses mutants à <code>scripts/mutants.py</code> ; un fichier nouveau dans la liste entre aussi dans <code>scripts/mutants-tranches.txt</code> (la porte le refuse sinon).</li>
           <li>Mettre à jour le README, la conception, le plan du jalon, ce manuel, et les exigences pour Basalte à chaque besoin nouveau.</li>
         </ul>
       </section>

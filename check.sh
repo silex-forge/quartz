@@ -13,6 +13,7 @@
 
 # REQUIRE_MIRI=1 : échec si la chaîne de Miri manque (au lieu de sauter).
 # MIRI_SHARD=k/n : Miri sur la tranche k de n seulement (scripts/miri-tranches.txt).
+# MUTANTS_SHARD=k/n : les mutants de la tranche k de n seulement (scripts/mutants-tranches.txt).
 # FUZZ_CASES : cas par campagne du fuzzing court (200 000 par défaut, 0 pour
 # sauter) ; les tests ordinaires en jouent déjà 20 000, Miri 20.
 # CARGO_BUILD_JOBS : tâches de compilation (2 par défaut).
@@ -74,6 +75,9 @@ versions() {
     # Les tranches de Miri : une seule table pour check.sh et la CI.
     python3 -I scripts/miri-tranches.py essais
     python3 -I scripts/miri-tranches.py verifie
+    # Les tranches des mutants : de même.
+    python3 -I scripts/mutants.py tranches essais
+    python3 -I scripts/mutants.py tranches verifie
     echo "version $version partout (manifestes, journal, README, manuel) ; liens des documents résolus"
 }
 
@@ -196,8 +200,33 @@ mutants() {
         step "mutants : sautés (MUTANTS=0)"
         return
     fi
-    step "mutants (scripts/mutants.py)"
-    python3 -I scripts/mutants.py
+    # MUTANTS_SHARD=k/n : la tranche k de la table scripts/mutants-tranches.txt
+    # (découpée par durée mesurée, la même que joue la CI), qui doit
+    # compter n tranches ; la tranche échoue au-delà de son plafond, celui
+    # de la CI quand CI est posée, le local sinon. Sans tranche, toute la
+    # liste, sans plafond.
+    python3 -I scripts/mutants.py tranches verifie >/dev/null || fail "table des tranches des mutants refusée"
+    if [[ -z "${MUTANTS_SHARD:-}" ]]; then
+        step "mutants (scripts/mutants.py)"
+        python3 -I scripts/mutants.py
+        return
+    fi
+    local shard="${MUTANTS_SHARD%/*}" shards="${MUTANTS_SHARD#*/}" ceiling started=$SECONDS
+    [[ "$shard" =~ ^[0-9]+$ && "$shards" =~ ^[0-9]+$ ]] && ((shard >= 1 && shard <= shards)) ||
+        fail "MUTANTS_SHARD attendu sous la forme k/n, 1 <= k <= n : « $MUTANTS_SHARD »"
+    [[ "$(python3 -I scripts/mutants.py tranches nombre)" == "$shards" ]] ||
+        fail "MUTANTS_SHARD=$MUTANTS_SHARD : la table compte $(python3 -I scripts/mutants.py tranches nombre) tranches"
+    ceiling="$(python3 -I scripts/mutants.py tranches plafond "$shard")"
+    step "mutants, tranche $MUTANTS_SHARD (scripts/mutants.py --tranche $shard)"
+    python3 -I scripts/mutants.py --tranche "$shard"
+    local spent=$((SECONDS - started))
+    local where=local
+    [[ -n "${CI:-}" ]] && where="celui de la CI"
+    echo "mutants : $spent s (plafond de la tranche : $ceiling s, $where)"
+    if ((spent * 100 > ceiling * 80)); then
+        echo "AVERTISSEMENT : tranche $MUTANTS_SHARD à $((spent * 100 / ceiling)) % de son plafond ($spent s sur $ceiling s) : redécouper scripts/mutants-tranches.txt"
+    fi
+    python3 -I scripts/mutants.py tranches juge "$shard" "$spent" || fail "tranche $MUTANTS_SHARD au-delà de son plafond"
 }
 
 if [[ "$mode" == --mutants-only ]]; then

@@ -16,19 +16,39 @@ cela ne vaut pas : la liste est écrite à la main, ce n'est pas une mutation
 systématique de tout le code.
 
 Usage : mutants.py [crate | crate/fichier…]   (toutes les crates sans argument)
+        mutants.py --tranche <k>               (la tranche k de la table)
+        mutants.py tranches verifie | nombre | plafond <k> | juge <k> <s> | essais
+
+Tranches (0.39.1) : la CI joue la liste en tranches parallèles, celles de
+`scripts/mutants-tranches.txt`, découpées par durée mesurée, par crate
+entière ou par fichiers d'une crate (« <k> <crate> [src/fichier.rs…] »).
+La table se lit et se juge comme celle de Miri (`miri-tranches.py`, même
+code) : chaque fichier qui porte un mutant dans une seule tranche, la
+matrice de la tâche « mutants (tranche …) » de la CI d'accord, le plafond
+de la CI au plus 60 % du délai de cette tâche, le local au plus celui de
+la CI. Une tranche qui dépasse son plafond fait échouer la porte : on
+redécoupe, on ne relève pas le délai et on ne retire pas de mutant.
 
 Mémoire : les tests d'un mutant tournent avec un plafond d'espace
 d'adressage (un mutant qui retire une borne doit échouer vite, pas remplir
 la machine) et un délai.
 """
+import functools
 import os
 import pathlib
 import resource
 import shutil
 import subprocess
 import sys
+import importlib.util
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+TABLE = ROOT / "scripts" / "mutants-tranches.txt"
+CI = ROOT / ".github" / "workflows" / "ci.yml"
+# La tâche de la CI et la variable qui lui donne sa tranche.
+TACHE = "name: mutants (tranche"
+VARIABLE = "MUTANTS_SHARD"
 WORK = ROOT / "target" / "mutants"
 TREE = WORK / "tree"
 # Plafond d'espace d'adressage des tests d'un mutant, et délai, multiplié
@@ -814,6 +834,156 @@ MUTANTS = [
 ]
 
 
+@functools.cache
+def tranches_de_miri():
+    """Le code des tranches de Miri, partagé (un seul lecteur de table),
+    chargé une fois : son `Refus` est le même pour tous."""
+    spec = importlib.util.spec_from_file_location("miri_tranches", ROOT / "scripts" / "miri-tranches.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def fichiers(mutants) -> dict[str, set[str]]:
+    """Pour chaque crate, ses fichiers qui portent un mutant."""
+    found: dict[str, set[str]] = {}
+    for crate, relative, *_ in mutants:
+        found.setdefault(crate, set()).add(relative)
+    return found
+
+
+MARGE = 25
+
+
+def vitesse(texte: str) -> tuple[str, int | None, dict[int, int]]:
+    """Sépare la table de ses lignes de mesure : « facteur <p> » (durée sur
+    l'exécuteur de la CI, en pour cent de la durée locale) et « mesure <k>
+    <s> » (durée locale de la tranche k). Rend le reste, lu comme la table
+    de Miri, le facteur et les mesures."""
+    reste, facteur, mesures = [], None, {}
+    for numero, ligne in enumerate(texte.splitlines(), 1):
+        mots = ligne.split("#", 1)[0].split()
+        if mots[:1] == ["facteur"]:
+            if len(mots) != 2 or not mots[1].isdigit() or int(mots[1]) == 0 or facteur is not None:
+                raise tranches_de_miri().Refus(f"ligne {numero} : un seul « facteur <pour cent> » non nul")
+            facteur = int(mots[1])
+        elif mots[:1] == ["mesure"]:
+            if len(mots) != 3 or not all(m.isdigit() for m in mots[1:]) or int(mots[1]) in mesures:
+                raise tranches_de_miri().Refus(f"ligne {numero} : « mesure <k> <secondes> », une par tranche")
+            mesures[int(mots[1])] = int(mots[2])
+        else:
+            reste.append(ligne)
+    return "\n".join(reste) + "\n", facteur, mesures
+
+
+def marge(texte: str) -> tuple[int, int]:
+    """Chaque tranche mesurée, et son plafond local, tiennent, ramenés à
+    l'exécuteur de la CI par le facteur, sous le plafond de la CI avec
+    MARGE % de marge. Rend (tranche la plus longue, sa durée estimée sur
+    la CI)."""
+    reste, facteur, mesures = vitesse(texte)
+    if facteur is None:
+        raise tranches_de_miri().Refus("« facteur <pour cent> » manquant")
+    plafonds, _ = tranches_de_miri().lire(reste)
+    if set(mesures) != set(plafonds):
+        raise tranches_de_miri().Refus(f"une mesure par tranche attendue, tranches {sorted(plafonds)}, "
+                         f"mesures {sorted(mesures)}")
+    for k, (local, ci) in sorted(plafonds.items()):
+        borne = ci * (100 - MARGE)
+        if local * facteur > borne:
+            raise tranches_de_miri().Refus(f"tranche {k} : plafond local {local} s × {facteur} % au-delà de "
+                             f"{100 - MARGE} % du plafond de la CI ({ci} s)")
+        if mesures[k] > local:
+            raise tranches_de_miri().Refus(f"tranche {k} : mesurée {mesures[k]} s, plafond local {local} s")
+    k = max(mesures, key=lambda k: mesures[k])
+    return k, mesures[k] * facteur // 100
+
+
+def de_la_tranche(texte: str, k: int, mutants) -> list:
+    """Les mutants de la tranche k, dans l'ordre de la liste."""
+    _, tranches = tranches_de_miri().lire(vitesse(texte)[0])
+    if k not in tranches:
+        raise ValueError(f"pas de tranche {k}")
+    entieres = {crate for crate, noms in tranches[k] if not noms}
+    parties = {(crate, nom) for crate, noms in tranches[k] for nom in noms}
+    return [m for m in mutants if m[0] in entieres or (m[0], m[1]) in parties]
+
+
+def essais_des_tranches() -> None:
+    t = tranches_de_miri()
+    liste = [("a", "src/x.rs", "1", "2"), ("a", "src/y.rs", "1", "2"), ("b", "src/z.rs", "1", "2"),
+             ("a", "src/x.rs", "3", "4")]
+    ci = ('  mutants:\n    name: mutants (tranche ${{ matrix.shard }}/2)\n    timeout-minutes: 60\n'
+          '        shard: [1, 2]\n          MUTANTS_SHARD: "${{ matrix.shard }}/2"\n'
+          '  miri:\n    name: Miri (tranche ${{ matrix.shard }}/3)\n    timeout-minutes: 30\n'
+          '        shard: [1, 2, 3]\n          MIRI_SHARD: "${{ matrix.shard }}/3"\n')
+    bonne = "tranche 1 1500 2160\ntranche 2 1500 2160\n1 a src/x.rs\n2 a src/y.rs\n2 b\n"
+    mesuree = "facteur 100\nmesure 1 1000\nmesure 2 1400\n" + bonne
+    assert marge(mesuree) == (2, 1400)
+    assert marge(mesuree.replace("facteur 100", "facteur 50")) == (2, 700)
+    assert vitesse(mesuree)[0].count("tranche") == 2
+    assert de_la_tranche(mesuree, 2, liste) == [liste[1], liste[2]]
+    for raison, texte in {
+        "sans facteur": bonne,
+        "facteur nul": mesuree.replace("facteur 100", "facteur 0"),
+        "facteur deux fois": "facteur 90\n" + mesuree,
+        "mesure manquante": mesuree.replace("mesure 2 1400\n", ""),
+        "mesure deux fois": mesuree + "mesure 1 10\n",
+        "mesure au-delà du plafond local": mesuree.replace("mesure 2 1400", "mesure 2 1501"),
+        # 1 500 s × 1,1 = 1 650 s, au-delà des 75 % de 2 160 s (1 620 s).
+        "marge de 25 % manquée": mesuree.replace("facteur 100", "facteur 110"),
+    }.items():
+        t.refuse(lambda texte=texte: marge(texte), raison)
+    assert t.verifier(bonne, fichiers(liste), ci, TACHE, VARIABLE) == 2
+    assert de_la_tranche(bonne, 1, liste) == [liste[0], liste[3]]
+    assert de_la_tranche(bonne, 2, liste) == [liste[1], liste[2]]
+    mauvaises = {
+        "fichier oublié": "tranche 1 9 10\ntranche 2 9 10\n1 a src/x.rs\n2 b\n",
+        "fichier deux fois": "tranche 1 9 10\ntranche 2 9 10\n1 a src/x.rs src/y.rs\n2 a src/y.rs\n2 b\n",
+        "fichier inconnu": "tranche 1 9 10\ntranche 2 9 10\n1 a\n2 b src/w.rs\n",
+        "au-delà de 60 % des 60 minutes": "tranche 1 1500 2161\ntranche 2 1500 2160\n1 a\n2 b\n",
+    }
+    for raison, texte in mauvaises.items():
+        t.refuse(lambda texte=texte: t.verifier(texte, fichiers(liste), ci, TACHE, VARIABLE), raison)
+    # La matrice et le délai sont ceux de la tâche des mutants, pas de Miri.
+    t.refuse(lambda: t.verifier(bonne, fichiers(liste), ci.replace("        shard: [1, 2]\n", ""), TACHE, VARIABLE),
+             "matrice de Miri prise pour celle des mutants")
+    t.refuse(lambda: t.verifier(bonne, fichiers(liste), ci.replace("timeout-minutes: 60", "timeout-minutes: 30"),
+                                TACHE, VARIABLE), "délai de la tâche des mutants raccourci")
+    print("mutants-tranches : essais verts")
+
+
+def tranches(commande: list[str]) -> int:
+    t = tranches_de_miri()
+    try:
+        if commande == ["essais"]:
+            essais_des_tranches()
+            return 0
+        texte = TABLE.read_text()
+        if commande == ["verifie"]:
+            n = t.verifier(vitesse(texte)[0], fichiers(MUTANTS), CI.read_text(), TACHE, VARIABLE)
+            k, estimee = marge(texte)
+            print(f"mutants-tranches : {n} tranches, chaque fichier une fois, CI d'accord, "
+                  f"plafonds sous 60 % du délai ; la plus longue (tranche {k}) estimée à "
+                  f"{estimee} s sur la CI, plafonds tenus avec {MARGE} % de marge")
+        elif commande == ["nombre"]:
+            print(len(t.lire(vitesse(texte)[0])[0]))
+        elif len(commande) == 2 and commande[0] == "plafond":
+            print(t.plafond(vitesse(texte)[0], int(commande[1]), t.en_ligne()))
+        elif len(commande) == 3 and commande[0] == "juge":
+            try:
+                t.juger(vitesse(texte)[0], int(commande[1]), int(commande[2]), t.en_ligne())
+            except t.Refus as refus:
+                raise t.Refus(str(refus).replace("miri-tranches", "mutants-tranches")) from None
+        else:
+            print(__doc__, file=sys.stderr)
+            return 2
+    except (t.Refus, KeyError, ValueError) as refus:
+        print(f"mutants-tranches : refusée : {refus}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cargo(arguments, limited=False):
     """Lance cargo dans la copie ; `limited` plafonne l'espace d'adressage.
     Rend le code de sortie, ou `None` si le délai est dépassé."""
@@ -849,13 +1019,23 @@ def copy_tree():
 
 
 def main() -> int:
-    only = sys.argv[1:]
+    arguments = sys.argv[1:]
+    if arguments[:1] == ["tranches"]:
+        return tranches(arguments[1:])
+    only = arguments
+    selected = MUTANTS
+    if arguments[:1] == ["--tranche"]:
+        if len(arguments) != 2:
+            print(__doc__, file=sys.stderr)
+            return 2
+        selected = de_la_tranche(TABLE.read_text(), int(arguments[1]), MUTANTS)
+        only = []
     copy_tree()
     failures = []
     late = []
     played = 0
     killed_count = 0
-    for crate, relative, old, new in MUTANTS:
+    for crate, relative, old, new in selected:
         # Filtre : une crate (« quartz-wire ») ou un fichier d'une crate
         # (« quartz-wire/src/registry.rs ») ; les mutants des lignes
         # touchées par un correctif se jouent ainsi avant de pousser.
@@ -869,6 +1049,7 @@ def main() -> int:
             failures.append(label)
             continue
         played += 1
+        began = time.monotonic()
         path.write_text(text.replace(old, new))
         try:
             built = cargo(["test", "-q", "-p", crate, "--no-run"])
@@ -892,7 +1073,8 @@ def main() -> int:
             continue
         killed = tested != 0
         killed_count += killed
-        print(("tué          " if killed else "SURVIT       ") + label, flush=True)
+        spent = time.monotonic() - began
+        print(("tué          " if killed else "SURVIT       ") + label + f" [{spent:.0f} s]", flush=True)
         if not killed:
             failures.append(label)
     print(f"{played} mutants joués, {killed_count} tués, "

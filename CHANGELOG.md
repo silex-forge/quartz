@@ -3,6 +3,62 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.39.1 — 2026-12-24 · « Les mutants en cinq tranches »
+
+Correctif de l'intégration continue seule. **La 0.39.0 (3ba6882) reste sans
+étiquette** : son travail « mutants » a dépassé ses 60 minutes
+(`timeout-minutes`) et la CI a été annulée, tout le reste vert. **Code des
+pilotes et des bibliothèques inchangé** depuis la 0.39.0 : `git diff 3ba6882
+-- crates services` est vide hors manifestes et verrous (version).
+
+- Les mutants de la CI se jouent en **cinq tranches parallèles** (matrice
+  `mutants (tranche k/5)`, `MUTANTS_SHARD=k/5`), celles de
+  `scripts/mutants-tranches.txt` : crates entières, ou fichiers d'une crate
+  (`quartz-iwlwifi` en deux tranches). Même mécanisme que Miri : plafond
+  local et plafond de la CI par tranche, ce dernier au plus 60 % du délai
+  du travail ; `check.sh` vérifie la table, joue la tranche, avertit à 80 %
+  du plafond et échoue au-delà. Le délai n'est pas relevé, aucun mutant
+  n'est retiré : les 725 de la liste sont joués.
+- Durées : lues dans le journal de la CI de 3ba6882 (run 51513197014),
+  qui horodate chaque ligne : 617 mutants joués en 3 590 s avant
+  l'annulation, les 108 restants (`quartz-iwlwifi` surtout) estimés à
+  8,3 s chacun ; liste entière vers 4 480 s sur cet exécuteur à 4 cœurs.
+  Celui de d70b744 (run 51459720441, 599 mutants en 2 244 s, vert)
+  allait 1,34 fois plus vite sur les mêmes fichiers ; les plafonds se
+  règlent sur le plus lent. Ce qui a fait passer la liste au-delà du
+  délai : 126 mutants de plus (599 sur d70b744, 725 ici), presque tous de
+  J3 dans `quartz-iwlwifi`, et des essais de cette crate plus lourds à
+  chaque mutant (boot.rs : 1,9 s par mutant sur d70b744, 8,1 s sur
+  3ba6882).
+- **Marge mesurée, pas supposée.** Chaque tranche jouée par sa commande
+  exacte de la CI (`MUTANTS_SHARD=k/5 ./check.sh --mutants-only`,
+  `CARGO_BUILD_JOBS=4`, `CARGO_HOME` vide, hors ligne) dans un clone neuf,
+  sur les cœurs 9-11 de la machine de travail : 1 326, 966, 991, 1 313 et
+  919 s, les 725 mutants tués. Facteur entre cette machine et un exécuteur
+  GitHub : mutants appariés par fichier et texte avec le journal horodaté
+  de la CI. Travail « mutants » de d70b744 (vert, 23:05:06 → 23:42:45,
+  2 259 s) : 541 mutants communs, 2 052 s contre 3 935 s ici, facteur
+  0,52 ; exécuteur de 3ba6882, le plus lent vu : 560 communs, 3 280 s
+  contre 4 123 s, facteur 0,80. **Retenu : 0,80.** Tranche la plus longue :
+  1 326 × 0,80 = 1 060 s sur la CI, sous les 1 350 s qui laissent 25 % de
+  marge au plafond de 1 800 s. Le facteur et les mesures sont dans la
+  table (`facteur 80`, `mesure k s`), et `mutants.py tranches verifie`
+  refuse une mesure ou un plafond local qui, ramené à la CI par le
+  facteur, ne tient pas sous 75 % du plafond de la CI (plafonds locaux à
+  1 680 s : 1 344 s) ; essais de ce contrôle (facteur absent, nul ou
+  redit, mesure manquante ou redite, marge manquée).
+- Seconde machine, cœurs 12-19, même commande : tranche 4 en 1 020 s,
+  tranche 5 en 979 s, vertes.
+- `miri-tranches.py` lit désormais chaque contrôle dans la seule tâche
+  qu'il vérifie (matrice, variable, délai) : la tâche des mutants a aussi
+  une matrice, placée avant celle de Miri. `mutants.py tranches …` réutilise
+  ce code (un seul lecteur de table) ; essais des deux scripts dans la
+  porte (matrice d'une autre tâche refusée, fichier oublié ou deux fois,
+  plafond au-delà de 60 % des 60 minutes).
+- `mutants.py` écrit la durée de chaque mutant (`[12 s]`).
+- README et manuel du développeur : les tranches des mutants, et la table
+  à tenir quand un fichier reçoit son premier mutant.
+
 ## 0.39.0 — 2026-12-24 · « Après ALIVE, le PNVM puis l'adresse de la carte »
 
 Jalon J3 du pilote AX211. Après ALIVE, le pilote donne à la carte la

@@ -1,6 +1,6 @@
 # Intégration continue de Quartz : les mêmes étapes que ./check.sh, en trois
-# travaux parallèles (vérifications sur la chaîne stable ; mutants ; Miri sur
-# la chaîne nocturne figée, en dix tranches).
+# travaux parallèles (vérifications sur la chaîne stable ; mutants, en cinq
+# tranches ; Miri sur la chaîne nocturne figée, en onze tranches).
 name: ci
 
 # Pas de déclencheur sur les tags : un tag ne se pose que sur un SHA déjà
@@ -37,9 +37,20 @@ jobs:
         run: ./check.sh --no-miri
 
   mutants:
-    name: mutants
+    name: mutants (tranche ${{ matrix.shard }}/5)
     runs-on: ubuntu-latest
+    # Cinq tranches en parallèle, celles de scripts/mutants-tranches.txt,
+    # découpées par durée mesurée (crates entières, ou fichiers d'une
+    # crate) et jouées par check.sh (MUTANTS_SHARD), qui refuse une table
+    # dont le nombre de tranches n'est pas celui de cette matrice. Chaque
+    # tranche a un plafond pour la CI, au plus 60 % de ce délai. D'un seul
+    # tenant, la liste a dépassé ce délai sur 3ba6882 (0.39.0) : le délai
+    # ne se relève pas, on redécoupe.
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
       - name: Chaîne de rust-toolchain.toml
@@ -49,6 +60,7 @@ jobs:
       - name: ./check.sh --mutants-only
         env:
           CARGO_BUILD_JOBS: "4"
+          MUTANTS_SHARD: "${{ matrix.shard }}/5"
         run: ./check.sh --mutants-only
 
   miri:

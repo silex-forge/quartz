@@ -84,20 +84,35 @@ def cibles(crate: pathlib.Path) -> set[str]:
     return found
 
 
-def delai_de_miri(ci: str) -> int:
-    """Le délai de la tâche de Miri de la CI, en secondes."""
-    debut = ci.find("name: Miri (tranche")
+# La tâche de Miri de la CI, et la variable qui lui donne sa tranche.
+TACHE_MIRI = "name: Miri (tranche"
+VARIABLE_MIRI = "MIRI_SHARD"
+
+
+def tache(ci: str, nom: str) -> str:
+    """Le texte de la tâche de la CI dont le nom commence par `nom`, de ce
+    nom à la tâche suivante (depuis la 0.39.1, les mutants ont aussi une
+    matrice : chaque contrôle ne lit que sa tâche)."""
+    debut = ci.find(nom)
     if debut < 0:
-        raise Refus("la CI n'a pas de tâche « Miri (tranche …) »")
-    # Le premier délai qui suit le nom, avant la tâche suivante.
-    suite = re.search(r"^\s*timeout-minutes: (\d+)\s*$|^  [a-z-]+:\s*$", ci[debut:], re.M)
-    if not suite or suite.group(1) is None:
-        raise Refus("la tâche de Miri de la CI n'a pas de timeout-minutes")
-    return int(suite.group(1)) * 60
+        raise Refus(f"la CI n'a pas de tâche « {nom} … »")
+    suite = re.search(r"^  [a-z-]+:\s*$", ci[debut:], re.M)
+    return ci[debut:debut + suite.start()] if suite else ci[debut:]
 
 
-def verifier(texte: str, crates: dict[str, set[str]], ci: str) -> int:
-    """Rend le nombre de tranches ; `Refus` sinon."""
+def delai_de(ci: str, nom: str = TACHE_MIRI) -> int:
+    """Le délai de la tâche `nom` de la CI, en secondes."""
+    trouve = re.search(r"^\s*timeout-minutes: (\d+)\s*$", tache(ci, nom), re.M)
+    if not trouve:
+        raise Refus(f"la tâche « {nom} » de la CI n'a pas de timeout-minutes")
+    return int(trouve.group(1)) * 60
+
+
+def verifier(texte: str, crates: dict[str, set[str]], ci: str,
+             nom_ci: str = TACHE_MIRI, variable: str = VARIABLE_MIRI) -> int:
+    """Rend le nombre de tranches ; `Refus` sinon. `crates` donne, pour
+    chaque crate, les noms qu'une tranche peut prendre à part ; `nom_ci`
+    et `variable`, la tâche de la CI et la variable de sa tranche."""
     plafonds, tranches = lire(texte)
     entiers: dict[str, int] = {}
     parties: dict[str, dict[str, int]] = {}
@@ -125,14 +140,15 @@ def verifier(texte: str, crates: dict[str, set[str]], ci: str) -> int:
         if manque:
             raise Refus(f"{crate} : sans tranche pour {', '.join(sorted(manque))}")
     n = len(plafonds)
-    matrice = re.search(r"^\s*shard: \[([0-9, ]+)\]", ci, re.M)
+    sienne = tache(ci, nom_ci)
+    matrice = re.search(r"^\s*shard: \[([0-9, ]+)\]", sienne, re.M)
     if not matrice or [int(x) for x in matrice.group(1).split(",")] != list(range(1, n + 1)):
         raise Refus(f"la CI ne joue pas les tranches 1 à {n} (matrix.shard)")
-    for motif in (r"MIRI_SHARD: \"\$\{\{ matrix\.shard \}\}/(\d+)\"", r"tranche \$\{\{ matrix\.shard \}\}/(\d+)"):
-        trouve = re.findall(motif, ci)
+    for motif in (variable + r": \"\$\{\{ matrix\.shard \}\}/(\d+)\"", r"tranche \$\{\{ matrix\.shard \}\}/(\d+)"):
+        trouve = re.findall(motif, sienne)
         if not trouve or any(int(x) != n for x in trouve):
             raise Refus(f"la CI ne découpe pas en {n} tranches ({motif})")
-    delai = delai_de_miri(ci)
+    delai = delai_de(ci, nom_ci)
     borne = int(delai * PART_DU_DELAI)
     for k, (local, en_ligne) in plafonds.items():
         if en_ligne > borne:
@@ -231,6 +247,12 @@ def essais() -> None:
     # Le délai d'une autre tâche, plus loin, n'est pas celui de Miri.
     refuse(lambda: verifier(bonne, crates, ci.replace("    timeout-minutes: 30\n", "") + "  mutants:\n    timeout-minutes: 60\n"),
            "délai d'une autre tâche")
+    # La matrice d'une autre tâche, placée avant, n'est pas celle de Miri.
+    avant = ('  mutants:\n    name: mutants (tranche ${{ matrix.shard }}/3)\n    timeout-minutes: 60\n'
+             '        shard: [1, 2, 3]\n          MUTANTS_SHARD: "${{ matrix.shard }}/3"\n')
+    assert verifier(bonne, crates, avant + ci) == 2
+    refuse(lambda: verifier(bonne, crates, avant + ci.replace("        shard: [1, 2]\n", "")),
+           "matrice d'une autre tâche")
     # Les deux plafonds, chacun là où il s'applique.
     assert plafond(bonne, 1, False) == 570 and plafond(bonne, 1, True) == 1080
     juger(bonne, 1, 570, False)

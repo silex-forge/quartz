@@ -1,0 +1,78 @@
+# Tranches des mutants, partagées par check.sh (MUTANTS_SHARD=k/n) et par
+# la CI (.github/workflows/ci.yml, une tâche « mutants (tranche k/n) » par
+# tranche). Même forme et même contrôle que scripts/miri-tranches.txt
+# (scripts/mutants.py tranches verifie, code de miri-tranches.py) : chaque
+# fichier qui porte un mutant dans une seule tranche, la crate entière ou
+# ses fichiers nommés ; la matrice de la CI d'accord ; le plafond de la CI
+# au plus 60 % du délai de la tâche (timeout-minutes: 60, soit 2 160 s), le
+# local au plus celui de la CI. Un plafond ne se relève pas, un mutant ne
+# se retire pas : on redécoupe.
+#
+# « tranche <k> <plafond local> <plafond CI> », en secondes ; « <k> <crate> »
+# ou « <k> <crate> <src/fichier.rs>… ».
+#
+# Découpage de la 0.39.1, d'après le journal de la CI de 3ba6882 (run
+# 51513197014, mutants d'un seul tenant annulés à 60 minutes) : 617 des 725
+# mutants joués en 3 590 s, d'où les durées par fichier ci-dessous ; les 108
+# non joués (quartz-iwlwifi surtout) estimés à 8,3 s chacun, la durée
+# moyenne des mutants d'iwlwifi joués. Liste entière estimée à 4 480 s sur
+# cet exécuteur. Celui de d70b744 (run 51459720441, 599 mutants en
+# 2 244 s) allait 1,34 fois plus vite sur les mêmes fichiers : les
+# plafonds se règlent sur le plus lent des deux, avec marge. Visée : vers
+# 900 s par tranche sur l'exécuteur lent, la moitié du plafond de la CI.
+#
+# Tranche 1, quartz-wire : 975 s (registry.rs 373 s à lui seul).
+# Tranche 2, quartz-iwlwifi, init, pnvm, nvm, hcmd : 800 s.
+# Tranche 3, quartz-iwlwifi, boot, ucode, ident : 885 s.
+# Tranche 4, quartz-rtw89 : 956 s.
+# Tranche 5, le reste : 825 s.
+#
+# Mesure (0.39.1) : la commande exacte de chaque tranche de la CI
+# (`MUTANTS_SHARD=k/5 ./check.sh --mutants-only`, CARGO_BUILD_JOBS=4,
+# CARGO_HOME vide, hors ligne) dans un clone neuf, sur les cœurs 9-11 de la
+# machine de travail, chargée : 1 326, 966, 991, 1 313 et 919 s, tous les
+# mutants tués (« mesure k s » ci-dessous).
+#
+# Facteur : chaque mutant apparié par fichier et texte entre ces passes et
+# le journal horodaté de la CI. Travail « mutants » de d70b744 (run
+# 51459720441, vert, 23:05:06 → 23:42:45, 2 259 s) : 541 mutants communs,
+# 2 052 s sur la CI contre 3 935 s ici, soit 0,52. Exécuteur de 3ba6882
+# (run 51513197014, le plus lent vu) : 560 communs, 3 280 s contre
+# 4 123 s, soit 0,80. Retenu : le plus lent, arrondi au-dessus, 80 %.
+# Tranche la plus longue : 1 326 s × 0,80 = 1 060 s sur la CI, sous les
+# 1 350 s qui laissent 25 % de marge au plafond de 1 800 s (59 % du
+# plafond, 29 % du délai de 60 minutes). Plafonds locaux à 1 680 s :
+# 1 680 × 0,80 = 1 344 s, sous la même borne ; `verifie` refuse une
+# mesure, un plafond local ou un facteur qui ne la tient pas
+# (`mutants.py`, MARGE).
+
+facteur 80
+
+tranche 1 1680 1800
+tranche 2 1680 1800
+tranche 3 1680 1800
+tranche 4 1680 1800
+tranche 5 1680 1800
+
+mesure 1 1326
+mesure 2 966
+mesure 3 991
+mesure 4 1313
+mesure 5 919
+
+1 quartz-wire
+2 quartz-iwlwifi src/init.rs src/pnvm.rs src/nvm.rs src/hcmd.rs
+3 quartz-iwlwifi src/boot.rs src/ucode.rs src/ident.rs
+4 quartz-rtw89
+5 quartz-ps2
+5 quartz-pci
+5 quartz-virtio
+5 quartz-virtio-gpu
+5 quartz-virtio-blk
+5 quartz-virtio-input
+5 quartz-virtio-net
+5 quartz-nvme
+5 quartz-xhci
+5 quartz-usb
+5 quartz-fb
+5 quartz-80211
