@@ -23,7 +23,7 @@ pub mod device;
 mod entry;
 pub mod virtio;
 
-use basalte_abi::{BUFFER_HANDLES, BUFFER_RIGHTS};
+use basalte_abi::{BUFFER_DATA, BUFFER_HANDLES, BUFFER_RIGHTS, MESSAGE_MAX_BYTES};
 use basalte_manifest::start::{START_BYTES, StartBlock, start_block_address};
 use basalte_manifest::{Cap, StartWord};
 use basalte_sys::{
@@ -254,6 +254,10 @@ pub fn rights(rights: Rights) -> u64 {
     u64::from(rights.bits())
 }
 
+/// Octets de données d'un message, au plus.
+pub const DATA_BYTES: usize = 256;
+const _: () = assert!(DATA_BYTES as u64 == MESSAGE_MAX_BYTES);
+
 /// Le tampon de messages du fil initial d'un service.
 #[derive(Debug)]
 pub struct Buffer {
@@ -372,6 +376,21 @@ impl Buffer {
         let handle = u32::try_from(handle).unwrap_or(0);
         self.write(BUFFER_HANDLES, &handle.to_le_bytes());
         self.write(BUFFER_RIGHTS, &rights.bits().to_le_bytes());
+    }
+
+    /// Les octets de données du dernier message reçu : la zone entière,
+    /// dont seuls les premiers (longueur du mot `info`) sont du message.
+    #[must_use]
+    pub fn data(&self) -> [u8; DATA_BYTES] {
+        Self::read(self.messages, BUFFER_DATA)
+    }
+
+    /// Pose `bytes` (au plus `MESSAGE_MAX_BYTES`, le reste est ignoré)
+    /// comme données du prochain message envoyé, qui doit en annoncer la
+    /// longueur.
+    pub fn set_data(&mut self, bytes: &[u8]) {
+        let kept = bytes.len().min(DATA_BYTES);
+        self.write(BUFFER_DATA, bytes.get(..kept).unwrap_or(&[]));
     }
 
     /// Première poignée installée par le dernier message reçu.

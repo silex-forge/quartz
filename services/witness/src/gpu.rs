@@ -395,3 +395,122 @@ impl Card {
         }
     }
 }
+
+/// Où un blob de l'accélération est projeté.
+const ACCEL_VA: u64 = 354 << 30;
+/// Pages du blob d'essai : la taille de l'anneau d'un moteur de rendu.
+const ACCEL_PAGES: u64 = 32;
+
+/// Un appel du protocole de l'accélération : mots et longueur des octets
+/// joints à la réponse, et la poignée reçue s'il y en a une.
+fn accel_call(endpoint: u64, buffer: &mut Buffer, words: [u64; 4]) -> ([u64; 4], u64, Option<u64>) {
+    buffer.accept(1);
+    let answer = buffer.call(
+        endpoint,
+        basalte_sys::message_info(0, 0, quartz_wire::accel::LABEL, false),
+        words,
+        None,
+    );
+    buffer.accept(0);
+    let Ok(answer) = answer else {
+        fail(b"accel call")
+    };
+    let handle = (answer.info >> 9 & 7 == 1).then(|| buffer.received());
+    (answer.words, answer.info & 0x1FF, handle)
+}
+
+/// Le témoin à la place du moteur de rendu : il ouvre une session, reçoit
+/// le capset, crée deux blobs, les projette, y écrit et les relit, les
+/// détruit, et rouvre la session. Il ne soumet rien (il ne parle pas
+/// Venus).
+pub fn accel(endpoint: u64, buffer: &mut Buffer) {
+    use quartz_rt::device::Region;
+    use quartz_wire::accel::{
+        FLAG_MAPPABLE, OP_BLOB_CREATE, OP_BLOB_DESTROY, OP_HELLO, STATUS_BAD_REQUEST, STATUS_NONE,
+        STATUS_OK,
+    };
+    let (words, joined, _) = accel_call(endpoint, buffer, [OP_HELLO, 0, 0, 0]);
+    if words == [STATUS_NONE, 0, 0, 0] {
+        say(b"witness: no acceleration\n");
+        return;
+    }
+    let [STATUS_OK, capset, window, 0] = words else {
+        fail(b"accel hello")
+    };
+    if capset == 0 || capset != joined {
+        fail(b"accel capset");
+    }
+    let [w0, w1, w2, w3, ..] = buffer.data();
+    Line::new()
+        .text(b"witness: accel hello, capset of ")
+        .decimal(capset)
+        .text(b" bytes, first word ")
+        .decimal(u64::from(u32::from_le_bytes([w0, w1, w2, w3])))
+        .text(b", window of ")
+        .decimal(window / 4096)
+        .text(b" pages")
+        .say();
+    // Une demande qui n'est pas du protocole : refusée, rien ne casse.
+    let (words, _, handle) = accel_call(endpoint, buffer, [OP_BLOB_CREATE, 4097, 0, FLAG_MAPPABLE]);
+    if words != [STATUS_BAD_REQUEST, 0, 0, 0] || handle.is_some() {
+        fail(b"accel hostile request");
+    }
+    let access = basalte_sys::ACCESS_READ | basalte_sys::ACCESS_WRITE;
+    let create = |buffer: &mut Buffer, pages: u64, va: u64| {
+        let wanted = pages.saturating_mul(4096);
+        let (words, _, handle) =
+            accel_call(endpoint, buffer, [OP_BLOB_CREATE, wanted, 0, FLAG_MAPPABLE]);
+        let ([STATUS_OK, resource, bytes, cache], Some(handle)) = (words, handle) else {
+            fail(b"accel blob create")
+        };
+        if bytes != wanted {
+            fail(b"accel blob size");
+        }
+        let Ok(region) = Region::map(handle, va, pages, access) else {
+            fail(b"accel blob mapping")
+        };
+        (resource, cache, handle, region)
+    };
+    let (first, cache, first_handle, ring) = create(buffer, ACCEL_PAGES, ACCEL_VA);
+    let (second, _, second_handle, other) = create(buffer, 1, ACCEL_VA + (1 << 30));
+    // Le premier et le dernier mot du premier blob, le premier du second.
+    let last = ACCEL_PAGES * 4096 - 4;
+    ring.write32(0, 0x0A11_CE01);
+    ring.write32(last, 0x0A11_CE02);
+    other.write32(0, 0x0B0B_0003);
+    if ring.read32(0) != 0x0A11_CE01
+        || ring.read32(last) != 0x0A11_CE02
+        || other.read32(0) != 0x0B0B_0003
+    {
+        fail(b"accel blob contents");
+    }
+    Line::new()
+        .text(b"witness: accel blobs ")
+        .decimal(first)
+        .text(b" and ")
+        .decimal(second)
+        .text(b" mapped apart, cache mode ")
+        .decimal(cache)
+        .text(b", written and read back")
+        .say();
+    ring.unmap();
+    other.unmap();
+    let _ = handle_close(first_handle);
+    let _ = handle_close(second_handle);
+    for resource in [first, second] {
+        let (words, _, _) = accel_call(endpoint, buffer, [OP_BLOB_DESTROY, resource, 0, 0]);
+        if words != [STATUS_OK, 0, 0, 0] {
+            fail(b"accel blob destroy");
+        }
+    }
+    let (words, _, _) = accel_call(endpoint, buffer, [OP_BLOB_DESTROY, first, 0, 0]);
+    if words != [STATUS_NONE, 0, 0, 0] {
+        fail(b"accel blob destroyed twice");
+    }
+    // Un client relancé redit bonjour : la session repart.
+    let (words, _, _) = accel_call(endpoint, buffer, [OP_HELLO, 0, 0, 0]);
+    if words != [STATUS_OK, capset, window, 0] {
+        fail(b"accel hello again");
+    }
+    say(b"witness: accel blobs destroyed, session reopened\n");
+}

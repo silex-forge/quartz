@@ -838,12 +838,13 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                     }
                     // La fenêtre de l'hôte : de la mémoire de la carte,
                     // pas de l'invité. Ni `DMA` (aucune adresse physique
-                    // n'en est lue), ni attache à l'IOMMU ; `DUPLICATE`
-                    // pour que le pilote en dérive un blob à la fois.
+                    // n'en est lue), ni attache à l'IOMMU. `DUPLICATE` et
+                    // `TRANSFER` restent au pilote : il en dérive un blob
+                    // à la fois et le confie à son client (une dérivée
+                    // n'a que des droits de sa source).
                     (What::HostWindow, Some(device)) => device.window.and_then(|(first, pages)| {
-                        let kept = memory.union(Rights::DUPLICATE);
-                        let wanted = rights(kept.union(Rights::TRANSFER));
-                        memory_derive(roots.device, first, pages, wanted, CACHE_UNCACHED)
+                        let kept = memory.union(Rights::DUPLICATE).union(Rights::TRANSFER);
+                        memory_derive(roots.device, first, pages, rights(kept), CACHE_UNCACHED)
                             .ok()
                             .map(|handle| (handle, kept, pages.saturating_mul(PAGE)))
                     }),

@@ -1543,9 +1543,14 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     Le gestionnaire trouve la fenêtre de l'hôte dans les capacités de
     mémoire partagée de la carte et la confie au pilote, qui négocie les
     trois fonctionnalités de l'accélération et lit le capset de Venus
-    (`GET_CAPSET_INFO`, `GET_CAPSET`) ; le 2D reste servi, au pixel.
-    Ce que cela ne prouve pas : aucun contexte n'est créé, aucun blob créé
-    ni projeté, rien n'est soumis."""
+    (`GET_CAPSET_INFO`, `GET_CAPSET`) ; le 2D reste servi, au pixel. Le
+    témoin parle ensuite le protocole de l'accélération à la place du
+    moteur de rendu : contexte créé chez l'hôte, capset reçu, deux blobs
+    de mémoire de l'hôte créés, projetés dans la fenêtre, dérivés pour lui
+    seul, qu'il projette, écrit et relit ; détruits ; session rouverte.
+    Ce que cela ne prouve pas : rien n'est soumis au contexte (le témoin
+    ne parle pas Venus), aucune image n'est rendue par la carte de l'hôte,
+    et la mort du client n'est pas jouée."""
     if variant == "gpu-curseur":
         return check_gpu_cursor(esp, work)
     if variant == "gpu-taille":
@@ -1587,6 +1592,18 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         whole = width * height
         machine.expect(rf"^witness: gpu {width}x{height} painted, presented 1 rects {whole} pixels$")
         machine.expect(r"^witness: gpu damage, presented 1 rects 2048 pixels$")
+        if venus:
+            # Le témoin à la place du moteur de rendu : session ouverte
+            # (contexte créé chez l'hôte, capset reçu), deux blobs créés,
+            # projetés dans la fenêtre, confiés, écrits et relus, puis
+            # détruits ; session rouverte.
+            machine.expect(rf"^witness: accel hello, capset of \d+ bytes, first word \d+, "
+                           rf"window of {pages} pages$")
+            machine.expect(r"^witness: accel blobs 256 and 257 mapped apart, cache mode \d, "
+                           r"written and read back$")
+            machine.expect(r"^witness: accel blobs destroyed, session reopened$")
+        else:
+            machine.expect(r"^witness: no acceleration$")
         machine.expect(r"^witness: registry denies what the right does not allow$")
         firmware = machine.screen(work / "gop.ppm")
         card = (venus_capture(work, width, height) if venus
@@ -1602,7 +1619,8 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         digest = hashlib.sha256(card[2]).hexdigest()[:16]
         if venus:
             print(f"gpu-venus : fenêtre de l'hôte de {VENUS_WINDOW_MIB} Mio trouvée par le "
-                  "gestionnaire et confiée au pilote, accélération négociée")
+                  "gestionnaire et confiée au pilote, accélération négociée, capset de Venus "
+                  "rendu au témoin, deux blobs projetés, écrits et relus par lui")
         print(f"{variant} : capture virtio-gpu {width}x{height} identique au pixel à celle du GOP "
               f"et à l'image attendue (sha256 {digest}) ; transférés : {whole} pixels puis "
               "les seuls 2048 du bloc abîmé")

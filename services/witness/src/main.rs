@@ -398,6 +398,8 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let firmware = screen(&mut buffer);
     #[cfg(feature = "gpu")]
     let mut card = gpu::Card::start(GPU, &mut buffer, firmware);
+    #[cfg(feature = "gpu")]
+    gpu::accel(GPU, &mut buffer);
     #[cfg(not(feature = "gpu"))]
     let _ = firmware;
     list_inventory(INVENTORY, b"");

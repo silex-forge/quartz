@@ -162,3 +162,60 @@ d'Opale (`OQ-n`).
   repris) ; 32 mutants ; tranche Miri 7 étendue à `accel`.
 - Ce qui n'est pas fait : le service ne sert pas encore ce protocole
   (OQ-4) ; aucun client ne l'a parlé.
+
+## OQ-4 — `quartz-gpud` sert le protocole de l'accélération
+
+- `quartz-gpud` sert `quartz_wire::accel` à côté du 2D, par la même file
+  de contrôle, une commande à la fois (`Card::accel`, échéance d'une
+  seconde, comme un lot du 2D) :
+  - **bonjour** : `CTX_CREATE` du contexte 1 avec le capset de Venus
+    dans `context_init` ; le capset part en octets joints à la réponse,
+    tel que la carte l'a donné. Redit : les blobs de la session d'avant
+    sont retirés de la fenêtre, détachés et libérés, le contexte détruit,
+    puis recréé ;
+  - **créer un blob** : `RESOURCE_CREATE_BLOB` (mémoire de l'hôte,
+    projetable, identifiant du client), `CTX_ATTACH_RESOURCE`,
+    `RESOURCE_MAP_BLOB` au décalage choisi par le pilote, puis
+    `memory_derive` de la fenêtre : la poignée du client est **réduite à
+    ce blob** (lecture, écriture, projection), sans cache (`UC`) quel que
+    soit le mode que l'hôte dit — ce mode est rendu au client. Un refus à
+    une étape défait les précédentes et rend un code ;
+  - **détruire un blob** : `RESOURCE_UNMAP_BLOB`, `CTX_DETACH_RESOURCE`,
+    `RESOURCE_UNREF` ;
+  - **soumettre** : les octets du message, recopiés dans la zone DMA des
+    listes (libre hors d'un lot), partent par `SUBMIT_3D`.
+- Budget d'une session : 64 blobs, 128 Mio. Un refus de la carte est dit
+  au journal (`gpu: blob refused by the card (create|attach|map)`, `gpu:
+  blob not derived from the host window`) et rendu au client ; seule une
+  file cassée arrête le pilote, comme en 2D.
+- **Le client** est le premier appelant qui parle ce protocole, et lui
+  seul tant que le pilote vit. **Provisoire** : c'est au manifeste de le
+  nommer (voir « reste à faire »).
+- `quartz-devmgr` : la fenêtre est confiée avec `DUPLICATE` **et
+  `TRANSFER`** (correctif d'OQ-3 trouvé sous QEMU : une dérivée n'a que
+  des droits de sa source, le pilote ne pouvait pas confier un blob).
+- `quartz-rt` : `Buffer::data()` et `Buffer::set_data()` (octets joints
+  d'un message, 256 au plus), `DATA_BYTES`.
+- Témoin (`quartz-witness`, fonctionnalité `gpu`) : à la place du moteur
+  de rendu, il dit bonjour, vérifie le capset, essuie un refus, crée deux
+  blobs (32 pages et 1), les projette, y écrit, les relit, les détruit,
+  redit bonjour. Scénario `gpu-venus` : `witness: accel hello, capset of
+  160 bytes, first word 1, window of 65536 pages`, `witness: accel blobs
+  256 and 257 mapped apart, cache mode 1, written and read back`,
+  `witness: accel blobs destroyed, session reopened`. Les scénarios sans
+  carte accélérée attendent `witness: no acceleration`.
+- Rejoués sous QEMU : `gpu-2d`, `gpu-venus`, `gpu-curseur`, `gpu-taille`,
+  `gpu-repos`, `gpu-mort`, `gpu-absente`.
+- **Reste à faire, non prouvé** :
+  - rien n'a été **soumis** à un contexte réel (`OP_SUBMIT` n'est essayé
+    que par la logique pure) : il faut un client qui parle Venus (Opale) ;
+  - balayage d'un blob (`SET_SCANOUT_BLOB`), présentation, barrières et
+    réveil du client : pas dans le protocole ;
+  - la mort du client ne rend rien avant son prochain bonjour (le pilote
+    n'en est pas averti) ; la poignée d'un blob détruit reste chez le
+    client, sur une plage de la fenêtre qui n'est plus projetée par
+    l'hôte, puis réattribuable **au même client** seulement ;
+  - le client nommé par le manifeste ; le mode de cache (OQ-7) ;
+  - rien derrière l'IOMMU ; pas de mutants de services
+    (`scripts/mutants-services.py`) pour ces chemins ; manifeste, README
+    et manuel à mettre à jour par l'intégrateur.
