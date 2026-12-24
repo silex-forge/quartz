@@ -222,6 +222,37 @@ pub struct Shared {
     pub length: u64,
 }
 
+/// Bits d'une adresse physique, au plus (x86-64).
+const PHYSICAL_BITS: u32 = 52;
+
+impl Shared {
+    /// Les trames de la machine que la région couvre : numéro de la
+    /// première et nombre, d'après le BAR de `function` où elle est.
+    /// `None` : BAR absent, de ports, que le micrologiciel n'a pas posé ou
+    /// pas au début d'une page, région qui n'y tient pas, qui n'est pas
+    /// faite de pages entières, ou dont la fin passe 52 bits.
+    #[must_use]
+    pub fn frames(&self, function: &Function) -> Option<(u64, u64)> {
+        let bar = function
+            .bars
+            .get(usize::from(self.bar))
+            .copied()
+            .flatten()?;
+        let inside = self.offset.checked_add(self.length)?;
+        let start = bar.address.checked_add(self.offset)?;
+        let end = start.checked_add(self.length)?;
+        let sound = bar.kind != BarKind::Io
+            && bar.address != 0
+            && bar.address.is_multiple_of(PAGE)
+            && self.offset.is_multiple_of(PAGE)
+            && self.length != 0
+            && self.length.is_multiple_of(PAGE)
+            && inside <= bar.size
+            && end <= 1 << PHYSICAL_BITS;
+        sound.then_some((start / PAGE, self.length / PAGE))
+    }
+}
+
 /// Les régions de mémoire partagée d'un périphérique.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SharedRegions {

@@ -70,13 +70,13 @@ use quartz_virtio::RingMemory;
 use quartz_virtio::features::EVENT_IDX;
 use quartz_virtio::transport::{NO_VECTOR, Registers, Transport};
 use quartz_virtio_gpu::command::{self, Command, ENTRY_BYTES, Reply};
-use quartz_virtio_gpu::control::{Control, Cursor};
+use quartz_virtio_gpu::control::{Control, Cursor, Finished};
 use quartz_virtio_gpu::display::{CONFIG_BYTES, Config, EVENTS_CLEAR, Mode};
 use quartz_virtio_gpu::flip::{FLIP_COMMANDS, Flip};
 use quartz_virtio_gpu::scanout::{CURSOR_SIDE, Runs};
-use quartz_virtio_gpu::{FEATURE_EDID, WANTED};
+use quartz_virtio_gpu::{FEATURE_EDID, accel};
 use quartz_wire::gpu::{self, Action, CAP_CURSOR, CAP_SCANOUT, Server};
-use quartz_wire::registry::{self, Claim, Interrupt, VirtioLayout, What};
+use quartz_wire::registry::{self, Claim, Granted, Interrupt, VirtioLayout, What};
 use quartz_wire::{Call, Words};
 
 /// Classe, sous-classe et interface d'un affichage « autre » : celle de
@@ -454,6 +454,24 @@ struct Card {
     /// second fil) ; sinon la file est relue.
     interrupts: bool,
     fence: u64,
+    /// La fenêtre de l'hôte (poignée et octets), quand la carte offre
+    /// l'accélération entière et que le gestionnaire a confié la fenêtre :
+    /// le pilote en dérivera un blob à la fois. Jamais projetée ici.
+    #[expect(
+        dead_code,
+        reason = "tenue pour les blobs (OQ-4) : rien ne la lit encore"
+    )]
+    window: Option<Granted>,
+    /// Le capset de Venus, si la carte accélérée en a un.
+    venus: Option<Venus>,
+}
+
+/// Le capset de Venus tel que la carte le donne : des octets bruts, que le
+/// pilote ne lit pas (c'est le client du rendu qui les jugera).
+struct Venus {
+    version: u32,
+    len: u32,
+    bytes: [u8; accel::MAX_CAPSET_BYTES as usize],
 }
 
 /// Pourquoi un lot n'est pas fait.
@@ -495,28 +513,121 @@ impl Card {
                     Ok(other) => *info = Some(other),
                     Err(_) => refused = true,
                 },
-                Ok(None) => {
-                    if clock_now(0).map_or(true, |now| now > end) {
-                        return Err(Fault::Broken);
-                    }
-                    if self.interrupts {
-                        count(Wake::Sleep);
-                        match irq::sleep(seen, end) {
-                            Ok(true) => continue,
-                            Ok(false) => {
-                                count(Wake::Late);
-                                continue;
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                    count(Wake::Poll);
-                    spin_delay(POLL_NS).map_err(|_| Fault::Broken)?;
-                }
+                Ok(None) => self.idle(seen, end)?,
                 Err(_) => return Err(Fault::Broken),
             }
         }
         if refused { Err(Fault::Refused) } else { Ok(()) }
+    }
+
+    /// Envoie une commande de l'accélération et attend sa réponse, au
+    /// plus [`BATCH_NS`] ; rien d'autre n'est en vol. Les octets d'un
+    /// capset vont dans `capset`.
+    fn accel(
+        &mut self,
+        command: &accel::Command,
+        capset: &mut [u8],
+    ) -> Result<accel::Reply, Fault> {
+        irq::begin();
+        let result = self.accel_wait(command, capset);
+        irq::end();
+        result
+    }
+
+    fn accel_wait(
+        &mut self,
+        command: &accel::Command,
+        capset: &mut [u8],
+    ) -> Result<accel::Reply, Fault> {
+        let sent = self.control.submit_accel(
+            &mut self.control_ring,
+            &mut self.slots,
+            command,
+            None,
+            None,
+            None,
+        );
+        if !matches!(sent, Ok(true)) {
+            return Err(Fault::Broken);
+        }
+        self.kick()?;
+        let end = clock_now(0).map_or(0, |now| now.saturating_add(BATCH_NS));
+        loop {
+            let seen = irq::seen();
+            fence(Ordering::SeqCst);
+            match self
+                .control
+                .complete_any(&mut self.control_ring, &self.slots, capset)
+            {
+                Ok(Some(Finished::Accel { outcome, .. })) => {
+                    return outcome.map_err(|_| Fault::Refused);
+                }
+                Ok(None) => self.idle(seen, end)?,
+                // Une réponse 2D ici : rien d'autre n'était en vol.
+                Ok(Some(Finished::Flat(_))) | Err(_) => return Err(Fault::Broken),
+            }
+        }
+    }
+
+    /// Attend le prochain retour de la file : par l'interruption si elle
+    /// sert, sinon en relisant ; l'échéance `end` passée, la carte est
+    /// tenue pour cassée.
+    fn idle(&self, seen: u32, end: u64) -> Result<(), Fault> {
+        if clock_now(0).map_or(true, |now| now > end) {
+            return Err(Fault::Broken);
+        }
+        if self.interrupts {
+            count(Wake::Sleep);
+            match irq::sleep(seen, end) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    count(Wake::Late);
+                    return Ok(());
+                }
+                Err(_) => {}
+            }
+        }
+        count(Wake::Poll);
+        spin_delay(POLL_NS).map_err(|_| Fault::Broken)
+    }
+
+    /// Cherche le capset de Venus parmi ceux que la carte annonce (au plus
+    /// [`MAX_CAPSETS`](quartz_virtio_gpu::display::MAX_CAPSETS)) et le
+    /// recopie. `None` : pas de Venus, capset vide ou de plus de
+    /// [`accel::MAX_CAPSET_BYTES`], ou carte qui refuse.
+    fn venus(&mut self) -> Option<Venus> {
+        let mut bytes = [0_u8; CONFIG_BYTES];
+        self.transport
+            .read_device_config(&mut self.common, &mut self.device, 0, &mut bytes)
+            .ok()?;
+        let capsets = Config::parse(&bytes).ok()?.capsets();
+        for index in 0..capsets {
+            let Ok(accel::Reply::CapsetInfo(info)) =
+                self.accel(&accel::Command::CapsetInfo { index }, &mut [])
+            else {
+                return None;
+            };
+            if info.id != accel::CAPSET_VENUS {
+                continue;
+            }
+            let mut venus = Venus {
+                version: info.max_version,
+                len: 0,
+                bytes: [0; accel::MAX_CAPSET_BYTES as usize],
+            };
+            let command = accel::Command::Capset {
+                id: info.id,
+                version: info.max_version,
+                bytes: info.max_size,
+            };
+            // Un capset vide ou trop grand n'est pas encodé : refusé ici.
+            let Ok(accel::Reply::Capset { bytes }) = self.accel(&command, &mut venus.bytes) else {
+                return None;
+            };
+            venus.len = bytes;
+            return Some(venus);
+        }
+        None
     }
 
     /// Envoie `commands`, la dernière avec une barrière si `fenced`, et
@@ -747,6 +858,30 @@ fn claim_virtio(link: &mut ScreenLink<'_>) -> Option<(Claim, VirtioLayout)> {
     None
 }
 
+/// Prend la fenêtre de l'hôte de la carte accélérée, et le dit au journal
+/// (ses pages, jamais son adresse). `None` : la carte n'en a pas, ou le
+/// gestionnaire ne la confie pas ; le 2D sert sans elle.
+fn host_window(link: &mut ScreenLink<'_>, claim: &Claim) -> Option<Granted> {
+    match registry::take_window(link, claim) {
+        Ok(window) => {
+            Line::new()
+                .text(b"gpu: acceleration offered, host window of ")
+                .decimal(window.bytes / PAGE)
+                .text(b" pages")
+                .say();
+            Some(window)
+        }
+        Err(registry::Error::Refused(registry::STATUS_NONE)) => {
+            say(b"gpu: acceleration offered, no host window: 2D only\n");
+            None
+        }
+        Err(_) => {
+            say(b"gpu: host window not given: 2D only\n");
+            None
+        }
+    }
+}
+
 /// Réclame la carte, la remet à zéro et la met en service ; `endpoint` est
 /// le point d'appel du pilote, où le second fil lève la notification des
 /// interruptions. `None`, avec la raison au journal : pas de carte.
@@ -796,10 +931,17 @@ fn bring_up(link: &mut ScreenLink<'_>, endpoint: u64) -> Option<(Card, u16, bool
         refuse(b"does not reset");
         return None;
     }
-    let Ok(features) = transport.negotiate(&mut common, WANTED) else {
+    // L'accélération est demandée avec le 2D ; elle n'est tenue que si la
+    // carte offre ses trois fonctionnalités ensemble (un bit accepté seul
+    // reste sans emploi : aucune commande accélérée ne part).
+    let Ok(features) = transport.negotiate(&mut common, accel::WANTED) else {
         refuse(b"features");
         return None;
     };
+    // La fenêtre de l'hôte n'est demandée que pour une carte accélérée.
+    let window = accel::offered(features)
+        .then(|| host_window(link, &claim))
+        .flatten();
     let event_index = features.bits() & EVENT_IDX != 0;
     // Le vecteur annonce les retours de la file de contrôle et les
     // changements de la configuration ; celle du curseur n'en a pas (le
@@ -883,6 +1025,8 @@ fn bring_up(link: &mut ScreenLink<'_>, endpoint: u64) -> Option<(Card, u16, bool
         claim,
         interrupts: false,
         fence: 0,
+        window,
+        venus: None,
     };
     if card.transport.driver_ok(&mut card.common).is_err() {
         refuse(b"does not start");
@@ -891,6 +1035,25 @@ fn bring_up(link: &mut ScreenLink<'_>, endpoint: u64) -> Option<(Card, u16, bool
     // Le second fil ne part qu'une fois la carte en marche ; s'il ne part
     // pas, la file est relue.
     card.interrupts = msix && vector.is_some_and(|vector| irq::start(vector, endpoint));
+    // Le capset de Venus : sans lui, l'accélération ne sert à personne.
+    if accel::offered(features) {
+        card.venus = card.venus();
+        let found = card.venus.as_ref().map(|venus| (venus.version, venus.len));
+        match found {
+            Some((version, len)) => Line::new()
+                .text(b"gpu: venus capset version ")
+                .decimal(u64::from(version))
+                .text(b", ")
+                .decimal(u64::from(len))
+                .text(b" bytes")
+                .say(),
+            None if card.broken() => {
+                refuse(b"capsets");
+                return None;
+            }
+            None => say(b"gpu: no venus capset: 2D only\n"),
+        }
+    }
     Some((card, address, features.bits() & FEATURE_EDID != 0))
 }
 

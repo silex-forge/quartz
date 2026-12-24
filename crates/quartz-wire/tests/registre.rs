@@ -644,7 +644,7 @@ impl Manager {
                 let bytes = match what {
                     What::Registers => 0x4000,
                     What::Dma => u64::from(pages) * 4096,
-                    What::Interrupt => 0,
+                    What::Interrupt | What::HostWindow => 0,
                 };
                 self.next_handle += 1;
                 let handle = Granted {

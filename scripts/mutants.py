@@ -180,6 +180,16 @@ MUTANTS = [
     ("quartz-virtio", "src/transport.rs", "if status & STATUS_NEEDS_RESET != 0 {", "if false {"),
     ("quartz-virtio", "src/transport.rs", "if status != self.status {", "if false {"),
     ("quartz-virtio", "src/transport.rs", "        if self.stage != Stage::Failed {\n            self.set_status(common, STATUS_FAILED);", "        if self.stage != Stage::Failed {"),
+    # Trames d'une région partagée (OQ-3).
+    ("quartz-virtio", "src/transport.rs", "        let sound = bar.kind != BarKind::Io\n            && bar.address != 0", "        let sound = bar.address != 0"),
+    ("quartz-virtio", "src/transport.rs", "            && bar.address != 0\n            && bar.address.is_multiple_of(PAGE)", "            && bar.address.is_multiple_of(PAGE)"),
+    ("quartz-virtio", "src/transport.rs", "            && bar.address.is_multiple_of(PAGE)\n            && self.offset.is_multiple_of(PAGE)", "            && self.offset.is_multiple_of(PAGE)"),
+    ("quartz-virtio", "src/transport.rs", "            && self.offset.is_multiple_of(PAGE)\n            && self.length != 0", "            && self.length != 0"),
+    ("quartz-virtio", "src/transport.rs", "            && self.length != 0\n            && self.length.is_multiple_of(PAGE)", "            && self.length.is_multiple_of(PAGE)"),
+    ("quartz-virtio", "src/transport.rs", "            && self.length.is_multiple_of(PAGE)\n            && inside <= bar.size", "            && inside <= bar.size"),
+    ("quartz-virtio", "src/transport.rs", "            && inside <= bar.size\n            && end <= 1 << PHYSICAL_BITS;", "            && end <= 1 << PHYSICAL_BITS;"),
+    ("quartz-virtio", "src/transport.rs", "            && inside <= bar.size\n            && end <= 1 << PHYSICAL_BITS;", "            && inside <= bar.size;"),
+    ("quartz-virtio", "src/transport.rs", "sound.then_some((start / PAGE, self.length / PAGE))", "sound.then_some((start / PAGE, inside / PAGE))"),
     # --- quartz-virtio-blk
     ("quartz-virtio-blk", "src/lib.rs", 'if capacity.checked_mul(u64::from(SECTOR_BYTES)).is_none() {', 'if false {'),
     ("quartz-virtio-blk", "src/lib.rs", 'if !block_size.is_power_of_two() || !(SECTOR_BYTES..=65_536).contains(&block_size) {', 'if !(SECTOR_BYTES..=65_536).contains(&block_size) {'),
@@ -324,6 +334,8 @@ MUTANTS = [
     ("quartz-virtio-gpu", "src/control.rs", "let Ok(outcome) = accel::decode(read, expect, pending.fence) else {", "let Ok(outcome) = accel::decode(read, expect, None) else {"),
     ("quartz-virtio-gpu", "src/control.rs", "                (Some(source), Some(target)) => target.copy_from_slice(source),", "                (Some(_), Some(_)) => {}"),
     ("quartz-virtio-gpu", "src/control.rs", "                _ => return Err(Error::Payload),", "                _ => {}"),
+    ("quartz-virtio-gpu", "src/display.rs", "if self.capsets > MAX_CAPSETS {", "if false {"),
+    ("quartz-virtio-gpu", "src/display.rs", "capsets: u32::from_le_bytes([c0, c1, c2, c3]),", "capsets: u32::from_le_bytes([c1, c0, c2, c3]),"),
     ("quartz-virtio-gpu", "src/scanout.rs", ".saturating_add(u64::from(zone.x0()).saturating_mul(4));", ";"),
     ("quartz-virtio-gpu", "src/scanout.rs", "            && end == page\n", "\n"),
     # --- quartz-virtio-net
@@ -920,6 +932,21 @@ MUTANTS = [
     ("quartz-wire", "src/registry.rs", '            [OP_QUIESCE, address, 0, 0] => match self.held(right, address) {', '            [OP_QUIESCE, address, _, _] => match self.held(right, address) {'),
     ("quartz-wire", "src/registry.rs", '        [STATUS_OK, 0, 0, 0] => Ok(()),\n        _ => Err(refusal(reply)),\n    }\n}', '        [STATUS_OK, ..] => Ok(()),\n        _ => Err(refusal(reply)),\n    }\n}'),
     ("quartz-wire", "src/registry.rs", '    if let Some(granted) = handle {\n        link.discard(granted.handle);\n        return Err(Error::Malformed);\n    }\n    match reply {\n        [STATUS_OK, 0, 0, 0] => Ok(()),', '    match reply {\n        [STATUS_OK, 0, 0, 0] => Ok(()),'),
+    # La fenêtre de l'hôte d'une carte graphique (OQ-3).
+    ("quartz-wire", "src/registry.rs", "let sound = bytes != 0 && bytes.is_multiple_of(PAGE) && bytes <= WINDOW_MAX;", "let sound = bytes.is_multiple_of(PAGE) && bytes <= WINDOW_MAX;"),
+    ("quartz-wire", "src/registry.rs", "let sound = bytes != 0 && bytes.is_multiple_of(PAGE) && bytes <= WINDOW_MAX;", "let sound = bytes != 0 && bytes <= WINDOW_MAX;"),
+    ("quartz-wire", "src/registry.rs", "let sound = bytes != 0 && bytes.is_multiple_of(PAGE) && bytes <= WINDOW_MAX;", "let sound = bytes != 0 && bytes.is_multiple_of(PAGE);"),
+    ("quartz-wire", "src/registry.rs", "                    && entry.ready\n                    && entry.window == 0", "                    && entry.window == 0"),
+    ("quartz-wire", "src/registry.rs", "                    && entry.window == 0\n", ""),
+    ("quartz-wire", "src/registry.rs", "                    && PIN_CLASSES.contains(&entry.function.class) =>", "                    && true =>"),
+    ("quartz-wire", "src/registry.rs", "        entry.window = 0;\n        Action::Claim {", "        Action::Claim {"),
+    ("quartz-wire", "src/registry.rs", "                            || what == What::HostWindow && entry.window == 0\n", ""),
+    ("quartz-wire", "src/registry.rs", "            if granted.bytes == bytes\n                && bytes != 0", "            if bytes != 0"),
+    ("quartz-wire", "src/registry.rs", "            if granted.bytes == bytes\n                && bytes != 0\n", "            if granted.bytes == bytes\n"),
+    ("quartz-wire", "src/registry.rs", "                && bytes.is_multiple_of(PAGE)\n                && bytes <= WINDOW_MAX =>", "                && bytes <= WINDOW_MAX =>"),
+    ("quartz-wire", "src/registry.rs", "                && bytes.is_multiple_of(PAGE)\n                && bytes <= WINDOW_MAX =>", "                && bytes.is_multiple_of(PAGE) =>"),
+    ("quartz-wire", "src/registry.rs", "    if what == What::HostWindow {\n        // Sa taille n'est pas connue d'avance : jugée à part.\n        return take_window(link, claim).map(|granted| granted.handle);\n    }\n", ""),
+    ("quartz-wire", "src/registry.rs", "            4 => Self::HostWindow,\n", ""),
 ]
 
 

@@ -42,7 +42,7 @@ use basalte_sys::{
 use quartz_pci::{Address, Bar, BarKind, ConfigAccess, Function, inspect, scan};
 use quartz_rt::device::{Config, Functions, PAGE, Sealed, Tables, attach, device, ecam};
 use quartz_rt::{Buffer, Line, Say, entry_refused_line, kernel_why, place, rights, say};
-use quartz_virtio::transport::locate;
+use quartz_virtio::transport::{locate, locate_shared};
 use quartz_wire::chips::{self, Chips};
 use quartz_wire::registry::{
     self, Action, FUNCTIONS, Interrupt, LABEL, PIN_PAGES_MAX, PIN_TABLES_MAX, PINS, REGISTERS_MAX,
@@ -55,6 +55,10 @@ use quartz_wire::{Call, Words};
 /// sont projetées.
 /// Vendeur PCI des périphériques virtio.
 const VIRTIO_VENDOR: u16 = 0x1AF4;
+/// Identifiant de la région de mémoire partagée où une carte graphique
+/// virtio laisse l'hôte projeter ses blobs
+/// (`VIRTIO_GPU_SHM_ID_HOST_VISIBLE`).
+const HOST_WINDOW: u8 = 1;
 /// Épingles gardées par fonction, une par rang (`PINS` du protocole).
 const PIN_SLOTS: usize = 2;
 const _: () = assert!(PIN_SLOTS as u64 == PINS);
@@ -135,7 +139,14 @@ struct Device {
     /// ([`pin_tables`]) : le gestionnaire les a payées et les rend à la
     /// réclamation suivante.
     pins: [Option<(u64, u64)>; PIN_SLOTS],
+    /// Première trame et pages de la fenêtre de l'hôte d'une carte
+    /// graphique accélérée (région partagée virtio d'identifiant 1), si
+    /// elle en a une et que le registre l'a admise.
+    window: Option<Frames>,
 }
+
+/// Des trames de la machine : numéro de la première, et leur nombre.
+type Frames = (u64, u64);
 
 /// Rend ce que le gestionnaire tenait encore d'une réclamation d'avant :
 /// l'interruption jamais prise, les épingles.
@@ -232,6 +243,16 @@ fn lent_line(address: u16, pages: u64, outcome: &'static [u8]) {
         .decimal(pages)
         .text(b" pages")
         .text(outcome)
+        .say();
+}
+
+/// La fenêtre de l'hôte d'une carte, au journal : sa place et ses pages,
+/// jamais son adresse (`devmgr: 00:03.0 host window, 65536 pages`).
+fn window_line(address: u16, pages: u64) {
+    place(Line::new().text(b"devmgr: "), address)
+        .text(b" host window, ")
+        .decimal(pages)
+        .text(b" pages")
         .say();
 }
 
@@ -333,6 +354,7 @@ fn bring_up(
     address: u16,
     previous: Option<Device>,
 ) -> Option<(Device, Interrupt, Option<VirtioLayout>)> {
+    // (la fenêtre de l'hôte, s'il y en a une, est dans `Device::window`)
     let refuse = |why: &'static [u8]| {
         place(Line::new().text(b"devmgr: "), address)
             .text(b" refused (")
@@ -360,6 +382,8 @@ fn bring_up(
     let usable =
         |bar: &Bar| bar.kind != BarKind::Io && bar.address != 0 && bar.address.is_multiple_of(PAGE);
     let layout = virtio_layout(&mut config, &function);
+    let window = layout.and_then(|(_, _, window)| window);
+    let layout = layout.map(|(index, layout, _)| (index, layout));
     let bar = match layout {
         Some((index, _)) => function.bars.get(index).copied().flatten().filter(usable),
         None => function
@@ -391,6 +415,7 @@ fn bring_up(
         address,
         interrupt: interrupt.map(|(irq, _)| irq),
         pins: [None; PIN_SLOTS],
+        window,
     };
     Some((
         device,
@@ -419,7 +444,15 @@ const BUS_MASTER: u32 = 1 << 2;
 /// sont toutes dans un même BAR : ce BAR et leur place. Une fonction
 /// virtio dont les capacités sont fausses n'en a pas : son pilote la
 /// refusera.
-fn virtio_layout(config: &mut Config, function: &Function) -> Option<(usize, VirtioLayout)> {
+///
+/// Avec elles, les trames de sa fenêtre de l'hôte (région de mémoire
+/// partagée d'identifiant [`HOST_WINDOW`], carte graphique accélérée).
+/// Des capacités de mémoire partagée fausses, ou une fenêtre que son BAR
+/// ne porte pas : pas de fenêtre, dit au journal ; la carte sert sans.
+fn virtio_layout(
+    config: &mut Config,
+    function: &Function,
+) -> Option<(usize, VirtioLayout, Option<Frames>)> {
     if function.header.vendor != VIRTIO_VENDOR {
         return None;
     }
@@ -438,6 +471,26 @@ fn virtio_layout(config: &mut Config, function: &Function) -> Option<(usize, Vir
         offset: region.offset,
         length: region.length,
     };
+    let window = match locate_shared(config, function, &found) {
+        Ok(shared) => match shared.get(HOST_WINDOW) {
+            None => None,
+            Some(region) => {
+                let frames = region.frames(function);
+                if frames.is_none() {
+                    Line::new()
+                        .text(b"devmgr: host window outside its BAR, refused")
+                        .say();
+                }
+                frames
+            }
+        },
+        Err(_) => {
+            Line::new()
+                .text(b"devmgr: shared memory capabilities refused, no host window")
+                .say();
+            None
+        }
+    };
     Some((
         usize::from(bar),
         VirtioLayout {
@@ -447,6 +500,7 @@ fn virtio_layout(config: &mut Config, function: &Function) -> Option<(usize, Vir
             isr: region(found.isr),
             device: found.device.map(region),
         },
+        window,
     ))
 }
 
@@ -673,10 +727,22 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                                 Interrupt::Polled => b", no interrupt",
                             })
                             .say();
-                        match layout {
+                        let words = match layout {
                             Some(layout) => registry.claimed_virtio(slot, kind, bytes, layout),
                             None => registry.claimed(slot, kind, bytes),
+                        };
+                        // La fenêtre de l'hôte : gardée seulement si le
+                        // registre l'admet (fonction d'affichage en
+                        // service, taille bornée).
+                        if let Some(kept) = kept.as_mut() {
+                            kept.window = kept.window.filter(|(_, pages)| {
+                                registry.window(slot, pages.saturating_mul(PAGE))
+                            });
+                            if let Some((_, pages)) = kept.window {
+                                window_line(address, pages);
+                            }
                         }
+                        words
                     }
                     _ => registry.failed(slot),
                 };
@@ -770,6 +836,17 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                             })
                             .map(|handle| (handle, kept, pages.saturating_mul(PAGE)))
                     }
+                    // La fenêtre de l'hôte : de la mémoire de la carte,
+                    // pas de l'invité. Ni `DMA` (aucune adresse physique
+                    // n'en est lue), ni attache à l'IOMMU ; `DUPLICATE`
+                    // pour que le pilote en dérive un blob à la fois.
+                    (What::HostWindow, Some(device)) => device.window.and_then(|(first, pages)| {
+                        let kept = memory.union(Rights::DUPLICATE);
+                        let wanted = rights(kept.union(Rights::TRANSFER));
+                        memory_derive(roots.device, first, pages, wanted, CACHE_UNCACHED)
+                            .ok()
+                            .map(|handle| (handle, kept, pages.saturating_mul(PAGE)))
+                    }),
                     // Lier et acquitter, rien d'autre : le message MSI
                     // reste au gestionnaire.
                     (What::Interrupt, Some(device)) => {

@@ -37,6 +37,13 @@
 //! Deux services qui tiennent la même étiquette sont, pour le registre, le
 //! même demandeur : l'assemblage n'en donne jamais deux pareilles.
 //!
+//! Une carte graphique accélérée (virtio-gpu avec Venus) a en plus une
+//! **fenêtre de l'hôte** ([`What::HostWindow`]) : une région de mémoire
+//! partagée où l'hôte projette ses blobs. Ce n'est ni un registre ni de la
+//! mémoire de l'invité : elle est confiée à part, sans droit `DMA`, hors
+//! de [`REGISTERS_MAX`], aux seules fonctions d'affichage, et sa taille
+//! (au plus [`WINDOW_MAX`]) est dite dans la réponse.
+//!
 //! Cinq demandes, étiquette de protocole [`LABEL`], aucun octet joint, une
 //! poignée jointe à la seule demande « épingler » :
 //!
@@ -226,6 +233,10 @@ pub const TABLES: usize = 64;
 pub const PROCESSORS_MAX: u32 = 4096;
 /// Pages DMA d'une fonction, au plus : 2 Mio.
 pub const DMA_PAGES_MAX: u64 = 512;
+/// Octets de la fenêtre de l'hôte d'une carte graphique, au plus : 16 Gio.
+/// Elle n'est pas comptée dans [`REGISTERS_MAX`] : ce ne sont pas des
+/// registres, et elle ne se projette que par morceaux.
+pub const WINDOW_MAX: u64 = 16 << 30;
 /// Octets des registres d'une fonction, au plus : 16 Mio.
 pub const REGISTERS_MAX: u64 = 1 << 24;
 
@@ -263,6 +274,9 @@ pub enum What {
     Dma = 2,
     /// L'interruption, à lier à une notification.
     Interrupt = 3,
+    /// La fenêtre de l'hôte d'une carte graphique (lecture, écriture,
+    /// projection ; jamais d'adresse physique) : voir [`take_window`].
+    HostWindow = 4,
 }
 
 impl What {
@@ -271,6 +285,7 @@ impl What {
             1 => Self::Registers,
             2 => Self::Dma,
             3 => Self::Interrupt,
+            4 => Self::HostWindow,
             _ => return None,
         })
     }
@@ -492,6 +507,8 @@ struct Entry {
     interrupt: Interrupt,
     ready: bool,
     layout: Option<VirtioLayout>,
+    /// Octets de la fenêtre de l'hôte ; 0 : aucune.
+    window: u64,
 }
 
 /// Ce que le service doit faire d'un appel.
@@ -605,6 +622,7 @@ impl Registry {
                     interrupt: Interrupt::Polled,
                     ready: false,
                     layout: None,
+                    window: 0,
                 });
                 true
             }
@@ -669,6 +687,7 @@ impl Registry {
                     None => refuse(STATUS_DENIED),
                     Some((_, entry))
                         if what == What::Interrupt && entry.interrupt == Interrupt::Polled
+                            || what == What::HostWindow && entry.window == 0
                             || what == What::Dma && entry.pages == 0 =>
                     {
                         refuse(STATUS_NONE)
@@ -822,6 +841,7 @@ impl Registry {
         entry.claimed = true;
         entry.owner = right.label();
         entry.ready = false;
+        entry.window = 0;
         Action::Claim {
             slot,
             address: entry.function.address,
@@ -875,6 +895,29 @@ impl Registry {
                 ]
             }
             _ => self.failed(slot),
+        }
+    }
+
+    /// Annonce la fenêtre de l'hôte, de `bytes` octets, de la fonction en
+    /// service de la case `slot` : elle pourra être prise
+    /// ([`What::HostWindow`]). `false`, rien n'est gardé : fonction qui
+    /// n'est pas en service ou pas d'une classe de [`PIN_CLASSES`]
+    /// (l'affichage), fenêtre déjà annoncée, vide, qui n'est pas faite de
+    /// pages entières ou de plus de [`WINDOW_MAX`]. Une nouvelle
+    /// réclamation de la fonction l'oublie.
+    pub fn window(&mut self, slot: usize, bytes: u64) -> bool {
+        let sound = bytes != 0 && bytes.is_multiple_of(PAGE) && bytes <= WINDOW_MAX;
+        match self.entries.get_mut(slot) {
+            Some(Some(entry))
+                if sound
+                    && entry.ready
+                    && entry.window == 0
+                    && PIN_CLASSES.contains(&entry.function.class) =>
+            {
+                entry.window = bytes;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -970,19 +1013,59 @@ pub fn claim<L: Link>(
 ///
 /// [`Error`] ; une poignée qui n'est pas celle attendue est fermée.
 pub fn take<L: Link>(link: &mut L, claim: &Claim, what: What) -> Result<u64, Error<L::Error>> {
+    if what == What::HostWindow {
+        // Sa taille n'est pas connue d'avance : jugée à part.
+        return take_window(link, claim).map(|granted| granted.handle);
+    }
     let (reply, handle) = link
         .call_for_handle(LABEL, [OP_TAKE, u64::from(claim.address), what as u64, 0])
         .map_err(Error::Link)?;
     let expected = match what {
         What::Registers => claim.registers,
         What::Dma => claim.dma_pages.saturating_mul(PAGE),
-        What::Interrupt => 0,
+        What::Interrupt | What::HostWindow => 0,
     };
     match (reply, handle) {
         ([STATUS_OK, bytes, 0, 0], Some(granted))
             if bytes == expected && granted.bytes == expected =>
         {
             Ok(granted.handle)
+        }
+        (_, Some(granted)) => {
+            link.discard(granted.handle);
+            Err(Error::Malformed)
+        }
+        ([STATUS_OK, ..], None) => Err(Error::Malformed),
+        (_, None) => Err(refusal(reply)),
+    }
+}
+
+/// Prend la fenêtre de l'hôte de la carte graphique réclamée : la
+/// poignée, dans la table du client, et sa taille. Le pilote ne connaît
+/// pas cette taille d'avance : celle que le gestionnaire annonce doit être
+/// celle que le noyau dit de la poignée, faite de pages entières, de
+/// [`WINDOW_MAX`] au plus.
+///
+/// # Errors
+///
+/// [`Error`] ([`STATUS_NONE`] : la carte n'a pas de fenêtre) ; une poignée
+/// qui n'est pas celle attendue est fermée.
+pub fn take_window<L: Link>(link: &mut L, claim: &Claim) -> Result<Granted, Error<L::Error>> {
+    let words = [
+        OP_TAKE,
+        u64::from(claim.address),
+        What::HostWindow as u64,
+        0,
+    ];
+    let (reply, handle) = link.call_for_handle(LABEL, words).map_err(Error::Link)?;
+    match (reply, handle) {
+        ([STATUS_OK, bytes, 0, 0], Some(granted))
+            if granted.bytes == bytes
+                && bytes != 0
+                && bytes.is_multiple_of(PAGE)
+                && bytes <= WINDOW_MAX =>
+        {
+            Ok(granted)
         }
         (_, Some(granted)) => {
             link.discard(granted.handle);

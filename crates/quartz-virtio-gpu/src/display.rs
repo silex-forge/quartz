@@ -9,6 +9,9 @@ pub const EVENTS_CLEAR: u32 = 4;
 pub const EVENT_DISPLAY: u32 = 1;
 /// Sorties d'un périphérique, au plus.
 pub const MAX_SCANOUTS: usize = 16;
+/// Capsets demandés au périphérique, au plus : il en annonce une poignée
+/// (virgl, virgl2, Venus, contextes natifs…).
+pub const MAX_CAPSETS: u32 = 16;
 /// Largeur ou hauteur d'une définition, au plus (celle des surfaces de
 /// Jaspe).
 pub const MAX_DIM: u32 = 16_384;
@@ -22,6 +25,7 @@ pub struct ConfigError;
 pub struct Config {
     events: u32,
     scanouts: u32,
+    capsets: u32,
 }
 
 impl Config {
@@ -31,7 +35,7 @@ impl Config {
     ///
     /// [`ConfigError`] : aucune sortie, ou plus de [`MAX_SCANOUTS`].
     pub fn parse(bytes: &[u8; CONFIG_BYTES]) -> Result<Self, ConfigError> {
-        let [e0, e1, e2, e3, _, _, _, _, s0, s1, s2, s3, ..] = *bytes;
+        let [e0, e1, e2, e3, _, _, _, _, s0, s1, s2, s3, c0, c1, c2, c3] = *bytes;
         let scanouts = u32::from_le_bytes([s0, s1, s2, s3]);
         if scanouts == 0 || usize::try_from(scanouts).map_or(true, |count| count > MAX_SCANOUTS) {
             return Err(ConfigError);
@@ -39,6 +43,7 @@ impl Config {
         Ok(Self {
             events: u32::from_le_bytes([e0, e1, e2, e3]),
             scanouts,
+            capsets: u32::from_le_bytes([c0, c1, c2, c3]),
         })
     }
 
@@ -52,6 +57,18 @@ impl Config {
     #[must_use]
     pub const fn events(&self) -> u32 {
         self.events
+    }
+
+    /// Nombre de capsets à demander : celui que la carte annonce, borné
+    /// par [`MAX_CAPSETS`] (une carte hostile n'en fait pas demander des
+    /// milliards).
+    #[must_use]
+    pub const fn capsets(&self) -> u32 {
+        if self.capsets > MAX_CAPSETS {
+            MAX_CAPSETS
+        } else {
+            self.capsets
+        }
     }
 
     /// Nombre de sorties.

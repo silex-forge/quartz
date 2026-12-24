@@ -490,6 +490,24 @@ fn commands_that_make_no_sense_are_not_encoded() {
     }
 }
 
+#[test]
+fn the_configuration_counts_the_capsets_within_a_bound() {
+    use quartz_virtio_gpu::display::{Config, MAX_CAPSETS};
+    assert_eq!(field("virtio_gpu_config.num_capsets"), (12, 4));
+    let capsets = |count: u32| {
+        let mut bytes = [0u8; 16];
+        bytes[8] = 1;
+        bytes[12..16].copy_from_slice(&count.to_le_bytes());
+        Config::parse(&bytes).unwrap().capsets()
+    };
+    assert_eq!(capsets(0), 0);
+    assert_eq!(capsets(3), 3);
+    assert_eq!(capsets(MAX_CAPSETS), MAX_CAPSETS);
+    // Une carte qui en annonce davantage n'en fait pas demander davantage.
+    assert_eq!(capsets(MAX_CAPSETS + 1), MAX_CAPSETS);
+    assert_eq!(capsets(u32::MAX), MAX_CAPSETS);
+}
+
 // --- Réponses ---------------------------------------------------------------
 
 fn header(kind: u32, fence: Option<u64>) -> Vec<u8> {

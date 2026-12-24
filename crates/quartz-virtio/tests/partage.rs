@@ -140,6 +140,73 @@ fn the_host_window_is_found_whole_with_its_high_halves() {
 }
 
 #[test]
+fn a_region_says_which_frames_of_the_machine_it_covers() {
+    let mut sim = card();
+    sim.capability(0xA0, 0x09, &shared(1, 2, 5 << 30, 1 << 30));
+    let function = inspect(&mut sim).unwrap();
+    let window = found(&mut sim).unwrap().get(1).unwrap();
+    // Le BAR 2 est à 32 Gio : la région commence 5 Gio plus loin.
+    assert_eq!(
+        window.frames(&function),
+        Some(((0x8_0000_0000 + (5 << 30)) / 4096, (1 << 30) / 4096))
+    );
+    let moved = |change: &dyn Fn(&mut quartz_pci::Bar)| {
+        let mut function = function;
+        change(function.bars[2].as_mut().unwrap());
+        window.frames(&function)
+    };
+    // Un BAR que le micrologiciel n'a pas posé, ou pas au début d'une page.
+    assert_eq!(moved(&|bar| bar.address = 0), None);
+    assert_eq!(moved(&|bar| bar.address += 0x800), None);
+    // Un BAR de ports.
+    assert_eq!(moved(&|bar| bar.kind = quartz_pci::BarKind::Io), None);
+    // Un BAR devenu trop court pour la région.
+    assert!(moved(&|bar| bar.size = 6 << 30).is_some());
+    assert_eq!(moved(&|bar| bar.size = (6 << 30) - 4096), None);
+    // Une fin au-delà de ce qu'une adresse physique peut dire (52 bits),
+    // ou qui déborde de 64 bits.
+    assert_eq!(
+        moved(&|bar| bar.address = (1 << 52) - (6 << 30)),
+        Some((((1_u64 << 52) - (1 << 30)) / 4096, (1 << 30) / 4096))
+    );
+    assert_eq!(
+        moved(&|bar| bar.address = (1 << 52) - (6 << 30) + 4096),
+        None
+    );
+    assert_eq!(moved(&|bar| bar.address = u64::MAX - 0xFFF), None);
+    // Un BAR absent, ou un numéro que la carte n'a pas.
+    let mut without = function;
+    without.bars[2] = None;
+    assert_eq!(window.frames(&without), None);
+    assert_eq!(Shared { bar: 6, ..window }.frames(&function), None);
+    // Une région faite à la main, hors pages : rien.
+    assert_eq!(
+        Shared {
+            offset: 0x800,
+            ..window
+        }
+        .frames(&function),
+        None
+    );
+    assert_eq!(
+        Shared {
+            length: 0x800,
+            ..window
+        }
+        .frames(&function),
+        None
+    );
+    assert_eq!(
+        Shared {
+            length: 0,
+            ..window
+        }
+        .frames(&function),
+        None
+    );
+}
+
+#[test]
 fn locating_shared_memory_writes_nothing() {
     let mut sim = card();
     sim.capability(0xA0, 0x09, &shared(1, 2, 0, WINDOW));

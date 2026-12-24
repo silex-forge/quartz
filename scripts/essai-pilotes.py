@@ -1307,7 +1307,9 @@ def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
 # --- Carte graphique (virtio-gpu 2D) ---------------------------------------
 
 GPU_VARIANTS = ("gpu-2d", "gpu-absente", "gpu-curseur", "gpu-taille", "gpu-mort", "gpu-repos",
-                "gpu-tables")
+                "gpu-tables", "gpu-venus")
+# Fenêtre de l'hôte de la carte accélérée de `gpu-venus`, en Mio.
+VENUS_WINDOW_MIB = 256
 # La flèche du curseur du témoin (`quartz-witness`, `gpu::arrow`) : haute
 # de 24 pixels, pointe (point actif) en (0, 0).
 CURSOR_ARROW = 24
@@ -1357,6 +1359,19 @@ class Vnc:
         self.sock.sendall(struct.pack(">BxH", 2, len(encodings))
                           + b"".join(struct.pack(">i", code) for code in encodings))
         self.cursor: tuple[int, int, int, int, bytes, bytes] | None = None
+        # L'image reçue, gardée seulement sur demande (`keep`).
+        self.frame: bytearray | None = None
+
+    def keep(self) -> None:
+        """Garde désormais les pixels reçus (32 bits, bleu d'abord)."""
+        self.frame = bytearray(self.width * self.height * 4)
+
+    def rgb(self) -> bytes:
+        """L'image gardée, trois octets par pixel, rouge d'abord."""
+        frame = self.frame or b""
+        out = bytearray(len(frame) // 4 * 3)
+        out[0::3], out[1::3], out[2::3] = frame[2::4], frame[1::4], frame[0::4]
+        return bytes(out)
 
     def read(self, count: int) -> bytes:
         data = b""
@@ -1398,7 +1413,11 @@ class Vnc:
             for _ in range(struct.unpack(">H", self.read(2))[0]):
                 x, y, width, height, encoding = struct.unpack(">HHHHi", self.read(12))
                 if encoding == RFB_RAW:
-                    self.read(width * height * 4)
+                    pixels = self.read(width * height * 4)
+                    if self.frame is not None and x + width <= self.width and y + height <= self.height:
+                        for row in range(height):
+                            at = ((y + row) * self.width + x) * 4
+                            self.frame[at:at + width * 4] = pixels[row * width * 4:(row + 1) * width * 4]
                 elif encoding == RFB_CURSOR:
                     pixels = self.read(width * height * 4)
                     mask = self.read((width + 7) // 8 * height)
@@ -1412,6 +1431,8 @@ class Vnc:
                     if x == 1 and y not in (0, 4):
                         raise SystemExit(f"VNC : taille {width}x{height} refusée ({y})")
                     self.width, self.height = width, height
+                    if self.frame is not None:
+                        self.keep()
                 else:
                     raise SystemExit(f"VNC : encodage {encoding} inattendu")
         self.sock.settimeout(DEADLINE_S)
@@ -1471,6 +1492,39 @@ def gpu_machine(esp: pathlib.Path, work: pathlib.Path, width: int, height: int,
                    devices=(f"virtio-gpu-pci,id=gpu0,addr=03.0,xres={width},yres={height}{platform}",))
 
 
+def venus_machine(esp: pathlib.Path, work: pathlib.Path, width: int, height: int) -> Machine:
+    """La machine de `gpu_machine`, la carte virtio-gpu étant accélérée :
+    moteur de rendu de l'hôte (virglrenderer, sans écran : `egl-headless`),
+    Venus, blobs, et une fenêtre de l'hôte de `VENUS_WINDOW_MIB` Mio. Les
+    blobs demandent que la mémoire de l'invité soit partagée (memfd). Sans
+    IOMMU : la carte accélérée n'est pas éprouvée derrière lui ici."""
+    if IOMMU:
+        raise SystemExit("gpu-venus : variante sans IOMMU")
+    return Machine(esp, work, machine="q35,memory-backend=mem", memory="512M",
+                   devices=(f"virtio-gpu-gl-pci,id=gpu0,addr=03.0,xres={width},yres={height},"
+                            f"venus=on,blob=on,hostmem={VENUS_WINDOW_MIB}M",),
+                   extra=("-object", "memory-backend-memfd,id=mem,size=512M",
+                          "-display", "egl-headless",
+                          "-vnc", f"unix:{work / 'vnc.sock'},display=gpu0"))
+
+
+def venus_capture(work: pathlib.Path, width: int, height: int) -> tuple[int, int, bytes]:
+    """L'image de la carte accélérée, lue par VNC : son balayage est une
+    texture de l'hôte, que `screendump` ne sait pas rendre (« no surface »)
+    ; `egl-headless` la relit pour les clients VNC."""
+    vnc = Vnc(work / "vnc.sock")
+    try:
+        vnc.keep()
+        vnc.request()
+        vnc.drain(3)
+        if (vnc.width, vnc.height) != (width, height):
+            vnc.request()
+            vnc.drain(3)
+        return vnc.width, vnc.height, vnc.rgb()
+    finally:
+        vnc.close()
+
+
 def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     """`gpu-2d` : le témoin, à la place du compositeur, peint le même motif
     sur l'écran du micrologiciel (GOP) et sur l'image de balayage de la
@@ -1483,7 +1537,15 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     le témoin apprend qu'il n'y a rien.
 
     `gpu-curseur` et `gpu-taille` : voir `check_gpu_cursor` et
-    `check_gpu_size`."""
+    `check_gpu_size`.
+
+    `gpu-venus` : la même chose sur une carte accélérée (`venus_machine`).
+    Le gestionnaire trouve la fenêtre de l'hôte dans les capacités de
+    mémoire partagée de la carte et la confie au pilote, qui négocie les
+    trois fonctionnalités de l'accélération et lit le capset de Venus
+    (`GET_CAPSET_INFO`, `GET_CAPSET`) ; le 2D reste servi, au pixel.
+    Ce que cela ne prouve pas : aucun contexte n'est créé, aucun blob créé
+    ni projeté, rien n'est soumis."""
     if variant == "gpu-curseur":
         return check_gpu_cursor(esp, work)
     if variant == "gpu-taille":
@@ -1506,11 +1568,19 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         finally:
             machine.close()
     width, height = 1280, 800
-    machine = gpu_machine(esp, work, width, height)
+    venus = variant == "gpu-venus"
+    machine = (venus_machine if venus else gpu_machine)(esp, work, width, height)
     try:
         machine.refused = ["witness: FAILED", "gpu: FAILED", "panic"]
         machine.expect(rf"^fb: screen {width}x{height} ready$")
         machine.expect(r"^devmgr: 00:03\.0 given to class 03\.80\.00, ")
+        if venus:
+            pages = VENUS_WINDOW_MIB * 256
+            machine.expect(rf"^devmgr: 00:03\.0 host window, {pages} pages$")
+            machine.expect(rf"^gpu: acceleration offered, host window of {pages} pages$")
+            # Le capset de Venus de virglrenderer : 160 octets à ce jour ;
+            # sa taille est celle que la carte dit, bornée par le pilote.
+            machine.expect(r"^gpu: venus capset version \d+, \d+ bytes$")
         machine.expect(rf"^gpu: virtio-gpu at 00:03\.0, display {width}x{height}, screen [A-Z?]{{3}}$")
         machine.expect(rf"^gpu: scanout {width}x{height} shown, \d+ pages pinned$")
         machine.expect(rf"^witness: gpu offers {width}x{height} caps 3$")
@@ -1519,7 +1589,8 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         machine.expect(r"^witness: gpu damage, presented 1 rects 2048 pixels$")
         machine.expect(r"^witness: registry denies what the right does not allow$")
         firmware = machine.screen(work / "gop.ppm")
-        card = machine.screen(work / "virtio-gpu.ppm", "gpu0")
+        card = (venus_capture(work, width, height) if venus
+                else machine.screen(work / "virtio-gpu.ppm", "gpu0"))
         if firmware[:2] != (width, height) or card[:2] != (width, height):
             raise SystemExit(f"captures de {firmware[:2]} et {card[:2]}, attendu {width}x{height}")
         if firmware[2] != card[2]:
@@ -1529,7 +1600,10 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         if card[2] != expected(width, height, block=True):
             raise SystemExit("la capture n'est pas l'image composée par le témoin")
         digest = hashlib.sha256(card[2]).hexdigest()[:16]
-        print(f"gpu-2d : capture virtio-gpu {width}x{height} identique au pixel à celle du GOP "
+        if venus:
+            print(f"gpu-venus : fenêtre de l'hôte de {VENUS_WINDOW_MIB} Mio trouvée par le "
+                  "gestionnaire et confiée au pilote, accélération négociée")
+        print(f"{variant} : capture virtio-gpu {width}x{height} identique au pixel à celle du GOP "
               f"et à l'image attendue (sha256 {digest}) ; transférés : {whole} pixels puis "
               "les seuls 2048 du bloc abîmé")
         return 0

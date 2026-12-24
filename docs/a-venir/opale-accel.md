@@ -74,3 +74,53 @@ d'Opale (`OQ-n`).
   simulé, 2D et accélération mêlés) ; 45 mutants ajoutés.
 - Ce qui n'est pas prouvé : aucun périphérique réel ne les a reçues
   (c'est OQ-4, sous QEMU).
+
+## OQ-3 — la fenêtre de l'hôte
+
+- Registre (`quartz_wire::registry`) : quatrième chose à prendre,
+  `What::HostWindow` (4). `Registry::window(case, octets)` l'annonce pour
+  une fonction **d'affichage** (`PIN_CLASSES`) en service, une fois par
+  mise en service, non vide, en pages entières, de `WINDOW_MAX` (16 Gio)
+  au plus ; une nouvelle réclamation l'oublie. Sans fenêtre, « prendre »
+  rend `STATUS_NONE`. Côté pilote, `take_window(lien, réclamation)` rend
+  la poignée et sa taille (que le pilote ne connaît pas d'avance) : la
+  taille annoncée doit être celle que le noyau dit de la poignée ; toute
+  autre réponse fait fermer la poignée.
+- `quartz_virtio::transport::Shared::frames(&fonction)` : les trames de
+  la machine qu'une région partagée couvre, ou rien (BAR absent, de ports,
+  non posé, non aligné, région qui n'y tient pas, fin au-delà de 52 bits).
+- `quartz-devmgr` : pour une fonction virtio, lit les régions de mémoire
+  partagée (OQ-1), retient celle d'identifiant 1, la fait admettre par le
+  registre et la dit au journal (`devmgr: 00:03.0 host window, 65536
+  pages` : ses pages, jamais son adresse). « Prendre » la dérive de la
+  racine des périphériques avec lecture, écriture, projection et
+  `DUPLICATE` (le pilote en dérivera un blob à la fois), **sans** `DMA`
+  et sans attache à l'IOMMU, sans cache (`UC`), hors du plafond de 16 Mio
+  des registres. Des capacités de mémoire partagée fausses : pas de
+  fenêtre, dit au journal, la carte sert en 2D.
+- `quartz-gpud` : demande `accel::WANTED` ; si la carte offre les trois
+  fonctionnalités de l'accélération, prend la fenêtre et le dit (`gpu:
+  acceleration offered, host window of 65536 pages`), puis cherche le
+  capset de Venus parmi ceux que la carte annonce (`Config::capsets`, au
+  plus `MAX_CAPSETS` = 16 ; `GET_CAPSET_INFO`, `GET_CAPSET`) et le garde
+  en octets bruts (`gpu: venus capset version 0, 160 bytes`) : début
+  d'OQ-4. Il ne projette pas la fenêtre, ne crée aucun contexte. Le 2D est
+  inchangé ; l'attente d'un retour de la file est factorisée
+  (`Card::idle`), `drain` s'en sert comme avant.
+- Scénario `gpu-venus` de `scripts/essai-pilotes.py` (QEMU avec
+  `virtio-gpu-gl-pci,venus=on,blob=on,hostmem=256M`, `-display
+  egl-headless`, mémoire de l'invité en memfd) : les trois lignes
+  ci-dessus, puis le déroulé de `gpu-2d` ; la capture, lue par VNC (le
+  balayage d'une carte accélérée est une texture, que `screendump` refuse
+  : « no surface »), est identique au pixel à celle du GOP et à l'image
+  attendue. `Vnc.keep()` et `Vnc.rgb()` gardent l'image reçue.
+- Essais : `crates/quartz-wire/tests/fenetre.rs`, un essai de plus dans
+  `crates/quartz-virtio/tests/partage.rs`, 23 mutants ; tranche Miri 7
+  étendue à `fenetre`.
+- À reprendre par l'intégrateur : la ligne de `quartz-gpud` et celle de
+  `quartz-devmgr` au README, le manuel, et un scénario `gpu-venus` dans la
+  liste de ceux que la porte ou la CI joue (il demande un hôte avec
+  virglrenderer et une carte qui sait Vulkan : pas la CI d'aujourd'hui).
+- Ce qui n'est pas prouvé : aucune projection de la fenêtre (aucun blob) ;
+  rien derrière l'IOMMU ; une seule machine hôte ; Basalte 0.33.0
+  (`basalte.rev`), pas 0.35.0.
