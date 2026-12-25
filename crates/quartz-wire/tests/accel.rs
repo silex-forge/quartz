@@ -18,7 +18,8 @@ use quartz_wire::accel::{
     Action, Answer, CAPSET_VENUS, FLAG_MAPPABLE, LABEL, Limits, MAX_BLOBS, MAX_CAPSET_BYTES,
     MAX_SUBMIT_BYTES, OP_BLOB_CREATE, OP_BLOB_DESTROY, OP_HELLO, OP_RESULT, OP_SUBMIT,
     RESOURCE_FIRST, Route, STATUS_BAD_REQUEST, STATUS_BUSY, STATUS_DENIED, STATUS_DEVICE,
-    STATUS_NONE, STATUS_OK, STATUS_PENDING, Server, Step, route, status,
+    STATUS_NONE, STATUS_OK, STATUS_PENDING, STATUS_WINDOW, Server, Silence, Step, opening, route,
+    silence, sole_renderer, status,
 };
 use quartz_wire::{Call, Words};
 
@@ -67,7 +68,8 @@ struct Card {
     sizes: BTreeMap<u32, u64>,
     /// Toutes les ressources jamais créées.
     ever: BTreeSet<u32>,
-    /// Fin de la plus haute plage projetée depuis la création du contexte.
+    /// Fin de la plus haute plage confiée au client, depuis la création du
+    /// contexte ou le dernier retour au début de la fenêtre.
     high: u64,
     /// Toutes les commandes reçues.
     steps: Vec<Step>,
@@ -141,15 +143,18 @@ impl Card {
                 assert!(self.attached.contains(&resource));
                 let bytes = self.sizes[&resource];
                 assert!(offset.is_multiple_of(PAGE));
+                // Une plage confiée ne revient que si tout est détruit.
                 assert!(
-                    offset >= self.high,
+                    offset >= self.high || (offset == 0 && self.mapped.is_empty()),
                     "plage reprise pendant la session : {offset} sous {}",
                     self.high
                 );
                 for (other, size) in self.mapped.values() {
                     assert!(offset + bytes <= *other || other + size <= offset);
                 }
-                self.high = offset + bytes;
+                if offset == 0 {
+                    self.high = 0;
+                }
                 assert!(self.mapped.insert(resource, (offset, bytes)).is_none());
                 Answer::Mapped { info: 0x31 }
             }
@@ -176,6 +181,11 @@ impl Card {
                 Answer::Done
             }
         }
+    }
+
+    /// Le client a reçu la poignée de cette plage.
+    fn given(&mut self, offset: u64, bytes: u64) {
+        self.high = self.high.max(offset + bytes);
     }
 
     /// Fait tout ce que le serveur a à faire.
@@ -234,6 +244,7 @@ fn blob(server: &mut Server, card: &mut Card, bytes: u64) -> (u32, u64) {
     assert_eq!(granted, bytes);
     assert_eq!(words[0], STATUS_OK);
     assert_eq!(words[2], bytes);
+    card.given(offset, bytes);
     server.granted(slot, true);
     (words[1] as u32, offset)
 }
@@ -249,19 +260,32 @@ fn destroy(server: &mut Server, card: &mut Card, resource: u32) {
 
 #[test]
 fn the_renderer_speaks_acceleration_only_and_nobody_else_does() {
-    let display = 0x5147_0001;
-    assert_eq!(route(Some(7), 7, LABEL), Route::Accel);
-    // Le moteur de rendu ne prend pas l'écran, quelle que soit l'étiquette
-    // de protocole qu'il choisit.
-    assert_eq!(route(Some(7), 7, display), Route::Denied);
-    assert_eq!(route(Some(7), 7, 0), Route::Denied);
-    // Un autre ne parle pas l'accélération.
-    assert_eq!(route(Some(7), 6, LABEL), Route::Denied);
-    assert_eq!(route(Some(7), 6, display), Route::Display);
-    // Sans moteur de rendu nommé : personne.
-    assert_eq!(route(None, 7, LABEL), Route::Denied);
-    assert_eq!(route(None, 0, LABEL), Route::Denied);
-    assert_eq!(route(None, 7, display), Route::Display);
+    let display = quartz_wire::gpu::LABEL;
+    let one = || [7];
+    assert_eq!(sole_renderer(one()), Some(7));
+    assert_eq!(route(one(), 7, LABEL), Route::Accel);
+    // L'écran n'est pas à lui, quoi qu'il demande.
+    assert_eq!(route(one(), 7, display), Route::Denied);
+    assert_eq!(route(one(), 7, 0), Route::Denied);
+    // Les autres n'ont que l'écran.
+    assert_eq!(route(one(), 6, LABEL), Route::Denied);
+    assert_eq!(route(one(), 6, display), Route::Display);
+    // Aucun nommé : personne ne parle l'accélération.
+    assert_eq!(sole_renderer([]), None);
+    assert_eq!(route([], 7, LABEL), Route::Denied);
+    assert_eq!(route([], 0, LABEL), Route::Denied);
+    assert_eq!(route([], 7, display), Route::Display);
+    // Plusieurs nommés : aucun n'a l'accélération, aucun n'a l'écran.
+    assert_eq!(sole_renderer([7, 8]), None);
+    for named in [7, 8] {
+        assert_eq!(route([7, 8], named, LABEL), Route::Denied);
+        assert_eq!(route([7, 8], named, display), Route::Denied);
+    }
+    assert_eq!(route([7, 8], 6, display), Route::Display);
+    assert_eq!(route([7, 8], 6, LABEL), Route::Denied);
+    // Le même nommé deux fois : un manifeste qu'on ne devine pas.
+    assert_eq!(sole_renderer([7, 7]), None);
+    assert_eq!(route([7, 7], 7, LABEL), Route::Denied);
 }
 
 #[test]
@@ -581,12 +605,17 @@ fn a_range_is_never_used_again_during_a_session_nor_a_number_ever() {
     let (third, at_third) = blob(&mut server, &mut card, PAGE);
     assert_eq!(at_third, 3 * PAGE);
     assert_eq!([first, second, third], [0x100, 0x101, 0x102]);
+    // Tout détruit : tant qu'il reste de la place, les plages d'avant ne
+    // servent toujours pas (leurs projections peuvent vivre).
+    destroy(&mut server, &mut card, second);
+    destroy(&mut server, &mut card, third);
+    assert_eq!(blob(&mut server, &mut card, PAGE), (0x103, 4 * PAGE));
     // Bonjour redit : la fenêtre repart du début, pas les numéros.
     assert_eq!(ask(&mut server, HELLO), Action::Hello);
     card.pump(&mut server);
     assert!(matches!(ask(&mut server, RESULT), Action::Greet(_)));
     let (fourth, at_fourth) = blob(&mut server, &mut card, PAGE);
-    assert_eq!((fourth, at_fourth), (0x103, 0));
+    assert_eq!((fourth, at_fourth), (0x104, 0));
 }
 
 #[test]
@@ -615,7 +644,8 @@ fn a_session_holds_no_more_than_its_budget_and_ranges_no_more_than_the_window() 
         ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]),
         refused(STATUS_BUSY)
     );
-    // La fenêtre entière a été rangée une fois : plus de place, même vide.
+    // La fenêtre entière a été rangée une fois et un blob vit encore :
+    // plus de place, et c'est dit autrement qu'un budget épuisé.
     let small = Limits {
         blobs: 64,
         bytes: 64 << 20,
@@ -633,12 +663,21 @@ fn a_session_holds_no_more_than_its_budget_and_ranges_no_more_than_the_window() 
     );
     let (a, _) = blob(&mut server, &mut card, 3 * PAGE);
     destroy(&mut server, &mut card, a);
-    let (_, at) = blob(&mut server, &mut card, PAGE);
+    let (last, at) = blob(&mut server, &mut card, PAGE);
     assert_eq!(at, 3 * PAGE);
     assert_eq!(
         ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]),
+        refused(STATUS_WINDOW)
+    );
+    // Le budget d'abord : il se libère, lui, en détruisant.
+    assert_eq!(
+        ask(&mut server, [OP_BLOB_CREATE, 4 * PAGE, 0, FLAG_MAPPABLE]),
         refused(STATUS_BUSY)
     );
+    // Tout détruit : la fenêtre épuisée repart du début.
+    destroy(&mut server, &mut card, last);
+    assert_eq!(blob(&mut server, &mut card, 2 * PAGE).1, 0);
+    assert_eq!(blob(&mut server, &mut card, 2 * PAGE).1, 2 * PAGE);
     // Les bornes ne dépassent pas ce que le serveur sait tenir.
     let wide = Limits {
         blobs: 1000,
@@ -991,6 +1030,64 @@ fn a_dead_client_leaves_nothing_at_the_card() {
 }
 
 #[test]
+fn a_range_nobody_was_given_is_used_again() {
+    let (mut server, mut card) = greeted();
+    let (_, at) = blob(&mut server, &mut card, 2 * PAGE);
+    assert_eq!(at, 0);
+    // Refusée par la carte, à chacune des trois étapes.
+    let stages: [fn(&Step) -> bool; 3] = [
+        |step| matches!(step, Step::Create { .. }),
+        |step| matches!(step, Step::Attach { .. }),
+        |step| matches!(step, Step::Map { .. }),
+    ];
+    for stage in stages {
+        card.refuse.push(stage);
+        ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]);
+        card.pump(&mut server);
+        assert_eq!(ask(&mut server, RESULT), refused(STATUS_DEVICE));
+    }
+    // Créée, mais la poignée n'est pas partie.
+    ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]);
+    card.pump(&mut server);
+    let Action::Grant { slot, offset, .. } = ask(&mut server, RESULT) else {
+        panic!("création non confiée");
+    };
+    assert_eq!(offset, 2 * PAGE);
+    server.granted(slot, false);
+    card.pump(&mut server);
+    let (third, at) = blob(&mut server, &mut card, PAGE);
+    assert_eq!(at, 2 * PAGE);
+    // Confiée une fois, elle ne revient pas.
+    destroy(&mut server, &mut card, third);
+    assert_eq!(blob(&mut server, &mut card, PAGE).1, 3 * PAGE);
+}
+
+#[test]
+fn a_silent_batch_is_forgiven_only_while_an_accelerated_command_may_hold_it() {
+    const S: u64 = 1_000_000_000;
+    // Sans commande accélérée devant lui : une seconde, comme toujours.
+    assert_eq!(silence(0, false), Silence::Wait { until: S });
+    assert_eq!(silence(S, false), Silence::Wait { until: S });
+    assert_eq!(silence(S + 1, false), Silence::Dead);
+    // Avec : la session est de trop dès une seconde, la carte à dix.
+    assert_eq!(silence(S, true), Silence::Wait { until: S });
+    assert_eq!(silence(S + 1, true), Silence::Held { until: 10 * S });
+    assert_eq!(silence(10 * S, true), Silence::Held { until: 10 * S });
+    assert_eq!(silence(10 * S + 1, true), Silence::Dead);
+    assert_eq!(silence(u64::MAX, true), Silence::Dead);
+}
+
+#[test]
+fn a_driver_started_again_rests_acceleration_longer_than_its_supervisor_counts() {
+    // Premier départ : tout de suite.
+    assert_eq!(opening(0, 5), 5);
+    // Relancé : une minute, deux fois la fenêtre de `restart = 5/30s`.
+    assert_eq!(opening(1, 5), 60_000_000_005);
+    assert_eq!(opening(u64::MAX, 0), 60_000_000_000);
+    assert_eq!(opening(1, u64::MAX), u64::MAX);
+}
+
+#[test]
 fn a_command_the_card_never_answers_costs_the_session_only() {
     let (mut server, mut card) = greeted();
     let (kept, _) = blob(&mut server, &mut card, PAGE);
@@ -1118,7 +1215,11 @@ fn a_hostile_client_and_a_slow_card_never_break_the_window() {
                         assert_eq!(card.mapped.get(&resource), Some(&(offset, bytes)));
                         assert!(offset + bytes <= window);
                         seen.push(words[1]);
-                        server.granted(slot, rng.below(6) != 0);
+                        let given = rng.below(6) != 0;
+                        if given {
+                            card.given(offset, bytes);
+                        }
+                        server.granted(slot, given);
                     }
                     Action::Greet(words) => assert_eq!(words, [STATUS_OK, 160, window, 0]),
                     Action::Reply(_) => {}

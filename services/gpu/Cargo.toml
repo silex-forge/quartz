@@ -33,6 +33,9 @@ essai-reveils = []
 # soumissions marquées trois secondes ou toujours), pour le scénario
 # `gpu-lent` : jamais livré.
 essai-lent = []
+# Soumissions sans barrière, pour le scénario `gpu-opale-retenu` (l'hôte
+# retient alors la file de contrôle) : jamais livré.
+essai-sans-barriere = []
 
 [lints]
 workspace = true

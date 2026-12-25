@@ -7,10 +7,14 @@
 #         ./check.sh --no-miri       (sans Miri)
 #         ./check.sh --miri-only     (Miri seul)
 #         ./check.sh --mutants-only  (mutants seuls)
+#         ./check.sh --gpu-only      (scénarios QEMU de la carte graphique seuls)
 #
 # MUTANTS=0 : saute les mutants (pour itérer vite ; l'intégration continue
 # les joue dans un travail à part).
 
+# GPU=0 : saute les scénarios de la carte graphique (`scripts/gpu.sh`) ;
+# ils demandent le clone de Basalte et QEMU, et sont sautés sans eux ;
+# REQUIRE_GPU=1 : échec s'ils manquent. GPU_VENUS : voir scripts/gpu.sh.
 # REQUIRE_MIRI=1 : échec si la chaîne de Miri manque (au lieu de sauter).
 # MIRI_SHARD=k/n : Miri sur la tranche k de n seulement (scripts/miri-tranches.txt).
 # MUTANTS_SHARD=k/n : les mutants de la tranche k de n seulement (scripts/mutants-tranches.txt).
@@ -34,9 +38,9 @@ LIBRARIES=(quartz-ps2 quartz-pci quartz-virtio quartz-fb quartz-virtio-blk quart
 
 mode="${1:-all}"
 case "$mode" in
-    all | --no-miri | --miri-only | --mutants-only) ;;
+    all | --no-miri | --miri-only | --mutants-only | --gpu-only) ;;
     *)
-        echo "usage : ./check.sh [--no-miri | --miri-only | --mutants-only]" >&2
+        echo "usage : ./check.sh [--no-miri | --miri-only | --mutants-only | --gpu-only]" >&2
         exit 2
         ;;
 esac
@@ -144,12 +148,28 @@ services() {
         "quartz-devmgr/essai-mort quartz-witness/sans-gestionnaire" \
         "quartz-devmgr/essai-tables quartz-witness/gpu" \
         "quartz-witness/gpu quartz-render/essai-mort" \
-        "quartz-witness/gpu quartz-gpud/essai-lent quartz-render/essai-lent"; do
+        "quartz-witness/gpu quartz-gpud/essai-lent quartz-render/essai-lent" \
+        quartz-gpud/essai-sans-barriere; do
         CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
             --locked -p quartz-rt -p quartz-ps2d -p quartz-fbd -p quartz-inventory \
             -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-netd -p quartz-gpud -p quartz-diskd -p quartz-partd -p quartz-witness -p quartz-victim -p quartz-render -p quartz-wifid -p quartz-iwld \
             --target x86_64-unknown-none --features "$features" -- -D warnings
     done
+}
+
+# Les scénarios de la carte graphique, sous QEMU.
+gpu() {
+    if [[ "${GPU:-1}" == 0 ]]; then
+        step "scénarios de la carte graphique : sautés (GPU=0)"
+        return
+    fi
+    step "scénarios de la carte graphique (scripts/gpu.sh)"
+    if [[ ! -f target/basalte/target/quartz-out/rev ]] || ! command -v qemu-system-x86_64 >/dev/null; then
+        [[ "${REQUIRE_GPU:-0}" == 1 ]] && fail "Basalte (scripts/basalte.sh) ou QEMU absent"
+        echo "Basalte (scripts/basalte.sh) ou QEMU absent : étape sautée (REQUIRE_GPU=1 pour l'exiger)"
+        return
+    fi
+    scripts/gpu.sh
 }
 
 miri() {
@@ -237,6 +257,12 @@ if [[ "$mode" == --mutants-only ]]; then
     exit 0
 fi
 
+if [[ "$mode" == --gpu-only ]]; then
+    gpu
+    printf '\nporte : verte (%s)\n' "$mode"
+    exit 0
+fi
+
 if [[ "$mode" != --miri-only ]]; then
     step "versions et documents"
     versions
@@ -250,7 +276,12 @@ if [[ "$mode" != --miri-only ]]; then
     step "tests"
     cargo test --workspace --locked
 
+    step "marques des constructions d'essai (scripts/marques-essai.py)"
+    python3 -I scripts/marques-essai.py essai
+    python3 -I scripts/marques-essai.py
+
     services
+    gpu
 
     step "documentation (-D warnings)"
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked

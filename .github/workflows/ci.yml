@@ -1,5 +1,5 @@
-# Intégration continue de Quartz : les mêmes étapes que ./check.sh, en trois
-# travaux parallèles (vérifications sur la chaîne stable ; mutants, en cinq
+# Intégration continue de Quartz : les mêmes étapes que ./check.sh, en quatre
+# travaux parallèles (scénarios de la carte graphique sous QEMU ; vérifications sur la chaîne stable ; mutants, en cinq
 # tranches ; Miri sur la chaîne nocturne figée, en onze tranches).
 name: ci
 
@@ -35,6 +35,29 @@ jobs:
           # Les mutants ont leur travail.
           MUTANTS: "0"
         run: ./check.sh --no-miri
+
+  gpu:
+    name: scénarios QEMU de la carte graphique (sans carte accélérée)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Chaîne de rust-toolchain.toml
+        run: rustup toolchain install
+      - name: QEMU, micrologiciel, KVM
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf mtools
+          sudo chmod a+rw /dev/kvm || echo "pas de KVM : émulation pure"
+      - name: Basalte à la révision de basalte.rev
+        run: scripts/basalte.sh
+      # Les machines de GitHub n'ont pas de carte qui sache Venus :
+      # gpu-venus, gpu-relance, gpu-rendu-mort et gpu-lent y sont sautés, et c'est dit.
+      - name: ./check.sh --gpu-only
+        env:
+          CARGO_BUILD_JOBS: "4"
+          REQUIRE_GPU: "1"
+        run: ./check.sh --gpu-only
 
   mutants:
     name: mutants (tranche ${{ matrix.shard }}/5)

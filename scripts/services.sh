@@ -59,6 +59,11 @@ CARGO_ENCODED_RUSTFLAGS="-C${sep}relocation-model=pie${sep}-C${sep}link-arg=-zse
     --target x86_64-unknown-none -p quartz-ps2d -p quartz-fbd -p quartz-inventory -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-netd -p quartz-gpud -p quartz-wifid -p quartz-iwld -p quartz-diskd -p quartz-partd -p quartz-witness -p quartz-victim -p quartz-render \
     ${features:+--features "$features"}
 
+# Les constructions d'essai portent leur marque jusque dans le binaire.
+# shellcheck disable=SC2086 # un argument par fonctionnalité
+python3 -I scripts/marques-essai.py binaire \
+    "$CARGO_TARGET_DIR/x86_64-unknown-none/release" ${features//,/ }
+
 work="target/essai/$name"
 mkdir -p "$work"
 firmware=()

@@ -20,7 +20,7 @@ restart = 5/30s
 source = boot:quartz-gpud
 after = [devmgr]
 caps = [receive, registry:0x038000, log, endpoint:opaled]
-quota = 24M
+quota = 28M
 priority = service
 restart = 5/30s
 

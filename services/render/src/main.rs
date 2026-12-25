@@ -26,6 +26,11 @@
 #![no_std]
 #![no_main]
 
+/// Marque lue dans l'image de démarrage : ce programme d'essai n'est pas
+/// livrable.
+#[used]
+static TEST_BUILD: [u8; 26] = *b"QUARTZ-TEST-BUILD: render\n";
+
 use basalte_sys::{
     ACCESS_READ, ACCESS_WRITE, ObjectType, Rights, clock_now, handle_close, handle_duplicate,
     handle_info, memory_create, memory_derive, message_info, process_exit, receive, thread_yield,

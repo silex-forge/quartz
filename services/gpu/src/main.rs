@@ -67,9 +67,9 @@ use core::sync::atomic::{Ordering, fence};
 
 use basalte_manifest::Cap;
 use basalte_sys::{
-    ACCESS_READ, ACCESS_WRITE, Error as SysError, INFO_NOTIFICATION, Rights, clock_now,
-    handle_close, handle_duplicate, memory_create, memory_derive, memory_physical, memory_pin,
-    memory_pin_page, message_info, process_exit, receive, reply, spin_delay,
+    ACCESS_READ, ACCESS_WRITE, Error as SysError, INFO_NOTIFICATION, ObjectType, Rights, clock_now,
+    handle_close, handle_duplicate, handle_info, memory_create, memory_derive, memory_physical,
+    memory_pin, memory_pin_page, message_info, process_exit, receive, reply, spin_delay,
 };
 use quartz_fb::Damage;
 use quartz_rt::block::peer_gone;
@@ -88,7 +88,7 @@ use quartz_virtio_gpu::display::{CONFIG_BYTES, Config, EVENTS_CLEAR, Mode};
 use quartz_virtio_gpu::flip::{FLIP_COMMANDS, Flip};
 use quartz_virtio_gpu::scanout::{CURSOR_SIDE, Runs};
 use quartz_virtio_gpu::{FEATURE_EDID, accel};
-use quartz_wire::accel as wire_accel;
+use quartz_wire::accel::{self as wire_accel, Silence};
 use quartz_wire::gpu::{self, Action, CAP_CURSOR, CAP_SCANOUT, Server};
 use quartz_wire::registry::{self, Claim, Granted, Interrupt, VirtioLayout, What};
 use quartz_wire::{Call, Words};
@@ -122,6 +122,9 @@ const ENTRY_BYTES_U32: u32 = 16;
 const _: () = assert!(ENTRY_BYTES_U32 as usize == ENTRY_BYTES);
 /// Le contexte de rendu du client de l'accélération : un seul.
 const CONTEXT: u32 = 1;
+/// Sa ligne de temps du processeur : une barrière y passe quand le fil du
+/// contexte a exécuté ce qui la précède.
+const CONTEXT_TIMELINE: u8 = 0;
 /// Ce qu'une session de l'accélération peut tenir : 64 blobs, 128 Mio.
 const ACCEL_LIMITS: wire_accel::Limits = wire_accel::Limits {
     blobs: wire_accel::MAX_BLOBS,
@@ -146,10 +149,9 @@ const REGISTERS_VA: u64 = 372 << 30;
 const DMA_VA: u64 = REGISTERS_VA + (512 << 20);
 /// Pages des registres projetées, au plus.
 const REGISTER_PAGES: u64 = 16;
-/// Borne de l'attente d'un lot de commandes : une seconde.
-const BATCH_NS: u64 = 1_000_000_000;
 /// Délai d'une commande accélérée : au-delà, sa session est fermée, et
-/// rien d'autre.
+/// rien d'autre. Au plus l'attente d'un lot de l'écran
+/// ([`wire_accel::BATCH_NS`]).
 const ACCEL_NS: u64 = 1_000_000_000;
 /// Sans interruption, délai entre deux relectures de la file tant qu'une
 /// commande accélérée est en vol.
@@ -180,6 +182,11 @@ fn fail(why: &'static [u8], code: u64) -> ! {
 /// commande partie dont la réponse tarde ou ne vient pas.
 #[cfg(feature = "essai-lent")]
 mod slow {
+    /// Marque lue dans l'image de démarrage : cette construction n'est pas
+    /// livrable.
+    #[used]
+    static TEST_BUILD: [u8; 34] = *b"QUARTZ-TEST-BUILD: gpu essai-lent\n";
+
     /// « LATE », « NEVR » en petit-boutiste.
     pub const LATE: u32 = 0x4554_414C;
     pub const NEVER: u32 = 0x5256_454E;
@@ -188,6 +195,17 @@ mod slow {
     /// Une commande retenue : elle, sa charge (adresse, octets), et quand
     /// la lâcher.
     pub type Held = (quartz_virtio_gpu::accel::Command, Option<(u64, u32)>, u64);
+}
+
+/// Des soumissions sans barrière, pour le scénario `gpu-opale-retenu` : la
+/// carte répond avant de les avoir exécutées, et la création suivante
+/// retient sa file de contrôle.
+#[cfg(feature = "essai-sans-barriere")]
+mod unfenced {
+    /// Marque lue dans l'image de démarrage : cette construction n'est pas
+    /// livrable.
+    #[used]
+    static TEST_BUILD: [u8; 43] = *b"QUARTZ-TEST-BUILD: gpu essai-sans-barriere\n";
 }
 
 #[cfg(feature = "essai-mort")]
@@ -520,6 +538,8 @@ struct Card {
     flying: bool,
     /// L'échéance de la commande accélérée partie.
     deadline: u64,
+    /// Un lot du 2D a trop attendu derrière elle : sa session est de trop.
+    overran: bool,
     /// Sa réponse, reprise pendant un lot du 2D ou entre deux appels, pas
     /// encore dite à la session.
     landed: Option<wire_accel::Answer>,
@@ -558,9 +578,14 @@ impl Card {
 
     /// Attend toutes les commandes du 2D en vol ; rend la dernière réponse
     /// d'information rencontrée. La commande accélérée en vol, s'il y en
-    /// a une, n'est pas attendue : sa réponse est rangée si elle passe.
+    /// a une, n'est pas attendue : sa réponse est rangée si elle passe. Elle
+    /// peut pourtant retenir la file chez l'hôte : le lot attend alors plus
+    /// longtemps, et sa session le paiera ([`wire_accel::silence`]).
     fn drain(&mut self, info: &mut Option<Reply>) -> Result<(), Fault> {
-        let end = clock_now(0).map_or(0, |now| now.saturating_add(BATCH_NS));
+        let start = clock_now(0).map_err(|_| Fault::Broken)?;
+        // Au début du lot : si elle passe pendant lui, le lot est encore
+        // derrière elle.
+        let behind = self.flying;
         let mut refused = false;
         while self.control.in_flight() > u32::from(self.flying) {
             // La séquence avant la relecture : une interruption qui arrive
@@ -577,7 +602,7 @@ impl Card {
                     Err(_) => refused = true,
                 },
                 Ok(Some(Finished::Accel { outcome, .. })) => self.land(outcome),
-                Ok(None) => self.idle(seen, end)?,
+                Ok(None) => self.idle(seen, start, behind)?,
                 Err(_) => return Err(Fault::Broken),
             }
         }
@@ -686,12 +711,22 @@ impl Card {
         command: &accel::Command,
         payload: Option<(u64, u32)>,
     ) -> Result<(), Fault> {
+        // La réponse d'une soumission ne vient qu'une fois ses octets
+        // exécutés (barrière sur la ligne de temps du contexte) : rien
+        // n'est donc demandé à un contexte occupé, qui retiendrait la file
+        // entière chez l'hôte.
+        let fenced = matches!(command, accel::Command::Submit { .. })
+            && !cfg!(feature = "essai-sans-barriere");
+        let fence = fenced.then(|| {
+            self.fence = self.fence.wrapping_add(1);
+            self.fence
+        });
         let sent = self.control.submit_accel(
             &mut self.control_ring,
             &mut self.slots,
             command,
-            None,
-            None,
+            fence,
+            fenced.then_some(CONTEXT_TIMELINE),
             payload,
         );
         // Hors d'un lot, toutes les cases sont libres sauf une au plus.
@@ -729,12 +764,19 @@ impl Card {
     }
 
     /// Attend le prochain retour de la file : par l'interruption si elle
-    /// sert, sinon en relisant ; l'échéance `end` passée, la carte est
-    /// tenue pour cassée.
-    fn idle(&self, seen: u32, end: u64) -> Result<(), Fault> {
-        if clock_now(0).map_or(true, |now| now > end) {
-            return Err(Fault::Broken);
-        }
+    /// sert, sinon en relisant. Le lot attend depuis `start`, `behind` :
+    /// derrière une commande accélérée ; trop, la carte est tenue pour
+    /// cassée.
+    fn idle(&mut self, seen: u32, start: u64, behind: bool) -> Result<(), Fault> {
+        let now = clock_now(0).map_err(|_| Fault::Broken)?;
+        let end = match wire_accel::silence(now.saturating_sub(start), behind) {
+            Silence::Wait { until } => start.saturating_add(until),
+            Silence::Held { until } => {
+                self.overran = true;
+                start.saturating_add(until)
+            }
+            Silence::Dead => return Err(Fault::Broken),
+        };
         if self.interrupts {
             count(Wake::Sleep);
             match irq::sleep(seen, end) {
@@ -1152,6 +1194,7 @@ fn bring_up(link: &mut ScreenLink<'_>, endpoint: u64) -> Option<(Card, u16, bool
         submit_address: area(SUBMIT_PAGE),
         flying: false,
         deadline: 0,
+        overran: false,
         landed: None,
         #[cfg(feature = "essai-lent")]
         held: None,
@@ -1466,6 +1509,9 @@ struct Accel {
     next_sweep: u64,
     /// La carte offre-t-elle l'accélération ?
     offered: bool,
+    /// Avant cet instant, rien n'est demandé à la carte, et tout « plus
+    /// tard » est répondu : le repos d'un pilote relancé.
+    opens: u64,
     told: Told,
 }
 
@@ -1482,13 +1528,16 @@ impl Accel {
         self.next_sweep = now.saturating_add(SWEEP_NS);
         if peer_gone(handle) {
             let blobs = self.server.live().count();
+            // Dit avant d'être fait : ce que la carte rend est dit par
+            // `tell` (« nothing held »), et rien ne l'est tant que
+            // l'accélération est suspendue.
             self.server.client_gone();
             let _ = handle_close(handle);
             self.lifeline = None;
             Line::new()
                 .text(b"gpu: renderer gone, ")
                 .decimal(blobs as u64)
-                .text(b" blobs taken back")
+                .text(b" blobs to give back to the card")
                 .say();
         }
     }
@@ -1497,6 +1546,9 @@ impl Accel {
     /// réponse de la commande en vol si elle est là, constate son délai
     /// passé, envoie la suivante.
     fn pump(&mut self, card: &mut Card, now: u64) -> Result<(), Fault> {
+        if now < self.opens {
+            return Ok(());
+        }
         loop {
             card.poll()?;
             #[cfg(feature = "essai-lent")]
@@ -1505,6 +1557,12 @@ impl Accel {
             {
                 card.held = None;
                 card.launch(&command, payload)?;
+            }
+            // Un lot de l'écran a trop attendu : la session est condamnée,
+            // même si la réponse est venue depuis.
+            if core::mem::take(&mut card.overran) {
+                say(b"gpu: screen held behind an accelerated command, its session is closed\n");
+                self.server.expired();
             }
             if let Some(answer) = card.landed.take() {
                 self.server.answered(answer);
@@ -1588,6 +1646,13 @@ impl Accel {
         let Some(card) = card else {
             return sweep;
         };
+        if now < self.opens {
+            return if self.offered {
+                sweep.min(self.opens)
+            } else {
+                sweep
+            };
+        }
         let flight = if !self.server.flying() {
             u64::MAX
         } else if self.server.stuck() {
@@ -1619,6 +1684,15 @@ impl Accel {
             // Un client mort entre-temps n'attend plus de réponse.
             let _ = reply(message_info(0, 0, wire_accel::LABEL, false), words);
         };
+        // Un « bonjour » donne une mémoire : la mort du client ne se voit
+        // que par elle. Autre chose n'est pas un témoin de vie.
+        let lifeless = |handle: u64| {
+            !handle_info(handle, 0).is_ok_and(|info| info.word & 0xFF == ObjectType::Memory as u64)
+        };
+        if handle.is_some_and(lifeless) {
+            answer(wire_accel::status(wire_accel::STATUS_BAD_REQUEST));
+            return Ok(());
+        }
         let pending = wire_accel::status(wire_accel::STATUS_PENDING);
         let device = wire_accel::status(wire_accel::STATUS_DEVICE);
         match (self.server.decide(call), card) {
@@ -1692,7 +1766,7 @@ impl Accel {
                 });
                 // Pas confié : le blob est rendu à la carte.
                 self.server.granted(slot, given);
-                if derived.is_none() {
+                if !given {
                     answer(device);
                 }
             }
@@ -1843,12 +1917,15 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     // indice de service, posée par `init` ; lui seul parle le protocole de
     // l'accélération, et il ne parle que celui-là. Le pilote ne se sert
     // jamais du point d'appel reçu : seul le nom compte.
-    let renderer = block
-        .find(|cap| matches!(cap, Cap::Endpoint(_)))
-        .and_then(|grant| match grant.cap {
+    // Plusieurs noms : le manifeste ne dit pas lequel, l'accélération est
+    // fermée à tous.
+    let named = || {
+        block.grants().iter().filter_map(|grant| match grant.cap {
             Cap::Endpoint(index) => Some(u64::from(index)),
             _ => None,
-        });
+        })
+    };
+    let renderer = wire_accel::sole_renderer(named());
     let (window, capsets) = driver.as_ref().map_or((0, 0), |driver| {
         (
             driver.card.window.map_or(0, |window| window.bytes),
@@ -1860,14 +1937,27 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         lifeline: None,
         next_sweep: 0,
         offered: window != 0 && capsets != 0,
+        opens: wire_accel::opening(
+            basalte_manifest::StartWord::decode(word).restarts,
+            clock_now(0).unwrap_or(0),
+        ),
         told: Told::default(),
     };
     if accel.offered {
         say(if renderer.is_some() {
             b"gpu: acceleration kept for the renderer the manifest names\n" as &[u8]
+        } else if named().next().is_some() {
+            b"gpu: several renderers named by the manifest, acceleration closed to all\n"
         } else {
             b"gpu: no renderer named by the manifest, acceleration closed to all\n"
         });
+        if basalte_manifest::StartWord::decode(word).restarts != 0 {
+            Line::new()
+                .text(b"gpu: started again, acceleration rests for ")
+                .decimal(wire_accel::REST_NS / 1_000_000_000)
+                .text(b" s")
+                .say();
+        }
     }
     let mut next_check = 0_u64;
     #[cfg(feature = "essai-reveils")]
@@ -1930,7 +2020,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         };
         let call = Call::from_info(message.label, message.info, message.words);
         let mut handle = (call.handles != 0).then(|| buffer.received());
-        let route = wire_accel::route(renderer, call.caller, call.label);
+        let route = wire_accel::route(named(), call.caller, call.label);
         if route != wire_accel::Route::Display {
             if route == wire_accel::Route::Accel {
                 let card = driver.as_mut().map(|driver| &mut driver.card);

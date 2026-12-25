@@ -14,15 +14,20 @@
 //! départ, avant tout message ([`route`]). Lui seul parle ce protocole, et
 //! il ne parle que celui-là : l'écran (image de balayage, curseur) lui est
 //! refusé, comme l'accélération est refusée à tout autre appelant. Sans
-//! moteur de rendu nommé, personne ne parle ce protocole.
+//! moteur de rendu nommé, ou avec plusieurs, personne ne parle ce
+//! protocole ([`sole_renderer`]), et aucun des nommés n'a l'écran. Un
+//! service qui tient le point d'appel du pilote sans être nommé est, pour
+//! lui, un client de l'écran : c'est au manifeste de ne le donner qu'au
+//! compositeur et au moteur de rendu.
 //!
 //! # Demandes
 //!
 //! Étiquette de protocole [`LABEL`]. Aucune demande n'attend la carte : le
 //! pilote répond aussitôt [`STATUS_PENDING`], fait le travail entre ses
 //! autres appels, et le client vient chercher l'issue par
-//! [`OP_RESULT`]. Une carte lente ne retient donc jamais le pilote, ni
-//! l'écran.
+//! [`OP_RESULT`]. Une carte lente à répondre à ces commandes ne retient
+//! donc ni le pilote, ni l'écran. Reste le cas où l'hôte retient la file
+//! elle-même : plus bas.
 //!
 //! | Demande | Mots, joints | Issue, rendue par [`OP_RESULT`] |
 //! |---|---|---|
@@ -33,7 +38,8 @@
 //! | l'issue | [`OP_RESULT`], 0, 0, 0 | [`STATUS_PENDING`] tant que la carte n'a pas fini |
 //!
 //! Une demande à la fois : tant que l'issue de la précédente n'est pas
-//! venue chercher, les autres reçoivent [`STATUS_BUSY`].
+//! venue chercher, les autres reçoivent [`STATUS_BUSY`], « bonjour »
+//! compris.
 //!
 //! « Bonjour » ouvre une session : le pilote rend d'abord à la carte tout
 //! ce que tenait la session d'avant, puis crée le contexte. Le **témoin de
@@ -42,6 +48,12 @@
 //! ([`Server::client_gone`]). Une soumission tient dans les octets d'un
 //! message ([`MAX_SUBMIT_BYTES`]) : hors de son anneau, qui est dans un
 //! blob, le moteur de rendu ne soumet que quelques dizaines d'octets.
+//!
+//! L'issue d'une soumission est celle de son **exécution** : le pilote y
+//! joint une barrière sur la ligne de temps du contexte, et la carte ne
+//! répond qu'une fois les octets exécutés. Une soumission qui prend plus
+//! que le délai d'une commande (une attente, par exemple) condamne donc la
+//! session : une attente se met dans l'anneau.
 //!
 //! # Une carte qui ne répond pas
 //!
@@ -53,6 +65,18 @@
 //! refuse de rendre ce qu'elle tient laisse l'accélération condamnée
 //! jusqu'à la relance du pilote : on ne sait plus ce que la fenêtre porte.
 //!
+//! # Un hôte qui retient la file
+//!
+//! QEMU sert la file de contrôle en série, et créer un blob y attend le
+//! contexte de rendu : un contexte occupé retiendrait la file entière,
+//! l'écran avec. La barrière des soumissions l'évite : rien n'est demandé
+//! à un contexte qui n'a pas fini. Si un lot de l'écran reste pourtant
+//! sans réponse derrière une commande accélérée ([`silence`]), le pilote
+//! ne se croit pas devant une carte morte : il attend plus longtemps, et
+//! c'est la session qu'il condamne. Relancé, il ne rouvre l'accélération
+//! qu'après un repos ([`opening`]) : quoi que fasse le moteur de rendu, il
+//! ne peut pas épuiser les relances permises.
+//!
 //! # La fenêtre
 //!
 //! C'est le pilote qui range les blobs dans la fenêtre ([`Server`]) : l'un
@@ -60,8 +84,12 @@
 //! et [`Limits::bytes`] octets en vie. **Une plage n'est pas reprise
 //! pendant la session** : le client peut garder la projection d'un blob
 //! détruit (le noyau ne sait pas la lui retirer), et elle ne doit jamais
-//! donner sur un autre blob. Une session ne range donc, en tout, que la
-//! taille de la fenêtre ; « bonjour » repart du début. Les numéros de
+//! donner sur un autre blob. La plage d'une création dont la poignée
+//! n'est jamais partie, elle, resservira. Une session ne range donc, en
+//! tout, que la taille de la fenêtre ; au-delà, [`STATUS_WINDOW`] tant
+//! qu'un blob vit. Tout détruit, la fenêtre épuisée repart du début, comme
+//! à un « bonjour » : une projection gardée d'un blob détruit donne alors
+//! sur un nouveau blob **du même client**, le seul qu'il y ait. Les numéros de
 //! ressource partent de [`RESOURCE_FIRST`] (au-dessus de ceux du 2D) et ne
 //! sont jamais repris.
 //!
@@ -100,6 +128,10 @@ pub const STATUS_DEVICE: u64 = 5;
 /// [`OP_RESULT`].
 pub const STATUS_PENDING: u64 = 6;
 
+/// La fenêtre a été rangée en entier et un blob vit encore : tout détruire,
+/// ou redire bonjour. Détruire un seul blob n'y change rien.
+pub const STATUS_WINDOW: u64 = 7;
+
 /// Drapeau d'un blob : le client le projette. Le seul servi.
 pub const FLAG_MAPPABLE: u64 = 1;
 /// Octets d'une soumission, au plus : ceux qu'un message de Basalte
@@ -134,16 +166,79 @@ pub enum Route {
     Denied,
 }
 
-/// Où va l'appel de l'appelant d'étiquette `caller` qui parle le protocole
-/// `label`, quand le manifeste nomme `renderer` comme moteur de rendu
-/// (`None` : aucun).
+/// Le moteur de rendu, quand le manifeste en nomme un et un seul.
 #[must_use]
-pub const fn route(renderer: Option<u64>, caller: u64, label: u32) -> Route {
-    let is_renderer = matches!(renderer, Some(named) if named == caller);
-    match (label == LABEL, is_renderer) {
-        (true, true) => Route::Accel,
+pub fn sole_renderer(named: impl IntoIterator<Item = u64>) -> Option<u64> {
+    let mut named = named.into_iter();
+    named.next().filter(|_| named.next().is_none())
+}
+
+/// Où va l'appel de l'appelant d'étiquette `caller` qui parle le protocole
+/// `label`, quand le manifeste nomme `named` comme moteurs de rendu.
+/// Plusieurs : aucun n'a l'accélération, et aucun n'a l'écran non plus.
+#[must_use]
+pub fn route(named: impl IntoIterator<Item = u64>, caller: u64, label: u32) -> Route {
+    let (mut count, mut is_named) = (0_u32, false);
+    for name in named {
+        count = count.saturating_add(1);
+        is_named |= name == caller;
+    }
+    match (label == LABEL, is_named) {
+        (true, true) if count == 1 => Route::Accel,
         (false, false) => Route::Display,
         _ => Route::Denied,
+    }
+}
+
+/// Attente d'un lot de l'écran, en nanosecondes : au-delà, sans commande
+/// accélérée devant lui, la carte est tenue pour morte.
+pub const BATCH_NS: u64 = 1_000_000_000;
+/// La même quand une commande accélérée est dans la file : c'est peut-être
+/// elle que l'hôte n'a pas finie.
+pub const HELD_NS: u64 = 10_000_000_000;
+/// Repos de l'accélération après une relance du pilote : deux fois la
+/// fenêtre où son superviseur compte les relances (`restart = 5/30s`).
+pub const REST_NS: u64 = 60_000_000_000;
+
+/// Ce que vaut le silence de la carte pendant un lot de l'écran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Silence {
+    /// Attendre encore, jusqu'à `until` après le début du lot.
+    Wait {
+        /// Nanosecondes depuis le début du lot.
+        until: u64,
+    },
+    /// L'hôte retient peut-être la file : la session accélérée est
+    /// condamnée ([`Server::expired`]), l'écran attend encore.
+    Held {
+        /// Nanosecondes depuis le début du lot.
+        until: u64,
+    },
+    /// La carte est morte.
+    Dead,
+}
+
+/// Juge un lot sans réponse depuis `waited` nanosecondes ; `accel` : une
+/// commande accélérée était dans la file au début du lot.
+#[must_use]
+pub const fn silence(waited: u64, accel: bool) -> Silence {
+    if waited <= BATCH_NS {
+        Silence::Wait { until: BATCH_NS }
+    } else if accel && waited <= HELD_NS {
+        Silence::Held { until: HELD_NS }
+    } else {
+        Silence::Dead
+    }
+}
+
+/// Quand un pilote parti à `now` ouvre l'accélération : aussitôt la
+/// première fois, après [`REST_NS`] s'il a été relancé.
+#[must_use]
+pub const fn opening(restarts: u64, now: u64) -> u64 {
+    if restarts == 0 {
+        now
+    } else {
+        now.saturating_add(REST_NS)
     }
 }
 
@@ -298,6 +393,8 @@ struct Blob {
     offset: u64,
     bytes: u64,
     state: State,
+    /// Sa poignée est partie chez le client.
+    given: bool,
 }
 
 /// Ce que le pilote est en train de faire avec la carte.
@@ -470,15 +567,21 @@ impl Server {
         let within = used.checked_add(bytes).is_some_and(|total| total <= budget)
             && held.count() < self.limits.blobs.min(MAX_BLOBS);
         let free = self.blobs.iter().position(Option::is_none);
-        // Après le dernier blob rangé, jamais dans la plage d'un ancien.
-        let end = self
-            .bump
-            .checked_add(bytes)
-            .filter(|end| *end <= self.window);
-        let (true, Some(slot), Some(end), Some(next)) =
-            (within, free, end, self.next.checked_add(1))
-        else {
+        let empty = self.blobs.iter().all(Option::is_none);
+        let (true, Some(slot), Some(next)) = (within, free, self.next.checked_add(1)) else {
             return refuse(STATUS_BUSY);
+        };
+        // Après le dernier blob rangé, jamais dans la plage d'un ancien ;
+        // au début quand il n'y a plus la place et que plus rien ne vit.
+        let fits = |start: u64| {
+            start
+                .checked_add(bytes)
+                .filter(|end| *end <= self.window)
+                .map(|end| (start, end))
+        };
+        let place = fits(self.bump).or_else(|| fits(0).filter(|_| empty));
+        let Some((offset, end)) = place else {
+            return refuse(STATUS_WINDOW);
         };
         let resource = self.next;
         self.next = next;
@@ -486,9 +589,10 @@ impl Server {
             *entry = Some(Blob {
                 resource,
                 blob,
-                offset: self.bump,
+                offset,
                 bytes,
                 state: State::Making,
+                given: false,
             });
         }
         self.bump = end;
@@ -628,6 +732,7 @@ impl Server {
         }
         if given {
             blob.state = State::Live;
+            blob.given = true;
         } else if self.work == Work::Idle && self.closing.is_none() {
             self.leave(slot);
         }
@@ -636,6 +741,7 @@ impl Server {
     /// Le client est mort (son témoin de vie le dit) : tout ce que la
     /// session tient sera rendu à la carte.
     pub fn client_gone(&mut self) {
+        // Oublier la demande suffit, comme dans [`Server::expired`].
         self.request = None;
         self.outcome = None;
         self.open = false;
@@ -651,6 +757,8 @@ impl Server {
         if self.flying && !self.stuck {
             self.stuck = true;
             self.open = false;
+            // Oublier la demande suffit : la suite (`finish`, le contexte
+            // enfin créé) ne donne d'issue qu'à une demande attendue.
             self.request = None;
             self.outcome = None;
         }
@@ -757,8 +865,14 @@ impl Server {
     }
 
     fn free(&mut self, slot: usize) {
-        if let Some(entry) = self.blobs.get_mut(slot) {
-            *entry = None;
+        let freed = self.blobs.get_mut(slot).and_then(Option::take);
+        // Que le client n'a jamais eu : sa plage ressert. C'est toujours le
+        // dernier rangé : une création ne commence pas avant que la
+        // précédente soit confiée ou défaite.
+        if let Some(blob) = freed
+            && !blob.given
+        {
+            self.bump = blob.offset;
         }
     }
 

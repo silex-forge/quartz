@@ -1310,8 +1310,8 @@ def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
 # --- Carte graphique (virtio-gpu 2D) ---------------------------------------
 
 GPU_VARIANTS = ("gpu-2d", "gpu-absente", "gpu-curseur", "gpu-taille", "gpu-mort", "gpu-repos",
-                "gpu-tables", "gpu-venus", "gpu-rendu-mort", "gpu-lent", "gpu-opale",
-                "gpu-opale-sans")
+                "gpu-tables", "gpu-venus", "gpu-rendu-mort", "gpu-lent", "gpu-relance", "gpu-opale",
+                "gpu-opale-sans", "gpu-opale-bloque", "gpu-opale-retenu")
 # Fenêtre de l'hôte de la carte accélérée de `gpu-venus`, en Mio.
 VENUS_WINDOW_MIB = 256
 # La flèche du curseur du témoin (`quartz-witness`, `gpu::arrow`) : haute
@@ -1567,8 +1567,12 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         return check_gpu_tables(esp, work)
     if variant in ("gpu-rendu-mort", "gpu-lent"):
         return check_gpu_accel(esp, work, variant)
+    if variant == "gpu-relance":
+        return check_gpu_rest(esp, work)
     if variant in ("gpu-opale", "gpu-opale-sans"):
         return check_gpu_opale(esp, work, variant)
+    if variant in ("gpu-opale-bloque", "gpu-opale-retenu"):
+        return check_gpu_opale_blocked(esp, work, variant)
     if variant == "gpu-absente":
         machine = Machine(esp, work, memory="512M")
         try:
@@ -1806,8 +1810,8 @@ def check_gpu_accel(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     L'écran est servi à chaque étape, et le pilote n'est jamais relancé.
 
     Ce que cela ne prouve pas : la commande retenue l'est par le pilote
-    d'essai, pas par l'hôte ; qu'une commande de Venus puisse retenir la
-    file de contrôle de QEMU elle-même n'est ni montré ni infirmé ici."""
+    d'essai, pas par l'hôte : une vraie commande de Venus qui retient la
+    file de contrôle de QEMU est l'affaire de `gpu-opale-retenu`."""
     width, height = 1280, 800
     pages = VENUS_WINDOW_MIB * 256
     machine = venus_machine(esp, work, width, height)
@@ -1821,7 +1825,7 @@ def check_gpu_accel(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
             machine.expect(r"^gpu: venus capset version \d+, \d+ bytes$")
             renderer_session(machine, pages)
             machine.expect(r"^render: dying with two blobs held$")
-            machine.expect(r"^gpu: renderer gone, 2 blobs taken back$")
+            machine.expect(r"^gpu: renderer gone, 2 blobs to give back to the card$")
             machine.expect(r"^gpu: accelerated session closed, nothing held$")
             screen_served(machine, variant)
             for line in ("gpu: accelerated commands refused", "gpu: card does not give back",
@@ -1931,6 +1935,105 @@ def check_gpu_opale(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
             print(f"gpu-opale-sans : sans accélération, la même image composée par la carte "
                   f"logicielle ; capture {width}x{height} identique au pixel à la référence "
                   f"(sha256 {digest})")
+        return 0
+    finally:
+        machine.close()
+
+
+def check_gpu_rest(esp: pathlib.Path, work: pathlib.Path) -> int:
+    """`gpu-relance` : sur la carte accélérée, un pilote tué (construit avec
+    `essai-mort`) puis relancé montre l'écran aussitôt, mais ne demande
+    rien d'accéléré à la carte avant une minute, deux fois la fenêtre où
+    `init` compte les relances ; ensuite, l'accélération revient."""
+    machine = venus_machine(esp, work, 1280, 800)
+    try:
+        machine.refused = ["panic"]
+        gone = machine.expect(r"^init: gpu exited \(7\), restarting$")
+        shown = machine.expect(r"^gpu: scanout 1280x800 shown, \d+ pages pinned$", gone.end())
+        machine.expect(r"^gpu: started again, acceleration rests for 60 s$", shown.end())
+        started = time.monotonic()
+        while time.monotonic() < started + 55:
+            if "gpu: venus capset version" in machine.log()[gone.end():]:
+                raise SystemExit("gpu-relance : accélération rouverte avant son repos")
+            time.sleep(1)
+        machine.expect(r"^gpu: venus capset version \d+, \d+ bytes$", shown.end())
+        waited = time.monotonic() - started
+        if len(re.findall(r"^init: gpu exited", machine.log(), re.M)) != 1:
+            raise SystemExit("gpu-relance : plus d'une relance")
+        print(f"gpu-relance : pilote relancé, écran montré aussitôt, accélération rouverte "
+              f"après {waited:.0f} s, une seule relance")
+        return 0
+    finally:
+        machine.close()
+
+
+def check_gpu_opale_blocked(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
+    """Une vraie commande Venus qui attend chez l'hôte (image du manifeste
+    `opale`, binaires d'Opale construits avec `OPALE_ESSAI=bloque`).
+
+    Son image présentée, `presente` présente l'écran sans relâche pendant
+    quatorze secondes, et `opaled` soumet hors de l'anneau
+    `vkWaitForFences`, trois secondes, sur une barrière que rien ne lève,
+    puis demande un blob : pour le créer, QEMU attend le contexte de rendu
+    dans sa boucle principale, et la file de contrôle avec.
+
+    `gpu-opale-bloque`, le pilote livré : la soumission n'a pas de réponse
+    avant d'être exécutée (barrière sur la ligne de temps du contexte), le
+    blob n'est donc jamais demandé à un contexte occupé. La session est
+    condamnée au bout d'une seconde, et elle seule : la machine n'est
+    jamais retenue, l'écran ne manque aucune présentation.
+
+    `gpu-opale-retenu` (pilote construit avec `essai-sans-barriere`) : la
+    file est vraiment retenue trois secondes, QEMU entier avec elle (QMP
+    ne répond plus : c'est vérifié). Le pilote ne prend pas ce silence
+    pour une carte morte : aucune relance, l'écran reprend, la session est
+    condamnée et rendue.
+
+    Ce que cela ne prouve pas : une retenue sans fin (rien dans l'invité
+    n'y peut, QEMU est arrêté) ; un autre QEMU que celui de la machine."""
+    width, height = 1280, 800
+    held = variant == "gpu-opale-retenu"
+    machine = venus_machine(esp, work, width, height)
+    try:
+        machine.refused = ["opaled: FAILED", "presente: FAILED", "gpu: FAILED", "init: gpu exited",
+                           "panic"]
+        machine.expect(rf"^presente: accelerated image {width}x{height} presented, \d+ pixels$")
+        machine.expect(r"^opaled: submitting a command the host waits on$")
+        slowest = 0.0
+        until = time.monotonic() + 8
+        while time.monotonic() < until:
+            started = time.monotonic()
+            machine.command("query-status")
+            slowest = max(slowest, time.monotonic() - started)
+            time.sleep(0.05)
+        if held:
+            machine.expect(r"^gpu: screen held behind an accelerated command, "
+                           r"its session is closed$")
+        else:
+            machine.expect(r"^gpu: accelerated command unanswered, acceleration suspended$")
+            machine.expect(r"^gpu: late answer taken, acceleration resumes$")
+        machine.expect(r"^gpu: accelerated session closed, nothing held$")
+        fate = machine.expect(r"^opaled: blocking command (accepted|refused) after (\d+) ms, "
+                              r"next blob (accepted|refused) after (\d+) ms$")
+        served = machine.expect(
+            r"^presente: presented (\d+) times, (\d+) refused, slowest call (\d+) ms$")
+        for line in ("gpu: card does not give back", "gpu: accelerated commands refused"):
+            if line in machine.log():
+                raise SystemExit(f"{variant} : « {line} » dans le journal")
+        done, refused, worst = (int(served.group(at)) for at in (1, 2, 3))
+        if refused or done < 10:
+            raise SystemExit(f"{variant} : {done} présentations, {refused} refusées")
+        if held:
+            if slowest < 2 or fate.group(1) != "accepted":
+                raise SystemExit(f"{variant} : la file n'a pas été retenue "
+                                 f"(QMP au plus lent {slowest * 1000:.0f} ms)")
+        elif slowest > 1 or worst > 1000 or fate.group(1) != "refused":
+            raise SystemExit(f"{variant} : commande {fate.group(1)}, QMP au plus lent "
+                             f"{slowest * 1000:.0f} ms, présentation {worst} ms")
+        print(f"{variant} : attente Venus de trois secondes {fate.group(1)} après "
+              f"{fate.group(2)} ms ; QMP au plus lent {slowest * 1000:.0f} ms ; {done} "
+              f"présentations, aucune refusée, la plus lente {worst} ms ; session condamnée et "
+              "rendue, pilote jamais relancé")
         return 0
     finally:
         machine.close()

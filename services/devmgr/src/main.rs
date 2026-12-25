@@ -42,7 +42,7 @@ use basalte_sys::{
 use quartz_pci::{Address, Bar, BarKind, ConfigAccess, Function, inspect, scan};
 use quartz_rt::device::{Config, Functions, PAGE, Sealed, Tables, attach, device, ecam};
 use quartz_rt::{Buffer, Line, Say, entry_refused_line, kernel_why, place, rights, say};
-use quartz_virtio::transport::{locate, locate_shared, memory_bases, window_clear_of};
+use quartz_virtio::transport::{Span, locate, locate_shared, memory_bases};
 use quartz_wire::chips::{self, Chips};
 use quartz_wire::registry::{
     self, Action, FUNCTIONS, Interrupt, LABEL, PIN_PAGES_MAX, PIN_TABLES_MAX, PINS, REGISTERS_MAX,
@@ -86,6 +86,12 @@ fn fail(why: &'static [u8]) -> ! {
     say(b"\n");
     process_exit(EXIT_KERNEL)
 }
+
+/// Marque lue dans l'image de démarrage : cette construction n'est pas
+/// livrable.
+#[cfg(feature = "essai-tables")]
+#[used]
+static TEST_BUILD: [u8; 39] = *b"QUARTZ-TEST-BUILD: devmgr essai-tables\n";
 
 #[cfg(any(feature = "essai-muet", feature = "essai-mort"))]
 mod trial {
@@ -142,11 +148,19 @@ struct Device {
     /// Première trame et pages de la fenêtre de l'hôte d'une carte
     /// graphique accélérée (région partagée virtio d'identifiant 1), si
     /// elle en a une et que le registre l'a admise.
-    window: Option<Frames>,
+    window: Option<HostWindow>,
 }
 
 /// Des trames de la machine : numéro de la première, et leur nombre.
 type Frames = (u64, u64);
+
+/// Une fenêtre de l'hôte, telle que la carte la décrit.
+#[derive(Clone, Copy)]
+struct HostWindow {
+    frames: Frames,
+    /// Le numéro du BAR qui la porte.
+    bar: u8,
+}
 
 /// Rend ce que le gestionnaire tenait encore d'une réclamation d'avant :
 /// l'interruption jamais prise, les épingles.
@@ -452,7 +466,7 @@ const BUS_MASTER: u32 = 1 << 2;
 fn virtio_layout(
     config: &mut Config,
     function: &Function,
-) -> Option<(usize, VirtioLayout, Option<Frames>)> {
+) -> Option<(usize, VirtioLayout, Option<HostWindow>)> {
     if function.header.vendor != VIRTIO_VENDOR {
         return None;
     }
@@ -481,7 +495,10 @@ fn virtio_layout(
                         .text(b"devmgr: host window outside its BAR, refused")
                         .say();
                 }
-                frames
+                frames.map(|frames| HostWindow {
+                    frames,
+                    bar: region.bar,
+                })
             }
         },
         Err(_) => {
@@ -531,18 +548,55 @@ impl Seen {
     }
 }
 
-/// La fenêtre `frames` de la fonction à `address` ne couvre-t-elle la base
-/// d'aucun BAR de la machine, hors le sien ? Les bases sont relues dans
-/// l'espace de configuration, sans rien écrire.
-fn neighbours_clear(functions: &mut Functions, seen: &Seen, address: u16, frames: Frames) -> bool {
+/// La fenêtre de la fonction à `address` touche-t-elle un BAR de la
+/// machine, hors le sien ? `Some` : oui, ou on ne sait pas, et pourquoi.
+/// Tout est jugé de la base du BAR de la fenêtre à la fin de celle-ci
+/// ([`Span::of_window`]). Des autres fonctions, la base de chaque BAR,
+/// relue dans l'espace de configuration **sans rien écrire** (mesurer une
+/// taille couperait un pilote en marche) ; des fonctions déjà confiées
+/// (`taken`), tout ce que leur pilote tient.
+fn window_refused(
+    functions: &mut Functions,
+    seen: &Seen,
+    taken: &[Option<Device>],
+    address: u16,
+    window: HostWindow,
+) -> Option<&'static [u8]> {
     use quartz_pci::Segment as _;
+    const OVER: &[u8] = b" host window over another BAR, refused";
+    if seen.overflowed {
+        return Some(b" host window not judged (too many PCI functions), refused");
+    }
     let [bus, low] = address.to_be_bytes();
     let own = Address::new(bus, low >> 3, low & 7);
-    !seen.overflowed
-        && seen.functions.iter().flatten().all(|(place, bars)| {
+    let base = seen
+        .functions
+        .iter()
+        .flatten()
+        .find(|(place, _)| Some(*place) == own)
+        .and_then(|(place, bars)| {
             let bases = memory_bases(|offset| functions.read(*place, offset), *bars);
-            window_clear_of(frames, bases, Some(*place) == own)
-        })
+            bases.get(usize::from(window.bar)).copied().flatten()
+        });
+    let Some(span) = base.and_then(|base| Span::of_window(base, window.frames)) else {
+        return Some(b" host window outside its BAR, refused");
+    };
+    let bases_clear = seen.functions.iter().flatten().all(|(place, bars)| {
+        let bases = memory_bases(|offset| functions.read(*place, offset), *bars);
+        span.clear_of_bases(bases, (Some(*place) == own).then_some(window.bar))
+    });
+    let taken_clear = taken
+        .iter()
+        .flatten()
+        .filter(|device| device.address != address)
+        .flat_map(|device| [Some(device.registers), device.window.map(|w| w.frames)])
+        .flatten()
+        .all(|(first, pages)| {
+            // Ce qui déborde n'a jamais été confié.
+            Span::of_window(first.saturating_mul(PAGE), (first, pages))
+                .is_none_or(|held| span.apart(held))
+        });
+    (!bases_clear || !taken_clear).then_some(OVER)
 }
 
 /// Processeurs logiques en service d'après la MADT (ACPI 6.5, 5.2.12 :
@@ -755,6 +809,17 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 if let Some(functions) = functions.as_mut() {
                     functions.release();
                 }
+                // Une fenêtre qui touche le BAR d'une voisine (carte qui
+                // ment sur la taille ou la place du sien) n'est pas
+                // confiée : ses pages iraient au client du pilote.
+                let window = brought.as_ref().and_then(|(device, ..)| device.window);
+                let refusal = window
+                    .zip(functions.as_mut())
+                    .and_then(|(window, functions)| {
+                        let refusal = window_refused(functions, &seen, &devices, address, window);
+                        functions.release();
+                        refusal
+                    });
                 let words = match (brought, devices.get_mut(slot)) {
                     (Some((device, kind, layout)), Some(kept)) => {
                         *kept = Some(device);
@@ -783,27 +848,19 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                         // registre l'admet (fonction d'affichage en
                         // service, taille bornée).
                         if let Some(kept) = kept.as_mut() {
-                            // Une fenêtre qui couvre le BAR d'une voisine
-                            // (carte qui ment sur la taille du sien) n'est
-                            // pas confiée : ses pages iraient au client du
-                            // pilote.
-                            let clear = kept.window.is_none_or(|frames| {
-                                functions.as_mut().is_some_and(|functions| {
-                                    let clear = neighbours_clear(functions, &seen, address, frames);
-                                    functions.release();
-                                    clear
-                                })
-                            });
-                            if !clear {
+                            if let Some(why) = refusal {
                                 place(Line::new().text(b"devmgr: "), address)
-                                    .text(b" host window over another BAR, refused")
+                                    .text(why)
                                     .say();
                                 kept.window = None;
                             }
-                            kept.window = kept.window.filter(|(_, pages)| {
-                                registry.window(slot, pages.saturating_mul(PAGE))
+                            kept.window = kept.window.filter(|window| {
+                                registry.window(slot, window.frames.1.saturating_mul(PAGE))
                             });
-                            if let Some((_, pages)) = kept.window {
+                            if let Some(HostWindow {
+                                frames: (_, pages), ..
+                            }) = kept.window
+                            {
                                 window_line(address, pages);
                             }
                         }
@@ -907,7 +964,8 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                     // `TRANSFER` restent au pilote : il en dérive un blob
                     // à la fois et le confie à son client (une dérivée
                     // n'a que des droits de sa source).
-                    (What::HostWindow, Some(device)) => device.window.and_then(|(first, pages)| {
+                    (What::HostWindow, Some(device)) => device.window.and_then(|window| {
+                        let (first, pages) = window.frames;
                         let kept = memory.union(Rights::DUPLICATE).union(Rights::TRANSFER);
                         memory_derive(roots.device, first, pages, rights(kept), CACHE_UNCACHED)
                             .ok()

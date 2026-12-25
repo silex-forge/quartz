@@ -294,42 +294,58 @@ pub fn memory_bases(mut read: impl FnMut(u16) -> u32, bars: usize) -> [Option<u6
     bases
 }
 
-/// Les trames `frames` (première, nombre) d'une fenêtre de l'hôte ne
-/// couvrent-elles la base d'aucun de ces BAR ? Le micrologiciel pose les
-/// BAR sans recouvrement d'après leur vraie taille : une fenêtre qui en
-/// couvre un autre vient d'une carte qui ment sur la taille du sien, et
-/// donnerait à son client les registres d'une voisine.
-#[must_use]
-pub fn window_clear(frames: (u64, u64), bases: impl IntoIterator<Item = u64>) -> bool {
-    let (first, pages) = frames;
-    let start = first.saturating_mul(PAGE);
-    let end = first.saturating_add(pages).saturating_mul(PAGE);
-    bases.into_iter().all(|base| base < start || base >= end)
+/// Un intervalle d'adresses physiques, non vide : `start` compris, `end`
+/// exclu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    /// La première adresse.
+    pub start: u64,
+    /// La première adresse après.
+    pub end: u64,
 }
 
-/// La même question pour les BAR d'une fonction entière ([`memory_bases`]).
-/// `own` : c'est la fonction de la fenêtre ; son BAR, celui dont la base
-/// est la plus haute sans dépasser le début de la fenêtre, ne compte pas.
-#[must_use]
-pub fn window_clear_of(frames: (u64, u64), bases: [Option<u64>; 6], own: bool) -> bool {
-    let start = frames.0.saturating_mul(PAGE);
-    let holder = bases
-        .iter()
-        .flatten()
-        .copied()
-        .filter(|base| own && *base <= start)
-        .max();
-    let mut skipped = false;
-    window_clear(
-        frames,
-        bases.into_iter().flatten().filter(|base| {
-            // Une seule fois : deux BAR à la même base ne se cachent pas
-            // l'un l'autre.
-            let skip = !skipped && Some(*base) == holder;
-            skipped |= skip;
-            !skip
-        }),
-    )
+impl Span {
+    /// Les `bytes` octets à partir de `start` ; `None` : aucun, ou une fin
+    /// qui déborde de 64 bits.
+    #[must_use]
+    pub fn of_bytes(start: u64, bytes: u64) -> Option<Self> {
+        let end = start.checked_add(bytes)?;
+        (start < end).then_some(Self { start, end })
+    }
+
+    /// Ce qu'il faut juger d'une fenêtre de l'hôte (`frames` : première
+    /// trame, nombre) dont le BAR commence à `base` : tout, de cette base
+    /// à la fin de la fenêtre. La carte dit la taille de son BAR **et** la
+    /// place de la fenêtre dedans : si l'une ment, la fenêtre peut
+    /// commencer après la base du BAR qu'elle recouvre ; cette base est
+    /// alors entre les deux. `None` : une fenêtre vide, ou sous son BAR, ou
+    /// dont les adresses débordent.
+    #[must_use]
+    pub fn of_window(base: u64, frames: (u64, u64)) -> Option<Self> {
+        let window = Self::of_bytes(frames.0.checked_mul(PAGE)?, frames.1.checked_mul(PAGE)?)?;
+        (base <= window.start).then_some(Self {
+            start: base,
+            end: window.end,
+        })
+    }
+
+    /// Les deux intervalles n'ont-ils aucune adresse en commun ?
+    #[must_use]
+    pub const fn apart(self, other: Self) -> bool {
+        self.end <= other.start || other.end <= self.start
+    }
+
+    /// L'intervalle ne contient-il la base d'aucun de ces BAR
+    /// ([`memory_bases`]) ? `own` : le numéro du BAR de la fenêtre, quand
+    /// ce sont ceux de sa fonction ; lui seul ne compte pas. Le
+    /// micrologiciel pose les BAR sans recouvrement d'après leur vraie
+    /// taille : une base dedans vient d'une carte qui ment.
+    #[must_use]
+    pub fn clear_of_bases(self, bases: [Option<u64>; 6], own: Option<u8>) -> bool {
+        bases.into_iter().zip(0_u8..).all(|(base, bar)| {
+            own == Some(bar) || base.is_none_or(|base| base < self.start || base >= self.end)
+        })
+    }
 }
 
 /// Les régions de mémoire partagée d'un périphérique.

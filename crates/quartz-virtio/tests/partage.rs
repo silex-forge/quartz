@@ -14,8 +14,7 @@ use quartz_banc::pci::Sim;
 use quartz_essai::{XorShift, campaign};
 use quartz_pci::inspect;
 use quartz_virtio::transport::{
-    MAX_SHARED, Shared, SharedError, SharedRegions, locate, locate_shared, memory_bases,
-    window_clear, window_clear_of,
+    MAX_SHARED, Shared, SharedError, SharedRegions, Span, locate, locate_shared, memory_bases,
 };
 
 /// Corps d'une capacité virtio ordinaire (après l'identifiant et le lien).
@@ -496,73 +495,133 @@ fn bar_bases_are_read_without_writing_anything() {
     assert_eq!(memory_bases(|_| 0xF000_000A, 1)[0], Some(0xF000_0000));
 }
 
-#[test]
-fn a_window_over_the_bar_of_a_neighbour_is_not_clear() {
-    // Fenêtre de 16 pages à 0x8000_0000.
-    let frames = (0x8_0000, 16);
-    let (start, end) = (0x8000_0000_u64, 0x8001_0000_u64);
-    assert!(window_clear(frames, []));
-    assert!(window_clear(frames, [start - 0x1000, end, end + 0x1000, 0]));
-    // La base d'un autre BAR dans la fenêtre : au début, au milieu, à la
-    // dernière page, même pas au début d'une page.
-    for base in [start, start + 0x4000, end - 0x1000, end - 1, start + 1] {
-        assert!(!window_clear(frames, [base]), "{base:#x}");
-        assert!(!window_clear(frames, [end, base, 0]), "{base:#x}");
+const PAGE: u64 = 4096;
+
+/// Des bases aux premiers emplacements.
+fn bases(list: &[u64]) -> [Option<u64>; 6] {
+    let mut bases = [None; 6];
+    for (slot, base) in bases.iter_mut().zip(list) {
+        *slot = Some(*base);
     }
-    // Une fenêtre démesurée ne fait pas déborder le calcul.
-    assert!(!window_clear((1, u64::MAX), [0x5000]));
-    assert!(window_clear((1, u64::MAX), [0xFFF]));
-    assert!(window_clear((u64::MAX, 4), [0x5000]));
+    bases
 }
 
 #[test]
-fn the_bar_that_holds_the_window_is_the_only_one_forgiven() {
+fn a_window_is_judged_from_the_base_of_its_bar() {
+    // Fenêtre de 16 pages à 0x8000_0000, dans le BAR de base donnée.
     let frames = (0x8_0000, 16);
     let start = 0x8000_0000_u64;
-    let bars = |list: &[u64]| {
-        let mut bases = [None; 6];
-        for (slot, base) in bases.iter_mut().zip(list) {
-            *slot = Some(*base);
-        }
-        bases
+    let end = 0x8001_0000_u64;
+    assert_eq!(
+        Span::of_window(start, frames),
+        Some(Span { start, end }),
+        "au début de son BAR"
+    );
+    let low = start - 0x10_0000;
+    assert_eq!(
+        Span::of_window(low, frames),
+        Some(Span { start: low, end }),
+        "ce qui précède la fenêtre dans son BAR compte aussi"
+    );
+    // Une base au-dessus de la fenêtre, une fenêtre vide, des sommes qui
+    // débordent de 64 bits : rien à juger, donc rien à confier.
+    assert_eq!(Span::of_window(start + 1, frames), None);
+    assert_eq!(Span::of_window(start, (0x8_0000, 0)), None);
+    assert_eq!(Span::of_window(0, (u64::MAX, 4)), None);
+    assert_eq!(Span::of_window(0, (1 << 52, 1)), None);
+    assert_eq!(Span::of_window(0, (1, u64::MAX)), None);
+    assert_eq!(Span::of_window(0, (1, (1 << 52) + 1)), None);
+    assert_eq!(Span::of_window(0, (1, (1 << 52) - 1)), None);
+    // Autour de 4 Gio et au-delà : 64 bits entiers.
+    assert_eq!(
+        Span::of_window(0xF_F000_0000, (0xFFF_FF00, 0x200)),
+        Some(Span {
+            start: 0xF_F000_0000,
+            end: 0x100_0010_0000
+        })
+    );
+}
+
+#[test]
+fn a_span_that_touches_another_bar_is_not_clear() {
+    let span = Span {
+        start: 0x8000_0000,
+        end: 0x8001_0000,
     };
-    // La fenêtre au début de son BAR, ou plus loin dedans.
-    assert!(window_clear_of(frames, bars(&[start]), true));
-    assert!(window_clear_of(frames, bars(&[start - 0x10_0000]), true));
-    assert!(window_clear_of(
-        frames,
-        bars(&[0xFEB0_0000, start, 0x1000]),
-        true
-    ));
-    // La même base chez une autre fonction : c'est un recouvrement.
-    assert!(!window_clear_of(frames, bars(&[start]), false));
-    assert!(window_clear_of(frames, bars(&[start - 0x10_0000]), false));
-    // Un autre BAR de la même fonction, dans la fenêtre.
-    assert!(!window_clear_of(
-        frames,
-        bars(&[start, start + 0x2000]),
-        true
-    ));
-    assert!(!window_clear_of(
-        frames,
-        bars(&[start + 0x2000, start]),
-        true
-    ));
-    // Le BAR de la fenêtre est celui dont la base est la plus proche sous
-    // son début : un BAR plus bas ne fait pas pardonner celui du début.
-    assert!(window_clear_of(
-        frames,
-        bars(&[start - 0x1000, start]),
-        true
-    ));
-    assert!(!window_clear_of(
-        frames,
-        bars(&[start - 0x1000, start + 0x1000]),
-        true
-    ));
-    // Deux BAR à la même base : un seul est pardonné.
-    assert!(!window_clear_of(frames, bars(&[start, start]), true));
-    // Aucun BAR sous la fenêtre : rien n'est pardonné.
-    assert!(!window_clear_of(frames, bars(&[start + 0x1000]), true));
-    assert!(window_clear_of(frames, [None; 6], true));
+    assert!(span.clear_of_bases([None; 6], None));
+    let around = [0x7FFF_F000, 0x8001_0000, 0x8001_1000, 0x1_8000_0000];
+    assert!(span.clear_of_bases(bases(&around), None));
+    // La base d'un autre BAR dedans : au début, au milieu, au dernier octet.
+    for base in [0x8000_0000, 0x8000_0001, 0x8000_4000, 0x8000_FFFF] {
+        assert!(!span.clear_of_bases(bases(&[base]), None), "{base:#x}");
+        assert!(!span.clear_of_bases(bases(&[0xF000_0000, base]), None));
+        // Son propre BAR, connu par son numéro, est le seul excusé.
+        assert!(span.clear_of_bases(bases(&[base]), Some(0)));
+        assert!(!span.clear_of_bases(bases(&[base]), Some(1)));
+        assert!(!span.clear_of_bases(bases(&[base, base]), Some(0)));
+    }
+    // Un intervalle connu entier : tout recouvrement compte, même d'un
+    // BAR qui commence avant et finit dedans, ou qui l'avale.
+    let apart = |start, end| span.apart(Span { start, end });
+    assert!(apart(0, 0x8000_0000) && apart(0x8001_0000, u64::MAX));
+    assert!(!apart(0, 0x8000_0001) && !apart(0x8000_FFFF, u64::MAX));
+    assert!(!apart(0, u64::MAX) && !apart(0x8000_1000, 0x8000_2000));
+}
+
+#[test]
+fn the_offset_of_a_window_does_not_hide_the_bar_it_covers() {
+    // Les deux cas de la relecture (N1). La carte ment sur la taille de son
+    // BAR (0xF000_0000) et place la fenêtre une page après la base d'une
+    // voisine (0xFE00_0000).
+    let frames = (0xFE00_1000 / 4096, 16);
+    let span = Span::of_window(0xF000_0000, frames).unwrap();
+    assert!(!span.clear_of_bases(bases(&[0xFE00_0000]), None));
+    // La même dans un autre BAR de la même carte.
+    assert!(!span.clear_of_bases(bases(&[0xF000_0000, 0xFE00_0000]), Some(0)));
+    // Une voisine de 64 bits, au-dessus de 4 Gio.
+    let span = Span::of_window(0x10_0000_0000, (0x10_8000_1000 / 4096, 1)).unwrap();
+    assert!(!span.clear_of_bases(bases(&[0x10_8000_0000]), None));
+    assert!(span.clear_of_bases(bases(&[0x8000_0000]), None));
+}
+
+#[test]
+fn no_window_over_a_bar_is_ever_clear() {
+    // Des BAR voisins vrais (taille puissance de deux, base alignée), une
+    // carte qui dit ce qu'elle veut de la place de sa fenêtre : si un seul
+    // octet de ce qui va de son BAR à la fin de la fenêtre est la base
+    // d'une voisine, ou touche une voisine connue entière, c'est refusé ;
+    // et rien d'autre ne l'est.
+    campaign("fenetre-et-bar", |rng| {
+        let high = if rng.below(2) == 0 { 0 } else { 0x7F_0000_0000 };
+        let mut base = || {
+            let size = PAGE << rng.below(12);
+            let at = high + (rng.below(1 << 14) * PAGE) / size * size;
+            (at, size)
+        };
+        let own = base();
+        let others = [base(), base(), base()];
+        let first = own.0 / PAGE + rng.below(1 << 10);
+        let pages = rng.below(1 << 10);
+        let Some(span) = Span::of_window(own.0, (first, pages)) else {
+            assert_eq!(pages, 0);
+            return;
+        };
+        let end = (first + pages) * PAGE;
+        assert_eq!((span.start, span.end), (own.0, end));
+        let starts = others.map(|(at, _)| at);
+        let inside = starts.iter().any(|at| (own.0..end).contains(at));
+        assert_eq!(span.clear_of_bases(bases(&starts), None), !inside);
+        for (at, size) in others {
+            // Le jugement par octets, une page à la fois.
+            let touched = (own.0 / PAGE..end / PAGE).any(|page| {
+                let page = page * PAGE;
+                page >= at && page < at + size
+            });
+            let other = Span::of_bytes(at, size).unwrap();
+            assert_eq!(span.apart(other), !touched);
+            assert_eq!(other.apart(span), !touched);
+        }
+    });
+    assert_eq!(Span::of_bytes(u64::MAX, 2), None);
+    assert_eq!(Span::of_bytes(PAGE, 0), None);
 }

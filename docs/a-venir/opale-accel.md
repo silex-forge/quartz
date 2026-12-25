@@ -373,11 +373,8 @@ Basalte (OB-6) et contenue en attendant.
   même moteur de rendu garde des projections sur la fenêtre. Tant qu'un
   seul moteur de rendu existe, il ne lit que sa propre mémoire de l'hôte.
   Demande OB-6 à Basalte.
-- **Une commande que l'hôte ne finit pas** : si QEMU lui-même cesse de
-  servir la file de contrôle (ce qui n'est ni montré ni infirmé, voir
-  plus bas), les commandes du 2D ne reviennent pas non plus ; le pilote
-  meurt alors sur son lot (une seconde) et son superviseur le relance,
-  carte remise à zéro. Le pilote ne peut pas distinguer ce cas.
+- **Une commande que l'hôte ne finit pas** : montré depuis, et corrigé ;
+  voir « Corrections de la seconde relecture », N2.
 - `quartz-gpud` tient un point d'appel vers le moteur de rendu dont il
   n'a pas l'usage : c'est le seul moyen de nommer un service dans un
   manifeste. Demande à Basalte : une capacité qui nomme sans donner.
@@ -387,11 +384,8 @@ Basalte (OB-6) et contenue en attendant.
 - Prouvé sous QEMU 11.1.4 (Venus, sans IOMMU) : `gpu-venus`,
   `gpu-rendu-mort`, `gpu-lent` ; rejoués : `gpu-2d`, `gpu-curseur`,
   `gpu-taille`, `gpu-absente`, `gpu-tables`, `gpu-mort`, `gpu-repos`.
-- **Non prouvé** : qu'une commande de Venus puisse retenir la file de
-  contrôle de QEMU. Le pilote d'essai retient lui-même la commande ; il
-  faut un client qui parle Venus (Opale, `opaled`) pour soumettre une
-  attente réelle (`vkWaitForFences` hors anneau) et regarder si le 2D
-  répond encore. À faire avec la première image.
+- Qu'une commande de Venus puisse retenir la file de contrôle de QEMU :
+  prouvé depuis (`gpu-opale-retenu`, plus bas).
 - Non prouvé : M5 sous QEMU (aucune carte de QEMU ne ment sur la taille
   de son BAR : essais d'hôte seulement) ; rien derrière l'IOMMU ; pas de
   mutants de services pour ces chemins.
@@ -414,3 +408,114 @@ Basalte (OB-6) et contenue en attendant.
   capture comparée au pixel à `QUARTZ_OPALE_REFERENCE`, un PPM rendu par
   Opale sur l'hôte. Verts le 2026-12-24. Ils ne sont pas dans la CI : ils
   demandent le dépôt d'Opale, non publié.
+
+## Corrections de la seconde relecture (`7f158d3..`)
+
+Seconde relecture indépendante : 5 moyens (N1 à N5), 6 mineurs (n1 à n6).
+
+### N2 — une vraie commande Venus retient la file de QEMU
+
+**Mesuré** (QEMU 11.1.4, virglrenderer 1.3.0). Soumettre ne retient rien :
+QEMU passe les octets au serveur de rendu et répond. Mais créer un blob
+attend la réponse du contexte de rendu **dans la boucle principale de
+QEMU**. `opaled` soumet hors de l'anneau `vkWaitForFences` (trois
+secondes, une barrière que rien ne lève), puis demande un blob : QEMU
+entier s'arrête 3,0 s (QMP compris). Avec le pilote de `7f158d3`, le lot
+de l'écran pris derrière tuait le pilote (`gpu: FAILED card broken`),
+accélération et écran perdus jusqu'à la relance.
+
+- **À la source** : une soumission porte une barrière sur la ligne de temps
+  0 du contexte (`VIRTIO_GPU_FLAG_FENCE`, `ring_idx`). La carte n'y répond
+  qu'une fois les octets **exécutés** ; comme le pilote n'a qu'une commande
+  accélérée en vol, il ne demande plus jamais un blob à un contexte occupé.
+  La même attente condamne la session au bout d'une seconde et rien
+  d'autre : QMP répond en 6 ms au plus, 2 727 présentations en quatorze
+  secondes, aucune refusée, la plus lente 12 ms (`gpu-opale-bloque`).
+- **Si la file est retenue quand même** (autre chemin, autre QEMU) :
+  `accel::silence` juge le silence d'un lot de l'écran. Derrière une
+  commande accélérée il attend dix secondes au lieu d'une, et c'est la
+  session qui est condamnée (`gpu: screen held behind an accelerated
+  command, its session is closed`). `gpu-opale-retenu` retire la barrière
+  (`essai-sans-barriere`) : file retenue trois secondes pour de vrai,
+  aucune relance, écran repris, session rendue.
+- **Pas de mort en boucle** : un pilote relancé ne demande rien d'accéléré
+  avant soixante secondes (`accel::opening`), deux fois la fenêtre de
+  `restart = 5/30s` ; le client reçoit « plus tard » (`gpu-relance`).
+- **Limites** : une retenue sans fin de QEMU arrête la machine entière,
+  rien dans l'invité n'y peut. Pendant une retenue, l'écran est gelé. Une
+  soumission qui ne finit jamais laisse l'accélération fermée jusqu'à la
+  relance du pilote. Un QEMU qui ne connaît pas `ring_idx` répondrait
+  avant l'exécution : la seconde défense reste seule (non essayé).
+- **Contrat pour Opale** : une soumission hors de l'anneau s'exécute en
+  moins d'une seconde ; toute attente se met dans l'anneau.
+
+### N1 — la fenêtre et les BAR voisins
+
+`window_clear` et `window_clear_of` sont remplacées par `transport::Span`.
+On juge l'intervalle qui va de la **base du BAR porteur**, connu par son
+numéro, à la fin de la fenêtre (additions vérifiées, 64 bits) : la base
+d'aucun autre BAR de la machine ne doit y être, et il ne touche rien de ce
+qu'un pilote tient déjà (registres et fenêtres confiés, tailles connues).
+Les deux contournements de la relecture sont des essais ; campagne
+`fenetre-et-bar` contre un jugement page à page. **Reste** : une carte qui
+mentirait aussi sur la **base** de son BAR, pour se dire dans celui d'une
+voisine non réclamée qui commence plus bas ; la voir demanderait de
+mesurer les voisines, donc d'écrire dans leur configuration. n6 : au-delà
+de 96 fonctions, le journal dit que la fenêtre n'a pas pu être jugée.
+
+### N3 — marques des constructions d'essai
+
+`essai-lent`, `essai-sans-barriere`, `essai-tables` et les programmes
+`quartz-render` et `quartz-victim` portent `QUARTZ-TEST-BUILD`.
+`scripts/marques-essai.py` l'exige des sources (`check.sh`) et des
+binaires construits (`services.sh`). Il nomme trois fonctionnalités encore
+sans marque, hors de cette branche : `quartz-iwld/essai-depart`,
+`quartz-iwld/essai-coupure-refusee`, `quartz-wifid/essai-arret`.
+
+### N4 — un moteur de rendu, et un seul
+
+`accel::sole_renderer` et `accel::route` lisent **tous** les `endpoint:` du
+manifeste du pilote. Plusieurs : l'accélération est fermée à tous, c'est
+dit, et aucun des nommés n'a l'écran. Un service qui tient `endpoint:gpu`
+**sans être nommé** n'a pas l'accélération, mais reste pour le pilote un
+client de l'écran : il ne peut pas le distinguer du compositeur. C'est
+l'essai du manifeste de l'assemblage qui doit le refuser (demande écrite).
+
+### N5 — la fenêtre
+
+- Une plage dont la poignée n'est jamais partie (refus de la carte, client
+  qui n'accepte pas) ressert.
+- Tout détruit, une fenêtre épuisée repart du début. Tant qu'il reste de
+  la place, les plages d'avant ne servent pas.
+- `STATUS_WINDOW` (7), distinct de `STATUS_BUSY` : fenêtre rangée en entier
+  et un blob vit encore.
+- **Reste, faute de révocation (OB-6)** : avec un blob en vie (l'anneau
+  d'Opale l'est toujours), rien n'est repris ; il faut redire bonjour après
+  256 Mio de créations. Et après un retour au début, une projection gardée
+  d'un blob détruit donne sur un nouveau blob du même client.
+
+### Mineurs
+
+- n1 : le client qui n'accepte pas de poignée reçoit `STATUS_DEVICE`
+  aussitôt. Essayé à la relecture du code seulement.
+- n2 : chaque poignée gardée après destruction coûte 128 octets au pilote,
+  32 767 au plus (table du client) : son quota passe de 24 à 28 Mio, le
+  compte du pire. Borner les créations aurait coupé un client honnête qui
+  rend ses poignées. Calculé, non joué.
+- n3 : le témoin de vie doit être une mémoire (`handle_info`), sinon
+  `STATUS_BAD_REQUEST`.
+- n4 : pour un « bonjour » dit alors qu'une issue n'a pas été cherchée :
+  `STATUS_BUSY` jusqu'à ce qu'elle le soit, ou que le pilote voie le client
+  précédent mort (une seconde). L'en-tête du module le dit.
+- n5 : `gpu: renderer gone, N blobs to give back to the card` ; « nothing
+  held » dit que c'est fait.
+
+### Porte et CI
+
+`scripts/gpu.sh` joue les scénarios `gpu-*` (une image par jeu de
+fonctionnalités) ; `check.sh` l'appelle si Basalte et QEMU sont là
+(`GPU=0` pour sauter, `--gpu-only` seul, `REQUIRE_GPU=1` pour l'exiger). La
+CI a un travail `gpu` ; les quatre qui demandent la carte accélérée y sont
+sautés, et c'est dit. **Le travail de la CI n'a jamais tourné** : rien
+n'est poussé. Les scénarios `gpu-opale*` demandent le dépôt d'Opale, non
+publié : hors de la CI.
