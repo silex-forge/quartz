@@ -116,7 +116,7 @@ impl Scanout {
             self.transfer(zone),
             Command::Flush {
                 id: self.id,
-                rect: rect_of(zone),
+                rect: card_rect(zone),
             },
         ]
     }
@@ -124,7 +124,7 @@ impl Scanout {
     /// La copie des seules lignes de la zone `zone` vers la ressource.
     #[must_use]
     pub fn transfer(&self, zone: &Zone) -> Command {
-        let rect = rect_of(zone);
+        let rect = card_rect(zone);
         let offset = u64::from(zone.y0())
             .saturating_mul(u64::from(self.stride()))
             .saturating_add(u64::from(zone.x0()).saturating_mul(4));
@@ -143,7 +143,8 @@ impl Scanout {
 }
 
 /// Le rectangle de la carte pour une zone.
-const fn rect_of(zone: &Zone) -> Rect {
+#[must_use]
+pub const fn card_rect(zone: &Zone) -> Rect {
     Rect {
         x: zone.x0(),
         y: zone.y0(),

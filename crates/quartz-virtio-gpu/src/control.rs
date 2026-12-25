@@ -177,12 +177,14 @@ impl<const N: usize> Control<N> {
 
     /// Met `command` en file, avec la barrière `fence`. Pour
     /// [`Command::Attach`], `entries` donne l'adresse et la longueur de la
-    /// liste des pages (déjà écrite par l'appelant). `Ok(false)` : toutes
+    /// liste des pages, et pour une soumission celles de ses octets (déjà
+    /// écrites par l'appelant). `Ok(false)` : toutes
     /// les cases sont en vol, rien n'est envoyé.
     ///
     /// # Errors
     ///
-    /// [`Error::Entries`] : liste des pages vide ou absente pour `Attach`.
+    /// [`Error::Entries`] : liste des pages, ou octets soumis, absents ou
+    /// d'une autre taille que dite.
     /// [`Error::Queue`] : la file est cassée. [`Error::Broken`].
     pub fn submit(
         &mut self,
@@ -207,7 +209,18 @@ impl<const N: usize> Control<N> {
                     writable: false,
                 })
             }
-            (Command::Attach { .. }, None) => return Err(Error::Entries),
+            (Command::Accel(accel::Command::Submit { bytes, .. }), Some((address, len)))
+                if len == *bytes =>
+            {
+                Some(Buffer {
+                    address,
+                    len,
+                    writable: false,
+                })
+            }
+            (Command::Attach { .. } | Command::Accel(accel::Command::Submit { .. }), _) => {
+                return Err(Error::Entries);
+            }
             _ => None,
         };
         if self.free == 0 {

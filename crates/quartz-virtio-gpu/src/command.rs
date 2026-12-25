@@ -6,6 +6,7 @@
 //! réponse commence par le même en-tête ; son type dit si la commande est
 //! faite (`OK_*`) ou refusée (`ERR_*`).
 
+use crate::accel;
 use crate::display::{DisplayInfo, Edid};
 
 /// Octets de l'en-tête d'une commande ou d'une réponse.
@@ -13,7 +14,7 @@ pub const HEADER_BYTES: usize = 24;
 /// Octets d'une entrée de la liste des pages d'une ressource.
 pub const ENTRY_BYTES: usize = 16;
 /// Octets d'une commande, au plus.
-pub const MAX_COMMAND_BYTES: usize = 56;
+pub const MAX_COMMAND_BYTES: usize = accel::MAX_COMMAND_BYTES;
 /// Octets de la réponse la plus longue (`virtio_gpu_resp_edid`).
 pub const MAX_RESPONSE_BYTES: usize = 1056;
 
@@ -141,6 +142,10 @@ pub enum Command {
         /// Zone.
         rect: Rect,
     },
+    /// Une commande de l'accélération sans donnée en réponse, dans un lot
+    /// de l'écran : le pilote s'en sert pour son contexte de copie
+    /// (`blit`).
+    Accel(accel::Command),
     /// Forme du curseur (ressource `id`, nulle : caché), point actif et
     /// place, sur la file du curseur.
     UpdateCursor {
@@ -243,6 +248,7 @@ impl Command {
             Self::SetScanout { .. } => kind::SET_SCANOUT,
             Self::Transfer { .. } => kind::TRANSFER_TO_HOST_2D,
             Self::Flush { .. } => kind::RESOURCE_FLUSH,
+            Self::Accel(command) => command.kind(),
             Self::UpdateCursor { .. } => kind::UPDATE_CURSOR,
             Self::MoveCursor { .. } => kind::MOVE_CURSOR,
         }
@@ -267,6 +273,7 @@ impl Command {
             | Self::Unref { .. }
             | Self::Attach { .. }
             | Self::Detach { .. } => 32,
+            Self::Accel(command) => command.bytes(),
             Self::Create { .. } => 40,
             Self::SetScanout { .. } | Self::Flush { .. } => 48,
             Self::Transfer { .. } | Self::UpdateCursor { .. } | Self::MoveCursor { .. } => 56,
@@ -277,6 +284,13 @@ impl Command {
     /// porte une ; rend les octets écrits, `None` si `out` est trop court.
     #[must_use]
     pub fn encode(&self, fence: Option<u64>, out: &mut [u8]) -> Option<usize> {
+        if let Self::Accel(command) = self {
+            // Rien de ce qu'un lot de l'écran ne saurait pas lire.
+            return match command.expects() {
+                accel::Expect::NoData => command.encode(fence, None, out),
+                _ => None,
+            };
+        }
         let len = self.bytes();
         let out = out.get_mut(..len)?;
         out.fill(0);
@@ -286,6 +300,8 @@ impl Command {
         w.u64(fence.unwrap_or(0));
         w.u64(0); // contexte, anneau, remplissage
         match *self {
+            // Encodée plus haut.
+            Self::Accel(_) => {}
             Self::GetDisplayInfo => {}
             Self::GetEdid { scanout } => w.u32(scanout),
             Self::Create {

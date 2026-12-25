@@ -1311,7 +1311,7 @@ def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
 
 GPU_VARIANTS = ("gpu-2d", "gpu-absente", "gpu-curseur", "gpu-taille", "gpu-mort", "gpu-repos",
                 "gpu-tables", "gpu-venus", "gpu-rendu-mort", "gpu-lent", "gpu-relance", "gpu-opale",
-                "gpu-opale-sans", "gpu-opale-bloque", "gpu-opale-retenu")
+                "gpu-opale-sans", "gpu-opale-bloque", "gpu-opale-retenu", "gpu-opale-bureau")
 # Fenêtre de l'hôte de la carte accélérée de `gpu-venus`, en Mio.
 VENUS_WINDOW_MIB = 256
 # La flèche du curseur du témoin (`quartz-witness`, `gpu::arrow`) : haute
@@ -1571,6 +1571,8 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         return check_gpu_rest(esp, work)
     if variant in ("gpu-opale", "gpu-opale-sans"):
         return check_gpu_opale(esp, work, variant)
+    if variant == "gpu-opale-bureau":
+        return check_gpu_opale_desk(esp, work)
     if variant in ("gpu-opale-bloque", "gpu-opale-retenu"):
         return check_gpu_opale_blocked(esp, work, variant)
     if variant == "gpu-absente":
@@ -1868,6 +1870,99 @@ def check_gpu_accel(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         machine.close()
 
 
+def opale_reference(variant: str, name: str, suffix: str = "") -> bytes:
+    """Les pixels de l'image de référence (PPM de 1280 × 800, rendu par
+    Opale sur l'hôte) que dit la variable `name`, suivie de `suffix`."""
+    path = os.environ.get(name, "")
+    if not path:
+        raise SystemExit(f"{variant} : {name} (PPM de référence) absent")
+    magic, size, depth, pixels = pathlib.Path(path + suffix).read_bytes().split(b"\n", 3)
+    if (magic, size.split(), depth) != (b"P6", [b"1280", b"800"], b"255"):
+        raise SystemExit(f"{variant} : référence illisible")
+    return pixels
+
+
+def opale_compare(variant: str, work: pathlib.Path, name: str, reference: bytes) -> str:
+    """La capture de l'écran accéléré est, au pixel, cette référence ; elle
+    est gardée dans `work`. Rend son empreinte."""
+    width, height, pixels = venus_capture(work, 1280, 800)
+    (work / f"{name}.ppm").write_bytes(b"P6\n%d %d\n255\n" % (width, height) + pixels)
+    if (width, height) != (1280, 800):
+        raise SystemExit(f"{variant}, {name} : capture de {width}x{height}")
+    if pixels != reference:
+        differ = sum(1 for at in range(0, len(reference), 3)
+                     if pixels[at:at + 3] != reference[at:at + 3])
+        raise SystemExit(f"{variant}, {name} : {differ} pixels diffèrent de la référence")
+    return hashlib.sha256(pixels).hexdigest()[:16]
+
+
+def check_gpu_opale_desk(esp: pathlib.Path, work: pathlib.Path) -> int:
+    """`gpu-opale-bureau` (binaires d'Opale construits avec
+    `OPALE_ESSAI=bureau`) : `presente` tient l'écran et présente la première
+    image par le chemin 2D, puis `opaled` ouvre une séance et rend, l'une
+    après l'autre, les images du bureau d'essai dans deux sorties de la
+    carte ; `presente` les fait montrer par le pilote (`OP_SHOW_BLOB`),
+    sans qu'un pixel passe par le processeur : la carte copie l'image dans
+    celle du pilote. Chaque capture est comparée
+    au pixel à la référence rendue sur l'hôte (`QUARTZ_OPALE_BUREAU`, le
+    début du nom des PPM). Puis le moteur écrit dans ses deux sorties sans
+    que personne présente : l'écran ne change pas. La séance fermée, l'image
+    2D du détenteur est revenue ; elle revient de même quand le moteur meurt,
+    son image à l'écran. La carte n'a refusé aucune commande.
+
+    Ce que cela ne prouve pas : rien derrière IOMMU ; une seule taille ;
+    qu'aucune image à moitié copiée ne se voit entre deux captures."""
+    variant = "gpu-opale-bureau"
+    before = opale_reference(variant, "QUARTZ_OPALE_REFERENCE")
+    machine = venus_machine(esp, work, 1280, 800)
+    try:
+        machine.refused = ["opaled: FAILED", "presente: FAILED", "gpu: FAILED", "init: gpu exited",
+                           "opaled: session refused", "opaled: image refused", "panic"]
+        machine.expect(r"^presente: accelerated image 1280x800 presented, \d+ pixels$")
+        opale_compare(variant, work, "avant", before)
+        held = machine.expect(r"^opaled: 2 outputs offered to the screen, (\d+) KiB of the card held$")
+        shown = []
+        while len(shown) < int(os.environ.get("QUARTZ_OPALE_IMAGES", "4")):
+            seen = machine.expect(
+                rf"^presente: desk image {len(shown)} shown from resource (\d+), (\d+) pixels "
+                r"changed, rendered in (\d+) us$")
+            name = f"bureau-{len(shown)}"
+            digest = opale_compare(variant, work, name, opale_reference(
+                variant, "QUARTZ_OPALE_BUREAU", f"-{len(shown)}.ppm"))
+            shown.append((seen.group(1), int(seen.group(2)), int(seen.group(3)), digest))
+        machine.expect(r"^presente: two more images drawn, none presented$")
+        opale_compare(variant, work, "sans-presentation", opale_reference(
+            variant, "QUARTZ_OPALE_BUREAU", f"-{len(shown) - 1}.ppm"))
+        machine.expect(r"^gpu: renderer image ended, scanout image back$")
+        machine.expect(r"^presente: desk closed$")
+        opale_compare(variant, work, "apres", before)
+        machine.expect(rf"^presente: desk image {len(shown)} shown from resource ")
+        opale_compare(variant, work, "seconde", opale_reference(
+            variant, "QUARTZ_OPALE_BUREAU", "-0.ppm"))
+        machine.expect(r"^opaled: dies with its image on screen$")
+        machine.expect(r"^presente: desk left by its renderer$")
+        deadline = time.monotonic() + 20
+        while machine.log().count("gpu: renderer image ended, scanout image back") < 2:
+            if time.monotonic() > deadline:
+                raise SystemExit(f"{variant} : l'image d'un moteur mort est restée")
+            time.sleep(0.2)
+        opale_compare(variant, work, "apres-mort", before)
+        for line in ("gpu: accelerated command unanswered", "gpu: accelerated commands refused"):
+            if line in machine.log():
+                raise SystemExit(f"{variant} : « {line} » dans le journal")
+        if len({resource for resource, *_ in shown}) != 2:
+            raise SystemExit(f"{variant} : les deux sorties n'ont pas tourné : {shown}")
+        print(f"{variant} : {len(shown)} images rendues puis copiées par la carte, sans "
+              f"le processeur, identiques au pixel à leur référence ({held.group(1)} Kio de "
+              "carte) : " + " ; ".join(f"ressource {r}, {p} pixels changés, {t} µs"
+                                       for r, p, t, _ in shown)
+              + " ; le moteur écrit sans présenter : écran inchangé ; séance fermée, puis moteur "
+              "mort : l'image 2D est revenue")
+        return 0
+    finally:
+        machine.close()
+
+
 def check_gpu_opale(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     """La première image d'Opale (image du manifeste `opale`, binaires
     d'Opale donnés par `QUARTZ_OPALE`).
@@ -1887,12 +1982,7 @@ def check_gpu_opale(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     seule taille ; l'image passe par la mémoire du processeur (relue, puis
     copiée dans l'image de balayage), pas par le balayage d'un blob."""
     width, height = 1280, 800
-    path = os.environ.get("QUARTZ_OPALE_REFERENCE", "")
-    if not path:
-        raise SystemExit(f"{variant} : QUARTZ_OPALE_REFERENCE (PPM de référence) absent")
-    magic, size, depth, reference = pathlib.Path(path).read_bytes().split(b"\n", 3)
-    if (magic, size.split(), depth) != (b"P6", [b"1280", b"800"], b"255"):
-        raise SystemExit(f"{variant} : référence illisible")
+    reference = opale_reference(variant, "QUARTZ_OPALE_REFERENCE")
     venus = variant == "gpu-opale"
     machine = (venus_machine if venus else gpu_machine)(esp, work, width, height)
     try:

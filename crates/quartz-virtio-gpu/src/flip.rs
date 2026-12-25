@@ -13,9 +13,16 @@
 //! ses zones lui sont copiées d'abord (le **retard**). Les pages étant
 //! communes, aucune copie n'est faite par le processeur ; l'hôte tient
 //! deux images.
+//!
+//! Une image du moteur de rendu se présente de même ([`Flip::present_blob`]) :
+//! les zones viennent de son blob, copiées par la carte (`blit`), au lieu
+//! des pages du client. Au changement d'origine, dans un sens ou dans
+//! l'autre, chaque ressource est recopiée en entier une fois.
 
 use quartz_fb::{Damage, RawRect};
 
+use crate::accel;
+use crate::blit::{self, COPIES_BYTES};
 use crate::command::{Command, Rect};
 use crate::display::Mode;
 use crate::scanout::Scanout;
@@ -24,6 +31,21 @@ use crate::scanout::Scanout;
 /// la bascule et l'affichage (après un lot qui n'a pas abouti : une
 /// bascule de plus, une seule copie).
 pub const FLIP_COMMANDS: usize = Damage::MAX_RECTS + 2;
+
+/// Les commandes d'une présentation, en cours d'écriture.
+struct Batch<'a> {
+    out: &'a mut [Command; FLIP_COMMANDS],
+    count: usize,
+}
+
+impl Batch<'_> {
+    fn put(&mut self, command: Command) {
+        if let Some(slot) = self.out.get_mut(self.count) {
+            *slot = command;
+            self.count = self.count.saturating_add(1);
+        }
+    }
+}
 
 /// L'image de balayage en deux ressources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +61,8 @@ pub struct Flip {
     /// Vrai après un lot qui n'a pas abouti : on ne sait pas laquelle
     /// l'hôte montre, la présentation suivante remontre d'abord `shown`.
     unsure: bool,
+    /// D'où viennent les pixels : les pages du client, ou un blob.
+    blob: bool,
 }
 
 impl Flip {
@@ -56,6 +80,7 @@ impl Flip {
             behind: a.damage()?,
             whole: 0,
             unsure: false,
+            blob: false,
         })
     }
 
@@ -154,6 +179,55 @@ impl Flip {
         if zones.is_empty() {
             return 0;
         }
+        let (hidden, copies) = self.turn(zones, false);
+        let mut batch = Batch { out, count: 0 };
+        self.settle(scanout, &mut batch);
+        for zone in copies.rects() {
+            batch.put(hidden.transfer(zone));
+        }
+        self.show(zones, scanout, &mut batch)
+    }
+
+    /// Présente de même `zones` de l'image du blob `blob`, déjà donné au
+    /// contexte de copie `context` avec les deux ressources, et déjà dit
+    /// image ([`blit::typed`]) : la copie est une soumission dont les octets
+    /// sont écrits dans `payload`. Rend le nombre de commandes et les octets
+    /// de la soumission.
+    pub fn present_blob(
+        &mut self,
+        zones: &Damage,
+        (blob, context): (u32, u32),
+        scanout: u32,
+        out: &mut [Command; FLIP_COMMANDS],
+        payload: &mut [u8; COPIES_BYTES],
+    ) -> (usize, usize) {
+        if zones.is_empty() {
+            return (0, 0);
+        }
+        let (hidden, copies) = self.turn(zones, true);
+        let mut batch = Batch { out, count: 0 };
+        self.settle(scanout, &mut batch);
+        let len = blit::copies(blob, hidden.id(), &copies, payload);
+        batch.put(Command::Accel(accel::Command::Submit {
+            context,
+            bytes: u32::try_from(len).unwrap_or(0),
+        }));
+        (self.show(zones, scanout, &mut batch), len)
+    }
+
+    /// La dernière image présentée vient-elle d'un blob ?
+    #[must_use]
+    pub const fn from_blob(&self) -> bool {
+        self.blob
+    }
+
+    /// La cachée, et ce qu'il faut lui copier pour qu'elle soit l'image
+    /// entière : son retard et ces zones, tout si l'origine a changé.
+    fn turn(&mut self, zones: &Damage, blob: bool) -> (Scanout, Damage) {
+        if self.blob != blob {
+            self.blob = blob;
+            self.whole = 2;
+        }
         let hidden = self.image(self.hidden_rank());
         let mut copies = self.behind;
         if self.whole > 0 {
@@ -168,30 +242,28 @@ impl Flip {
                 y1: i32::try_from(zone.y1()).unwrap_or(i32::MAX),
             });
         }
-        let mut count = 0_usize;
-        let mut put = |command: Command| {
-            if let Some(slot) = out.get_mut(count) {
-                *slot = command;
-                count = count.saturating_add(1);
-            }
-        };
-        if self.unsure {
-            // Ce que l'hôte montre redevient sûr avant toute copie : la
-            // montrée tient la dernière image entière qu'il a affichée.
-            self.unsure = false;
-            put(self.shown().show(scanout));
+        (hidden, copies)
+    }
+
+    /// Ce que l'hôte montre redevient sûr avant toute copie : la montrée
+    /// tient la dernière image entière qu'il a affichée.
+    fn settle(&mut self, scanout: u32, batch: &mut Batch<'_>) {
+        if core::mem::take(&mut self.unsure) {
+            batch.put(self.shown().show(scanout));
         }
-        for zone in copies.rects() {
-            put(hidden.transfer(zone));
-        }
-        put(hidden.show(scanout));
-        put(Command::Flush {
+    }
+
+    /// La bascule et l'affichage ; rend le nombre de commandes du lot.
+    fn show(&mut self, zones: &Damage, scanout: u32, batch: &mut Batch<'_>) -> usize {
+        let hidden = self.image(self.hidden_rank());
+        batch.put(hidden.show(scanout));
+        batch.put(Command::Flush {
             id: hidden.id(),
             rect: hidden.full(),
         });
         self.shown = self.hidden_rank();
         self.behind = *zones;
-        count
+        batch.count
     }
 
     /// Le lot de la dernière présentation n'a pas abouti : on ne sait

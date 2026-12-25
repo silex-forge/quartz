@@ -12,6 +12,7 @@
 //! | prendre l'image | [`OP_ACQUIRE`], 0, 0, 0 | état, définition, pas et format, génération ; **une poignée** |
 //! | zones abîmées | [`OP_DAMAGE`], trois rectangles | état |
 //! | présenter | [`OP_PRESENT`], trois rectangles | état, rectangles et pixels transférés, 0 |
+//! | montrer un blob | [`OP_SHOW_BLOB`], ressource, deux rectangles | état, rectangles et pixels, 0 |
 //! | image du curseur | [`OP_CURSOR_IMAGE`], 0, 0, 0 | état, côtés, pas, 0 ; **une poignée** |
 //! | forme du curseur | [`OP_CURSOR_SET`], point actif, 0, 0 | état |
 //! | place du curseur | [`OP_CURSOR_MOVE`], colonne et ligne, 0, 0 | état |
@@ -28,6 +29,17 @@
 //! sont rognées à l'écran, fusionnées au-delà de seize : aucune n'est une
 //! erreur. Seules ces zones sont transférées ; la réponse dit combien de
 //! pixels.
+//!
+//! **Un blob du moteur de rendu** se montre à la place de l'image de
+//! balayage ([`OP_SHOW_BLOB`]) : le moteur l'a offert
+//! (`accel::OP_BLOB_OFFER`) et a dit son numéro au compositeur. L'image
+//! offerte a la définition de l'écran, sinon [`STATUS_NO_BLOB`]. La carte la
+//! copie dans l'image du pilote, sans qu'un pixel passe par le processeur :
+//! l'écran ne change qu'à une présentation, quoi que le moteur écrive
+//! ensuite dans son blob. Les rectangles disent ce qui a changé depuis l'image montrée ;
+//! aucun : tout. Une présentation ordinaire ([`OP_PRESENT`]) ramène
+//! l'image de balayage, comme le pilote de lui-même quand le blob doit être
+//! rendu à la carte (moteur mort, session fermée).
 //!
 //! **Le curseur appartient au pilote** : une image de 64 × 64 pixels
 //! `0xAARRGGBB` que le compositeur remplit, puis forme, place, cache. Le
@@ -66,6 +78,8 @@ pub const OP_CURSOR_SET: u64 = 6;
 pub const OP_CURSOR_MOVE: u64 = 7;
 /// Demande : cacher le curseur.
 pub const OP_CURSOR_HIDE: u64 = 8;
+/// Demande : montrer un blob offert par le moteur de rendu.
+pub const OP_SHOW_BLOB: u64 = 9;
 
 /// Capacité : une image de balayage.
 pub const CAP_SCANOUT: u64 = 1;
@@ -87,6 +101,9 @@ pub const STATUS_NOT_HELD: u64 = 5;
 /// État : l'écran n'est pas à cet appelant (le moteur de rendu, à qui le
 /// pilote ne sert que l'accélération).
 pub const STATUS_DENIED: u64 = 6;
+/// État : aucune image offerte de ce numéro et de cette définition ; l'écran
+/// n'a pas changé.
+pub const STATUS_NO_BLOB: u64 = 7;
 
 /// Rectangles d'un message, au plus.
 pub const RECTS_PER_CALL: usize = 3;
@@ -105,7 +122,7 @@ const fn pack(low: u32, high: u32) -> u64 {
     u64::from_le_bytes([a, b, c, d, e, f, g, h])
 }
 
-const fn unpack(word: u64) -> (u32, u32) {
+pub(crate) const fn unpack(word: u64) -> (u32, u32) {
     let [a, b, c, d, e, f, g, h] = word.to_le_bytes();
     (
         u32::from_le_bytes([a, b, c, d]),
@@ -163,6 +180,14 @@ pub enum Action {
     /// Ajouter ces zones, présenter, puis répondre
     /// [`Server::presented`].
     Present(Rects),
+    /// Montrer cette image offerte par le moteur de rendu, changée dans ces
+    /// zones (aucune : partout), puis répondre [`Server::presented`].
+    ShowBlob {
+        /// La ressource, non nulle.
+        resource: u32,
+        /// Les zones.
+        rects: Rects,
+    },
     /// Prendre la forme de l'image du curseur, point actif `(hot_x,
     /// hot_y)` (chacun sous [`CURSOR_SIDE`]), et le montrer.
     CursorSet {
@@ -289,8 +314,8 @@ impl Server {
                     self.generation,
                 ])
             }
-            OP_DAMAGE | OP_PRESENT | OP_CURSOR_IMAGE | OP_CURSOR_SET | OP_CURSOR_MOVE
-            | OP_CURSOR_HIDE => self.held_call(call),
+            OP_DAMAGE | OP_PRESENT | OP_SHOW_BLOB | OP_CURSOR_IMAGE | OP_CURSOR_SET
+            | OP_CURSOR_MOVE | OP_CURSOR_HIDE => self.held_call(call),
             _ => refuse(STATUS_BAD_REQUEST),
         }
     }
@@ -309,14 +334,25 @@ impl Server {
             return refuse(STATUS_STALE);
         }
         let curs = self.caps & CAP_CURSOR != 0;
+        let sound = |rects: &Rects| {
+            rects
+                .iter()
+                .flatten()
+                .all(|rect| rect.x0 < rect.x1 && rect.y0 < rect.y1)
+        };
         match op {
+            OP_SHOW_BLOB => {
+                let rects = [unpack_rect(b), unpack_rect(c), None];
+                match u32::try_from(a) {
+                    Ok(resource) if resource != 0 && sound(&rects) => {
+                        Action::ShowBlob { resource, rects }
+                    }
+                    _ => refuse(STATUS_BAD_REQUEST),
+                }
+            }
             OP_DAMAGE | OP_PRESENT => {
                 let rects = [unpack_rect(a), unpack_rect(b), unpack_rect(c)];
-                let sound = rects
-                    .iter()
-                    .flatten()
-                    .all(|rect| rect.x0 < rect.x1 && rect.y0 < rect.y1);
-                if !sound {
+                if !sound(&rects) {
                     return refuse(STATUS_BAD_REQUEST);
                 }
                 if op == OP_DAMAGE {
@@ -588,6 +624,35 @@ pub fn present<L: Link>(link: &mut L, rects: &[RawRect]) -> Result<Presented, Er
         rects: 0,
         pixels: 0,
     })
+}
+
+/// Montre l'image offerte `resource`, changée dans `rects` depuis la
+/// dernière image montrée (aucun : partout). Un message porte deux zones :
+/// au-delà, la seconde englobe toutes les suivantes.
+///
+/// # Errors
+///
+/// [`Error`] ; [`Error::Refused`] avec [`STATUS_NO_BLOB`] : l'offre n'est
+/// plus, présenter l'image de balayage.
+pub fn show_blob<L: Link>(
+    link: &mut L,
+    resource: u32,
+    rects: &[RawRect],
+) -> Result<Presented, Error<L::Error>> {
+    let mut zones = rects.iter().filter(|rect| pack_rect(**rect) != 0);
+    let first = zones.next().map_or(0, |rect| pack_rect(*rect));
+    let rest = zones.copied().reduce(|all, rect| RawRect {
+        x0: all.x0.min(rect.x0),
+        y0: all.y0.min(rect.y0),
+        x1: all.x1.max(rect.x1),
+        y1: all.y1.max(rect.y1),
+    });
+    let rest = rest.map_or(0, pack_rect);
+    let reply = plain(link, [OP_SHOW_BLOB, u64::from(resource), first, rest])?;
+    match reply {
+        [_, rects, pixels, 0] => Ok(Presented { rects, pixels }),
+        _ => Err(Error::Malformed),
+    }
 }
 
 fn done<E>(reply: Words) -> Result<(), Error<E>> {

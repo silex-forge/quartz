@@ -34,6 +34,7 @@
 //! | bonjour | [`OP_HELLO`], 0, 0, 0, et **une poignée** : le témoin de vie | état, octets du capset, octets de la fenêtre, 0, et **le capset** en octets joints |
 //! | créer un blob | [`OP_BLOB_CREATE`], octets, identifiant, drapeaux | état, ressource, octets, mode de cache, et **une poignée** |
 //! | détruire un blob | [`OP_BLOB_DESTROY`], ressource, 0, 0 | état |
+//! | offrir un blob à l'écran | [`OP_BLOB_OFFER`], ressource, largeur et hauteur, octets par ligne | état, **aussitôt** |
 //! | soumettre | [`OP_SUBMIT`], 0, 0, 0, et les octets joints | état |
 //! | l'issue | [`OP_RESULT`], 0, 0, 0 | [`STATUS_PENDING`] tant que la carte n'a pas fini |
 //!
@@ -81,20 +82,27 @@
 //!
 //! C'est le pilote qui range les blobs dans la fenêtre ([`Server`]) : l'un
 //! après l'autre, jamais de recouvrement, au plus [`Limits::blobs`] blobs
-//! et [`Limits::bytes`] octets en vie. **Une plage n'est pas reprise
-//! pendant la session** : le client peut garder la projection d'un blob
-//! détruit (le noyau ne sait pas la lui retirer), et elle ne doit jamais
-//! donner sur un autre blob. La plage d'une création dont la poignée
-//! n'est jamais partie, elle, resservira. Une session ne range donc, en
-//! tout, que la taille de la fenêtre ; au-delà, [`STATUS_WINDOW`] tant
-//! qu'un blob vit. Tout détruit, la fenêtre épuisée repart du début, comme
-//! à un « bonjour » : une projection gardée d'un blob détruit donne alors
-//! sur un nouveau blob **du même client**, le seul qu'il y ait. Les numéros de
+//! et [`Limits::bytes`] octets en vie. **La plage d'un blob détruit ne
+//! ressert que quand la suite de la fenêtre est trop courte** : le client
+//! peut garder la projection d'un blob détruit (le noyau ne sait pas la lui
+//! retirer). Fenêtre rangée en entier, le premier trou entre les blobs
+//! vivants resservira ; une projection gardée donne alors sur un nouveau
+//! blob **du même client**, le seul qu'il y ait, comme après un nouveau
+//! « bonjour ». Aucun trou assez grand : [`STATUS_WINDOW`]. Les numéros de
 //! ressource partent de [`RESOURCE_FIRST`] (au-dessus de ceux du 2D) et ne
 //! sont jamais repris.
 //!
-//! Le balayage d'un blob, la présentation et les barrières ne sont pas
-//! encore du protocole.
+//! # Montrer un blob
+//!
+//! Le moteur de rendu n'a pas l'écran : il **offre** un blob (une image
+//! `0xFFRRGGBB` qui commence au premier octet), et c'est le détenteur de
+//! l'écran qui demande au pilote de le montrer (`gpu::OP_SHOW_BLOB`), par
+//! le numéro que le moteur lui a dit. Une offre ne change rien à l'écran.
+//! Elle ne se change pas, et finit avec son blob ou sa session
+//! ([`Server::offered`]) ; l'écran revient alors à l'image de son
+//! détenteur. Le blob n'est jamais balayé lui-même : à chaque présentation,
+//! la carte en copie l'image dans celle du pilote, et ce que le moteur y
+//! écrit ensuite ne se voit pas avant la présentation suivante.
 
 use crate::{Call, Words};
 
@@ -110,6 +118,8 @@ pub const OP_BLOB_DESTROY: u64 = 3;
 pub const OP_SUBMIT: u64 = 4;
 /// Chercher l'issue de la demande en cours.
 pub const OP_RESULT: u64 = 5;
+/// Offrir un blob au détenteur de l'écran.
+pub const OP_BLOB_OFFER: u64 = 6;
 
 /// Fait.
 pub const STATUS_OK: u64 = 0;
@@ -128,8 +138,8 @@ pub const STATUS_DEVICE: u64 = 5;
 /// [`OP_RESULT`].
 pub const STATUS_PENDING: u64 = 6;
 
-/// La fenêtre a été rangée en entier et un blob vit encore : tout détruire,
-/// ou redire bonjour. Détruire un seul blob n'y change rien.
+/// Plus de place d'un seul tenant dans la fenêtre : détruire des blobs, ou
+/// redire bonjour.
 pub const STATUS_WINDOW: u64 = 7;
 
 /// Drapeau d'un blob : le client le projette. Le seul servi.
@@ -386,6 +396,39 @@ enum State {
     Live,
 }
 
+/// Une image offerte au détenteur de l'écran, au début d'un blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Offer {
+    /// La ressource du blob.
+    pub resource: u32,
+    /// Largeur, en pixels.
+    pub width: u32,
+    /// Hauteur, en pixels.
+    pub height: u32,
+    /// Octets d'une ligne à la suivante.
+    pub stride: u32,
+}
+
+impl Offer {
+    /// L'image que disent ces mots, si elle tient dans `bytes` octets.
+    fn read(blob: &Blob, size: u64, stride: u64) -> Option<Self> {
+        let (width, height) = crate::gpu::unpack(size);
+        let stride = u32::try_from(stride).ok()?;
+        let side = 1..=crate::gpu::MAX_DIM;
+        let sound = side.contains(&width)
+            && side.contains(&height)
+            && stride.is_multiple_of(4)
+            && width.checked_mul(4)? <= stride
+            && u64::from(stride).checked_mul(u64::from(height))? <= blob.bytes;
+        sound.then_some(Self {
+            resource: blob.resource,
+            width,
+            height,
+            stride,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Blob {
     resource: u32,
@@ -395,6 +438,22 @@ struct Blob {
     state: State,
     /// Sa poignée est partie chez le client.
     given: bool,
+    /// Où en était la suite de la fenêtre avant lui.
+    before: u64,
+    /// L'image qu'il porte, offerte au détenteur de l'écran.
+    offer: Option<Offer>,
+}
+
+impl Blob {
+    /// Chez le client, sous ce numéro ?
+    fn is(&self, resource: u64) -> bool {
+        self.state == State::Live && u64::from(self.resource) == resource
+    }
+
+    /// Le premier octet après sa plage.
+    const fn end(&self) -> u64 {
+        self.offset.saturating_add(self.bytes)
+    }
 }
 
 /// Ce que le pilote est en train de faire avec la carte.
@@ -464,7 +523,8 @@ pub struct Server {
     request: Option<Request>,
     outcome: Option<Outcome>,
     blobs: [Option<Blob>; MAX_BLOBS],
-    /// Où ranger le prochain blob : jamais en arrière pendant la session.
+    /// Où ranger le prochain blob : jamais en arrière tant que la suite de
+    /// la fenêtre suffit.
     bump: u64,
     next: u32,
     refusals: u32,
@@ -559,6 +619,54 @@ impl Server {
             .map(|blob| (blob.resource, blob.offset, blob.bytes))
     }
 
+    /// L'image offerte de cette ressource : son blob est chez le client,
+    /// dans une session ouverte.
+    #[must_use]
+    pub fn offered(&self, resource: u32) -> Option<Offer> {
+        self.blobs
+            .iter()
+            .flatten()
+            .filter(|blob| self.open && blob.state == State::Live)
+            .filter_map(|blob| blob.offer)
+            .find(|offer| offer.resource == resource)
+    }
+
+    /// Le client offre une image d'un de ses blobs.
+    fn offer(&mut self, resource: u64, size: u64, stride: u64) -> u64 {
+        let found = self
+            .blobs
+            .iter_mut()
+            .flatten()
+            .find(|blob| blob.is(resource));
+        let Some(blob) = found else {
+            return STATUS_NONE;
+        };
+        match Offer::read(blob, size, stride) {
+            // L'hôte ne sait pas changer l'image que porte un blob.
+            Some(offer) if blob.offer.is_none_or(|before| before == offer) => {
+                blob.offer = Some(offer);
+                STATUS_OK
+            }
+            _ => STATUS_BAD_REQUEST,
+        }
+    }
+
+    /// Le premier trou de `bytes` octets entre les blobs vivants.
+    fn gap(&self, bytes: u64) -> Option<u64> {
+        let ends = self.blobs.iter().flatten().map(Blob::end);
+        ends.chain([0])
+            .filter(|start| {
+                let end = start.saturating_add(bytes);
+                end <= self.window
+                    && self
+                        .blobs
+                        .iter()
+                        .flatten()
+                        .all(|blob| end <= blob.offset || blob.end() <= *start)
+            })
+            .min()
+    }
+
     fn create(&mut self, bytes: u64, blob: u64) -> Action {
         let refuse = |refusal| Action::Reply(status(refusal));
         let held = self.blobs.iter().flatten();
@@ -571,16 +679,17 @@ impl Server {
         let (true, Some(slot), Some(next)) = (within, free, self.next.checked_add(1)) else {
             return refuse(STATUS_BUSY);
         };
-        // Après le dernier blob rangé, jamais dans la plage d'un ancien ;
-        // au début quand il n'y a plus la place et que plus rien ne vit.
-        let fits = |start: u64| {
-            start
-                .checked_add(bytes)
-                .filter(|end| *end <= self.window)
-                .map(|end| (start, end))
-        };
-        let place = fits(self.bump).or_else(|| fits(0).filter(|_| empty));
-        let Some((offset, end)) = place else {
+        // Après le dernier blob rangé ; quand il n'y a plus la place, dans
+        // un trou entre les vivants, et la suite reste où elle est. Plus
+        // rien ne vit : tout repart du début.
+        let next_end = self.bump.saturating_add(bytes);
+        let (offset, end) = if next_end <= self.window {
+            (self.bump, next_end)
+        } else if let Some(start) = self.gap(bytes) {
+            // Un trou peut déborder sur la suite : elle recule d'autant.
+            let end = start.saturating_add(bytes);
+            (start, if empty { end } else { end.max(self.bump) })
+        } else {
             return refuse(STATUS_WINDOW);
         };
         let resource = self.next;
@@ -593,6 +702,8 @@ impl Server {
                 bytes,
                 state: State::Making,
                 given: false,
+                before: self.bump,
+                offer: None,
             });
         }
         self.bump = end;
@@ -648,7 +759,9 @@ impl Server {
         // La forme d'abord : une demande qui n'est pas du protocole.
         let sound = match (call.words, call.bytes, call.handles) {
             ([OP_HELLO, 0, 0, 0], 0, 1)
-            | ([OP_BLOB_DESTROY, _, 0, 0] | [OP_RESULT, 0, 0, 0], 0, 0) => true,
+            | ([OP_BLOB_DESTROY, _, 0, 0] | [OP_BLOB_OFFER, ..] | [OP_RESULT, 0, 0, 0], 0, 0) => {
+                true
+            }
             ([OP_BLOB_CREATE, bytes, _, flags], 0, 0) => {
                 flags == FLAG_MAPPABLE
                     && bytes != 0
@@ -697,12 +810,12 @@ impl Server {
         }
         match call.words {
             [OP_BLOB_CREATE, bytes, blob, _] => self.create(bytes, blob),
+            [OP_BLOB_OFFER, resource, size, stride] => refuse(self.offer(resource, size, stride)),
             [OP_BLOB_DESTROY, resource, ..] => {
-                let found = self.blobs.iter().position(|blob| {
-                    blob.is_some_and(|blob| {
-                        blob.state == State::Live && u64::from(blob.resource) == resource
-                    })
-                });
+                let found = self
+                    .blobs
+                    .iter()
+                    .position(|blob| blob.is_some_and(|blob| blob.is(resource)));
                 match found {
                     Some(slot) => {
                         self.leave(slot);
@@ -866,13 +979,13 @@ impl Server {
 
     fn free(&mut self, slot: usize) {
         let freed = self.blobs.get_mut(slot).and_then(Option::take);
-        // Que le client n'a jamais eu : sa plage ressert. C'est toujours le
-        // dernier rangé : une création ne commence pas avant que la
-        // précédente soit confiée ou défaite.
+        // Que le client n'a jamais eu : sa plage ressert aussitôt. C'est
+        // toujours le dernier rangé : une création ne commence pas avant que
+        // la précédente soit confiée ou défaite.
         if let Some(blob) = freed
             && !blob.given
         {
-            self.bump = blob.offset;
+            self.bump = blob.before;
         }
     }
 

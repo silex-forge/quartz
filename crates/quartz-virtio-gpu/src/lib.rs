@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 pub mod accel;
+pub mod blit;
 pub mod command;
 pub mod control;
 pub mod display;

@@ -82,13 +82,14 @@ use quartz_rt::{
 use quartz_virtio::RingMemory;
 use quartz_virtio::features::EVENT_IDX;
 use quartz_virtio::transport::{NO_VECTOR, Registers, Transport};
+use quartz_virtio_gpu::blit::{CAPSET_VIRGL2, COPIES_BYTES, TYPED_BYTES, typed};
 use quartz_virtio_gpu::command::{self, Command, ENTRY_BYTES, Reply};
 use quartz_virtio_gpu::control::{Control, Cursor, Finished};
 use quartz_virtio_gpu::display::{CONFIG_BYTES, Config, EVENTS_CLEAR, Mode};
 use quartz_virtio_gpu::flip::{FLIP_COMMANDS, Flip};
 use quartz_virtio_gpu::scanout::{CURSOR_SIDE, Runs};
 use quartz_virtio_gpu::{FEATURE_EDID, accel};
-use quartz_wire::accel::{self as wire_accel, Silence};
+use quartz_wire::accel::{self as wire_accel, Offer, Silence};
 use quartz_wire::gpu::{self, Action, CAP_CURSOR, CAP_SCANOUT, Server};
 use quartz_wire::registry::{self, Claim, Granted, Interrupt, VirtioLayout, What};
 use quartz_wire::{Call, Words};
@@ -113,8 +114,15 @@ const ENTRIES_PAGES: u64 = 32;
 /// La page des octets d'une soumission : à l'accélération seule (la zone
 /// des listes sert aux lots du 2D pendant qu'une soumission est en vol).
 const SUBMIT_PAGE: u64 = ENTRIES_PAGE + ENTRIES_PAGES;
+/// La page des octets que le pilote soumet lui-même, à son contexte de
+/// copie, dans un lot de l'écran.
+const COPY_PAGE: u64 = SUBMIT_PAGE + 1;
+const _: () = assert!(COPIES_BYTES as u64 <= PAGE && TYPED_BYTES as u64 <= PAGE);
+/// Octets de la commande qui type un blob, en `u32`.
+const TYPED_BYTES_U32: u32 = 44;
+const _: () = assert!(TYPED_BYTES_U32 as usize == TYPED_BYTES);
 /// Pages de l'arène DMA demandées.
-const PAGES: u64 = SUBMIT_PAGE + 1;
+const PAGES: u64 = COPY_PAGE + 1;
 /// Entrées d'une liste de pages, au plus.
 const MAX_ENTRIES: u64 = ENTRIES_PAGES * PAGE / ENTRY_BYTES as u64;
 /// Octets d'une entrée, en `u32`.
@@ -122,6 +130,10 @@ const ENTRY_BYTES_U32: u32 = 16;
 const _: () = assert!(ENTRY_BYTES_U32 as usize == ENTRY_BYTES);
 /// Le contexte de rendu du client de l'accélération : un seul.
 const CONTEXT: u32 = 1;
+/// Le contexte de copie du pilote : lui seul y soumet.
+const COPY_CONTEXT: u32 = 2;
+/// Blobs du moteur de rendu donnés au contexte de copie, au plus.
+const COPIED: usize = 4;
 /// Sa ligne de temps du processeur : une barrière y passe quand le fil du
 /// contexte a exécuté ce qui la précède.
 const CONTEXT_TIMELINE: u8 = 0;
@@ -533,6 +545,9 @@ struct Card {
     /// La page des octets d'une soumission, et son adresse pour la carte.
     submit: Dma,
     submit_address: u64,
+    /// La page des octets soumis au contexte de copie.
+    copy: Dma,
+    copy_address: u64,
     /// Vrai tant qu'une commande accélérée est dans la file : une seule à
     /// la fois, que les lots du 2D n'attendent pas.
     flying: bool,
@@ -802,6 +817,12 @@ impl Card {
         result
     }
 
+    /// Écrit les octets que soumettra le prochain lot (un seul par lot, et
+    /// un lot est fini quand il répond).
+    fn load(&mut self, payload: &[u8]) -> Result<(), Fault> {
+        self.copy.store(0, payload).map_err(|_| Fault::Broken)
+    }
+
     fn batch(&mut self, commands: &[Command], fenced: bool) -> Result<Option<Reply>, Fault> {
         let mut info = None;
         let last = commands.len().saturating_sub(1);
@@ -815,6 +836,9 @@ impl Card {
                     self.entries_address,
                     entries.saturating_mul(ENTRY_BYTES_U32),
                 )),
+                Command::Accel(accel::Command::Submit { bytes, .. }) => {
+                    Some((self.copy_address, *bytes))
+                }
                 _ => None,
             };
             loop {
@@ -1192,6 +1216,8 @@ fn bring_up(link: &mut ScreenLink<'_>, endpoint: u64) -> Option<(Card, u16, bool
         capset: [0; accel::MAX_CAPSET_BYTES as usize],
         submit: Dma::new(memory, SUBMIT_PAGE, 1),
         submit_address: area(SUBMIT_PAGE),
+        copy: Dma::new(memory, COPY_PAGE, 1),
+        copy_address: area(COPY_PAGE),
         flying: false,
         deadline: 0,
         overran: false,
@@ -1217,10 +1243,24 @@ fn bring_up(link: &mut ScreenLink<'_>, endpoint: u64) -> Option<(Card, u16, bool
     Some((card, address, features.bits() & FEATURE_EDID != 0))
 }
 
+/// Le contexte de copie du pilote.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Copier {
+    /// Pas encore demandé, ou fermé avec l'image de balayage.
+    Closed,
+    /// L'hôte n'en veut pas : plus demandé.
+    Refused,
+    /// Ouvert, avec les deux ressources de l'image et ces blobs.
+    Open([Option<u32>; COPIED]),
+}
+
 /// Le pilote en service : la carte, l'image montrée, le curseur.
 struct Driver {
     card: Card,
     image: Option<Image>,
+    /// Le blob du moteur de rendu dont l'image est à l'écran.
+    blob: Option<u32>,
+    copier: Copier,
     cursor: Option<Pinned>,
     /// Place du curseur, ramenée dans l'écran ; vrai s'il est montré.
     pointer: (u32, u32),
@@ -1241,7 +1281,9 @@ impl Driver {
     /// Montre une image de définition `mode`, à la place de l'ancienne.
     fn replace(&mut self, buffer: &mut Buffer, mode: Mode) -> Result<(), Fault> {
         if let Some(old) = self.image.take() {
+            self.close_copier()?;
             self.card.drop_image(old)?;
+            self.blob = None;
         }
         let image = self.card.show(buffer, mode)?;
         self.damage = image.flip.damage();
@@ -1269,7 +1311,151 @@ impl Driver {
         }
     }
 
-    /// Présente les zones abîmées : rend rectangles et pixels transférés.
+    /// Une étape du contexte de copie ; vrai si la carte l'a faite.
+    fn copier_step(&mut self, commands: &[Command]) -> Result<bool, Fault> {
+        match self.card.run(commands, true) {
+            Ok(_) => Ok(true),
+            Err(Fault::Refused) => Ok(false),
+            Err(Fault::Broken) => Err(Fault::Broken),
+        }
+    }
+
+    /// Ouvre au besoin le contexte de copie et lui donne ce blob ; faux si
+    /// l'hôte refuse.
+    fn admit(&mut self, offer: Offer) -> Result<bool, Fault> {
+        let attach = |resource| {
+            Command::Accel(accel::Command::ContextAttach {
+                context: COPY_CONTEXT,
+                resource,
+            })
+        };
+        if self.copier == Copier::Closed {
+            let open = self.copier_step(&[
+                Command::Accel(accel::Command::ContextCreate {
+                    context: COPY_CONTEXT,
+                    capset: CAPSET_VIRGL2,
+                }),
+                attach(SCANOUT_ID),
+                attach(BACK_ID),
+            ])?;
+            self.copier = if open {
+                Copier::Open([None; COPIED])
+            } else {
+                say(b"gpu: no copy context, images of the renderer not shown\n");
+                Copier::Refused
+            };
+        }
+        let Copier::Open(mut blobs) = self.copier else {
+            return Ok(false);
+        };
+        if blobs.contains(&Some(offer.resource)) {
+            return Ok(true);
+        }
+        let Some(free) = blobs.iter_mut().find(|slot| slot.is_none()) else {
+            return Ok(false);
+        };
+        *free = Some(offer.resource);
+        let size = (offer.width, offer.height);
+        self.card.load(&typed(offer.resource, size, offer.stride))?;
+        // Donné même si la suite est refusée : il sera repris.
+        self.copier = Copier::Open(blobs);
+        self.copier_step(&[
+            attach(offer.resource),
+            Command::Accel(accel::Command::Submit {
+                context: COPY_CONTEXT,
+                bytes: TYPED_BYTES_U32,
+            }),
+        ])
+    }
+
+    /// Reprend au contexte de copie les blobs dont l'offre a fini ; si
+    /// l'écran portait l'image de l'un d'eux, l'image de son détenteur
+    /// revient.
+    fn dismiss(&mut self, offered: impl Fn(u32) -> bool) -> Result<(), Fault> {
+        if self.blob.is_some_and(|shown| !offered(shown)) {
+            self.blob = None;
+            if let Some(damage) = self.damage.as_mut() {
+                damage.add_all();
+            }
+            self.present()?;
+            say(b"gpu: renderer image ended, scanout image back\n");
+        }
+        let Copier::Open(mut blobs) = self.copier else {
+            return Ok(());
+        };
+        for slot in &mut blobs {
+            if let Some(resource) = *slot
+                && !offered(resource)
+            {
+                *slot = None;
+                self.copier = Copier::Closed;
+                // Refusé, l'hôte le reprend avec la ressource elle-même.
+                self.copier_step(&[Command::Accel(accel::Command::ContextDetach {
+                    context: COPY_CONTEXT,
+                    resource,
+                })])?;
+            }
+        }
+        self.copier = Copier::Open(blobs);
+        Ok(())
+    }
+
+    /// Ferme le contexte de copie, avant que l'image de balayage change.
+    fn close_copier(&mut self) -> Result<(), Fault> {
+        if matches!(self.copier, Copier::Open(_)) {
+            self.copier = Copier::Closed;
+            self.copier_step(&[Command::Accel(accel::Command::ContextDestroy {
+                context: COPY_CONTEXT,
+            })])?;
+        }
+        Ok(())
+    }
+
+    /// Présente l'image offerte par le moteur de rendu : la carte en copie
+    /// les zones dites (aucune : tout) dans l'image cachée, puis la montre.
+    /// Aucun pixel ne passe par le processeur, et le blob n'est pas
+    /// balayé : ce que le moteur y écrit ensuite ne se voit pas. Rend les
+    /// zones et leurs pixels.
+    fn show_blob(&mut self, offer: Offer, rects: &gpu::Rects) -> Result<(u64, u64), Fault> {
+        if !self.admit(offer)? {
+            return Err(Fault::Refused);
+        }
+        let Some(image) = self.image.as_mut() else {
+            return Err(Fault::Refused);
+        };
+        let mut zones = image.flip.damage().ok_or(Fault::Refused)?;
+        for rect in rects.iter().flatten() {
+            zones.add(*rect);
+        }
+        if rects.iter().all(Option::is_none) {
+            zones.add_all();
+        }
+        let mut commands = [Command::GetDisplayInfo; FLIP_COMMANDS];
+        let mut payload = [0; COPIES_BYTES];
+        let (count, len) = image.flip.present_blob(
+            &zones,
+            (offer.resource, COPY_CONTEXT),
+            SCANOUT,
+            &mut commands,
+            &mut payload,
+        );
+        if count > 0 {
+            let done = self
+                .card
+                .load(payload.get(..len).unwrap_or(&[]))
+                .and_then(|()| self.card.run(commands.get(..count).unwrap_or(&[]), true));
+            if let Err(fault) = done {
+                image.flip.forget();
+                return Err(fault);
+            }
+        }
+        if self.blob.is_none() {
+            say(b"gpu: image of the renderer shown, copied by the card alone\n");
+        }
+        self.blob = Some(offer.resource);
+        Ok((zones.rects().len() as u64, zones.pixels()))
+    }
+
     /// Présente les zones abîmées dans l'image cachée, puis la montre ;
     /// rend les zones présentées et leurs pixels (celles du client, sans
     /// le retard de l'image cachée).
@@ -1286,6 +1472,9 @@ impl Driver {
         {
             image.flip.forget();
             return Err(fault);
+        }
+        if count > 0 {
+            self.blob = None;
         }
         Ok((zones.rects().len() as u64, zones.pixels()))
     }
@@ -1438,6 +1627,7 @@ fn serve(
     driver: &mut Driver,
     buffer: &mut Buffer,
     call: &Call,
+    offered: impl Fn(u32) -> Option<Offer>,
 ) -> Result<Words, Fault> {
     let refused = |fault| match fault {
         Fault::Refused => Ok(gpu::status(gpu::STATUS_DEVICE)),
@@ -1468,6 +1658,16 @@ fn serve(
             match driver.present() {
                 Ok((count, pixels)) => Ok(Server::presented(count, pixels)),
                 Err(fault) => refused(fault),
+            }
+        }
+        Action::ShowBlob { resource, rects } => {
+            let fits = |offer: &Offer| Some((offer.width, offer.height)) == driver.mode();
+            match offered(resource).filter(fits) {
+                Some(offer) => match driver.show_blob(offer, &rects) {
+                    Ok((count, pixels)) => Ok(Server::presented(count, pixels)),
+                    Err(fault) => refused(fault),
+                },
+                None => Ok(gpu::status(gpu::STATUS_NO_BLOB)),
             }
         }
         Action::CursorSet { hot_x, hot_y } => match driver.cursor_set(hot_x, hot_y) {
@@ -1545,11 +1745,16 @@ impl Accel {
     /// Fait avancer la session sans jamais attendre la carte : reprend la
     /// réponse de la commande en vol si elle est là, constate son délai
     /// passé, envoie la suivante.
-    fn pump(&mut self, card: &mut Card, now: u64) -> Result<(), Fault> {
+    fn pump(&mut self, driver: &mut Driver, now: u64) -> Result<(), Fault> {
         if now < self.opens {
             return Ok(());
         }
         loop {
+            // L'image d'un moteur quitte l'écran dès que son offre finit :
+            // avant que la carte reprenne le blob, et sans attendre une
+            // session dont une commande reste sans réponse.
+            driver.dismiss(|resource| self.server.offered(resource).is_some())?;
+            let card = &mut driver.card;
             card.poll()?;
             #[cfg(feature = "essai-lent")]
             if let Some((command, payload, at)) = card.held
@@ -1835,6 +2040,8 @@ fn start(buffer: &mut Buffer, manager: u64, endpoint: u64) -> Option<Driver> {
     let mut driver = Driver {
         card,
         image: None,
+        blob: None,
+        copier: Copier::Closed,
         cursor: None,
         pointer: (0, 0),
         shown: false,
@@ -1975,7 +2182,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         let now = clock_now(0).unwrap_or(0);
         accel.sweep(now);
         if let Some(driver) = driver.as_mut()
-            && accel.pump(&mut driver.card, now).is_err()
+            && accel.pump(driver, now).is_err()
         {
             fail(b"card broken", EXIT_CARD);
         }
@@ -2049,7 +2256,9 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         #[cfg(feature = "essai-mort")]
         death.check(&call);
         let words = match driver.as_mut() {
-            Some(driver) => match serve(&mut server, driver, &mut buffer, &call) {
+            Some(driver) => match serve(&mut server, driver, &mut buffer, &call, |resource| {
+                accel.server.offered(resource)
+            }) {
                 Ok(words) => words,
                 Err(_) => {
                     let _ = reply(

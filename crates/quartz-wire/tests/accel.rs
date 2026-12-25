@@ -16,10 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use quartz_essai::campaign;
 use quartz_wire::accel::{
     Action, Answer, CAPSET_VENUS, FLAG_MAPPABLE, LABEL, Limits, MAX_BLOBS, MAX_CAPSET_BYTES,
-    MAX_SUBMIT_BYTES, OP_BLOB_CREATE, OP_BLOB_DESTROY, OP_HELLO, OP_RESULT, OP_SUBMIT,
-    RESOURCE_FIRST, Route, STATUS_BAD_REQUEST, STATUS_BUSY, STATUS_DENIED, STATUS_DEVICE,
-    STATUS_NONE, STATUS_OK, STATUS_PENDING, STATUS_WINDOW, Server, Silence, Step, opening, route,
-    silence, sole_renderer, status,
+    MAX_SUBMIT_BYTES, OP_BLOB_CREATE, OP_BLOB_DESTROY, OP_BLOB_OFFER, OP_HELLO, OP_RESULT,
+    OP_SUBMIT, Offer, RESOURCE_FIRST, Route, STATUS_BAD_REQUEST, STATUS_BUSY, STATUS_DENIED,
+    STATUS_DEVICE, STATUS_NONE, STATUS_OK, STATUS_PENDING, STATUS_WINDOW, Server, Silence, Step,
+    opening, route, silence, sole_renderer, status,
 };
 use quartz_wire::{Call, Words};
 
@@ -76,12 +76,15 @@ struct Card {
     /// Les commandes à refuser : chacune une fois.
     refuse: Vec<fn(&Step) -> bool>,
     submitted: Vec<u16>,
+    /// Octets de la fenêtre.
+    window: u64,
 }
 
 impl Card {
     fn venus() -> Self {
         Self {
             venus: Some((1, 160)),
+            window: WINDOW,
             ..Self::default()
         }
     }
@@ -143,16 +146,19 @@ impl Card {
                 assert!(self.attached.contains(&resource));
                 let bytes = self.sizes[&resource];
                 assert!(offset.is_multiple_of(PAGE));
-                // Une plage confiée ne revient que si tout est détruit.
+                // Une plage confiée ne ressert que si la suite de la fenêtre
+                // est trop courte, ou si plus rien ne vit.
                 assert!(
-                    offset >= self.high || (offset == 0 && self.mapped.is_empty()),
-                    "plage reprise pendant la session : {offset} sous {}",
+                    offset >= self.high
+                        || self.high + bytes > self.window
+                        || (offset == 0 && self.mapped.is_empty()),
+                    "plage reprise trop tôt : {offset} sous {}",
                     self.high
                 );
                 for (other, size) in self.mapped.values() {
                     assert!(offset + bytes <= *other || other + size <= offset);
                 }
-                if offset == 0 {
+                if self.mapped.is_empty() {
                     self.high = 0;
                 }
                 assert!(self.mapped.insert(resource, (offset, bytes)).is_none());
@@ -506,7 +512,10 @@ fn a_request_that_is_not_of_the_protocol_is_refused() {
         shaped([OP_SUBMIT, 1, 0, 0], 8, 0),
         shaped([OP_SUBMIT, 0, 0, 1], 8, 0),
         shaped([0, 0, 0, 0], 0, 0),
-        shaped([6, 0, 0, 0], 0, 0),
+        shaped([7, 0, 0, 0], 0, 0),
+        // Une offre avec des octets, ou une poignée.
+        shaped([OP_BLOB_OFFER, 0x100, pack(8, 8), 32], 4, 0),
+        shaped([OP_BLOB_OFFER, 0x100, pack(8, 8), 32], 0, 1),
     ];
     for call in bad {
         assert_eq!(
@@ -644,14 +653,15 @@ fn a_session_holds_no_more_than_its_budget_and_ranges_no_more_than_the_window() 
         ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]),
         refused(STATUS_BUSY)
     );
-    // La fenêtre entière a été rangée une fois et un blob vit encore :
-    // plus de place, et c'est dit autrement qu'un budget épuisé.
+    // La fenêtre entière a été rangée une fois et un blob vit encore : les
+    // trous entre les vivants resservent.
     let small = Limits {
         blobs: 64,
         bytes: 64 << 20,
     };
     let mut server = Server::new(Some(CLIENT), 4 * PAGE, 3, small);
     let mut card = Card::venus();
+    card.window = 4 * PAGE;
     card.pump(&mut server);
     assert_eq!(ask(&mut server, HELLO), Action::Hello);
     card.pump(&mut server);
@@ -665,10 +675,25 @@ fn a_session_holds_no_more_than_its_budget_and_ranges_no_more_than_the_window() 
     destroy(&mut server, &mut card, a);
     let (last, at) = blob(&mut server, &mut card, PAGE);
     assert_eq!(at, 3 * PAGE);
+    let (low, at_low) = blob(&mut server, &mut card, PAGE);
+    let (middle, at_middle) = blob(&mut server, &mut card, PAGE);
+    assert_eq!((at_low, at_middle), (0, PAGE));
+    destroy(&mut server, &mut card, low);
+    // Deux pages libres, mais pas d'un seul tenant : plus de place, et
+    // c'est dit autrement qu'un budget épuisé.
     assert_eq!(
-        ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]),
+        ask(&mut server, [OP_BLOB_CREATE, 2 * PAGE, 0, FLAG_MAPPABLE]),
         refused(STATUS_WINDOW)
     );
+    // Un trou de la bonne taille, au bord du suivant.
+    let (third, at_third) = blob(&mut server, &mut card, PAGE);
+    assert_eq!(at_third, 0);
+    // Un trou qui finit avec la fenêtre.
+    destroy(&mut server, &mut card, last);
+    let (last, at) = blob(&mut server, &mut card, 2 * PAGE);
+    assert_eq!(at, 2 * PAGE);
+    destroy(&mut server, &mut card, middle);
+    destroy(&mut server, &mut card, third);
     // Le budget d'abord : il se libère, lui, en détruisant.
     assert_eq!(
         ask(&mut server, [OP_BLOB_CREATE, 4 * PAGE, 0, FLAG_MAPPABLE]),
@@ -1177,6 +1202,7 @@ fn a_hostile_client_and_a_slow_card_never_break_the_window() {
         };
         let mut server = Server::new(Some(CLIENT), window, 2, limits);
         let mut card = Card::venus();
+        card.window = window;
         // La commande partie, que la carte n'a pas encore vue.
         let mut flying: Option<Step> = None;
         let mut seen: Vec<u64> = Vec::new();
@@ -1232,8 +1258,16 @@ fn a_hostile_client_and_a_slow_card_never_break_the_window() {
                         4 * rng.below(70) as u16,
                     ));
                 }
+                13 if rng.below(2) == 0 && !seen.is_empty() => {
+                    let resource = seen[rng.below(seen.len() as u64) as usize];
+                    let (width, height) = (rng.below(70) as u32, rng.below(300) as u32);
+                    let words = [OP_BLOB_OFFER, resource, pack(width, height), 256];
+                    if ask(&mut server, words) == refused(STATUS_OK) {
+                        assert!(server.offered(resource as u32).is_some());
+                    }
+                }
                 13 => {
-                    let words = [rng.below(7), rng.next_u64(), rng.below(3), rng.below(3)];
+                    let words = [rng.below(8), rng.next_u64(), rng.below(3), rng.below(3)];
                     server.decide(&call(CLIENT, words, rng.below(3) as u16));
                 }
                 14 => match rng.below(4) {
@@ -1266,6 +1300,15 @@ fn a_hostile_client_and_a_slow_card_never_break_the_window() {
             for (resource, offset, bytes) in &live {
                 assert_eq!(card.mapped.get(resource), Some(&(*offset, *bytes)));
             }
+            // Une offre porte toujours sur un blob que le client tient, et
+            // l'image tient dedans.
+            for resource in &seen {
+                if let Some(offer) = server.offered(*resource as u32) {
+                    let (_, _, bytes) = live.iter().find(|(r, ..)| r == &offer.resource).unwrap();
+                    assert!(u64::from(offer.stride) * u64::from(offer.height) <= *bytes);
+                    assert!(offer.width != 0 && offer.width * 4 <= offer.stride);
+                }
+            }
             let held: u64 = card.mapped.values().map(|(_, bytes)| bytes).sum();
             assert!(held <= limits.bytes.min(window));
             assert!(card.mapped.len() <= limits.blobs);
@@ -1292,4 +1335,105 @@ fn a_hostile_client_and_a_slow_card_never_break_the_window() {
             assert!(!server.held());
         }
     });
+}
+
+const fn pack(low: u32, high: u32) -> u64 {
+    low as u64 | (high as u64) << 32
+}
+
+#[test]
+fn a_blob_is_offered_to_the_screen_only_if_the_image_fits_in_it() {
+    let (mut server, mut card) = greeted();
+    let (resource, _) = blob(&mut server, &mut card, 4 * PAGE);
+    let offer = |resource: u32, width, height, stride| {
+        [
+            OP_BLOB_OFFER,
+            u64::from(resource),
+            pack(width, height),
+            stride,
+        ]
+    };
+    assert_eq!(server.offered(resource), None);
+    // 64 × 64 pixels, 256 octets par ligne : les quatre pages exactement.
+    for bad in [
+        offer(resource, 0, 64, 256),
+        offer(resource, 64, 0, 256),
+        offer(resource, 64, 65, 256),
+        offer(resource, 65, 64, 256),
+        offer(resource, 63, 64, 255),
+        offer(resource, 64, 64, 256 | 1 << 32),
+        offer(resource, 1, 16_385, 4),
+        offer(resource, 16_385, 1, 1 << 17),
+    ] {
+        assert_eq!(
+            ask(&mut server, bad),
+            refused(STATUS_BAD_REQUEST),
+            "{bad:?}"
+        );
+        assert_eq!(server.offered(resource), None);
+    }
+    assert_eq!(
+        ask(&mut server, offer(resource + 1, 64, 64, 256)),
+        refused(STATUS_NONE)
+    );
+    // Une image qui tient : dite aussitôt, sans rien demander à la carte.
+    assert_eq!(
+        ask(&mut server, offer(resource, 64, 64, 256)),
+        refused(STATUS_OK)
+    );
+    assert_eq!(server.step(), None);
+    assert_eq!(
+        server.offered(resource),
+        Some(Offer {
+            resource,
+            width: 64,
+            height: 64,
+            stride: 256
+        })
+    );
+    assert_eq!(server.offered(resource + 1), None);
+    // Une offre ne se change pas ; redite, elle est la même.
+    assert_eq!(
+        ask(&mut server, offer(resource, 60, 60, 256)),
+        refused(STATUS_BAD_REQUEST)
+    );
+    assert_eq!(server.offered(resource).map(|o| o.width), Some(64));
+    assert_eq!(
+        ask(&mut server, offer(resource, 64, 64, 256)),
+        refused(STATUS_OK)
+    );
+}
+
+#[test]
+fn an_offer_ends_before_its_blob_leaves_the_window() {
+    let offer = |server: &mut Server, resource: u32| {
+        let words = [OP_BLOB_OFFER, u64::from(resource), pack(8, 8), 32];
+        assert_eq!(ask(server, words), refused(STATUS_OK));
+    };
+    // Détruit par le client.
+    let (mut server, mut card) = greeted();
+    let (resource, _) = blob(&mut server, &mut card, PAGE);
+    offer(&mut server, resource);
+    ask(&mut server, [OP_BLOB_DESTROY, u64::from(resource), 0, 0]);
+    assert_eq!(server.offered(resource), None);
+    assert_eq!(server.step(), Some(Step::Unmap { resource }));
+    // Client mort, bonjour redit, commande sans réponse : avant que rien
+    // ne parte à la carte.
+    for end in [
+        (|server: &mut Server| server.client_gone()) as fn(&mut Server),
+        |server| {
+            ask(server, HELLO);
+        },
+        |server| {
+            server.decide(&call(CLIENT, [OP_SUBMIT, 0, 0, 0], 4));
+            server.step();
+            server.expired();
+        },
+    ] {
+        let (mut server, mut card) = greeted();
+        let (resource, _) = blob(&mut server, &mut card, PAGE);
+        offer(&mut server, resource);
+        end(&mut server);
+        assert_eq!(server.offered(resource), None);
+    }
 }

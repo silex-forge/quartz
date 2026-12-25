@@ -389,9 +389,8 @@ Basalte (OB-6) et contenue en attendant.
 - Non prouvé : M5 sous QEMU (aucune carte de QEMU ne ment sur la taille
   de son BAR : essais d'hôte seulement) ; rien derrière l'IOMMU ; pas de
   mutants de services pour ces chemins.
-- Reste : balayage d'un blob, présentation et barrières (le moteur de
-  rendu n'ayant pas l'écran, la présentation passera par le détenteur de
-  l'écran : à concevoir avec Jaspe) ; mode de cache (OQ-7) ; manifeste de
+- La présentation d'un blob est venue depuis (« Montrer l'image du moteur
+  de rendu », plus bas). Reste : mode de cache (OQ-7) ; manifeste de
   l'assemblage, README et manuel à mettre à jour par l'intégrateur.
 
 
@@ -408,6 +407,43 @@ Basalte (OB-6) et contenue en attendant.
   capture comparée au pixel à `QUARTZ_OPALE_REFERENCE`, un PPM rendu par
   Opale sur l'hôte. Verts le 2026-12-24. Ils ne sont pas dans la CI : ils
   demandent le dépôt d'Opale, non publié.
+
+## Montrer l'image du moteur de rendu
+
+Sans qu'un pixel passe par le processeur, et sans donner l'écran au moteur.
+
+- **Offrir** (`accel::OP_BLOB_OFFER`, le moteur de rendu) : « ce blob porte
+  une image de tant de pixels, tant d'octets par ligne ». Jugé sur la taille
+  du blob ; une offre ne se change pas, et finit avec son blob ou sa session.
+- **Montrer** (`gpu::OP_SHOW_BLOB`, le détenteur de l'écran seul) : la
+  ressource, et deux zones changées au plus. L'offre doit être à la
+  définition de l'écran, sinon `STATUS_NO_BLOB`.
+- **Une copie privée, faite par la carte** (`quartz_virtio_gpu::blit`,
+  `Flip::present_blob`). Balayer le blob lui-même (`SET_SCANOUT_BLOB`) a été
+  écrit et marchait ; abandonné, parce que le moteur garde sa mémoire Vulkan
+  et pouvait donc changer l'écran sans présentation. Le retirer au moteur
+  est impossible : virtio-gpu ne sait pas reprendre une mémoire à un
+  contexte Venus. Le pilote tient donc un contexte de copie à lui (capset
+  virgl2, contexte 2), y attache ses deux ressources de balayage et le blob
+  offert, et présente par trois commandes : `BLIT` des zones vers l'image
+  cachée, bascule, affichage.
+- **Retour au 2D** (`dismiss`) : à chaque tour de boucle, une image dont
+  l'offre a fini quitte l'écran ; l'image du détenteur est recopiée en
+  entier. Fermeture de séance et mort du moteur passent par là.
+- **Hôte sans virgl2** : `gpu: no copy context, images of the renderer not
+  shown`, le détenteur reçoit un refus et garde le chemin 2D. Jamais joué.
+- Quatre blobs offerts au plus dans le contexte de copie à la fois.
+
+Prouvé (`gpu-opale-bureau`, QEMU 11.1.4, virglrenderer 1.3.0, sans IOMMU) :
+quatre images identiques au pixel ; écran inchangé quand le moteur écrit
+dans la sortie montrée sans présentation ; image 2D revenue après la
+fermeture et après la mort du moteur. Non prouvé : ce qu'on voit si le
+moteur écrit **pendant** la copie (un mélange de ses propres images, dans
+cette présentation) ; rien derrière IOMMU ; une seule taille.
+
+**Surface de confiance ajoutée** : le pilote soumet lui-même à virglrenderer
+deux commandes fixes (typer, copier) dont les seuls paramètres venus du
+moteur sont une taille et un pas de ligne déjà jugés. Ce code n'est pas relu.
 
 ## Corrections de la seconde relecture (`7f158d3..`)
 
@@ -485,14 +521,13 @@ l'essai du manifeste de l'assemblage qui doit le refuser (demande écrite).
 
 - Une plage dont la poignée n'est jamais partie (refus de la carte, client
   qui n'accepte pas) ressert.
-- Tout détruit, une fenêtre épuisée repart du début. Tant qu'il reste de
-  la place, les plages d'avant ne servent pas.
-- `STATUS_WINDOW` (7), distinct de `STATUS_BUSY` : fenêtre rangée en entier
-  et un blob vit encore.
-- **Reste, faute de révocation (OB-6)** : avec un blob en vie (l'anneau
-  d'Opale l'est toujours), rien n'est repris ; il faut redire bonjour après
-  256 Mio de créations. Et après un retour au début, une projection gardée
-  d'un blob détruit donne sur un nouveau blob du même client.
+- La fenêtre se range d'abord bout à bout. Quand la fin ne suffit plus, le
+  premier trou assez grand entre les blobs vivants ressert : un blob qui
+  dure (l'anneau d'Opale) ne condamne plus la fenêtre.
+- `STATUS_WINDOW` (7), distinct de `STATUS_BUSY` : aucun trou n'est assez
+  grand.
+- **Reste, faute de révocation (OB-6)** : une projection gardée d'un blob
+  détruit donne sur le blob qui a repris sa place, toujours du même client.
 
 ### Mineurs
 
@@ -516,6 +551,11 @@ l'essai du manifeste de l'assemblage qui doit le refuser (demande écrite).
 fonctionnalités) ; `check.sh` l'appelle si Basalte et QEMU sont là
 (`GPU=0` pour sauter, `--gpu-only` seul, `REQUIRE_GPU=1` pour l'exiger). La
 CI a un travail `gpu` ; les quatre qui demandent la carte accélérée y sont
-sautés, et c'est dit. **Le travail de la CI n'a jamais tourné** : rien
+sautés, et c'est dit. Pourquoi : ils demandent `virtio-gpu-gl-pci` avec
+Venus, un virglrenderer construit avec Venus et une carte Vulkan de l'hôte
+(`/dev/dri/renderD*`) capable d'exporter sa mémoire en dma-buf ; les
+machines hébergées n'ont pas de carte. Il faudrait une machine à soi avec
+une carte, ou une image où une carte logicielle (lavapipe) sert Venus : non
+essayé. **Le travail de la CI n'a jamais tourné** : rien
 n'est poussé. Les scénarios `gpu-opale*` demandent le dépôt d'Opale, non
 publié : hors de la CI.

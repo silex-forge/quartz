@@ -18,6 +18,8 @@ use std::collections::BTreeMap;
 
 use quartz_essai::campaign;
 use quartz_fb::{Damage, RawRect};
+use quartz_virtio_gpu::accel;
+use quartz_virtio_gpu::blit::{self, COPIES_BYTES};
 use quartz_virtio_gpu::command::Command;
 use quartz_virtio_gpu::display::Mode;
 use quartz_virtio_gpu::flip::{FLIP_COMMANDS, Flip};
@@ -25,6 +27,8 @@ use quartz_virtio_gpu::flip::{FLIP_COMMANDS, Flip};
 const SCANOUT: u32 = 0;
 const FRONT: u32 = 1;
 const BACK: u32 = 3;
+const BLOB: u32 = 0x101;
+const COPIER: u32 = 2;
 
 fn mode(width: u32, height: u32) -> Mode {
     Mode::new(width, height).unwrap()
@@ -40,6 +44,9 @@ struct Host {
     attached: BTreeMap<u32, u32>,
     shown: u32,
     flushes: u32,
+    /// L'image du blob, et les octets de la soumission en cours.
+    blob: Vec<u32>,
+    payload: Vec<u8>,
 }
 
 impl Host {
@@ -51,6 +58,8 @@ impl Host {
             attached: BTreeMap::new(),
             shown: 0,
             flushes: 0,
+            blob: Vec::new(),
+            payload: Vec::new(),
         }
     }
 
@@ -107,6 +116,54 @@ impl Host {
                 Command::Flush { id, .. } => {
                     assert_eq!(id, self.shown, "affichage d'une ressource cachée");
                     self.flushes += 1;
+                }
+                Command::Accel(accel::Command::Submit { context, bytes }) => {
+                    assert_eq!((context, bytes as usize), (COPIER, self.payload.len()));
+                    let words: Vec<u32> = self
+                        .payload
+                        .chunks_exact(4)
+                        .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+                        .collect();
+                    for copy in words.chunks_exact(22) {
+                        let [
+                            head,
+                            0xF,
+                            0,
+                            0,
+                            to,
+                            0,
+                            2,
+                            x,
+                            y,
+                            0,
+                            w,
+                            h,
+                            1,
+                            from,
+                            0,
+                            2,
+                            sx,
+                            sy,
+                            0,
+                            sw,
+                            sh,
+                            1,
+                        ] = *copy
+                        else {
+                            panic!("copie mal formée : {copy:?}");
+                        };
+                        assert_eq!((head, from), (21 << 16 | 16, BLOB));
+                        assert_eq!((x, y, w, h), (sx, sy, sw, sh));
+                        assert_ne!(to, self.shown, "copie vers la ressource montrée");
+                        assert!(w != 0 && h != 0 && x + w <= self.width && y + h <= self.height);
+                        let pixels = self.resources.get_mut(&to).unwrap();
+                        for y in y..y + h {
+                            for x in x..x + w {
+                                let at = (y * self.width + x) as usize;
+                                pixels[at] = self.blob[at];
+                            }
+                        }
+                    }
                 }
                 other => panic!("commande inattendue : {other:?}"),
             }
@@ -335,6 +392,117 @@ fn fuzz_presents_never_tear_and_always_show_the_client_pages() {
                 assert!(sent <= FLIP_COMMANDS);
                 assert_eq!(host.shown, flip.shown().id());
                 assert_eq!(host.screen(), &guest[..]);
+            }
+        }
+    });
+}
+
+fn present_blob(flip: &mut Flip, host: &mut Host, damage: &Damage) -> usize {
+    let mut out = [Command::GetDisplayInfo; FLIP_COMMANDS];
+    let mut payload = [0; COPIES_BYTES];
+    let (count, len) = flip.present_blob(damage, (BLOB, COPIER), SCANOUT, &mut out, &mut payload);
+    host.payload = payload[..len].to_vec();
+    host.run(&out[..count], &[]);
+    count
+}
+
+#[test]
+fn the_words_that_say_what_image_a_blob_holds() {
+    let words: Vec<u32> = blit::typed(BLOB, (1280, 800), 5376)
+        .chunks_exact(4)
+        .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+        .collect();
+    // Dix mots après l'en-tête ; B8G8R8X8 ; lue par des nuanceurs ;
+    // linéaire ; un plan, au début du blob.
+    assert_eq!(
+        words,
+        [10 << 16 | 49, BLOB, 2, 8, 1280, 800, 0, 0, 0, 5376, 0]
+    );
+}
+
+#[test]
+fn the_screen_keeps_what_was_presented_whatever_the_blob_becomes() {
+    let mut flip = Flip::new(FRONT, BACK, mode(64, 48)).unwrap();
+    let guest = vec![1_u32; 64 * 48];
+    let mut host = Host::new(64, 48);
+    host.run(&flip.setup(SCANOUT, 1), &guest);
+    assert!(!flip.from_blob());
+    host.blob = vec![2; 64 * 48];
+    // Une seule zone dite : l'origine change, tout est copié quand même.
+    let corner = zones(&flip, &[(0, 0, 1, 1)]);
+    assert_eq!(present_blob(&mut flip, &mut host, &corner), 3);
+    assert!(flip.from_blob());
+    assert_eq!(host.screen(), vec![2; 64 * 48]);
+    // Le moteur écrit dans son blob : l'écran ne bouge pas.
+    host.blob = vec![3; 64 * 48];
+    assert_eq!(host.screen(), vec![2; 64 * 48]);
+    present_blob(&mut flip, &mut host, &corner);
+    assert_eq!(
+        host.screen(),
+        vec![3; 64 * 48],
+        "l'autre ressource, entière aussi"
+    );
+    // Ensuite, seules les zones dites et le retard.
+    host.blob = vec![4; 64 * 48];
+    let other = zones(&flip, &[(8, 8, 9, 9)]);
+    present_blob(&mut flip, &mut host, &other);
+    let changed = host.screen().iter().filter(|p| **p == 4).count();
+    assert_eq!(
+        changed, 2,
+        "la zone dite et celle que cette ressource avait manquée"
+    );
+    // Sans zone, rien.
+    let nothing = zones(&flip, &[]);
+    assert_eq!(present_blob(&mut flip, &mut host, &nothing), 0);
+    // Retour aux pages du client : entières, dans les deux.
+    present(&mut flip, &mut host, &guest, &corner);
+    assert!(!flip.from_blob());
+    assert_eq!(host.screen(), &guest[..]);
+    present(&mut flip, &mut host, &guest, &corner);
+    assert_eq!(host.screen(), &guest[..]);
+}
+
+#[test]
+fn fuzz_presents_from_either_origin_show_that_origin_whole() {
+    campaign("gpu-bascule-blob", |rng| {
+        let (width, height) = (1 + rng.below(48) as u32, 1 + rng.below(32) as u32);
+        let mut flip = Flip::new(FRONT, BACK, mode(width, height)).unwrap();
+        let mut guest = vec![0_u32; (width * height) as usize];
+        let mut host = Host::new(width, height);
+        host.run(&flip.setup(SCANOUT, 1), &guest);
+        host.blob = guest.clone();
+        for _ in 0..rng.below(24) {
+            let blob = rng.chance(1, 2);
+            // Au plus seize zones, sur l'origine choisie.
+            let mut rects = Vec::new();
+            for _ in 0..=rng.below(18) {
+                let x0 = rng.below(u64::from(width)) as u32;
+                let y0 = rng.below(u64::from(height)) as u32;
+                let x1 = x0 + 1 + rng.below(u64::from(width - x0)) as u32;
+                let y1 = y0 + 1 + rng.below(u64::from(height - y0)) as u32;
+                let colour = rng.next_u32();
+                let pixels = if blob { &mut host.blob } else { &mut guest };
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        pixels[(y * width + x) as usize] = colour;
+                    }
+                }
+                rects.push((x0, y0, x1, y1));
+            }
+            let damage = zones(&flip, &rects);
+            if blob {
+                present_blob(&mut flip, &mut host, &damage);
+                assert_eq!(host.screen(), &host.blob[..]);
+            } else {
+                present(&mut flip, &mut host, &guest, &damage);
+                assert_eq!(host.screen(), &guest[..]);
+            }
+            if rng.chance(1, 5) {
+                // Un lot qui n'aboutit pas, sans rien d'exécuté.
+                let mut out = [Command::GetDisplayInfo; FLIP_COMMANDS];
+                let mut payload = [0; COPIES_BYTES];
+                flip.present_blob(&damage, (BLOB, COPIER), SCANOUT, &mut out, &mut payload);
+                flip.forget();
             }
         }
     });

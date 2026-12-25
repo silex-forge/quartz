@@ -17,6 +17,7 @@ use quartz_banc::virtio::{Device, Memory};
 use quartz_essai::campaign;
 use quartz_fb::RawRect;
 use quartz_virtio::{Layout, Queue};
+use quartz_virtio_gpu::accel;
 use quartz_virtio_gpu::command::{
     self, Command, ENTRY_BYTES, Expect, FLAG_FENCE, FORMAT_B8G8R8A8, FORMAT_B8G8R8X8, HEADER_BYTES,
     MAX_RESPONSE_BYTES, Malformed, Rect, Refusal, Reply, decode, kind,
@@ -39,7 +40,7 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
 }
 
 fn encoded(command: &Command, fence: Option<u64>) -> Vec<u8> {
-    let mut out = [0xEE_u8; 64];
+    let mut out = [0xEE_u8; command::MAX_COMMAND_BYTES];
     let len = command.encode(fence, &mut out).unwrap();
     out[..len].to_vec()
 }
@@ -125,6 +126,8 @@ fn commands_are_laid_out_as_the_headers_say() {
             let seen = match width {
                 4 => u64::from(u32_at(&bytes, at)),
                 8 => u64_at(&bytes, at),
+                // Un tableau de plans : le premier seulement.
+                16 => u64::from(u32_at(&bytes, at)),
                 _ => panic!("{name} : largeur {width}"),
             };
             assert_eq!(seen, *value, "{structure}.{name}");
@@ -195,6 +198,22 @@ fn commands_are_laid_out_as_the_headers_say() {
         "virtio_gpu_resource_flush",
         &[("r.y", 22), ("r.width", 33), ("resource_id", 6)],
     );
+    // Une commande de l'accélération, telle quelle dans un lot de l'écran.
+    check(
+        Command::Accel(accel::Command::ContextAttach {
+            context: 2,
+            resource: 0x101,
+        }),
+        "virtio_gpu_ctx_resource",
+        &[("hdr.ctx_id", 2), ("resource_id", 0x101)],
+    );
+    // Jamais une dont la réponse porte autre chose.
+    let mut out = [0_u8; command::MAX_COMMAND_BYTES];
+    let map = accel::Command::MapBlob {
+        resource: 1,
+        offset: 0,
+    };
+    assert_eq!(Command::Accel(map).encode(None, &mut out), None);
     check(
         Command::GetEdid { scanout: 3 },
         "virtio_gpu_cmd_get_edid",
@@ -504,6 +523,31 @@ fn a_command_goes_out_and_its_answer_comes_back() {
     assert_eq!(info.mode(0), Mode::new(1360, 768));
     assert_eq!(ctl.control.in_flight(), 0);
     assert_eq!(ctl.control.complete(&mut ctl.ring, &ctl.area), Ok(None));
+}
+
+#[test]
+fn a_copy_in_a_batch_of_the_screen_sends_its_bytes_and_their_exact_count() {
+    let mut ctl = Ctl::new();
+    let submit = Command::Accel(accel::Command::Submit {
+        context: 2,
+        bytes: 88,
+    });
+    let mut send = |entries| {
+        ctl.control
+            .submit(&mut ctl.ring, &mut ctl.area, &submit, None, entries)
+    };
+    for entries in [None, Some((0x2000, 84)), Some((0x2000, 92))] {
+        assert_eq!(send(entries), Err(Error::Entries));
+    }
+    assert_eq!(send(Some((0x2000, 88))), Ok(true));
+    assert!(!ctl.control.is_broken());
+    let request = ctl.device.take(&ctl.ring).unwrap();
+    assert_eq!(request.buffers.len(), 3);
+    let payload = request.buffers[1];
+    assert_eq!(
+        (payload.address, payload.len, payload.writable),
+        (0x2000, 88, false)
+    );
 }
 
 #[test]

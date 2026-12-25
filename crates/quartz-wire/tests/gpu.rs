@@ -18,10 +18,10 @@ use quartz_essai::campaign;
 use quartz_fb::RawRect;
 use quartz_wire::gpu::{
     Action, CAP_CURSOR, CAP_SCANOUT, Error, Granted, LABEL, Link, OP_ACQUIRE, OP_CURSOR_HIDE,
-    OP_CURSOR_IMAGE, OP_CURSOR_MOVE, OP_CURSOR_SET, OP_DAMAGE, OP_HELLO, OP_PRESENT, Presented,
-    STATUS_BAD_REQUEST, STATUS_BUSY, STATUS_DEVICE, STATUS_NOT_HELD, STATUS_OK, STATUS_STALE,
-    Server, acquire, cursor_hide, cursor_image, cursor_move, cursor_set, hello, pack_rect, present,
-    unpack_rect,
+    OP_CURSOR_IMAGE, OP_CURSOR_MOVE, OP_CURSOR_SET, OP_DAMAGE, OP_HELLO, OP_PRESENT, OP_SHOW_BLOB,
+    Presented, Rects, STATUS_BAD_REQUEST, STATUS_BUSY, STATUS_DEVICE, STATUS_NOT_HELD, STATUS_OK,
+    STATUS_STALE, Server, acquire, cursor_hide, cursor_image, cursor_move, cursor_set, hello,
+    pack_rect, present, show_blob, unpack_rect,
 };
 use quartz_wire::{Call, Words};
 
@@ -267,6 +267,8 @@ struct Direct {
     cursor: u64,
     sent: Vec<Words>,
     discarded: Vec<u64>,
+    /// Blobs montrés.
+    shown: Vec<(u32, Rects)>,
     /// Réponses imposées à la place du serveur.
     forced: VecDeque<(Words, Option<Granted>)>,
 }
@@ -280,6 +282,7 @@ impl Direct {
             cursor: 64 * 64 * 4,
             sent: Vec::new(),
             discarded: Vec::new(),
+            shown: Vec::new(),
             forced: VecDeque::new(),
         }
     }
@@ -310,6 +313,10 @@ impl Link for Direct {
             Action::Present(rects) => {
                 let count = rects.iter().flatten().count() as u64;
                 (Server::presented(count, 10 * count), None)
+            }
+            Action::ShowBlob { resource, rects } => {
+                self.shown.push((resource, rects));
+                (Server::presented(1, 10), None)
             }
             Action::CursorSet { .. } | Action::CursorMove { .. } | Action::CursorHide => {
                 (Server::ok(), None)
@@ -454,7 +461,7 @@ fn fuzz_one_holder_and_fresh_images_only() {
             if rng.chance(1, 10) {
                 server.set_mode(rng.chance(4, 5).then_some((2560, 1600)));
             }
-            let op = rng.below(10);
+            let op = rng.below(11);
             let word = |rng: &mut quartz_essai::XorShift| {
                 if rng.chance(1, 2) { 0 } else { rng.next_u64() }
             };
@@ -488,6 +495,13 @@ fn fuzz_one_holder_and_fresh_images_only() {
                     for zone in rects.iter().flatten() {
                         assert!(zone.x0 < zone.x1 && zone.y0 < zone.y1);
                         assert!(zone.x1 <= 65_535 && zone.y1 <= 65_535);
+                    }
+                }
+                Action::ShowBlob { rects, .. } => {
+                    assert_eq!(Some(request.caller), holder);
+                    assert_eq!(held, Some(server.generation()));
+                    for zone in rects.iter().flatten() {
+                        assert!(zone.x0 < zone.x1 && zone.y0 < zone.y1);
                     }
                 }
                 Action::GrantCursor(_) | Action::CursorMove { .. } | Action::CursorHide => {
@@ -535,4 +549,57 @@ fn fuzz_the_client_never_keeps_a_handle_it_refuses() {
             Err(_) => assert_eq!(link.discarded.len(), usize::from(granted.is_some())),
         }
     });
+}
+
+#[test]
+fn only_the_holder_of_a_fresh_image_shows_a_blob() {
+    let show = [OP_SHOW_BLOB, 0x101, pack_rect(rect(1, 2, 3, 4)), 0];
+    let mut server = Server::new(Some((1360, 768)), CAPS);
+    let refuse = |code| Action::Reply([code, 0, 0, 0]);
+    assert_eq!(server.decide(&call(BUREAU, show)), refuse(STATUS_NOT_HELD));
+    let mut server = held();
+    assert_eq!(server.decide(&call(INTRUS, show)), refuse(STATUS_NOT_HELD));
+    assert_eq!(
+        server.decide(&call(BUREAU, show)),
+        Action::ShowBlob {
+            resource: 0x101,
+            rects: [Some(rect(1, 2, 3, 4)), None, None],
+        }
+    );
+    // Pas de ressource, une ressource de plus de 32 bits, une zone à
+    // l'envers.
+    for words in [
+        [OP_SHOW_BLOB, 0, 0, 0],
+        [OP_SHOW_BLOB, 1 << 32, 0, 0],
+        [OP_SHOW_BLOB, 0x101, 0x0001_0001_0002_0002, 0],
+    ] {
+        assert_eq!(
+            server.decide(&call(BUREAU, words)),
+            refuse(STATUS_BAD_REQUEST)
+        );
+    }
+    server.set_mode(Some((800, 600)));
+    assert_eq!(server.decide(&call(BUREAU, show)), refuse(STATUS_STALE));
+}
+
+#[test]
+fn the_client_shows_a_blob_with_every_zone_covered() {
+    let mut link = Direct::new(held());
+    // Deux zones par message : au-delà, leur rectangle englobant.
+    let zones = [rect(0, 0, 4, 4), rect(8, 8, 9, 9), rect(20, 2, 30, 3)];
+    show_blob(&mut link, 0x101, &zones[..2]).unwrap();
+    assert_eq!(
+        link.shown.pop(),
+        Some((0x101, [Some(zones[0]), Some(zones[1]), None]))
+    );
+    show_blob(&mut link, 0x102, &zones).unwrap();
+    assert_eq!(
+        link.shown.pop(),
+        Some((0x102, [Some(zones[0]), Some(rect(8, 2, 30, 9)), None]))
+    );
+    let mut link = Direct::new(Server::new(None, 0));
+    assert_eq!(
+        show_blob(&mut link, 0x101, &zones),
+        Err(Error::Refused(STATUS_DEVICE))
+    );
 }
