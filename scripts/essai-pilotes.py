@@ -1922,7 +1922,7 @@ def check_gpu_opale_desk(esp: pathlib.Path, work: pathlib.Path) -> int:
         opale_compare(variant, work, "avant", before)
         held = machine.expect(r"^opaled: 2 outputs offered to the screen, (\d+) KiB of the card held$")
         shown = []
-        while len(shown) < int(os.environ.get("QUARTZ_OPALE_IMAGES", "4")):
+        while len(shown) < int(os.environ.get("QUARTZ_OPALE_IMAGES", "6")):
             seen = machine.expect(
                 rf"^presente: desk image {len(shown)} shown from resource (\d+), (\d+) pixels "
                 r"changed, rendered in (\d+) us$")

@@ -207,8 +207,14 @@ fn commands_are_laid_out_as_the_headers_say() {
         "virtio_gpu_ctx_resource",
         &[("hdr.ctx_id", 2), ("resource_id", 0x101)],
     );
+    // Avec sa barrière, si elle finit le lot.
+    let destroy = accel::Command::ContextDestroy { context: 2 };
+    let (mut out, mut alone) = ([0_u8; command::MAX_COMMAND_BYTES], [0_u8; 96]);
+    let len = Command::Accel(destroy).encode(Some(9), &mut out);
+    assert_eq!(len, destroy.encode(Some(9), None, &mut alone));
+    assert_eq!(out, alone);
+    assert_eq!(out[4], 1, "la barrière est dans l'en-tête");
     // Jamais une dont la réponse porte autre chose.
-    let mut out = [0_u8; command::MAX_COMMAND_BYTES];
     let map = accel::Command::MapBlob {
         resource: 1,
         offset: 0,

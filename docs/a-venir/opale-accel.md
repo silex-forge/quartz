@@ -435,7 +435,8 @@ Sans qu'un pixel passe par le processeur, et sans donner l'écran au moteur.
 - Quatre blobs offerts au plus dans le contexte de copie à la fois.
 
 Prouvé (`gpu-opale-bureau`, QEMU 11.1.4, virglrenderer 1.3.0, sans IOMMU) :
-quatre images identiques au pixel ; écran inchangé quand le moteur écrit
+six images d'un bureau (fenêtres translucides, système devant)
+identiques au pixel ; écran inchangé quand le moteur écrit
 dans la sortie montrée sans présentation ; image 2D revenue après la
 fermeture et après la mort du moteur. Non prouvé : ce qu'on voit si le
 moteur écrit **pendant** la copie (un mélange de ses propres images, dans

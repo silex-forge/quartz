@@ -597,6 +597,12 @@ fn the_client_shows_a_blob_with_every_zone_covered() {
         link.shown.pop(),
         Some((0x102, [Some(zones[0]), Some(rect(8, 2, 30, 9)), None]))
     );
+    // Dans un autre ordre, le même.
+    show_blob(&mut link, 0x102, &[zones[0], zones[2], zones[1]]).unwrap();
+    assert_eq!(
+        link.shown.pop(),
+        Some((0x102, [Some(zones[0]), Some(rect(8, 2, 30, 9)), None]))
+    );
     let mut link = Direct::new(Server::new(None, 0));
     assert_eq!(
         show_blob(&mut link, 0x101, &zones),
