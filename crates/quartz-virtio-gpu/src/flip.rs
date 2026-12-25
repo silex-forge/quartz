@@ -14,10 +14,11 @@
 //! communes, aucune copie n'est faite par le processeur ; l'hôte tient
 //! deux images.
 //!
-//! Une image du moteur de rendu se présente de même ([`Flip::present_blob`]) :
-//! les zones viennent de son blob, copiées par la carte (`blit`), au lieu
-//! des pages du client. Au changement d'origine, dans un sens ou dans
-//! l'autre, chaque ressource est recopiée en entier une fois.
+//! Quand l'image du client n'est pas la seule à passer à l'écran
+//! ([`crate::stage`]), copie et bascule sont deux lots : la copie d'abord,
+//! des pages du client ([`Flip::copy_pages`]) ou d'un blob du moteur de
+//! rendu ([`Flip::copy_blob`]), et la bascule ([`Flip::reveal`]) une fois
+//! la copie confirmée par la carte.
 
 use quartz_fb::{Damage, RawRect};
 
@@ -61,8 +62,6 @@ pub struct Flip {
     /// Vrai après un lot qui n'a pas abouti : on ne sait pas laquelle
     /// l'hôte montre, la présentation suivante remontre d'abord `shown`.
     unsure: bool,
-    /// D'où viennent les pixels : les pages du client, ou un blob.
-    blob: bool,
 }
 
 impl Flip {
@@ -80,7 +79,6 @@ impl Flip {
             behind: a.damage()?,
             whole: 0,
             unsure: false,
-            blob: false,
         })
     }
 
@@ -97,6 +95,13 @@ impl Flip {
 
     const fn hidden_rank(&self) -> usize {
         if self.shown == 0 { 1 } else { 0 }
+    }
+
+    /// Les numéros des deux ressources.
+    #[must_use]
+    pub const fn resources(&self) -> [u32; 2] {
+        let [a, b] = self.images;
+        [a.id(), b.id()]
     }
 
     /// Pages des ressources (les mêmes pour les deux).
@@ -179,55 +184,59 @@ impl Flip {
         if zones.is_empty() {
             return 0;
         }
-        let (hidden, copies) = self.turn(zones, false);
         let mut batch = Batch { out, count: 0 };
         self.settle(scanout, &mut batch);
+        self.transfer(zones, &mut batch);
+        for command in self.reveal(zones, scanout) {
+            batch.put(command);
+        }
+        batch.count
+    }
+
+    /// La copie seule, des pages du client vers la cachée : ces zones et son
+    /// retard. L'écran ne change pas, sauf pour redevenir sûr après un lot
+    /// qui n'a pas abouti. Rend le nombre de commandes.
+    pub fn copy_pages(
+        &mut self,
+        zones: &Damage,
+        scanout: u32,
+        out: &mut [Command; FLIP_COMMANDS],
+    ) -> usize {
+        let mut batch = Batch { out, count: 0 };
+        self.settle(scanout, &mut batch);
+        self.transfer(zones, &mut batch);
+        batch.count
+    }
+
+    fn transfer(&mut self, zones: &Damage, batch: &mut Batch<'_>) {
+        let (hidden, copies) = self.turn(zones);
         for zone in copies.rects() {
             batch.put(hidden.transfer(zone));
         }
-        self.show(zones, scanout, &mut batch)
     }
 
-    /// Présente de même `zones` de l'image du blob `blob`, déjà donné au
-    /// contexte de copie `context` avec les deux ressources, et déjà dit
-    /// image ([`blit::typed`]) : la copie est une soumission dont les octets
-    /// sont écrits dans `payload`. Rend le nombre de commandes et les octets
-    /// de la soumission.
-    pub fn present_blob(
+    /// La copie seule, du blob `blob` vers la cachée, par le contexte de
+    /// copie `context` qui les tient tous deux, le blob déjà dit image
+    /// ([`blit::typed`]). L'écran ne change pas. Rend la commande, et les
+    /// octets écrits dans `payload` qu'elle soumet.
+    pub fn copy_blob(
         &mut self,
         zones: &Damage,
         (blob, context): (u32, u32),
-        scanout: u32,
-        out: &mut [Command; FLIP_COMMANDS],
         payload: &mut [u8; COPIES_BYTES],
-    ) -> (usize, usize) {
-        if zones.is_empty() {
-            return (0, 0);
-        }
-        let (hidden, copies) = self.turn(zones, true);
-        let mut batch = Batch { out, count: 0 };
-        self.settle(scanout, &mut batch);
+    ) -> (Command, usize) {
+        let (hidden, copies) = self.turn(zones);
         let len = blit::copies(blob, hidden.id(), &copies, payload);
-        batch.put(Command::Accel(accel::Command::Submit {
+        let command = Command::Accel(accel::Command::Submit {
             context,
             bytes: u32::try_from(len).unwrap_or(0),
-        }));
-        (self.show(zones, scanout, &mut batch), len)
-    }
-
-    /// La dernière image présentée vient-elle d'un blob ?
-    #[must_use]
-    pub const fn from_blob(&self) -> bool {
-        self.blob
+        });
+        (command, len)
     }
 
     /// La cachée, et ce qu'il faut lui copier pour qu'elle soit l'image
-    /// entière : son retard et ces zones, tout si l'origine a changé.
-    fn turn(&mut self, zones: &Damage, blob: bool) -> (Scanout, Damage) {
-        if self.blob != blob {
-            self.blob = blob;
-            self.whole = 2;
-        }
+    /// entière : son retard et ces zones, tout s'il le faut.
+    fn turn(&mut self, zones: &Damage) -> (Scanout, Damage) {
         let hidden = self.image(self.hidden_rank());
         let mut copies = self.behind;
         if self.whole > 0 {
@@ -247,23 +256,53 @@ impl Flip {
 
     /// Ce que l'hôte montre redevient sûr avant toute copie : la montrée
     /// tient la dernière image entière qu'il a affichée.
-    fn settle(&mut self, scanout: u32, batch: &mut Batch<'_>) {
-        if core::mem::take(&mut self.unsure) {
+    fn settle(&self, scanout: u32, batch: &mut Batch<'_>) {
+        if self.unsure {
             batch.put(self.shown().show(scanout));
         }
     }
 
-    /// La bascule et l'affichage ; rend le nombre de commandes du lot.
-    fn show(&mut self, zones: &Damage, scanout: u32, batch: &mut Batch<'_>) -> usize {
+    /// La bascule et l'affichage, une fois `zones` copiées : la cachée
+    /// devient la montrée, et l'autre prend ces zones pour retard.
+    pub fn reveal(&mut self, zones: &Damage, scanout: u32) -> [Command; 2] {
         let hidden = self.image(self.hidden_rank());
-        batch.put(hidden.show(scanout));
-        batch.put(Command::Flush {
-            id: hidden.id(),
-            rect: hidden.full(),
-        });
         self.shown = self.hidden_rank();
         self.behind = *zones;
-        batch.count
+        self.unsure = false;
+        [
+            hidden.show(scanout),
+            Command::Flush {
+                id: hidden.id(),
+                rect: hidden.full(),
+            },
+        ]
+    }
+
+    /// Les deux prochaines présentations recopient toute l'image, une fois
+    /// dans chaque ressource : l'origine des pixels change, ou une copie a
+    /// été refusée.
+    pub const fn refresh(&mut self) {
+        self.whole = 2;
+    }
+
+    /// Une autre image est à l'écran : aucune des deux n'est montrée, et
+    /// aucune ne le sera sans être recopiée en entier.
+    pub const fn offstage(&mut self) {
+        self.refresh();
+        self.unsure = false;
+    }
+
+    /// Vrai si la cachée peut porter autre chose que l'image du client : elle
+    /// ne se bascule qu'une fois recopiée, et la copie confirmée.
+    #[must_use]
+    pub const fn stale(&self) -> bool {
+        self.whole > 0
+    }
+
+    /// Vrai si l'on ne sait pas laquelle des deux l'hôte montre.
+    #[must_use]
+    pub const fn unsure(&self) -> bool {
+        self.unsure
     }
 
     /// Le lot de la dernière présentation n'a pas abouti : on ne sait
@@ -274,7 +313,7 @@ impl Flip {
     /// touche jamais la ressource que l'hôte montre.
     pub const fn forget(&mut self) {
         self.shown = self.hidden_rank();
-        self.whole = 2;
+        self.refresh();
         self.unsure = true;
     }
 }

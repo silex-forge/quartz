@@ -1906,21 +1906,23 @@ def check_gpu_opale_desk(esp: pathlib.Path, work: pathlib.Path) -> int:
     celle du pilote. Chaque capture est comparée
     au pixel à la référence rendue sur l'hôte (`QUARTZ_OPALE_BUREAU`, le
     début du nom des PPM). Puis le moteur écrit dans ses deux sorties sans
-    que personne présente : l'écran ne change pas. La séance fermée, l'image
-    2D du détenteur est revenue ; elle revient de même quand le moteur meurt,
-    son image à l'écran. La carte n'a refusé aucune commande.
+    que personne présente : l'écran ne change pas. La séance fermée, l'écran
+    est à l'image neutre du pilote (tout noir), jusqu'à ce que son détenteur
+    présente la sienne ; de même quand le moteur meurt, son image à l'écran.
+    La carte n'a refusé aucune commande.
 
     Ce que cela ne prouve pas : rien derrière IOMMU ; une seule taille ;
     qu'aucune image à moitié copiée ne se voit entre deux captures."""
     variant = "gpu-opale-bureau"
     before = opale_reference(variant, "QUARTZ_OPALE_REFERENCE")
+    neutral = bytes(1280 * 800 * 3)
     machine = venus_machine(esp, work, 1280, 800)
     try:
         machine.refused = ["opaled: FAILED", "presente: FAILED", "gpu: FAILED", "init: gpu exited",
-                           "opaled: session refused", "opaled: image refused", "panic"]
+                           "opaled: projection not removed", "opaled: session refused", "opaled: image refused", "panic"]
         machine.expect(r"^presente: accelerated image 1280x800 presented, \d+ pixels$")
         opale_compare(variant, work, "avant", before)
-        held = machine.expect(r"^opaled: 2 outputs offered to the screen, (\d+) KiB of the card held$")
+        held = machine.expect(r"^opaled: 2 outputs ready, (\d+) KiB of the card held$")
         shown = []
         while len(shown) < int(os.environ.get("QUARTZ_OPALE_IMAGES", "6")):
             seen = machine.expect(
@@ -1933,8 +1935,10 @@ def check_gpu_opale_desk(esp: pathlib.Path, work: pathlib.Path) -> int:
         machine.expect(r"^presente: two more images drawn, none presented$")
         opale_compare(variant, work, "sans-presentation", opale_reference(
             variant, "QUARTZ_OPALE_BUREAU", f"-{len(shown) - 1}.ppm"))
-        machine.expect(r"^gpu: renderer image ended, scanout image back$")
+        machine.expect(r"^gpu: renderer image ended, neutral image shown$")
         machine.expect(r"^presente: desk closed$")
+        opale_compare(variant, work, "neutre", neutral)
+        again = machine.expect(r"^presente: own image presented again$")
         opale_compare(variant, work, "apres", before)
         machine.expect(rf"^presente: desk image {len(shown)} shown from resource ")
         opale_compare(variant, work, "seconde", opale_reference(
@@ -1942,10 +1946,12 @@ def check_gpu_opale_desk(esp: pathlib.Path, work: pathlib.Path) -> int:
         machine.expect(r"^opaled: dies with its image on screen$")
         machine.expect(r"^presente: desk left by its renderer$")
         deadline = time.monotonic() + 20
-        while machine.log().count("gpu: renderer image ended, scanout image back") < 2:
+        while machine.log().count("gpu: renderer image ended, neutral image shown") < 2:
             if time.monotonic() > deadline:
                 raise SystemExit(f"{variant} : l'image d'un moteur mort est restée")
             time.sleep(0.2)
+        opale_compare(variant, work, "neutre-mort", neutral)
+        machine.expect(r"^presente: own image presented again$", again.end())
         opale_compare(variant, work, "apres-mort", before)
         for line in ("gpu: accelerated command unanswered", "gpu: accelerated commands refused"):
             if line in machine.log():
@@ -1957,7 +1963,7 @@ def check_gpu_opale_desk(esp: pathlib.Path, work: pathlib.Path) -> int:
               "carte) : " + " ; ".join(f"ressource {r}, {p} pixels changés, {t} µs"
                                        for r, p, t, _ in shown)
               + " ; le moteur écrit sans présenter : écran inchangé ; séance fermée, puis moteur "
-              "mort : l'image 2D est revenue")
+              "mort : écran neutre, puis l'image 2D que son détenteur présente")
         return 0
     finally:
         machine.close()

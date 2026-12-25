@@ -609,3 +609,20 @@ fn the_client_shows_a_blob_with_every_zone_covered() {
         Err(Error::Refused(STATUS_DEVICE))
     );
 }
+
+/// Des zones dites, toutes vides : rien n'a changé, et rien n'est envoyé.
+/// Aucune zone dite reste « partout ».
+#[test]
+fn only_empty_zones_are_not_a_whole_copy() {
+    let mut link = Direct::new(held());
+    for empty in [
+        vec![rect(5, 5, 5, 9)],
+        vec![rect(5, 5, 5, 9), rect(9, 9, 3, 3)],
+    ] {
+        let shown = show_blob(&mut link, 0x101, &empty).unwrap();
+        assert_eq!((shown.rects, shown.pixels), (0, 0));
+        assert!(link.shown.is_empty(), "copie de tout l'écran demandée");
+    }
+    show_blob(&mut link, 0x101, &[]).unwrap();
+    assert_eq!(link.shown.pop(), Some((0x101, [None, None, None])));
+}

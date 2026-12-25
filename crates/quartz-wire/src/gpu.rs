@@ -36,10 +36,17 @@
 //! offerte a la définition de l'écran, sinon [`STATUS_NO_BLOB`]. La carte la
 //! copie dans l'image du pilote, sans qu'un pixel passe par le processeur :
 //! l'écran ne change qu'à une présentation, quoi que le moteur écrive
-//! ensuite dans son blob. Les rectangles disent ce qui a changé depuis l'image montrée ;
-//! aucun : tout. Une présentation ordinaire ([`OP_PRESENT`]) ramène
-//! l'image de balayage, comme le pilote de lui-même quand le blob doit être
-//! rendu à la carte (moteur mort, session fermée).
+//! ensuite dans son blob. Les rectangles disent ce qui a changé depuis
+//! l'image montrée ; aucun : tout.
+//!
+//! **Le retour à l'image de balayage est toujours demandé** : une
+//! présentation ordinaire ([`OP_PRESENT`], même sans zone) la ramène
+//! entière. Quand l'offre finit d'elle-même (moteur mort, session fermée),
+//! l'écran passe à une image **neutre**, noire, du pilote : lui ne sait pas
+//! si les pages du compositeur sont à jour, et elles peuvent porter ce
+//! qu'un écran verrouillé cachait. Le compositeur l'apprend par
+//! [`STATUS_NO_BLOB`] à la présentation suivante, ou par le moteur qui ne
+//! lui répond plus, et présente.
 //!
 //! **Le curseur appartient au pilote** : une image de 64 × 64 pixels
 //! `0xAARRGGBB` que le compositeur remplit, puis forme, place, cache. Le
@@ -627,13 +634,18 @@ pub fn present<L: Link>(link: &mut L, rects: &[RawRect]) -> Result<Presented, Er
 }
 
 /// Montre l'image offerte `resource`, changée dans `rects` depuis la
-/// dernière image montrée (aucun : partout). Un message porte deux zones :
-/// au-delà, la seconde englobe toutes les suivantes.
+/// dernière image montrée (aucun : partout ; tous vides : rien n'a changé,
+/// rien n'est envoyé). Un message porte deux zones : au-delà, la seconde
+/// englobe toutes les suivantes.
+///
+/// Le blob est à l'écran jusqu'au retour de cet appel, fait une fois la
+/// copie finie : d'ici là, le moteur de rendu ne doit pas le réécrire.
 ///
 /// # Errors
 ///
 /// [`Error`] ; [`Error::Refused`] avec [`STATUS_NO_BLOB`] : l'offre n'est
-/// plus, présenter l'image de balayage.
+/// plus, présenter l'image de balayage ; [`STATUS_DEVICE`] : la carte
+/// refuse, l'écran garde son image ou passe à la neutre.
 pub fn show_blob<L: Link>(
     link: &mut L,
     resource: u32,
@@ -641,6 +653,12 @@ pub fn show_blob<L: Link>(
 ) -> Result<Presented, Error<L::Error>> {
     let mut zones = rects.iter().filter(|rect| pack_rect(**rect) != 0);
     let first = zones.next().map_or(0, |rect| pack_rect(*rect));
+    if first == 0 && !rects.is_empty() {
+        return Ok(Presented {
+            rects: 0,
+            pixels: 0,
+        });
+    }
     let rest = zones.copied().reduce(|all, rect| RawRect {
         x0: all.x0.min(rect.x0),
         y0: all.y0.min(rect.y0),

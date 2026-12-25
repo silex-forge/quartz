@@ -82,15 +82,15 @@
 //!
 //! C'est le pilote qui range les blobs dans la fenêtre ([`Server`]) : l'un
 //! après l'autre, jamais de recouvrement, au plus [`Limits::blobs`] blobs
-//! et [`Limits::bytes`] octets en vie. **La plage d'un blob détruit ne
-//! ressert que quand la suite de la fenêtre est trop courte** : le client
-//! peut garder la projection d'un blob détruit (le noyau ne sait pas la lui
-//! retirer). Fenêtre rangée en entier, le premier trou entre les blobs
-//! vivants resservira ; une projection gardée donne alors sur un nouveau
-//! blob **du même client**, le seul qu'il y ait, comme après un nouveau
-//! « bonjour ». Aucun trou assez grand : [`STATUS_WINDOW`]. Les numéros de
-//! ressource partent de [`RESOURCE_FIRST`] (au-dessus de ceux du 2D) et ne
-//! sont jamais repris.
+//! et [`Limits::bytes`] octets en vie. **Une plage confiée ne ressert pas
+//! tant que le client vit** : il peut garder la projection d'un blob
+//! détruit ou d'une session fermée (le noyau ne sait pas la lui retirer),
+//! et écrirait par elle dans le blob suivant, peut-être offert à l'écran.
+//! Un nouveau « bonjour » du même client n'y change rien ; sa mort, dite
+//! par son témoin de vie ([`Server::client_gone`]), si : ses projections
+//! sont mortes avec lui. Fenêtre épuisée : [`STATUS_WINDOW`], et le client
+//! n'a plus qu'à finir, pour être relancé. Les numéros de ressource partent
+//! de [`RESOURCE_FIRST`] (au-dessus de ceux du 2D) et ne sont jamais repris.
 //!
 //! # Montrer un blob
 //!
@@ -99,10 +99,18 @@
 //! l'écran qui demande au pilote de le montrer (`gpu::OP_SHOW_BLOB`), par
 //! le numéro que le moteur lui a dit. Une offre ne change rien à l'écran.
 //! Elle ne se change pas, et finit avec son blob ou sa session
-//! ([`Server::offered`]) ; l'écran revient alors à l'image de son
-//! détenteur. Le blob n'est jamais balayé lui-même : à chaque présentation,
-//! la carte en copie l'image dans celle du pilote, et ce que le moteur y
-//! écrit ensuite ne se voit pas avant la présentation suivante.
+//! ([`Server::offered`]) ; l'écran passe alors à l'image neutre du pilote,
+//! jusqu'à la prochaine présentation de son détenteur. Le blob n'est jamais
+//! balayé lui-même : à chaque présentation, la carte en copie l'image dans
+//! celle du pilote, et ce que le moteur y écrit ensuite ne se voit pas avant
+//! la présentation suivante.
+//!
+//! **Remise et restitution** : le blob est à l'écran depuis l'envoi de
+//! `gpu::OP_SHOW_BLOB` jusqu'à sa réponse, faite une fois la copie finie
+//! (barrière). Un moteur de rendu ne le réécrit pas entre les deux : il
+//! attend que le détenteur de l'écran lui dise la restitution. Rien ne l'y
+//! force : un moteur qui triche mêle deux de ses propres images, ce qu'il
+//! peut toujours dessiner, et n'y gagne aucun pixel d'un autre.
 
 use crate::{Call, Words};
 
@@ -138,8 +146,8 @@ pub const STATUS_DEVICE: u64 = 5;
 /// [`OP_RESULT`].
 pub const STATUS_PENDING: u64 = 6;
 
-/// Plus de place d'un seul tenant dans la fenêtre : détruire des blobs, ou
-/// redire bonjour.
+/// La fenêtre est épuisée pour ce client : ses plages ne resservent
+/// qu'après sa mort.
 pub const STATUS_WINDOW: u64 = 7;
 
 /// Drapeau d'un blob : le client le projette. Le seul servi.
@@ -438,7 +446,7 @@ struct Blob {
     state: State,
     /// Sa poignée est partie chez le client.
     given: bool,
-    /// Où en était la suite de la fenêtre avant lui.
+    /// Où en était la fenêtre avant lui.
     before: u64,
     /// L'image qu'il porte, offerte au détenteur de l'écran.
     offer: Option<Offer>,
@@ -448,11 +456,6 @@ impl Blob {
     /// Chez le client, sous ce numéro ?
     fn is(&self, resource: u64) -> bool {
         self.state == State::Live && u64::from(self.resource) == resource
-    }
-
-    /// Le premier octet après sa plage.
-    const fn end(&self) -> u64 {
-        self.offset.saturating_add(self.bytes)
     }
 }
 
@@ -523,9 +526,11 @@ pub struct Server {
     request: Option<Request>,
     outcome: Option<Outcome>,
     blobs: [Option<Blob>; MAX_BLOBS],
-    /// Où ranger le prochain blob : jamais en arrière tant que la suite de
-    /// la fenêtre suffit.
+    /// Où ranger le prochain blob : jamais en arrière tant que vit un client
+    /// à qui une plage a été confiée.
     bump: u64,
+    /// Aucun client vivant n'a reçu de plage.
+    vacant: bool,
     next: u32,
     refusals: u32,
 }
@@ -560,6 +565,7 @@ impl Server {
             outcome: None,
             blobs: [None; MAX_BLOBS],
             bump: 0,
+            vacant: true,
             next: RESOURCE_FIRST,
             refusals: 0,
         }
@@ -651,20 +657,12 @@ impl Server {
         }
     }
 
-    /// Le premier trou de `bytes` octets entre les blobs vivants.
-    fn gap(&self, bytes: u64) -> Option<u64> {
-        let ends = self.blobs.iter().flatten().map(Blob::end);
-        ends.chain([0])
-            .filter(|start| {
-                let end = start.saturating_add(bytes);
-                end <= self.window
-                    && self
-                        .blobs
-                        .iter()
-                        .flatten()
-                        .all(|blob| end <= blob.offset || blob.end() <= *start)
-            })
-            .min()
+    /// Plus rien n'est tenu : la fenêtre repart du début, si personne n'en
+    /// garde de projection.
+    const fn rewind(&mut self) {
+        if self.vacant {
+            self.bump = 0;
+        }
     }
 
     fn create(&mut self, bytes: u64, blob: u64) -> Action {
@@ -675,23 +673,14 @@ impl Server {
         let within = used.checked_add(bytes).is_some_and(|total| total <= budget)
             && held.count() < self.limits.blobs.min(MAX_BLOBS);
         let free = self.blobs.iter().position(Option::is_none);
-        let empty = self.blobs.iter().all(Option::is_none);
         let (true, Some(slot), Some(next)) = (within, free, self.next.checked_add(1)) else {
             return refuse(STATUS_BUSY);
         };
-        // Après le dernier blob rangé ; quand il n'y a plus la place, dans
-        // un trou entre les vivants, et la suite reste où elle est. Plus
-        // rien ne vit : tout repart du début.
-        let next_end = self.bump.saturating_add(bytes);
-        let (offset, end) = if next_end <= self.window {
-            (self.bump, next_end)
-        } else if let Some(start) = self.gap(bytes) {
-            // Un trou peut déborder sur la suite : elle recule d'autant.
-            let end = start.saturating_add(bytes);
-            (start, if empty { end } else { end.max(self.bump) })
-        } else {
+        let offset = self.bump;
+        let end = offset.saturating_add(bytes);
+        if end > self.window {
             return refuse(STATUS_WINDOW);
-        };
+        }
         let resource = self.next;
         self.next = next;
         if let Some(entry) = self.blobs.get_mut(slot) {
@@ -800,7 +789,7 @@ impl Server {
             if self.held() {
                 self.closing = Some(true);
             } else {
-                self.bump = 0;
+                self.rewind();
                 self.work = Work::Greeting;
             }
             return Action::Hello;
@@ -846,14 +835,16 @@ impl Server {
         if given {
             blob.state = State::Live;
             blob.given = true;
+            self.vacant = false;
         } else if self.work == Work::Idle && self.closing.is_none() {
             self.leave(slot);
         }
     }
 
     /// Le client est mort (son témoin de vie le dit) : tout ce que la
-    /// session tient sera rendu à la carte.
+    /// session tient sera rendu à la carte, et la fenêtre resservira.
     pub fn client_gone(&mut self) {
+        self.vacant = true;
         // Oublier la demande suffit, comme dans [`Server::expired`].
         self.request = None;
         self.outcome = None;
@@ -904,7 +895,7 @@ impl Server {
             self.work = Work::Parting;
         } else {
             self.closing = None;
-            self.bump = 0;
+            self.rewind();
             if hello {
                 self.work = Work::Greeting;
             }
@@ -1073,6 +1064,77 @@ impl Server {
             // Un refus de rendre, ou une réponse qui n'est pas celle de la
             // commande : l'état de la carte n'est plus connu.
             _ => self.condemn(),
+        }
+    }
+}
+
+/// La carte et l'écran, vus d'un tour de l'accélération ([`pump`]).
+pub trait Duty {
+    /// La carte est en faute.
+    type Error;
+    /// La réponse de la commande partie, si elle est venue ; n'attend pas.
+    ///
+    /// # Errors
+    ///
+    /// La carte est en faute.
+    fn hear(&mut self) -> Result<Option<Answer>, Self::Error>;
+    /// Un lot de l'écran a trop attendu derrière la commande partie, depuis
+    /// la dernière fois.
+    fn overran(&mut self) -> bool;
+    /// La commande partie a passé son délai.
+    fn late(&self) -> bool;
+    /// Retire de l'écran l'image dont l'offre a fini.
+    ///
+    /// # Errors
+    ///
+    /// La carte est en faute.
+    fn retire(&mut self, server: &Server) -> Result<(), Self::Error>;
+    /// Envoie cette commande, sans l'attendre.
+    ///
+    /// # Errors
+    ///
+    /// La carte est en faute.
+    fn send(&mut self, step: Step) -> Result<(), Self::Error>;
+}
+
+/// Fait avancer la session sans jamais attendre la carte : prend la réponse
+/// de la commande partie, constate son délai passé, envoie la suivante.
+///
+/// L'image dont l'offre finit quitte l'écran **dans le même tour**, après
+/// tout ce qui peut fermer la session et avant toute commande qui rendrait
+/// son blob à la carte. Ce qui est arrivé pendant ce retrait est pris avant
+/// de rendre la main : plus rien ne réveillerait le pilote pour lui.
+///
+/// # Errors
+///
+/// La carte est en faute.
+pub fn pump<D: Duty>(server: &mut Server, duty: &mut D) -> Result<(), D::Error> {
+    loop {
+        // Un lot de l'écran a trop attendu : la session est condamnée, même
+        // si la réponse est venue depuis.
+        if duty.overran() {
+            server.expired();
+        }
+        if let Some(answer) = duty.hear()? {
+            server.answered(answer);
+        } else if server.flying() && duty.late() {
+            server.expired();
+        }
+        duty.retire(server)?;
+        if server.flying() {
+            // Les lots du retrait ont pu prendre la réponse de la carte.
+            if duty.overran() {
+                server.expired();
+            }
+            match duty.hear()? {
+                Some(answer) => server.answered(answer),
+                None => return Ok(()),
+            }
+            continue;
+        }
+        match server.step() {
+            Some(step) => duty.send(step)?,
+            None => return Ok(()),
         }
     }
 }

@@ -1,0 +1,578 @@
+//! Ce que l'écran montre : l'image du client, celle d'un moteur de rendu
+//! copiée par la carte, ou l'image neutre du pilote. Un hôte simulé tient
+//! les pixels de chaque ressource, les contextes et ce que la sortie
+//! montre ; il refuse la commande qu'on lui dit de refuser et joue la
+//! suite du lot, comme la carte. Ce qu'on juge : aucun pixel d'une offre
+//! finie, ni d'une image du client que son détenteur n'a pas présentée
+//! depuis, ne reste ni ne revient à l'écran.
+// Code de test : il peut paniquer, indexer et calculer sans garde.
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use quartz_essai::campaign;
+use quartz_fb::RawRect;
+use quartz_virtio_gpu::accel;
+use quartz_virtio_gpu::command::Command;
+use quartz_virtio_gpu::display::Mode;
+use quartz_virtio_gpu::flip::Flip;
+use quartz_virtio_gpu::stage::{Broken, Lots, Names, Picture, Stage};
+
+const SCANOUT: u32 = 0;
+const FRONT: u32 = 1;
+const BACK: u32 = 3;
+const NEUTRAL: u32 = 4;
+const CONTEXT: u32 = 2;
+const NAMES: Names = Names {
+    scanout: SCANOUT,
+    context: CONTEXT,
+    neutral: NEUTRAL,
+};
+const A: u32 = 0x101;
+const B: u32 = 0x102;
+const WIDTH: u32 = 16;
+const HEIGHT: u32 = 8;
+const AREA: usize = (WIDTH * HEIGHT) as usize;
+/// Pixels de l'image neutre.
+const BLACK: u32 = 0;
+
+/// Ce que l'hôte peut refuser.
+type Refusal = fn(&Command) -> bool;
+
+/// Le contexte de copie chez l'hôte.
+#[derive(Default)]
+struct Context {
+    attached: BTreeSet<u32>,
+    /// Une soumission refusée le condamne : il refuse toutes les suivantes.
+    lost: bool,
+}
+
+/// L'hôte.
+struct Host {
+    /// Les pages du client.
+    guest: u32,
+    /// Les blobs : leur couleur.
+    blobs: BTreeMap<u32, u32>,
+    typed: BTreeSet<u32>,
+    resources: BTreeMap<u32, Vec<u32>>,
+    pages: BTreeSet<u32>,
+    context: Option<Context>,
+    shown: u32,
+    /// Chaque couleur qu'une bascule ou une copie a mise à l'écran.
+    seen: BTreeSet<u32>,
+    refuse: Vec<Refusal>,
+    commands: usize,
+}
+
+impl Host {
+    fn new() -> Self {
+        Self {
+            guest: 1,
+            blobs: BTreeMap::from([(A, 10), (B, 20)]),
+            typed: BTreeSet::new(),
+            resources: BTreeMap::new(),
+            pages: BTreeSet::new(),
+            context: None,
+            shown: 0,
+            seen: BTreeSet::new(),
+            refuse: Vec::new(),
+            commands: 0,
+        }
+    }
+
+    fn screen(&self) -> BTreeSet<u32> {
+        self.resources
+            .get(&self.shown)
+            .map(|pixels| pixels.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Joue une commande ; faux si l'hôte la refuse.
+    fn play(&mut self, command: &Command, payload: &[u8]) -> bool {
+        self.commands += 1;
+        let forced = self.refuse.iter().position(|refuse| refuse(command));
+        if let Some(at) = forced {
+            self.refuse.remove(at);
+            if let (Command::Accel(accel::Command::Submit { .. }), Some(context)) =
+                (command, self.context.as_mut())
+            {
+                context.lost = true;
+            }
+            return false;
+        }
+        match *command {
+            Command::Create { id, .. } => self.resources.insert(id, vec![77; AREA]).is_none(),
+            Command::Attach { id, entries } => {
+                entries != 0 && self.resources.contains_key(&id) && self.pages.insert(id)
+            }
+            Command::Detach { id } => self.pages.remove(&id),
+            Command::Unref { id } => {
+                assert_ne!(id, self.shown, "ressource montrée détruite");
+                self.resources.remove(&id).is_some()
+            }
+            Command::SetScanout { id, .. } => {
+                if id != 0 && !self.resources.contains_key(&id) {
+                    return false;
+                }
+                self.shown = id;
+                self.seen.extend(self.screen());
+                true
+            }
+            Command::Transfer { id, rect, .. } => {
+                if !self.pages.contains(&id) {
+                    return false;
+                }
+                let colour = if id == NEUTRAL { BLACK } else { self.guest };
+                self.paint(id, (rect.x, rect.y, rect.width, rect.height), colour);
+                true
+            }
+            Command::Flush { id, .. } => id == self.shown,
+            Command::Accel(accel::Command::ContextCreate { context, capset }) => {
+                assert_eq!((context, capset), (CONTEXT, 2));
+                if self.context.is_some() {
+                    return false;
+                }
+                self.context = Some(Context::default());
+                true
+            }
+            Command::Accel(accel::Command::ContextDestroy { .. }) => self.context.take().is_some(),
+            Command::Accel(accel::Command::ContextAttach { resource, .. }) => {
+                let known =
+                    self.resources.contains_key(&resource) || self.blobs.contains_key(&resource);
+                match self.context.as_mut() {
+                    Some(context) if known => {
+                        context.attached.insert(resource);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            Command::Accel(accel::Command::ContextDetach { resource, .. }) => self
+                .context
+                .as_mut()
+                .is_some_and(|context| context.attached.remove(&resource)),
+            Command::Accel(accel::Command::Submit { bytes, .. }) => {
+                assert_eq!(bytes as usize, payload.len());
+                let done = self.submit(payload);
+                if !done && let Some(context) = self.context.as_mut() {
+                    context.lost = true;
+                }
+                done
+            }
+            ref other => panic!("commande inattendue : {other:?}"),
+        }
+    }
+
+    fn submit(&mut self, payload: &[u8]) -> bool {
+        let words: Vec<u32> = payload
+            .chunks_exact(4)
+            .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+            .collect();
+        let Some(context) = self.context.as_ref() else {
+            return false;
+        };
+        if context.lost {
+            return false;
+        }
+        if words[0] == 10 << 16 | 49 {
+            let known = context.attached.contains(&words[1]);
+            if known {
+                self.typed.insert(words[1]);
+            }
+            return known;
+        }
+        let attached = context.attached.clone();
+        for copy in words.chunks_exact(22) {
+            let (to, from) = (copy[4], copy[13]);
+            if !(attached.contains(&to) && attached.contains(&from) && self.typed.contains(&from)) {
+                return false;
+            }
+            let colour = self.blobs[&from];
+            self.paint(to, (copy[7], copy[8], copy[10], copy[11]), colour);
+        }
+        true
+    }
+
+    fn paint(&mut self, id: u32, (x, y, w, h): (u32, u32, u32, u32), colour: u32) {
+        let pixels = self.resources.get_mut(&id).unwrap();
+        for y in y..y + h {
+            for x in x..x + w {
+                pixels[(y * WIDTH + x) as usize] = colour;
+            }
+        }
+        if id == self.shown {
+            self.seen.insert(colour);
+        }
+    }
+}
+
+impl Lots for Host {
+    fn run(&mut self, commands: &[Command], payload: &[u8]) -> Result<bool, Broken> {
+        // Tout le lot part ; un refus n'arrête pas la suite.
+        let mut done = true;
+        for command in commands {
+            done &= self.play(command, payload);
+        }
+        Ok(done)
+    }
+
+    fn blank(&mut self, pages: u64) -> Option<u32> {
+        u32::try_from(pages).ok()
+    }
+}
+
+fn picture(resource: u32) -> Picture {
+    Picture {
+        resource,
+        width: WIDTH,
+        height: HEIGHT,
+        stride: 256,
+    }
+}
+
+const fn rect(x0: i32, y0: i32, x1: i32, y1: i32) -> RawRect {
+    RawRect { x0, y0, x1, y1 }
+}
+
+const ALL: [RawRect; 0] = [];
+const CORNER: [RawRect; 1] = [rect(0, 0, 1, 1)];
+const OUTSIDE: [RawRect; 1] = [rect(900, 900, 901, 901)];
+
+/// L'image du client montrée et présentée une fois.
+fn started() -> (Stage, Host) {
+    let mut host = Host::new();
+    let flip = Flip::new(FRONT, BACK, Mode::new(WIDTH, HEIGHT).unwrap()).unwrap();
+    assert_eq!(host.run(&flip.setup(SCANOUT, 1), &[]), Ok(true));
+    let mut stage = Stage::new(NAMES);
+    assert!(stage.install(flip));
+    stage.add_all();
+    assert!(stage.present(&mut host).unwrap().is_some());
+    (stage, host)
+}
+
+fn show(stage: &mut Stage, host: &mut Host, resource: u32, rects: &[RawRect]) -> bool {
+    stage
+        .show(picture(resource), rects.iter().copied(), host)
+        .unwrap()
+        .is_some()
+}
+
+fn only(colour: u32) -> BTreeSet<u32> {
+    BTreeSet::from([colour])
+}
+
+const fn is_submit(command: &Command) -> bool {
+    matches!(command, Command::Accel(accel::Command::Submit { .. }))
+}
+
+const fn is_flush(command: &Command) -> bool {
+    matches!(command, Command::Flush { .. })
+}
+
+const fn is_scanout(command: &Command) -> bool {
+    matches!(command, Command::SetScanout { .. })
+}
+
+const fn is_destroy(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Accel(accel::Command::ContextDestroy { .. })
+    )
+}
+
+/// G1 : copie et bascule faites, affichage refusé.
+#[test]
+fn a_present_refused_after_its_flip_leaves_no_renderer_image() {
+    let (mut stage, mut host) = started();
+    host.refuse.push(is_flush);
+    assert!(!show(&mut stage, &mut host, A, &ALL));
+    stage.retire(|_| false, &mut host).unwrap();
+    assert_eq!(host.screen(), only(BLACK), "image du moteur à l'écran");
+}
+
+/// G1 : une copie refusée ne bascule pas.
+#[test]
+fn a_refused_copy_does_not_change_the_screen() {
+    let (mut stage, mut host) = started();
+    assert!(show(&mut stage, &mut host, A, &ALL));
+    host.seen.clear();
+    host.refuse.push(is_submit);
+    assert!(!show(&mut stage, &mut host, A, &ALL));
+    assert_eq!(host.screen(), only(10));
+    assert!(host.seen.is_empty(), "bascule après une copie refusée");
+    // Et la présentation suivante passe : le contexte condamné est refait.
+    host.blobs.insert(A, 11);
+    assert!(show(&mut stage, &mut host, A, &CORNER));
+    assert_eq!(host.screen(), only(11));
+}
+
+/// G2 : l'offre finit ; l'ancienne image du client ne revient pas seule.
+#[test]
+fn the_client_image_does_not_come_back_until_its_holder_presents() {
+    let (mut stage, mut host) = started();
+    assert!(show(&mut stage, &mut host, A, &ALL));
+    host.seen.clear();
+    assert!(stage.retire(|_| false, &mut host).unwrap());
+    assert_eq!(host.screen(), only(BLACK));
+    assert_eq!(host.seen, only(BLACK), "un contenu périmé a paru");
+    assert!(!stage.retire(|_| false, &mut host).unwrap());
+    // Le détenteur présente : son image, entière, et rien d'avant.
+    host.guest = 2;
+    host.seen.clear();
+    assert!(stage.present(&mut host).unwrap().is_some());
+    assert_eq!((host.screen(), host.seen.clone()), (only(2), only(2)));
+    // Entière encore une fois, dans l'autre ressource ; puis le coin seul,
+    // dans la première, qui porte la couleur 2.
+    for (guest, screen) in [(3, only(3)), (4, BTreeSet::from([2, 4]))] {
+        stage.add(CORNER.into_iter());
+        host.guest = guest;
+        stage.present(&mut host).unwrap();
+        assert_eq!(host.screen(), screen);
+    }
+}
+
+/// G2, après un refus : ce qui était montré avant ne reparaît pas.
+#[test]
+fn nothing_old_is_shown_while_leaving_the_neutral_image() {
+    for refusal in [is_flush as Refusal, is_scanout, |command| {
+        matches!(command, Command::Transfer { .. })
+    }] {
+        let (mut stage, mut host) = started();
+        assert!(show(&mut stage, &mut host, A, &ALL));
+        stage.retire(|_| false, &mut host).unwrap();
+        host.seen.clear();
+        host.guest = 2;
+        host.refuse.push(refusal);
+        assert!(stage.present(&mut host).unwrap().is_none());
+        assert!(stage.present(&mut host).unwrap().is_some());
+        assert_eq!(host.screen(), only(2));
+        assert!(host.seen.is_subset(&BTreeSet::from([BLACK, 2])));
+    }
+}
+
+/// Une copie du client refusée ne bascule pas vers une ressource qui porte
+/// encore l'image d'une offre finie (trouvé par le tirage).
+#[test]
+fn a_refused_client_copy_does_not_bring_an_ended_image_back() {
+    let (mut stage, mut host) = started();
+    assert!(show(&mut stage, &mut host, A, &ALL));
+    assert!(show(&mut stage, &mut host, A, &ALL));
+    stage.retire(|_| false, &mut host).unwrap();
+    assert!(stage.present(&mut host).unwrap().is_some());
+    host.seen.clear();
+    stage.add(CORNER.into_iter());
+    host.refuse
+        .push(|command| matches!(command, Command::Transfer { .. }));
+    assert!(stage.present(&mut host).unwrap().is_none());
+    assert_eq!(host.screen(), only(1));
+    assert!(host.seen.is_empty());
+}
+
+/// L'image neutre refusée quand il la faut : la carte est en faute.
+#[test]
+fn a_screen_that_cannot_be_blanked_is_a_broken_card() {
+    for refusal in [is_flush as Refusal, is_scanout] {
+        let (mut stage, mut host) = started();
+        assert!(show(&mut stage, &mut host, A, &ALL));
+        host.refuse.push(refusal);
+        assert_eq!(stage.retire(|_| false, &mut host), Err(Broken));
+    }
+}
+
+/// Sans image neutre prête, aucune image du moteur n'est montrée.
+#[test]
+fn no_renderer_image_without_a_neutral_one() {
+    for refusal in [
+        (|command| matches!(command, Command::Create { id: NEUTRAL, .. })) as Refusal,
+        |command| matches!(command, Command::Attach { id: NEUTRAL, .. }),
+        |command| matches!(command, Command::Transfer { id: NEUTRAL, .. }),
+    ] {
+        let (mut stage, mut host) = started();
+        host.refuse.push(refusal);
+        assert!(!show(&mut stage, &mut host, A, &ALL));
+        assert_eq!(host.screen(), only(1));
+        assert!(!host.resources.contains_key(&NEUTRAL), "reste à la carte");
+        assert!(!show(&mut stage, &mut host, A, &ALL));
+        assert_eq!(host.screen(), only(1));
+        assert!(stage.present(&mut host).unwrap().is_some());
+    }
+}
+
+/// M3 : une admission refusée n'est pas retenue comme faite, et ne prend
+/// pas de place.
+#[test]
+fn a_refused_admission_is_not_remembered_as_done() {
+    for refusal in [is_submit as Refusal, |command| {
+        matches!(
+            command,
+            Command::Accel(accel::Command::ContextAttach { resource: A, .. })
+        )
+    }] {
+        let (mut stage, mut host) = started();
+        for _ in 0..6 {
+            host.refuse.push(refusal);
+            assert!(!show(&mut stage, &mut host, A, &ALL));
+            assert!(!host.typed.contains(&A));
+            assert_eq!(host.screen(), only(1));
+        }
+        assert!(show(&mut stage, &mut host, A, &ALL));
+        assert_eq!(host.screen(), only(10));
+        assert!(show(&mut stage, &mut host, B, &ALL));
+        assert_eq!(host.screen(), only(20));
+    }
+}
+
+/// M3 : quatre images au plus ; une offre finie rend sa place.
+#[test]
+fn a_fifth_image_waits_for_a_place() {
+    let (mut stage, mut host) = started();
+    for rank in 0..5 {
+        host.blobs.insert(0x200 + rank, 100 + rank);
+        assert_eq!(show(&mut stage, &mut host, 0x200 + rank, &ALL), rank < 4);
+    }
+    assert_eq!(host.screen(), only(103));
+    stage
+        .retire(|resource| resource != 0x200, &mut host)
+        .unwrap();
+    assert!(!host.context.as_ref().unwrap().attached.contains(&0x200));
+    assert!(show(&mut stage, &mut host, 0x204, &ALL));
+    assert_eq!(host.screen(), only(104));
+}
+
+/// M4 : un contexte ouvert à moitié est détruit.
+#[test]
+fn a_half_open_copy_context_is_destroyed() {
+    let (mut stage, mut host) = started();
+    host.refuse.push(|command| {
+        matches!(
+            command,
+            Command::Accel(accel::Command::ContextAttach { resource: BACK, .. })
+        )
+    });
+    assert!(!show(&mut stage, &mut host, A, &ALL));
+    assert!(host.context.is_none(), "contexte laissé chez l'hôte");
+    // Refusé une fois : plus demandé, l'écran du client sert toujours.
+    let commands = host.commands;
+    assert!(!show(&mut stage, &mut host, A, &ALL));
+    assert_eq!(host.commands, commands);
+    assert!(stage.present(&mut host).unwrap().is_some());
+}
+
+/// M4 : une destruction refusée interdit de redemander le même numéro
+/// tant qu'elle n'est pas faite.
+#[test]
+fn a_context_whose_destruction_is_refused_is_not_created_again() {
+    let (mut stage, mut host) = started();
+    assert!(show(&mut stage, &mut host, A, &ALL));
+    host.refuse.push(is_destroy);
+    stage.close(&mut host).unwrap();
+    assert!(host.context.is_some());
+    assert!(!host.resources.contains_key(&NEUTRAL));
+    let flip = Flip::new(FRONT, BACK, Mode::new(WIDTH, HEIGHT).unwrap()).unwrap();
+    assert_eq!(host.run(&flip.setup(SCANOUT, 1), &[]), Ok(true));
+    assert!(stage.install(flip));
+    // Toujours refusée : rien d'autre n'est tenté.
+    host.refuse.push(is_destroy);
+    assert!(!show(&mut stage, &mut host, B, &ALL));
+    assert_eq!(host.screen(), only(1));
+    // Faite enfin : l'image passe.
+    assert!(show(&mut stage, &mut host, B, &ALL));
+    assert_eq!(host.screen(), only(20));
+}
+
+/// M5 : une présentation toute hors de l'écran, d'une autre image, ne
+/// casse pas le suivi de l'offre montrée.
+#[test]
+fn a_present_all_off_screen_keeps_track_of_what_is_shown() {
+    let (mut stage, mut host) = started();
+    assert!(show(&mut stage, &mut host, A, &ALL));
+    assert!(show(&mut stage, &mut host, B, &OUTSIDE));
+    // Que l'écran porte A ou B, la fin de l'offre montrée le vide.
+    let left = if host.screen() == only(10) { B } else { A };
+    stage
+        .retire(|resource| resource == left, &mut host)
+        .unwrap();
+    assert_eq!(host.screen(), only(BLACK));
+}
+
+/// M5 : la même image, sans rien de visible à refaire : rien ne part.
+#[test]
+fn nothing_visible_of_the_shown_image_sends_nothing() {
+    let (mut stage, mut host) = started();
+    assert!(show(&mut stage, &mut host, A, &ALL));
+    let commands = host.commands;
+    let done = stage.show(picture(A), OUTSIDE.into_iter(), &mut host);
+    assert_eq!((done, host.commands), (Ok(Some((0, 0))), commands));
+}
+
+/// m2 : présenter sans zone ramène l'image du client.
+#[test]
+fn a_present_without_damage_brings_the_client_image_back() {
+    let (mut stage, mut host) = started();
+    assert!(show(&mut stage, &mut host, A, &ALL));
+    let done = stage.present(&mut host).unwrap().unwrap();
+    assert_eq!(done, (1, AREA as u64));
+    assert_eq!(host.screen(), only(1));
+    assert_eq!(stage.present(&mut host), Ok(Some((0, 0))));
+}
+
+/// Tirage : refus au hasard, offres qui finissent, présentations des deux
+/// côtés. L'écran ne porte jamais que le client tel que présenté, une
+/// offre vivante ou le neutre.
+#[test]
+fn fuzz_only_live_offers_and_presented_images_are_on_screen() {
+    campaign("gpu-scene", |rng| {
+        let (mut stage, mut host) = started();
+        let mut live = BTreeSet::from([A, B]);
+        let mut next = 0x300;
+        for _ in 0..rng.below(40) {
+            if rng.chance(1, 4) {
+                let refusals: [Refusal; 5] =
+                    [is_submit, is_flush, is_scanout, is_destroy, |command| {
+                        matches!(command, Command::Transfer { .. })
+                    }];
+                host.refuse = vec![refusals[rng.below(5) as usize]];
+            }
+            let resource = *live.iter().next_back().unwrap();
+            let result = match rng.below(4) {
+                0 => {
+                    host.guest = (host.guest + 1) % 9 + 1;
+                    stage.add_all();
+                    stage.present(&mut host).map(|_| ())
+                }
+                1 => {
+                    live.remove(&resource);
+                    live.insert(next);
+                    host.blobs.insert(next, next);
+                    next += 1;
+                    let kept = live.clone();
+                    let result = stage.retire(|name| kept.contains(&name), &mut host);
+                    host.blobs.remove(&resource);
+                    result.map(|_| ())
+                }
+                _ => stage
+                    .show(picture(resource), ALL.into_iter(), &mut host)
+                    .map(|_| ()),
+            };
+            if result.is_err() {
+                // Le pilote meurt, la carte est remise à zéro.
+                return;
+            }
+            let screen = host.screen();
+            assert_eq!(screen.len(), 1, "image mêlée : {screen:?}");
+            let colour = *screen.first().unwrap();
+            let of_live = live.iter().any(|name| host.blobs[name] == colour);
+            assert!(
+                colour < 10 || of_live,
+                "pixel {colour} d'une offre finie à l'écran"
+            );
+        }
+    });
+}

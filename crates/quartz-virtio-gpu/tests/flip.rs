@@ -397,13 +397,22 @@ fn fuzz_presents_never_tear_and_always_show_the_client_pages() {
     });
 }
 
-fn present_blob(flip: &mut Flip, host: &mut Host, damage: &Damage) -> usize {
-    let mut out = [Command::GetDisplayInfo; FLIP_COMMANDS];
+fn present_blob(flip: &mut Flip, host: &mut Host, damage: &Damage) {
     let mut payload = [0; COPIES_BYTES];
-    let (count, len) = flip.present_blob(damage, (BLOB, COPIER), SCANOUT, &mut out, &mut payload);
+    let (copy, len) = flip.copy_blob(damage, (BLOB, COPIER), &mut payload);
     host.payload = payload[..len].to_vec();
-    host.run(&out[..count], &[]);
-    count
+    host.run(&[copy], &[]);
+    host.run(&flip.reveal(damage, SCANOUT), &[]);
+}
+
+/// Présente les pages du client en deux lots : la copie, puis la bascule.
+fn present_apart(flip: &mut Flip, host: &mut Host, guest: &[u32], damage: &Damage) {
+    let mut out = [Command::GetDisplayInfo; FLIP_COMMANDS];
+    let count = flip.copy_pages(damage, SCANOUT, &mut out);
+    let before = host.screen().to_vec();
+    host.run(&out[..count], guest);
+    assert_eq!(host.screen(), before, "la copie seule a changé l'écran");
+    host.run(&flip.reveal(damage, SCANOUT), guest);
 }
 
 #[test]
@@ -426,12 +435,11 @@ fn the_screen_keeps_what_was_presented_whatever_the_blob_becomes() {
     let guest = vec![1_u32; 64 * 48];
     let mut host = Host::new(64, 48);
     host.run(&flip.setup(SCANOUT, 1), &guest);
-    assert!(!flip.from_blob());
     host.blob = vec![2; 64 * 48];
     // Une seule zone dite : l'origine change, tout est copié quand même.
     let corner = zones(&flip, &[(0, 0, 1, 1)]);
-    assert_eq!(present_blob(&mut flip, &mut host, &corner), 3);
-    assert!(flip.from_blob());
+    flip.refresh();
+    present_blob(&mut flip, &mut host, &corner);
     assert_eq!(host.screen(), vec![2; 64 * 48]);
     // Le moteur écrit dans son blob : l'écran ne bouge pas.
     host.blob = vec![3; 64 * 48];
@@ -451,12 +459,9 @@ fn the_screen_keeps_what_was_presented_whatever_the_blob_becomes() {
         changed, 2,
         "la zone dite et celle que cette ressource avait manquée"
     );
-    // Sans zone, rien.
-    let nothing = zones(&flip, &[]);
-    assert_eq!(present_blob(&mut flip, &mut host, &nothing), 0);
     // Retour aux pages du client : entières, dans les deux.
-    present(&mut flip, &mut host, &guest, &corner);
-    assert!(!flip.from_blob());
+    flip.refresh();
+    present_apart(&mut flip, &mut host, &guest, &corner);
     assert_eq!(host.screen(), &guest[..]);
     present(&mut flip, &mut host, &guest, &corner);
     assert_eq!(host.screen(), &guest[..]);
@@ -471,8 +476,13 @@ fn fuzz_presents_from_either_origin_show_that_origin_whole() {
         let mut host = Host::new(width, height);
         host.run(&flip.setup(SCANOUT, 1), &guest);
         host.blob = guest.clone();
+        let mut from_blob = false;
         for _ in 0..rng.below(24) {
             let blob = rng.chance(1, 2);
+            if blob != from_blob {
+                flip.refresh();
+                from_blob = blob;
+            }
             // Au plus seize zones, sur l'origine choisie.
             let mut rects = Vec::new();
             for _ in 0..=rng.below(18) {
@@ -491,6 +501,11 @@ fn fuzz_presents_from_either_origin_show_that_origin_whole() {
             }
             let damage = zones(&flip, &rects);
             if blob {
+                if flip.unsure() {
+                    // Une autre image passe à l'écran d'abord.
+                    host.shown = 0;
+                    flip.offstage();
+                }
                 present_blob(&mut flip, &mut host, &damage);
                 assert_eq!(host.screen(), &host.blob[..]);
             } else {
@@ -500,10 +515,43 @@ fn fuzz_presents_from_either_origin_show_that_origin_whole() {
             if rng.chance(1, 5) {
                 // Un lot qui n'aboutit pas, sans rien d'exécuté.
                 let mut out = [Command::GetDisplayInfo; FLIP_COMMANDS];
-                let mut payload = [0; COPIES_BYTES];
-                flip.present_blob(&damage, (BLOB, COPIER), SCANOUT, &mut out, &mut payload);
+                flip.present(&damage, SCANOUT, &mut out);
                 flip.forget();
             }
         }
     });
+}
+
+#[test]
+fn what_is_not_known_or_not_the_clients_is_said_until_it_is_mended() {
+    let mut flip = Flip::new(FRONT, BACK, mode(64, 48)).unwrap();
+    let mut host = Host::new(64, 48);
+    let guest = vec![1_u32; 64 * 48];
+    host.run(&flip.setup(SCANOUT, 1), &guest);
+    let damage = zones(&flip, &[(0, 0, 1, 1)]);
+    // Deux présentations entières, puis plus rien n'est douteux.
+    for _ in 0..2 {
+        present(&mut flip, &mut host, &guest, &damage);
+    }
+    assert!(!flip.stale() && !flip.unsure());
+    // Un lot qui n'a pas abouti : on ne sait plus ce que l'hôte montre,
+    // jusqu'à la bascule suivante.
+    flip.forget();
+    assert!(flip.stale() && flip.unsure());
+    present(&mut flip, &mut host, &guest, &damage);
+    assert!(flip.stale() && !flip.unsure());
+    // Une autre image à l'écran : aucune des deux n'est montrée, et les deux
+    // sont à recopier.
+    present(&mut flip, &mut host, &guest, &damage);
+    flip.forget();
+    flip.offstage();
+    host.shown = 0;
+    assert!(!flip.unsure());
+    for _ in 0..2 {
+        assert!(flip.stale());
+        present(&mut flip, &mut host, &guest, &damage);
+    }
+    assert!(!flip.stale());
+    flip.offstage();
+    assert!(flip.stale(), "sans refus avant");
 }

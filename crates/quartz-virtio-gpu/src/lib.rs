@@ -31,6 +31,7 @@ pub mod display;
 pub mod doorbell;
 pub mod flip;
 pub mod scanout;
+pub mod stage;
 
 /// Fonctionnalité : l'EDID de chaque sortie se lit.
 pub const FEATURE_EDID: u64 = 1 << 1;

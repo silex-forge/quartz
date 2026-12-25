@@ -15,11 +15,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use quartz_essai::campaign;
 use quartz_wire::accel::{
-    Action, Answer, CAPSET_VENUS, FLAG_MAPPABLE, LABEL, Limits, MAX_BLOBS, MAX_CAPSET_BYTES,
+    Action, Answer, CAPSET_VENUS, Duty, FLAG_MAPPABLE, LABEL, Limits, MAX_BLOBS, MAX_CAPSET_BYTES,
     MAX_SUBMIT_BYTES, OP_BLOB_CREATE, OP_BLOB_DESTROY, OP_BLOB_OFFER, OP_HELLO, OP_RESULT,
     OP_SUBMIT, Offer, RESOURCE_FIRST, Route, STATUS_BAD_REQUEST, STATUS_BUSY, STATUS_DENIED,
     STATUS_DEVICE, STATUS_NONE, STATUS_OK, STATUS_PENDING, STATUS_WINDOW, Server, Silence, Step,
-    opening, route, silence, sole_renderer, status,
+    opening, pump, route, silence, sole_renderer, status,
 };
 use quartz_wire::{Call, Words};
 
@@ -68,8 +68,8 @@ struct Card {
     sizes: BTreeMap<u32, u64>,
     /// Toutes les ressources jamais créées.
     ever: BTreeSet<u32>,
-    /// Fin de la plus haute plage confiée au client, depuis la création du
-    /// contexte ou le dernier retour au début de la fenêtre.
+    /// Fin de la plus haute plage confiée au client vivant : il peut en
+    /// garder la projection, quoi que devienne sa session.
     high: u64,
     /// Toutes les commandes reçues.
     steps: Vec<Step>,
@@ -117,7 +117,6 @@ impl Card {
                 assert!(!self.context, "contexte créé deux fois");
                 assert!(self.created.is_empty(), "contexte créé sur des restes");
                 self.context = true;
-                self.high = 0;
                 Answer::Done
             }
             Step::ContextDestroy => {
@@ -146,20 +145,14 @@ impl Card {
                 assert!(self.attached.contains(&resource));
                 let bytes = self.sizes[&resource];
                 assert!(offset.is_multiple_of(PAGE));
-                // Une plage confiée ne ressert que si la suite de la fenêtre
-                // est trop courte, ou si plus rien ne vit.
+                // Une plage confiée ne ressert pas tant que son client vit.
                 assert!(
-                    offset >= self.high
-                        || self.high + bytes > self.window
-                        || (offset == 0 && self.mapped.is_empty()),
+                    offset >= self.high,
                     "plage reprise trop tôt : {offset} sous {}",
                     self.high
                 );
                 for (other, size) in self.mapped.values() {
                     assert!(offset + bytes <= *other || other + size <= offset);
-                }
-                if self.mapped.is_empty() {
-                    self.high = 0;
                 }
                 assert!(self.mapped.insert(resource, (offset, bytes)).is_none());
                 Answer::Mapped { info: 0x31 }
@@ -192,6 +185,12 @@ impl Card {
     /// Le client a reçu la poignée de cette plage.
     fn given(&mut self, offset: u64, bytes: u64) {
         self.high = self.high.max(offset + bytes);
+    }
+
+    /// Le client est mort : ses projections aussi.
+    fn gone(&mut self, server: &mut Server) {
+        server.client_gone();
+        self.high = 0;
     }
 
     /// Fait tout ce que le serveur a à faire.
@@ -619,12 +618,30 @@ fn a_range_is_never_used_again_during_a_session_nor_a_number_ever() {
     destroy(&mut server, &mut card, second);
     destroy(&mut server, &mut card, third);
     assert_eq!(blob(&mut server, &mut card, PAGE), (0x103, 4 * PAGE));
-    // Bonjour redit : la fenêtre repart du début, pas les numéros.
+    // Bonjour redit par le même client, vivant : ni la fenêtre ni les
+    // numéros ne repartent.
     assert_eq!(ask(&mut server, HELLO), Action::Hello);
     card.pump(&mut server);
     assert!(matches!(ask(&mut server, RESULT), Action::Greet(_)));
-    let (fourth, at_fourth) = blob(&mut server, &mut card, PAGE);
-    assert_eq!((fourth, at_fourth), (0x104, 0));
+    assert_eq!(blob(&mut server, &mut card, PAGE), (0x104, 5 * PAGE));
+    // Mort : la fenêtre repart du début, pas les numéros ; même quand le
+    // suivant dit bonjour avant que la carte ait tout repris.
+    card.gone(&mut server);
+    assert_eq!(ask(&mut server, HELLO), Action::Hello);
+    card.pump(&mut server);
+    assert!(matches!(ask(&mut server, RESULT), Action::Greet(_)));
+    assert_eq!(blob(&mut server, &mut card, PAGE), (0x105, 0));
+    // Une session fermée sur un délai n'est pas une mort.
+    server.decide(&call(CLIENT, [OP_SUBMIT, 0, 0, 0], 4));
+    let step = server.step().unwrap();
+    server.expired();
+    let answer = card.answer(step);
+    server.answered(answer);
+    card.pump(&mut server);
+    assert_eq!(ask(&mut server, HELLO), Action::Hello);
+    card.pump(&mut server);
+    assert!(matches!(ask(&mut server, RESULT), Action::Greet(_)));
+    assert_eq!(blob(&mut server, &mut card, PAGE), (0x106, PAGE));
 }
 
 #[test]
@@ -653,8 +670,8 @@ fn a_session_holds_no_more_than_its_budget_and_ranges_no_more_than_the_window() 
         ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]),
         refused(STATUS_BUSY)
     );
-    // La fenêtre entière a été rangée une fois et un blob vit encore : les
-    // trous entre les vivants resservent.
+    // Une plage confiée ne ressert pas tant que le client vit, même tout
+    // détruit : la fenêtre épuisée le dit, autrement qu'un budget épuisé.
     let small = Limits {
         blobs: 64,
         bytes: 64 << 20,
@@ -672,37 +689,28 @@ fn a_session_holds_no_more_than_its_budget_and_ranges_no_more_than_the_window() 
         refused(STATUS_BAD_REQUEST)
     );
     let (a, _) = blob(&mut server, &mut card, 3 * PAGE);
+    let two = [OP_BLOB_CREATE, 2 * PAGE, 0, FLAG_MAPPABLE];
+    // Le budget d'abord : il se libère, lui, en détruisant.
+    assert_eq!(ask(&mut server, two), refused(STATUS_BUSY));
     destroy(&mut server, &mut card, a);
+    assert_eq!(ask(&mut server, two), refused(STATUS_WINDOW));
+    // La dernière page, qui finit avec la fenêtre.
     let (last, at) = blob(&mut server, &mut card, PAGE);
     assert_eq!(at, 3 * PAGE);
-    let (low, at_low) = blob(&mut server, &mut card, PAGE);
-    let (middle, at_middle) = blob(&mut server, &mut card, PAGE);
-    assert_eq!((at_low, at_middle), (0, PAGE));
-    destroy(&mut server, &mut card, low);
-    // Deux pages libres, mais pas d'un seul tenant : plus de place, et
-    // c'est dit autrement qu'un budget épuisé.
-    assert_eq!(
-        ask(&mut server, [OP_BLOB_CREATE, 2 * PAGE, 0, FLAG_MAPPABLE]),
-        refused(STATUS_WINDOW)
-    );
-    // Un trou de la bonne taille, au bord du suivant.
-    let (third, at_third) = blob(&mut server, &mut card, PAGE);
-    assert_eq!(at_third, 0);
-    // Un trou qui finit avec la fenêtre.
     destroy(&mut server, &mut card, last);
-    let (last, at) = blob(&mut server, &mut card, 2 * PAGE);
-    assert_eq!(at, 2 * PAGE);
-    destroy(&mut server, &mut card, middle);
-    destroy(&mut server, &mut card, third);
-    // Le budget d'abord : il se libère, lui, en détruisant.
-    assert_eq!(
-        ask(&mut server, [OP_BLOB_CREATE, 4 * PAGE, 0, FLAG_MAPPABLE]),
-        refused(STATUS_BUSY)
-    );
-    // Tout détruit : la fenêtre épuisée repart du début.
-    destroy(&mut server, &mut card, last);
-    assert_eq!(blob(&mut server, &mut card, 2 * PAGE).1, 0);
-    assert_eq!(blob(&mut server, &mut card, 2 * PAGE).1, 2 * PAGE);
+    let one = [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE];
+    assert_eq!(ask(&mut server, one), refused(STATUS_WINDOW));
+    // Redire bonjour n'y change rien ; mourir, si.
+    assert_eq!(ask(&mut server, HELLO), Action::Hello);
+    card.pump(&mut server);
+    ask(&mut server, RESULT);
+    assert_eq!(ask(&mut server, one), refused(STATUS_WINDOW));
+    card.gone(&mut server);
+    card.pump(&mut server);
+    assert_eq!(ask(&mut server, HELLO), Action::Hello);
+    card.pump(&mut server);
+    ask(&mut server, RESULT);
+    assert_eq!(blob(&mut server, &mut card, 4 * PAGE).1, 0);
     // Les bornes ne dépassent pas ce que le serveur sait tenir.
     let wide = Limits {
         blobs: 1000,
@@ -1271,7 +1279,7 @@ fn a_hostile_client_and_a_slow_card_never_break_the_window() {
                     server.decide(&call(CLIENT, words, rng.below(3) as u16));
                 }
                 14 => match rng.below(4) {
-                    0 => server.client_gone(),
+                    0 => card.gone(&mut server),
                     1 => server.expired(),
                     _ => {}
                 },
@@ -1325,7 +1333,7 @@ fn a_hostile_client_and_a_slow_card_never_break_the_window() {
             server.answered(answer);
         }
         card.refuse.clear();
-        server.client_gone();
+        card.gone(&mut server);
         card.pump(&mut server);
         if !server.broken() {
             assert!(
@@ -1436,4 +1444,109 @@ fn an_offer_ends_before_its_blob_leaves_the_window() {
         end(&mut server);
         assert_eq!(server.offered(resource), None);
     }
+}
+
+/// Le tour de l'accélération : la carte, et ce que l'écran montre.
+#[derive(Default)]
+struct Turn {
+    /// Réponse venue, pas encore prise.
+    landed: Option<Answer>,
+    /// Réponse qui viendra pendant le prochain lot de l'écran.
+    during: Option<Answer>,
+    /// Ce lot attendra trop.
+    slow: bool,
+    overran: bool,
+    late: bool,
+    shown: Option<u32>,
+    sent: Vec<Step>,
+}
+
+impl Duty for Turn {
+    type Error = ();
+
+    fn hear(&mut self) -> Result<Option<Answer>, ()> {
+        Ok(self.landed.take())
+    }
+
+    fn overran(&mut self) -> bool {
+        std::mem::take(&mut self.overran)
+    }
+
+    fn late(&self) -> bool {
+        self.late
+    }
+
+    fn retire(&mut self, server: &Server) -> Result<(), ()> {
+        if self
+            .shown
+            .is_some_and(|name| server.offered(name).is_none())
+        {
+            self.shown = None;
+            self.landed = self.landed.take().or(self.during.take());
+            self.overran |= std::mem::take(&mut self.slow);
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, step: Step) -> Result<(), ()> {
+        if let (Some(shown), Step::Unmap { resource }) = (self.shown, step) {
+            assert_ne!(shown, resource, "rendu à la carte, encore montré");
+        }
+        self.sent.push(step);
+        // Un délai neuf pour elle.
+        self.late = false;
+        Ok(())
+    }
+}
+
+/// Une image offerte et montrée, et une soumission partie.
+fn showing() -> (Server, Turn) {
+    let (mut server, mut card) = greeted();
+    let (resource, _) = blob(&mut server, &mut card, PAGE);
+    let offer = [OP_BLOB_OFFER, u64::from(resource), pack(8, 8), 32];
+    assert_eq!(ask(&mut server, offer), refused(STATUS_OK));
+    server.decide(&call(CLIENT, [OP_SUBMIT, 0, 0, 0], 4));
+    let mut turn = Turn {
+        shown: Some(resource),
+        ..Turn::default()
+    };
+    pump(&mut server, &mut turn).unwrap();
+    assert_eq!(turn.sent, [Step::Submit { bytes: 4 }]);
+    assert_eq!(turn.shown, Some(resource));
+    turn.sent.clear();
+    (server, turn)
+}
+
+/// Une session fermée sur son délai, ou parce que l'écran attendait, retire
+/// l'image dans le même tour : le pilote peut dormir ensuite.
+#[test]
+fn the_turn_that_closes_a_session_takes_its_image_off_the_screen() {
+    let (mut server, mut turn) = showing();
+    turn.late = true;
+    pump(&mut server, &mut turn).unwrap();
+    assert!(server.stuck());
+    assert_eq!(turn.shown, None, "offre finie, image encore montrée");
+    let (mut server, mut turn) = showing();
+    turn.overran = true;
+    pump(&mut server, &mut turn).unwrap();
+    assert!(server.stuck());
+    assert_eq!(turn.shown, None, "offre finie, image encore montrée");
+}
+
+/// Ce qui arrive pendant le retrait est pris dans le même tour : une réponse
+/// déjà là ne réveillerait plus personne.
+#[test]
+fn an_answer_that_lands_while_the_image_leaves_is_taken_at_once() {
+    let (mut server, mut turn) = showing();
+    turn.late = true;
+    turn.during = Some(Answer::Done);
+    pump(&mut server, &mut turn).unwrap();
+    assert!(!server.stuck());
+    assert!(matches!(turn.sent[..], [Step::Unmap { .. }]));
+    // De même une condamnation, dite pendant le retrait.
+    let (mut server, mut turn) = showing();
+    server.client_gone();
+    turn.slow = true;
+    pump(&mut server, &mut turn).unwrap();
+    assert!(server.stuck());
 }

@@ -83,4 +83,13 @@ impl Doorbell {
         self.pending.store(true, Ordering::SeqCst);
         false
     }
+
+    /// Fil principal, avant de dormir : relit la configuration si une
+    /// interruption a sonné pendant un lot fait hors d'un appel (elle n'a
+    /// réveillé personne). Rien si rien n'a sonné : il peut dormir. Sinon ce
+    /// que rend [`Doorbell::settle`], et il ne dort pas : les lots de la
+    /// relecture ont pu prendre d'autres réponses de la carte.
+    pub fn relieve(&self, rounds: u32, follow: impl FnMut()) -> Option<bool> {
+        self.take().then(|| self.settle(rounds, follow))
+    }
 }

@@ -128,3 +128,36 @@ fn nothing_changed_one_read_is_enough() {
     assert!(bell.settle(8, || reads += 1));
     assert_eq!(reads, 1);
 }
+
+/// Relecture d'Opale, M6 : une définition change pendant un lot fait hors
+/// d'un appel (l'image d'un moteur qui quitte l'écran). Le fil principal
+/// n'est pas réveillé : c'est à lui de relire avant de dormir.
+#[test]
+fn a_change_during_a_batch_outside_any_call_is_followed_before_sleeping() {
+    let bell = Doorbell::new();
+    let mut card = Card {
+        bell: &bell,
+        unseen: 1,
+        coming: 0,
+        reads: 0,
+    };
+    bell.begin();
+    assert!(!bell.rung(), "réveil pendant un lot");
+    bell.end();
+    assert_eq!(bell.relieve(8, || card.follow()), Some(true));
+    assert_eq!(card.unseen, 0);
+    // Rien n'a sonné depuis : le fil peut dormir, sans relire.
+    let reads = card.reads;
+    assert_eq!(bell.relieve(8, || card.follow()), None);
+    assert_eq!(card.reads, reads);
+    // Une tempête : la borne est dite, la sonnette reste levée.
+    let mut storm = Card {
+        bell: &bell,
+        unseen: 1,
+        coming: u32::MAX,
+        reads: 0,
+    };
+    bell.rung();
+    assert_eq!(bell.relieve(4, || storm.follow()), Some(false));
+    assert!(bell.take());
+}

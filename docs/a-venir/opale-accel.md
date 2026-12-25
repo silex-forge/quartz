@@ -365,10 +365,9 @@ Basalte (OB-6) et contenue en attendant.
   session et à la mort du pilote (Basalte 0.33 à 0.35 : une mémoire
   dérivée vit tant qu'une poignée ou une projection la tient ; rien ne
   retire une projection à un autre processus). Ce qui le contient : un
-  seul client, nommé par le manifeste ; aucune plage reprise pendant une
-  session ; à la session suivante **du même client**, les plages
-  repartent du début, et ses anciennes projections donnent alors sur ses
-  propres nouveaux blobs. Ce qui reste ouvert : après la **mort du
+  seul client, nommé par le manifeste ; aucune plage confiée ne ressert
+  tant que ce client vit, d'une session à l'autre comprise (« Corrections
+  de la relecture de l'image », M1). Ce qui reste ouvert : après la **mort du
   pilote**, le pilote relancé ne sait rien des anciennes poignées ; le
   même moteur de rendu garde des projections sur la fenêtre. Tant qu'un
   seul moteur de rendu existe, il ne lit que sa propre mémoire de l'hôte.
@@ -419,17 +418,22 @@ Sans qu'un pixel passe par le processeur, et sans donner l'écran au moteur.
   ressource, et deux zones changées au plus. L'offre doit être à la
   définition de l'écran, sinon `STATUS_NO_BLOB`.
 - **Une copie privée, faite par la carte** (`quartz_virtio_gpu::blit`,
-  `Flip::present_blob`). Balayer le blob lui-même (`SET_SCANOUT_BLOB`) a été
+  `Stage`). Balayer le blob lui-même (`SET_SCANOUT_BLOB`) a été
   écrit et marchait ; abandonné, parce que le moteur garde sa mémoire Vulkan
   et pouvait donc changer l'écran sans présentation. Le retirer au moteur
   est impossible : virtio-gpu ne sait pas reprendre une mémoire à un
   contexte Venus. Le pilote tient donc un contexte de copie à lui (capset
   virgl2, contexte 2), y attache ses deux ressources de balayage et le blob
-  offert, et présente par trois commandes : `BLIT` des zones vers l'image
-  cachée, bascule, affichage.
-- **Retour au 2D** (`dismiss`) : à chaque tour de boucle, une image dont
-  l'offre a fini quitte l'écran ; l'image du détenteur est recopiée en
-  entier. Fermeture de séance et mort du moteur passent par là.
+  offert, et présente en deux lots : `BLIT` des zones vers l'image cachée,
+  puis, sa réponse reçue, bascule et affichage.
+- **Fin de l'image** (`Stage::retire`) : une image dont l'offre a fini
+  quitte l'écran dans le même tour, avant que son blob soit rendu. L'écran
+  passe à une **image neutre**, noire, que le pilote paie et que personne
+  n'écrit. Fermeture de séance, mort du moteur et bascule refusée passent
+  par là. Le détenteur de l'écran présente ensuite la sienne.
+- **Remise et restitution** : le blob est à l'écran depuis l'envoi
+  d'`OP_SHOW_BLOB` jusqu'à sa réponse ; un moteur honnête ne l'écrit pas
+  entre les deux (`opaled` le tient depuis Opale 0.12.1).
 - **Hôte sans virgl2** : `gpu: no copy context, images of the renderer not
   shown`, le détenteur reçoit un refus et garde le chemin 2D. Jamais joué.
 - Quatre blobs offerts au plus dans le contexte de copie à la fois.
@@ -437,8 +441,9 @@ Sans qu'un pixel passe par le processeur, et sans donner l'écran au moteur.
 Prouvé (`gpu-opale-bureau`, QEMU 11.1.4, virglrenderer 1.3.0, sans IOMMU) :
 six images d'un bureau (fenêtres translucides, système devant)
 identiques au pixel ; écran inchangé quand le moteur écrit
-dans la sortie montrée sans présentation ; image 2D revenue après la
-fermeture et après la mort du moteur. Non prouvé : ce qu'on voit si le
+dans la sortie montrée sans présentation ; écran neutre après la
+fermeture et après la mort du moteur, puis l'image 2D que son détenteur
+présente. Non prouvé : ce qu'on voit si le
 moteur écrit **pendant** la copie (un mélange de ses propres images, dans
 cette présentation) ; rien derrière IOMMU ; une seule taille.
 
@@ -522,13 +527,10 @@ l'essai du manifeste de l'assemblage qui doit le refuser (demande écrite).
 
 - Une plage dont la poignée n'est jamais partie (refus de la carte, client
   qui n'accepte pas) ressert.
-- La fenêtre se range d'abord bout à bout. Quand la fin ne suffit plus, le
-  premier trou assez grand entre les blobs vivants ressert : un blob qui
-  dure (l'anneau d'Opale) ne condamne plus la fenêtre.
-- `STATUS_WINDOW` (7), distinct de `STATUS_BUSY` : aucun trou n'est assez
-  grand.
-- **Reste, faute de révocation (OB-6)** : une projection gardée d'un blob
-  détruit donne sur le blob qui a repris sa place, toujours du même client.
+- La fenêtre se range bout à bout. Le réemploi des trous, écrit à cette
+  étape, a été **retiré** (M1 plus bas) : une projection gardée d'un blob
+  détruit aurait donné sur le blob qui reprenait sa place.
+- `STATUS_WINDOW` (7), distinct de `STATUS_BUSY` : la fenêtre est épuisée.
 
 ### Mineurs
 
@@ -560,3 +562,35 @@ une carte, ou une image où une carte logicielle (lavapipe) sert Venus : non
 essayé. **Le travail de la CI n'a jamais tourné** : rien
 n'est poussé. Les scénarios `gpu-opale*` demandent le dépôt d'Opale, non
 publié : hors de la CI.
+
+## Corrections de la relecture de l'image (`d20c598`)
+
+Relecture indépendante, deux constats graves, sept moyens, trois mineurs.
+
+- **G1, G2 — ce que l'écran montre quand l'image du moteur finit**
+  (`quartz_virtio_gpu::stage`) : une présentation refusée laissait l'image du
+  moteur à l'écran, et le retour au 2D réaffichait un contenu périmé.
+  L'image neutre du pilote remplace les deux. Copie et bascule partent en
+  deux lots : rien ne bascule vers une image dont la copie n'est pas
+  confirmée. Issue de bascule inconnue : image neutre ; neutre refusée : le
+  pilote finit, et sa relance reprend l'écran.
+- **Contexte de copie** : une soumission refusée condamne le contexte chez
+  l'hôte ; il est détruit et refait. Sa destruction refusée : plus d'image du
+  moteur jusqu'à la relance.
+- **M1 — quarantaine de la fenêtre** (`accel::Server`) : une plage confiée ne
+  ressert pas tant que le client vit, « bonjour » compris ; sa mort, dite par
+  le témoin de vie, rend tout. Conséquence : un moteur qui rouvre beaucoup de
+  séances épuise la fenêtre (`STATUS_WINDOW`) et doit être relancé. La
+  révocation (OB-6) lèvera cette limite.
+- **L'image avant le blob** (`accel::pump`) : dans un même tour, l'image
+  quitte l'écran avant que son blob soit rendu à la carte.
+- **M2 — écriture pendant la copie** : un moteur hostile n'y gagne rien (il
+  mêle deux de ses images, qu'il peut dessiner mêlées) ; un moteur honnête
+  suit « Remise et restitution ».
+- **Sonnette** (`doorbell::relieve`) : le pilote regarde s'il peut réarmer les
+  interruptions avant de dormir. Câblage dans `quartz-gpud` relu, non joué.
+- **m1** : zones toutes vides, `Presented { 0, 0 }` sans rien envoyer.
+- **m3** : ce document disait la fenêtre autrement que le code.
+
+Non prouvé : le refus d'une copie ou d'une bascule par une vraie carte (joué
+sur carte d'essai seulement, `tests/stage.rs`).
