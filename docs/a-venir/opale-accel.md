@@ -1,9 +1,9 @@
-# À venir : l'accélération graphique pour Opale
+# L'accélération graphique pour Opale (0.40.0)
 
-Travail fait sur la branche `travail/opale-accel` (partie de `c3221f1`,
-0.39.2), **sans version ni entrée de CHANGELOG** : l'intégrateur reprendra
-les entrées ci-dessous au moment de numéroter. Les demandes sont celles
-d'Opale (`OQ-n`).
+Ce que `quartz-gpud` sert au moteur de rendu Opale, sous QEMU avec Venus,
+et comment on y est arrivé : une section par demande d'Opale (`OQ-n`), puis
+par relecture. Une section dit l'état à sa date ; les dernières corrigent
+les premières. L'image livrée de Silex ne nomme aucun moteur de rendu.
 
 ## OQ-1 — régions de mémoire partagée de virtio sur PCI
 
@@ -228,7 +228,7 @@ d'Opale (`OQ-n`).
 ## Corrections de la relecture (`ba9975e..`)
 
 Relecture indépendante des cinq commits : 2 graves, 5 moyens, 6 mineurs
-(`scratch/audits/quartz-accel/relecture.md`). Tout est corrigé ici, sauf
+(2026-12-24). Tout est corrigé ici, sauf
 la révocation (M3), que le noyau ne permet pas : elle est demandée à
 Basalte (OB-6) et contenue en attendant.
 
@@ -392,7 +392,7 @@ Basalte (OB-6) et contenue en attendant.
   mutants de services pour ces chemins.
 - La présentation d'un blob est venue depuis (« Montrer l'image du moteur
   de rendu », plus bas). Reste : mode de cache (OQ-7) ; manifeste de
-  l'assemblage, README et manuel à mettre à jour par l'intégrateur.
+  l'assemblage.
 
 
 ## La première image d'Opale sur le banc

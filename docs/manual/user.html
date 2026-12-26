@@ -15,7 +15,7 @@
     <p class="brand">
       <a href="index.html">Quartz</a>
       <span class="sub">Manuel</span>
-      <span class="version">0.39.2</span>
+      <span class="version">0.40.0</span>
     </p>
     <nav class="site-nav" aria-label="Pages du manuel">
       <ul>
@@ -91,6 +91,7 @@
           <li>La capture du jeu 2 vaut pour QEMU ; un clavier réel peut différer (touches multimédias, claviers japonais).</li>
           <li>Un disque NVMe n'a été lu et écrit que sous QEMU ; l'écriture est bornée à la partition d'essai de Silex. Ni AHCI, ni clé USB, ni son. Une carte réseau virtio-net est servie sous QEMU seulement (0.21.0) ; aucune carte réseau réelle n'a de pilote. Le pilote Wi-Fi (0.25.0) trouve une carte RTL8851BE, en lit l'adresse, y démarre le micrologiciel de Realtek (à fournir, il n'est pas dans Silex), écoute les 38 canaux en émettant des requêtes de sonde (0.26.0) et écrit au journal les réseaux entendus ; il sert la carte au gestionnaire de réseau (association et clés WPA2 posées dans la carte), et une vraie carte, prêtée à l'émulateur, s'est connectée en WPA2 à un réseau domestique jusqu'à Internet (0.27.0).</li>
           <li>La carte graphique virtio de QEMU a un pilote (0.30.0) : il montre l'image que le compositeur compose, sans rien d'accéléré, avec un curseur matériel, et suit un changement de définition sans redémarrer (0.31.0) ; s'il meurt, l'écran du micrologiciel prend le relais jusqu'à sa relance (0.32.0) ; aucune carte graphique réelle n'a de pilote, l'écran du micrologiciel reste celui des machines réelles. Le bureau ne s'en sert pas encore.</li>
+          <li>L'accélération graphique (0.40.0) existe sous QEMU seulement, et l'image livrée de Silex ne la donne à aucun programme : rien ne change à l'écran.</li>
         </ul>
       </section>
     </article>

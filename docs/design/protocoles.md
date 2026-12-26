@@ -5,7 +5,8 @@ du protocole des entrées (Quartz 0.12.0 : la présence), version 1 de celui
 de l'écran (0.11.0) et de celui de l'inventaire (0.13.0) ; deux sources
 d'entrées depuis 0.14.0 (PS/2 et USB) ; journal de service depuis 0.15.0 ;
 gestionnaire de périphériques, version 1, depuis 0.16.0 ;
-carte graphique, version 1, depuis 0.30.0 ;
+carte graphique, version 1, depuis 0.30.0 ; accélération, version 2,
+depuis 0.40.0 ([document à part](../a-venir/opale-accel.md)) ;
 inventaire servi aussi par le pilote xHCI (périphériques USB) et mémoire
 depuis 0.17.0 ; blocs, version 1, depuis 0.18.0 (protocole seul : aucun
 pilote de disque ne le sert encore), servi par le pilote NVMe et son
@@ -861,6 +862,7 @@ autrement que le pilote. Le témoin, programme d'essai, n'a pas `log`.
 | pilote virtio-gpu sur interruption MSI-X : au repos, aucune relecture de la file, une échéance par fenêtre de 10 s (de 49 à 88 avant) | `… gpu-repos` (0.36.0, pilote construit avec `essai-reveils`), sous KVM et sans KVM, avec et sans IOMMU |
 | image de balayage et curseur épinglés et attachés par le gestionnaire, comptés exactement, attachés après la part de la fonction | `… gpu-2d`, `gpu-curseur`, `gpu-taille`, `gpu-mort`, `gpu-repos` avec IOMMU (0.36.0) |
 | épingle au-delà de la borne des tables refusée avant d'être ouverte à la carte, pilote vivant sans image | `… gpu-tables`, gestionnaire construit avec `essai-tables` (0.36.0) |
+| accélération : session, blobs dans la fenêtre, budget, offre et reprise, moteur mort, lent ou hostile (0.40.0) | `crates/quartz-wire/tests/accel.rs`, `crates/quartz-virtio-gpu/tests/{accel,stage}.rs` ; `… gpu-venus`, `gpu-bonjour`, `gpu-rendu-mort`, `gpu-lent`, `gpu-relance` (carte Venus, sautés sans elle), `gpu-opale*` (avec Opale) |
 | sans carte virtio-gpu, pilote en vie, « aucune capacité » au témoin | `… gpu-absente` |
 | curseur matériel : la forme que QEMU tient hors de l'image (vue par VNC) est, pixel à pixel, celle du témoin ; déplacé par la souris PS/2, gardé dans l'image ; capture de la carte sans trace du curseur | `… gpu-curseur` (0.31.0), sous KVM et sans KVM |
 | définition changée par la carte (1360 × 768 puis 2560 × 1600, demandée par VNC) : nouvelle image, nouvelle génération, reprise et recomposée à l'échelle 2, curseur gardé, rien de redémarré ; captures identiques à l'image composée | `… gpu-taille` (0.31.0), sous KVM et sans KVM |

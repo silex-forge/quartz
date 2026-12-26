@@ -3,6 +3,42 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.40.0 — 2026-12-26 · « La carte dessine »
+
+Sujet sensible (mémoire partagée avec la carte, ce que l'écran montre).
+Trois tours de relecture indépendante. **Le chemin 2D est inchangé** pour ses
+clients, et **l'image livrée de Silex ne donne cet accès à aucun moteur de
+rendu** : seuls les manifestes d'essai `gpu` et `opale` en nomment un.
+
+- **Accélération par Venus** (`quartz_wire::accel`, `quartz_virtio_gpu::accel`),
+  sous QEMU : un contexte de rendu, des blobs de la mémoire de l'hôte, des
+  soumissions dont l'issue est celle de leur exécution. Un seul moteur de
+  rendu, celui que nomme le manifeste ; il n'a jamais l'écran.
+- **Montrer son image** (`OP_BLOB_OFFER`, `gpu::OP_SHOW_BLOB`) : le détenteur
+  de l'écran le demande, la carte en copie les zones changées dans l'image du
+  pilote, aucun pixel ne passe par le processeur. L'offre finie, l'écran est
+  neutre, noir, jusqu'à la présentation suivante du compositeur.
+- **Deux refus au compositeur** : `STATUS_BLOB_TAKEN`, garder l'écran et
+  montrer l'image suivante ; `STATUS_NO_BLOB`, recomposer toute l'image 2D
+  avant de la présenter.
+- **Session fermée** à la mort du moteur (témoin de vie), à son au revoir
+  (`OP_BYE`), ou quand une commande ne finit pas : l'écran reste servi.
+- **Régions de mémoire partagée de virtio sur PCI** (`transport::locate_shared`)
+  et **fenêtre de l'hôte** au gestionnaire (`What::HostWindow`), jugées comme
+  hostiles.
+- **Limites** : la fenêtre de mémoire s'use, une plage confiée ne ressert qu'à
+  la relance du pilote (Basalte ne sait pas encore retirer une projection),
+  puis l'écran reste au chemin 2D ; relancer le pilote n'est sûr que si le
+  moteur finit aussi ; un moteur qui triche peut écrire son image pendant la
+  copie, et n'y mêle que les siennes. Rien sur une carte réelle, rien derrière
+  l'IOMMU.
+- **Essais** : `scripts/gpu.sh` joue chaque scénario de la carte graphique avec
+  sa construction, et la CI le joue ; `gpu-venus`, `gpu-bonjour`,
+  `gpu-rendu-mort`, `gpu-lent` et `gpu-relance` demandent une carte qui sait
+  Venus : la CI les saute, et le dit. `scripts/marques-essai.py` : chaque
+  construction d'essai porte sa marque. 257 mutants de plus.
+- Détail : [l'accélération](docs/a-venir/opale-accel.md).
+
 ## 0.39.2 — 2026-12-24 · « Le journal ne dit pas où vous êtes »
 
 Constat sur matériel réel (Quartz 0.39.1, carte Realtek), classé grave par
