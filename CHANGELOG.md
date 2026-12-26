@@ -3,6 +3,23 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.40.2 — 2026-12-26 · « Le verrou, comparé »
+
+Aucun pilote ne change : essais seuls.
+
+- **`gpu-opale-bureau` compare le verrouillage d'Opale 0.13.0** : après « tout
+  oublier », l'écran montre l'image 2D du client, puis une image toute noire,
+  puis le bureau confié de nouveau, trois captures comparées au pixel. Le
+  journal du moteur et du pilote montre que la séance a continué : aucune
+  fermeture ni réouverture, des images remises d'une en une, une seule entre le
+  verrouillage et le retour. Le banc calcule lui-même l'image du retour. Ce
+  scénario demande donc Opale 0.13.0.
+- **Sans argument ni `GPU_VENUS`, `scripts/gpu.sh` saute ses cinq scénarios de
+  la carte accélérée, en le disant, quand `virgl_render_server` ne démarre
+  pas** : sans lui la carte s'annonce et rien ne répond. Le programme cherché
+  est celui que virglrenderer lancerait. `GPU_VENUS=1`, ou un scénario nommé,
+  les joue toujours.
+
 ## 0.40.1 — 2026-12-26 · « Cinq survivants »
 
 Aucun pilote ne change : essais et découpage de la CI, rouge sur la 0.40.0

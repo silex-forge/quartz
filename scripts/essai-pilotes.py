@@ -1899,6 +1899,24 @@ def opale_compare(variant: str, work: pathlib.Path, name: str, reference: bytes)
     return hashlib.sha256(pixels).hexdigest()[:16]
 
 
+def opale_images(variant: str, session: str) -> list[str]:
+    """Les images que le moteur dit avoir remises dans ce morceau du journal,
+    générations : elles s'y suivent d'une en une depuis 1. Une séance rouverte
+    repartirait à 1, et rien ici ne doit avoir fermé ni rouvert quoi que ce
+    soit : ni le moteur, ni le pilote, qui n'a pas non plus montré son image
+    neutre."""
+    broken = ("opaled: ready", "opaled: session", "opaled: venus ring", "opaled: 2 outputs ready",
+              "gpu: accelerated session", "gpu: renderer image ended", "gpu: renderer gone",
+              "gpu: acceleration offered")
+    for line in broken:
+        if line in session:
+            raise SystemExit(f"{variant} : la séance n'a pas continué, « {line} » dans le journal")
+    given = re.findall(r"^opaled: image (\d+) given in resource (\d+)\r?$", session, re.M)
+    if [int(rank) for rank, _ in given] != list(range(1, len(given) + 1)):
+        raise SystemExit(f"{variant} : images remises hors de leur suite : {given}")
+    return [resource for _, resource in given]
+
+
 def check_gpu_opale_desk(esp: pathlib.Path, work: pathlib.Path) -> int:
     """`gpu-opale-bureau` (binaires d'Opale construits avec
     `OPALE_ESSAI=bureau`) : `presente` tient l'écran et présente la première
@@ -1913,11 +1931,20 @@ def check_gpu_opale_desk(esp: pathlib.Path, work: pathlib.Path) -> int:
     est à l'image neutre du pilote (tout noir), jusqu'à ce que son détenteur
     présente la sienne ; de même quand le détenteur se tait trente secondes,
     et quand le moteur meurt, son image à l'écran. Une sortie que le moteur a
-    reprise pour la réécrire ne se montre plus.
+    reprise pour la réécrire ne se montre plus. Avant de fermer, un
+    verrouillage (`OP_WIPE`) dans la même séance : l'image 2D, une image du
+    moteur sans rien de confié, toute noire, puis le bureau confié de nouveau.
+    Que ce soit la même séance se lit chez le moteur et le pilote
+    (`opale_images`), pas chez le client ; l'image noire est la seule que le
+    moteur ait remise depuis le verrouillage, et n'est pas l'image neutre du
+    pilote, qu'il annonce ; l'image du retour est celle que le banc attend,
+    d'après le nombre d'images remises.
     La carte n'a refusé aucune commande.
 
     Ce que cela ne prouve pas : rien derrière IOMMU ; une seule taille ;
-    qu'aucune image à moitié copiée ne se voit entre deux captures."""
+    qu'aucune image à moitié copiée ne se voit entre deux captures ; que
+    l'image noire capturée vienne du moteur plutôt que d'une image 2D noire :
+    le pilote ne dit pas chaque image montrée, seul le client le dit."""
     variant = "gpu-opale-bureau"
     before = opale_reference(variant, "QUARTZ_OPALE_REFERENCE")
     neutral = bytes(1280 * 800 * 3)
@@ -1940,9 +1967,34 @@ def check_gpu_opale_desk(esp: pathlib.Path, work: pathlib.Path) -> int:
         machine.expect(r"^presente: two more images drawn, none presented$")
         opale_compare(variant, work, "sans-presentation", opale_reference(
             variant, "QUARTZ_OPALE_BUREAU", f"-{len(shown) - 1}.ppm"))
-        machine.expect(r"^gpu: renderer image ended, neutral image shown$")
         machine.expect(r"^presente: output taken back is refused$")
         machine.expect(r"^presente: newest output given back first, used again$")
+        # Le verrouillage : l'écran 2D, puis plus rien à montrer, puis tout de
+        # nouveau, dans la même séance.
+        locked = machine.expect(r"^presente: locked, everything forgotten$")
+        opale_compare(variant, work, "verrou", before)
+        black = machine.expect(r"^presente: nothing left to show from resource (\d+)$")
+        opale_compare(variant, work, "oublie", neutral)
+        back = machine.expect(r"^presente: unlocked on desk image \d+$")
+        # Chaque image remise avant le verrouillage est une image du bureau,
+        # dans l'ordre : le retour montre la suivante. Ni celle d'avant le
+        # verrouillage, ni aucune que le client choisirait.
+        log = machine.log()
+        drawn = len(opale_images(variant, log[held.end():locked.start()]))
+        if drawn < len(shown):
+            raise SystemExit(f"{variant} : {drawn} images remises, {len(shown)} montrées")
+        given = opale_images(variant, log[held.end():back.start()])
+        if len(given) != drawn + 2 or given[drawn] != black.group(1):
+            raise SystemExit(f"{variant} : après le verrouillage, images remises : {given[drawn:]}")
+        if log[held.end():back.start()].count("opaled: everything confided is forgotten") != 2:
+            raise SystemExit(f"{variant} : le moteur n'a pas oublié deux fois")
+        wanted = drawn % len(shown)
+        returned = opale_reference(variant, "QUARTZ_OPALE_BUREAU", f"-{wanted}.ppm")
+        if returned in (neutral, before, opale_reference(
+                variant, "QUARTZ_OPALE_BUREAU", f"-{len(shown) - 1}.ppm")):
+            raise SystemExit(f"{variant} : l'image {wanted} ne distingue pas le retour")
+        opale_compare(variant, work, "deverrouille", returned)
+        machine.expect(r"^gpu: renderer image ended, neutral image shown$")
         machine.expect(r"^presente: desk closed$")
         opale_compare(variant, work, "neutre", neutral)
         again = machine.expect(r"^presente: own image presented again$")
@@ -1977,7 +2029,9 @@ def check_gpu_opale_desk(esp: pathlib.Path, work: pathlib.Path) -> int:
               f"le processeur, identiques au pixel à leur référence ({held.group(1)} Kio de "
               "carte) : " + " ; ".join(f"ressource {r}, {p} pixels changés, {t} µs"
                                        for r, p, t, _ in shown)
-              + " ; le moteur écrit sans présenter : écran inchangé ; sortie reprise refusée ; séance "
+              + " ; le moteur écrit sans présenter : écran inchangé ; sortie reprise refusée ; "
+              f"verrouillage dans la même séance ({drawn + 2} images remises à la suite) : écran 2D, "
+              f"image noire, puis image {wanted} du bureau, trois captures identiques ; séance "
               "fermée, puis muette, puis moteur mort : écran neutre, puis l'image 2D que son détenteur présente")
         return 0
     finally:

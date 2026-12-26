@@ -7,8 +7,9 @@
 # Sans argument, tous ceux que la machine peut jouer. `gpu-venus`,
 # `gpu-bonjour`, `gpu-relance`, `gpu-rendu-mort` et `gpu-lent` demandent un QEMU avec la carte accélérée
 # (`virtio-gpu-gl-pci`) et une carte de l'hôte qui sait Vulkan
-# (`/dev/dri/renderD*`) : sinon ils sont sautés, et c'est dit. GPU_VENUS=1
-# les exige, GPU_VENUS=0 les saute. Les scénarios `gpu-opale*` demandent
+# (`/dev/dri/renderD*`), et `virgl_render_server` : sinon ils sont sautés, et
+# c'est dit. GPU_VENUS=1 les exige, GPU_VENUS=0 les saute ; nommés en argument,
+# ils sont joués sans rien chercher. Les scénarios `gpu-opale*` demandent
 # les binaires d'Opale (QUARTZ_OPALE) et ne sont pas joués ici.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -17,11 +18,32 @@ mkdir -p "$work"
 
 plain=(gpu-2d gpu-curseur gpu-taille gpu-absente gpu-tables gpu-mort gpu-repos)
 venus=(gpu-venus gpu-bonjour gpu-relance gpu-rendu-mort gpu-lent)
+
+# Venus passe par un programme à part, que virglrenderer lance : sans lui, la
+# carte s'annonce et rien ne répond. Il est rarement dans le PATH : on prend
+# celui que virglrenderer lancerait (sa variable, sinon le chemin écrit dans la
+# bibliothèque), puis celui du PATH, et on vérifie qu'il démarre. Lancé sans
+# son client, il s'en plaint et finit ; 126 et 127 disent qu'il n'a pas pu.
+render_server() {
+    local library server code
+    library="$(PATH="$PATH:/sbin:/usr/sbin" ldconfig -p 2>/dev/null |
+        awk '/libvirglrenderer\.so/ && !found { print $NF; found = 1 }')"
+    for server in "${RENDER_SERVER_EXEC_PATH:-}" \
+        "$([[ -z "$library" ]] || grep -aoE '/[[:graph:]]*/virgl_render_server' "$library" | head -n 1)" \
+        "$(command -v virgl_render_server || true)"; do
+        [[ -n "$server" && -x "$server" ]] || continue
+        code=0
+        timeout 5 "$server" </dev/null >/dev/null 2>&1 || code=$?
+        [[ "$code" == 124 || "$code" == 126 || "$code" == 127 ]] || return 0
+    done
+    return 1
+}
+
 wanted=("$@")
 if [[ ${#wanted[@]} -eq 0 ]]; then
     wanted=("${plain[@]}")
     has=0
-    if qemu-system-x86_64 -device help 2>/dev/null | grep -q '"virtio-gpu-gl-pci"' &&
+    if render_server && qemu-system-x86_64 -device help 2>/dev/null | grep -q '"virtio-gpu-gl-pci"' &&
         compgen -G '/dev/dri/renderD*' >/dev/null; then
         has=1
     fi
