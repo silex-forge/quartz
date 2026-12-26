@@ -11,7 +11,7 @@
 //! [`CONTROLLERS`] au plus, et reçoit pour chacun la mémoire de ses
 //! registres, [`PAGES`] pages de l'arène DMA et une interruption déjà
 //! programmée (MSI-X, sinon MSI ; sans interruption il relit le contrôleur
-//! toutes les 8 ms ; une interruption qui se tait alors que des événements
+//! toutes les 10 ms ; une interruption qui se tait alors que des événements
 //! attendent est abandonnée de même). Il ne voit ni un espace de
 //! configuration PCI, ni un autre contrôleur.
 //! Toute la logique
@@ -65,8 +65,9 @@ const UNIT_VA: u64 = 362 << 30;
 const UNIT_STRIDE: u64 = 1 << 30;
 const DMA_AT: u64 = 512 << 20;
 
-/// Relecture d'un contrôleur sans interruption.
-const POLL_NS: u64 = 8_000_000;
+/// Relecture d'un contrôleur sans interruption : ce que durait de fait celle
+/// de 8 ms avant les échéances fines de Basalte 0.39.0.
+const POLL_NS: u64 = 10_000_000;
 /// Relecture de sûreté d'un contrôleur avec interruption.
 const HEARTBEAT_NS: u64 = 500_000_000;
 /// Délai après la mise en marche avant de dire ce qui est branché : un

@@ -64,9 +64,9 @@ const PAGE: u64 = 4096;
 const RESULT_NS: u64 = 10_000_000_000;
 
 fn fail(why: &'static [u8]) -> ! {
-    say(b"render: FAILED ");
-    say(why);
-    say(b"\n");
+    // D'un seul coup : ce service n'a pas de journal à lui, et la ligne d'un
+    // autre se glissait entre deux morceaux.
+    Line::new().text(b"render: FAILED ").text(why).say();
     process_exit(1)
 }
 

@@ -782,7 +782,7 @@ gpu::cursor_move(&mut link, x, y)?;                  // ne compose rien
 ```
 
 Le pilote, `quartz-gpud` (`services/gpu`, section `[gpu]`,
-`caps = [receive, registry:0x038000, log]`, `after = [devmgr]`, quota 24 Mio),
+`caps = [receive, registry:0x038000, log]`, `after = [devmgr]`, quota 28 Mio (44 pour un écran de 3840 × 2160)),
 réclame la première fonction `03.80.00` virtio moderne, en reçoit 46 pages
 de l'arène DMA (deux anneaux, 21 cases de commandes de 2 Kio, la liste des
 pages d'une ressource : 8 192 entrées) et négocie l'EDID seulement (et

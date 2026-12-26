@@ -7,7 +7,7 @@
 # `opaled`. Les deux binaires viennent du dépôt d'Opale :
 # `QUARTZ_OPALE=<dossier des binaires> scripts/services.sh opale`.
 [system]
-reserve = 128M
+reserve = 144M
 
 [devmgr]
 source = boot:quartz-devmgr
@@ -20,7 +20,9 @@ restart = 5/30s
 source = boot:quartz-gpud
 after = [devmgr]
 caps = [receive, registry:0x038000, log, endpoint:opaled]
-quota = 28M
+# Une image de balayage de 3840 × 2160 fait 31,6 Mio : 28 ne suffisent pas ;
+# comme Silex.
+quota = 44M
 priority = service
 restart = 5/30s
 

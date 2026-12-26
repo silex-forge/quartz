@@ -781,6 +781,11 @@ MUTANTS = [
     ("quartz-iwlwifi", "src/ident.rs", '    clear_bits(host, CSR_DBG_LINK_PWR_MGMT_REG, LINK_PWR_MGMT_DISABLED);\n    host.pause(LEAVE_SETTLE_US)?;', '    host.pause(LEAVE_SETTLE_US)?;'),
     ("quartz-wire", "src/delay.rs", '    if ns <= SLEEP_FROM_NS {', '    if ns <= SPIN_MAX_NS {'),
     ("quartz-wire", "src/delay.rs", '    if ns > PAUSE_MAX_NS {', '    if false {'),
+    # La relecture d'une carte sans interruption (0.41.1).
+    ("quartz-wire", "src/delay.rs", 'if busy { self.quick } else { self.next }', 'self.quick'),
+    ("quartz-wire", "src/delay.rs", 'if busy { self.quick } else { self.next }', 'self.next'),
+    ("quartz-wire", "src/delay.rs", 'wait.saturating_mul(2).min(self.slow)', 'wait.saturating_mul(2)'),
+    ("quartz-wire", "src/delay.rs", 'if quick < slow { quick } else { slow }', 'quick'),
     # Le repos de `park` (relecture de b054d21, p3).
     ("quartz-wire", "src/delay.rs", '    if pause(clock, REST_NS).is_ok() {\n        return Rested::Slept;\n    }\n', ''),
     ("quartz-wire", "src/delay.rs", '    if clock.sleep_forever().is_ok() {\n        return Rested::Forever;\n    }\n', ''),

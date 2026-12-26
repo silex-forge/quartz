@@ -123,6 +123,79 @@ assert not indiscreet("wifi: network 1: name of 32 bytes, 02:a1:b2:xx:xx:xx, cha
 assert not indiscreet("net: address 52:54:00:xx:xx:xx\nBdsDxe: 52:54:00:12:34:56\nnvme: at 00:03.0\n")
 
 
+def forbidden(log: str, refused: list[str], tolerated: tuple[str, ...] = ()) -> str | None:
+    """La première ligne interdite du journal. `tolerated` : des lignes
+    entières, au mot près, qui n'en sont pas ; lue pendant qu'elle s'écrit,
+    la dernière peut n'en être que le début."""
+    lines = log.splitlines()
+    if lines and not log.endswith("\n") and any(whole.startswith(lines[-1]) for whole in tolerated):
+        lines.pop()
+    return next((line for line in lines
+                 if line not in tolerated and any(bad in line for bad in refused)), None)
+
+
+KEPT = "render: FAILED a mapping kept past its blob is still readable"
+assert forbidden(f"a\r\n{KEPT}\r\n", ["render: FAILED"], (KEPT,)) is None
+assert forbidden(f"{KEPT}\r\n", ["render: FAILED"]) == KEPT
+assert forbidden(KEPT[:20], ["render: FAILED"], (KEPT,)) is None
+assert forbidden(f"{KEPT[:20]}\r\n", ["render: FAILED"], (KEPT,)) == KEPT[:20]
+for other in (f"{KEPT} twice", "render: FAILED receive"):
+    assert forbidden(f"{KEPT}\r\n{other}\r\n", ["render: FAILED"], (KEPT,)) == other
+
+
+def deadlines(log: str, able: bool) -> tuple[str, bool]:
+    """Les échéances que le noyau dit tenir à son démarrage, et si c'est une
+    faute : `able`, cette machine peut tenir les fines ; ne rien en dire en
+    est une aussi. Sans elles, une
+    attente finit au battement de 10 ms : rien de fin n'a été essayé."""
+    said = re.search(r"^timer: fine deadlines: ([^\r\n]*)\r?\n", log, re.M)
+    if said and said[1] == "yes":
+        return "échéances fines : actives", False
+    why = said[1] if said else "le noyau n'en a rien dit"
+    return f"échéances fines NON JOUÉES : {why}", able
+
+
+assert deadlines("timer: fine deadlines: yes\r\n", True) == ("échéances fines : actives", False)
+for able in (True, False):
+    assert deadlines("timer: fine deadlines: no on 1 of 4 cpus (x)\r\n", able)[1] == able
+    assert "NON JOUÉES" in deadlines("timer: fine deadlines: no on 1 of 4 cpus (x)\r\n", able)[0]
+    assert "NON JOUÉES" in deadlines("", able)[0] and deadlines("", able)[1] == able
+    # Coupée avant la fin de sa ligne, l'annonce n'en est pas une.
+    assert deadlines("timer: fine deadlines: yes", able)[1] == able
+
+
+FENCE_RESET = "opaled: fence reset accepted"
+WAIT_ASKED = "opaled: submitting a command the host waits on"
+
+
+def unproved_wait(log: str) -> str | None:
+    """Pourquoi le journal ne prouve pas que l'attente retient la carte : la
+    barrière est remise, puis l'attente demandée, rien des deux services entre
+    les deux. `None` : c'est prouvé."""
+    lines = log.splitlines()
+    if FENCE_RESET not in lines or WAIT_ASKED not in lines:
+        return "barrière remise ou attente demandée absente"
+    reset, asked = lines.index(FENCE_RESET), lines.index(WAIT_ASKED)
+    if asked < reset:
+        return "attente demandée avant que la barrière soit remise"
+    between = [line for line in lines[reset + 1:asked] if line.startswith(("gpu: ", "opaled: "))]
+    return f"entre les deux : {between}" if between else None
+
+
+assert unproved_wait(f"{FENCE_RESET}\r\nwitness: x\r\n{WAIT_ASKED}\r\n") is None
+for wrong in ("", FENCE_RESET, WAIT_ASKED, f"{WAIT_ASKED}\r\n{FENCE_RESET}",
+              f"{WAIT_ASKED}\r\n{FENCE_RESET}\r\n{WAIT_ASKED}",
+              f"{FENCE_RESET}\r\ngpu: x\r\n{WAIT_ASKED}"):
+    assert unproved_wait(wrong), wrong
+
+
+def host_keeps_time() -> bool:
+    """Le processeur de l'hôte a-t-il ce que le noyau exige pour ses échéances
+    fines : TSC invariant, minuterie qui ne s'arrête jamais (ARAT) ?"""
+    flags = re.search(r"^flags\s*:(.*)$", pathlib.Path("/proc/cpuinfo").read_text(), re.M)
+    return flags is not None and {"constant_tsc", "nonstop_tsc", "arat"} <= set(flags[1].split())
+
+
 class Machine:
     def __init__(self, esp: pathlib.Path, work: pathlib.Path, machine: str = "q35",
                  devices: tuple[str, ...] = (), drives: tuple[str, ...] = (),
@@ -138,7 +211,8 @@ class Machine:
         if self.sock_path.exists():
             self.sock_path.unlink()
         kvm = os.access("/dev/kvm", os.R_OK | os.W_OK) and not os.environ.get("QUARTZ_NO_KVM")
-        cpu = ["-cpu", "host,la57=off", "-accel", "kvm"] if kvm else ["-cpu", "max,la57=off"]
+        cpu = ["-cpu", "host,la57=off,+invtsc", "-accel", "kvm"] if kvm else ["-cpu", "max,la57=off"]
+        self.able = kvm and host_keeps_time()
         if kvm:
             # Sous KVM, la puce d'interruptions du noyau hôte ne réveille
             # parfois pas un processeur virtuel endormi à l'échéance de sa
@@ -177,6 +251,8 @@ class Machine:
         self.end = time.monotonic() + DEADLINE_S
         # Lignes qui arrêtent l'attente : rien de bon ne viendra après.
         self.refused = ["FAILED", "panic"]
+        # Lignes entières qui n'en sont pas, au mot près.
+        self.tolerated: tuple[str, ...] = ()
         # Fonctionnalités d'essai des services de l'image, pour les attentes
         # qui en dépendent.
         self.features = ""
@@ -196,19 +272,30 @@ class Machine:
             return file.read(LOG_MAX).decode("utf-8", "replace")
 
     def expect(self, pattern: str, start: int = 0) -> re.Match:
-        """Attend une ligne du journal après `start` ; rend ce qui l'a trouvée."""
+        """Attend une ligne du journal après `start` ; rend ce qui l'a trouvée.
+        Une ligne interdite est une faute, que celle attendue soit là ou non."""
         # Le noyau finit ses lignes par un retour chariot et un saut.
         expression = re.compile(pattern.replace("$", r"\r?$"), re.M)
         while time.monotonic() < self.end:
-            found = expression.search(self.log(), start)
+            log = self.log()
+            if bad := forbidden(log, self.refused, self.tolerated):
+                raise SystemExit(f"interdit dans le journal : {bad}\n(en attendant : {pattern})\n"
+                                 f"--- journal\n{log[-3000:]}")
+            found = expression.search(log, start)
             if found:
                 return found
             if self.qemu.poll() is not None:
                 break
-            if any(refused in self.log() for refused in self.refused):
-                break
             time.sleep(0.05)
         raise SystemExit(f"attendu et jamais vu : {pattern}\n--- journal\n{self.log()[-3000:]}")
+
+    def require_fine(self) -> None:
+        """Pour une mesure de temps, ou un scénario qui en juge une : sans les
+        échéances fines du noyau, il n'est pas joué, et c'est un échec."""
+        self.expect(r"^timer: fine deadlines: .*$")
+        said, _ = deadlines(self.log(), self.able)
+        if "NON JOUÉES" in said:
+            raise SystemExit(f"mesure non jouée ; {said}")
 
     def mark(self) -> int:
         return len(self.log())
@@ -233,9 +320,15 @@ class Machine:
     def close(self) -> None:
         self.qemu.kill()
         self.qemu.wait()
+        failing = sys.exc_info()[0] is not None
+        said, wrong = deadlines(self.log(), self.able)
+        print(said)
         # Tout scénario, réussi ou non, juge aussi le journal entier.
         if lines := indiscreet(self.log()):
             raise SystemExit("journal indiscret (adresse entière ou numéro de série) :\n" + "\n".join(lines))
+        # Une faute déjà trouvée n'est pas cachée par celle-ci.
+        if wrong and not failing:
+            raise SystemExit(f"cette machine peut les tenir, le noyau non ; {said}")
 
 
 def key(code: str, down: bool) -> dict:
@@ -1759,7 +1852,7 @@ def check_gpu_idle(esp: pathlib.Path, work: pathlib.Path) -> int:
 def gpu_started(machine: Machine, width: int, height: int) -> None:
     """Le pilote montre la carte, le témoin la prend, la peint, présente
     tout puis le bloc abîmé, et montre le curseur au centre."""
-    machine.refused = ["witness: FAILED", "render: FAILED", "gpu: FAILED", "panic"]
+    machine.refused = ["witness: FAILED", "gpu: FAILED", "render: FAILED", "panic"]
     machine.expect(rf"^gpu: virtio-gpu at 00:03\.0, display {width}x{height}, screen [A-Z?]{{3}}$")
     machine.expect(rf"^gpu: scanout {width}x{height} shown, \d+ pages pinned$")
     machine.expect(rf"^witness: gpu {width}x{height} painted, presented 1 rects {width * height} pixels$")
@@ -1790,6 +1883,8 @@ def screen_served(machine: Machine, why: str) -> None:
     """L'écran est toujours servi : un clic fait présenter de nouveau le
     bloc au témoin (une commande de plus à la file de contrôle, attendue
     jusqu'à sa barrière), et le pilote n'a pas été relancé."""
+    # Un clic d'avant l'abonnement du témoin à la souris serait perdu.
+    machine.expect(r"^witness: present keyboard pointer$")
     start = machine.mark()
     machine.events(button("left", True))
     machine.events(button("left", False))
@@ -1850,14 +1945,22 @@ def check_gpu_accel(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     machine.features = {"gpu-rendu-mort": "essai-mort", "gpu-lent": "essai-lent",
                         "gpu-temoin": "essai-temoin"}.get(variant, "essai-reprise")
     try:
-        gpu_started(machine, width, height)
         if variant == "gpu-sans-reprise":
-            # Le contre-essai : un pilote qui ne reprend rien doit être pris.
-            machine.refused = ["witness: FAILED", "gpu: FAILED", "panic", "a kept mapping is a page fault"]
-            machine.expect(r"^render: FAILED a mapping kept past its blob is still readable$")
+            # Le contre-essai : un pilote qui ne reprend rien doit être pris,
+            # et le moteur peut le dire avant que le témoin ait fini. Cette
+            # faute-là, au mot près, et aucune autre.
+            machine.tolerated = (KEPT,)
+            gpu_started(machine, width, height)
+            machine.refused.append("a kept mapping is a page fault")
+            machine.expect(f"^{re.escape(KEPT)}$")
+            screen_served(machine, variant)
             print("gpu-sans-reprise : le pilote ne reprend rien et le dit fait ; le moteur de "
                   "rendu lit encore l'ancienne projection, et l'essai le voit")
             return 0
+        if variant in ("gpu-reprise", "gpu-lent"):
+            # Une durée y est dite, ou un délai jugé.
+            machine.require_fine()
+        gpu_started(machine, width, height)
         machine.expect(r"^gpu: acceleration kept for the renderer the manifest names$")
         machine.expect(r"^witness: acceleration denied to the compositor$")
         machine.expect(r"^render: screen denied to the renderer$")
@@ -2239,8 +2342,14 @@ def check_gpu_opale_blocked(esp: pathlib.Path, work: pathlib.Path, variant: str)
     try:
         machine.refused = ["opaled: FAILED", "presente: FAILED", "gpu: FAILED", "init: gpu exited",
                            "panic"]
+        machine.require_fine()
         machine.expect(rf"^presente: accelerated image {width}x{height} presented, \d+ pixels$")
-        machine.expect(r"^opaled: submitting a command the host waits on$")
+        # La barrière remise d'abord, et c'est la carte qui le dit : levée,
+        # l'attente rendrait la main et ne retiendrait rien.
+        machine.expect(f"^{FENCE_RESET}$")
+        asked = machine.expect(f"^{WAIT_ASKED}$")
+        if why := unproved_wait(machine.log()):
+            raise SystemExit(f"{variant} : {why}")
         slowest = 0.0
         until = time.monotonic() + 8
         while time.monotonic() < until:
@@ -2252,8 +2361,11 @@ def check_gpu_opale_blocked(esp: pathlib.Path, work: pathlib.Path, variant: str)
             machine.expect(r"^gpu: screen held behind an accelerated command, "
                            r"its session is closed$")
         else:
-            machine.expect(r"^gpu: accelerated command unanswered, acceleration suspended$")
-            machine.expect(r"^gpu: late answer taken, acceleration resumes$")
+            # Suspendue après l'attente demandée, jamais avant.
+            late = machine.expect(r"^gpu: accelerated command unanswered, acceleration suspended$")
+            if late.start() < asked.end():
+                raise SystemExit(f"{variant} : suspendue avant que l'attente soit demandée")
+            machine.expect(r"^gpu: late answer taken, acceleration resumes$", late.end())
         machine.expect(r"^gpu: accelerated session closed, nothing held$")
         fate = machine.expect(r"^opaled: blocking command (accepted|refused) after (\d+) ms, "
                               r"next blob (accepted|refused) after (\d+) ms$")
@@ -2269,7 +2381,8 @@ def check_gpu_opale_blocked(esp: pathlib.Path, work: pathlib.Path, variant: str)
             if slowest < 2 or fate.group(1) != "accepted":
                 raise SystemExit(f"{variant} : la file n'a pas été retenue "
                                  f"(QMP au plus lent {slowest * 1000:.0f} ms)")
-        elif slowest > 1 or worst > 1000 or fate.group(1) != "refused":
+        # Refusée au bout du délai du pilote (une seconde), pas aussitôt.
+        elif slowest > 1 or worst > 1000 or fate.group(1) != "refused" or int(fate.group(2)) < 900:
             raise SystemExit(f"{variant} : commande {fate.group(1)}, QMP au plus lent "
                              f"{slowest * 1000:.0f} ms, présentation {worst} ms")
         print(f"{variant} : attente Venus de trois secondes {fate.group(1)} après "
@@ -2398,6 +2511,7 @@ def check_gpu_death(esp: pathlib.Path, work: pathlib.Path) -> int:
         firmware = machine.screen(work / "gop.ppm")
         if firmware[:2] != (width, height) or firmware[2] != expected(width, height, True, scale=1):
             raise SystemExit("pilote mort : l'écran du micrologiciel n'est pas l'image composée")
+        machine.tolerated = ("gpu: FAILED killed by the scenario",)
         machine.refused.append("gpu: FAILED")
         machine.expect(rf"^gpu: virtio-gpu at 00:03\.0, display {width}x{height}, ", died)
         machine.expect(rf"^gpu: scanout {width}x{height} shown, \d+ pages pinned$", died)

@@ -9,9 +9,9 @@
 //! reste moins que le seuil. Jamais plus de [`SPIN_MAX_NS`] d'attente
 //! active d'un coup ; toute erreur de l'horloge est rendue.
 //!
-//! Le noyau compte le temps à 1 000 Hz : un sommeil finit jusqu'à une
-//! milliseconde après son échéance. [`pause`] rend donc la durée
-//! réellement attendue, pour qu'une boucle bornée en temps compte le
+//! Un sommeil finit après son échéance : de peu si le noyau tient des
+//! échéances fines, jusqu'à 10 ms sinon, et plus sur un cœur occupé.
+//! [`pause`] rend donc la durée réellement attendue, pour qu'une boucle bornée en temps compte le
 //! temps passé et non les attentes demandées.
 
 /// Attente active d'un coup, au plus : celle de `spin_delay` (Basalte,
@@ -138,4 +138,36 @@ pub fn rest<C: Idle>(clock: &mut C) -> Rested {
         clock.yield_now();
     }
     Rested::Yielded
+}
+
+/// Le rythme de relecture d'une carte sans interruption : courte tant que
+/// quelque chose arrive, elle double à chaque relecture vide, bornée. Le
+/// noyau n'arrondit plus une échéance à son battement de 10 ms : 2 ms
+/// demandées sans fin seraient 500 réveils par seconde pour rien.
+#[derive(Debug, Clone, Copy)]
+pub struct Cadence {
+    quick: u64,
+    slow: u64,
+    next: u64,
+}
+
+impl Cadence {
+    /// De `quick` à `slow` nanosecondes ; `slow` l'emporte s'il est plus court.
+    #[must_use]
+    pub const fn new(quick: u64, slow: u64) -> Self {
+        let quick = if quick < slow { quick } else { slow };
+        Self {
+            quick,
+            slow,
+            next: quick,
+        }
+    }
+
+    /// L'attente avant la prochaine relecture ; `busy` : il est arrivé ou parti
+    /// quelque chose depuis la dernière question, ou une réponse est attendue.
+    pub fn next(&mut self, busy: bool) -> u64 {
+        let wait = if busy { self.quick } else { self.next };
+        self.next = wait.saturating_mul(2).min(self.slow);
+        wait
+    }
 }

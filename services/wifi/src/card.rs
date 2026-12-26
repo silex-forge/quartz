@@ -241,6 +241,12 @@ impl<'f, D: Host + Dma> Card<'f, D> {
         (self.counters, self.link.released())
     }
 
+    /// Trames de données reçues pour nous ou émises : ce nombre change quand
+    /// il en passe.
+    pub const fn traffic(&self) -> u32 {
+        self.counters.received.wrapping_add(self.counters.sent)
+    }
+
     /// Ce qui est arrivé depuis la dernière question.
     pub fn news(&mut self) -> Option<News> {
         self.news.take()

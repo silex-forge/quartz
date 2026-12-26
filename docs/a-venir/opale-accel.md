@@ -704,3 +704,7 @@ total suffirait.
 
 Quota : une poignée gardée meurt avec son blob, les 4 Mio qui les payaient (n2
 de la seconde relecture) ne sont plus qu'une marge ; le quota reste à 28 Mio.
+
+0.41.1 : le manifeste d'essai `opale` passe à 44 Mio, comme Silex. Deux images
+de balayage de 3840 × 2160 ne tiennent pas dans 28, et le pilote refusait la
+première (`gpu: first scanout refused, serving none`).

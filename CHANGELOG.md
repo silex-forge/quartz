@@ -3,6 +3,64 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.41.1 — 2026-12-26 · « À l'heure, jusqu'à la carte »
+
+Aucun changement des protocoles ni du pilote de carte graphique ; celui du
+Wi-Fi Realtek relit sa carte moins souvent quand rien ne passe, celui de l'USB
+sans interruption toutes les 10 ms.
+
+- **Basalte 0.39.0** (`9aedd65`) : une attente finit à son échéance, et non plus
+  au battement suivant de 10 ms. Les échéances sont tenues avec une granularité
+  de 10 µs ; ce n'est pas une borne du retard, qu'un cœur occupé ou des
+  interruptions rapprochées allongent. Tout ce qui attend la carte en profite ;
+  Opale 0.13.3 en donne les mesures.
+- **Sous QEMU, il faut `+invtsc`** (`-cpu host,la57=off,+invtsc`), que le banc
+  demande maintenant avec KVM. Sans lui le noyau garde ses échéances de 10 ms ;
+  il dit ce qu'il fait : `timer: fine deadlines: yes`, ou `no` et la raison.
+- **Le banc lit ce que le noyau dit tenir** et l'écrit à la fin de chaque
+  scénario. Pas d'échéances fines, ou rien de dit, sur une machine qui les
+  permet : l'essai échoue ; ailleurs, il dit qu'elles n'ont pas été jouées. Une mesure de temps, et
+  un scénario qui juge une durée (`gpu-reprise`, `gpu-lent`,
+  `gpu-opale-bloque`, `gpu-opale-retenu`), refusent de se faire sans elles.
+- **Le quota de la carte passe de 28 à 44 Mio** dans le manifeste d'essai du
+  moteur de rendu (`opale`), comme dans Silex, et la réserve du système de 128 à
+  144 Mio. Le pilote y prend l'image de balayage : en 3840 × 2160 elle fait
+  31,6 Mio à elle seule, et le banc ne pouvait rien montrer.
+- **Wi-Fi (RTL8851BE) : la relecture ralentit quand rien ne passe.** Cette carte
+  est relue sans interruption, toutes les 2 ms demandées, que le battement
+  arrondissait à 10 : tenues, elles auraient fait 500 réveils par seconde au
+  repos. Elle est relue après 2 ms tant que des trames passent ou qu'une
+  association est en cours, puis 4, 8 et enfin 10 ms, comme avant. Pas essayé
+  sur la carte.
+- **Les autres attentes courtes des services**, relues une à une :
+  - USB **sans interruption** : 8 ms demandées, soit 125 réveils par seconde au
+    repos au lieu de 100 ; ramené à 10 ms, rien n'exigeant 8. Avec interruption,
+    500 ms. Aucune autre attente ne réveille plus souvent au repos ;
+  - carte graphique : 1 ms, seulement pendant une reprise de mémoire ou, sans
+    interruption, une commande en vol, et une seconde au plus ; ensuite 100 ms ;
+  - réseau, disque et partitions : une seconde. PS/2 : 100 ms, au milieu d'un
+    paquet seulement ;
+  - attentes actives, que le battement n'arrondissait pas et qui ne changent
+    pas : carte graphique 20 µs (sans interruption), VirtIO et NVMe 100 µs, PS/2
+    et xHCI 1 ms, toute pause d'au plus 0,5 ms des pilotes Wi-Fi ;
+  - démarrage et arrêt du Wi-Fi Intel (AX211) : pas de 1 ms, repos de 5 et de
+    25 ms, tenus au lieu d'être arrondis au battement ; ses délais comptent le
+    temps passé, non les essais, et ne changent pas. Au repos, il n'attend qu'un
+    message ;
+  - démarrage du Wi-Fi Realtek : les attentes de 1 ms répétées (alimentation, boîte aux
+    lettres du micrologiciel) durent maintenant ce que Linux leur donne, 5 à
+    21 ms, au lieu de dix fois plus : une marge qui n'était pas voulue disparaît.
+    Pas essayé sur la carte.
+- **`gpu-sans-reprise` ne dépend plus de qui parle le premier** : sous ce noyau,
+  le moteur d'essai annonce la faute attendue avant que le témoin ait fini de
+  peindre, et le banc la prenait pour un échec. Seule cette ligne, au mot près,
+  est permise ; toute autre faute du moteur reste un échec. Le moteur d'essai
+  l'écrit d'un seul coup : un autre service pouvait la couper en deux.
+- **Une ligne interdite arrête un scénario même si celle qu'il attend est là** :
+  le banc rendait la main sans regarder.
+- **`gpu-opale-bloque` prouve que l'attente retient la carte** : barrière remise
+  et acceptée, puis attente, puis seulement la suspension, au bout du délai.
+
 ## 0.41.0 — 2026-12-26 · « Prêté, donc repris »
 
 Sujet sensible (mémoire partagée avec la carte, démontage de projections).

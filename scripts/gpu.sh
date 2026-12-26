@@ -100,4 +100,5 @@ for scenario in "${wanted[@]}"; do
         exit 1
     fi
     grep -a "^$scenario" "$work/$scenario.log" | tail -n 1
+    grep -a "^échéances fines" "$work/$scenario.log" | tail -n 1
 done

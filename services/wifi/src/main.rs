@@ -53,6 +53,7 @@ use quartz_rtw89::tssi::Track;
 use quartz_rtw89::txpwr::Power;
 use quartz_rtw89::{Chip, Dma, Error, Host, efuse, fwdl, identify, pci, power, radio};
 use quartz_wire::Call;
+use quartz_wire::delay::Cadence;
 use quartz_wire::frames::{
     self, Action, MAX_FRAME, RECEIVE_OFFSET, SEND_OFFSET, Sent, Server, WINDOW_BYTES,
 };
@@ -84,8 +85,14 @@ const FIRMWARE_ENTRY: &str = "rtw8851b_fw";
 const EXIT_KERNEL: u64 = 4;
 /// Adresse de la fenêtre du client.
 const WINDOW_VA: u64 = 381 << 30;
-/// Tour de la carte quand un client la tient : 2 ms.
+/// Tour de la carte, qui n'a pas d'interruption : 2 ms tant qu'il passe des
+/// trames ou qu'une association est en cours, puis de moins en moins souvent.
 const SWEEP_NS: u64 = 2_000_000;
+/// Tour d'une carte où rien ne passe : 10 ms, ce que durait de fait le
+/// précédent avant les échéances fines de Basalte 0.39.0. Pas plus : la carte
+/// n'a que 16 places (`pci::RX_DESCRIPTORS`), que les balises des voisins
+/// prennent aussi.
+const IDLE_NS: u64 = 10_000_000;
 /// Avec `essai-arret`, la carte est éteinte au bout de 40 s.
 #[cfg(feature = "essai-arret")]
 const TRIAL_MS: u64 = 40_000;
@@ -714,6 +721,8 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     #[cfg(feature = "essai-arret")]
     let trial_end = now_ms().saturating_add(TRIAL_MS);
     let mut window: Option<Window> = None;
+    let mut cadence = Cadence::new(SWEEP_NS, IDLE_NS);
+    let mut passed = 0;
     loop {
         #[cfg(feature = "essai-arret")]
         if now_ms() > trial_end && found.is_some() {
@@ -722,8 +731,12 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         }
         // Une poignée au plus est acceptée par message : la fenêtre.
         buffer.accept(1);
-        let deadline = if found.is_some() {
-            clock_now(0).map_or(u64::MAX, |now| now.saturating_add(SWEEP_NS))
+        let deadline = if let Some((_, card, _)) = found.as_ref() {
+            let traffic = card.traffic();
+            let busy = traffic != passed || card.association() == wire::Association::Pending;
+            passed = traffic;
+            let wait = cadence.next(busy);
+            clock_now(0).map_or(u64::MAX, |now| now.saturating_add(wait))
         } else {
             u64::MAX
         };

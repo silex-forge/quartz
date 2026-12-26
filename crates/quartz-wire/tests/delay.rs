@@ -4,8 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
 
 use quartz_wire::delay::{
-    Clock, Error, Idle, PAUSE_MAX_NS, REST_NS, REST_YIELDS, Rested, SLEEP_FROM_NS, SPIN_MAX_NS,
-    pause, rest,
+    Cadence, Clock, Error, Idle, PAUSE_MAX_NS, REST_NS, REST_YIELDS, Rested, SLEEP_FROM_NS,
+    SPIN_MAX_NS, pause, rest,
 };
 
 /// L'horloge de Basalte, réduite à ce qui compte : `spin_delay` refuse
@@ -244,4 +244,26 @@ fn with_nothing_left_a_rest_still_gives_the_core_away_a_bounded_number_of_times(
     assert_eq!(rest(&mut idle), Rested::Yielded);
     assert_eq!((idle.forever, idle.yields), (1, REST_YIELDS));
     const { assert!(REST_YIELDS > 0) };
+}
+
+#[test]
+fn a_quiet_card_is_read_less_and_less_and_a_busy_one_at_once() {
+    let mut cadence = Cadence::new(2, 10);
+    // Rien n'arrive : l'attente double, bornée.
+    let quiet: Vec<u64> = (0..5).map(|_| cadence.next(false)).collect();
+    assert_eq!(quiet, [2, 4, 8, 10, 10]);
+    // Une trame : la relecture courte, aussitôt et tant que ça dure.
+    assert_eq!([cadence.next(true), cadence.next(true)], [2, 2]);
+    assert_eq!([cadence.next(false), cadence.next(false)], [4, 8]);
+}
+
+#[test]
+fn a_cadence_never_overflows_nor_goes_past_its_slowest() {
+    let mut cadence = Cadence::new(u64::MAX / 2 + 1, u64::MAX);
+    assert_eq!(cadence.next(false), u64::MAX / 2 + 1);
+    assert_eq!(cadence.next(false), u64::MAX);
+    assert_eq!(cadence.next(false), u64::MAX);
+    // Bornes à l'envers : la plus lente gagne.
+    let mut cadence = Cadence::new(5, 3);
+    assert_eq!([cadence.next(true), cadence.next(false)], [3, 3]);
 }
