@@ -52,7 +52,7 @@ jobs:
       - name: Basalte à la révision de basalte.rev
         run: scripts/basalte.sh
       # Les machines de GitHub n'ont pas de carte qui sache Venus :
-      # gpu-venus, gpu-relance, gpu-rendu-mort et gpu-lent y sont sautés, et c'est dit.
+      # gpu-venus, gpu-bonjour, gpu-relance, gpu-rendu-mort et gpu-lent y sont sautés, et c'est dit.
       - name: ./check.sh --gpu-only
         env:
           CARGO_BUILD_JOBS: "4"

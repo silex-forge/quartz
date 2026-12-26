@@ -5,7 +5,7 @@
 #   scripts/gpu.sh [scénario...]
 #
 # Sans argument, tous ceux que la machine peut jouer. `gpu-venus`,
-# `gpu-relance`, `gpu-rendu-mort` et `gpu-lent` demandent un QEMU avec la carte accélérée
+# `gpu-bonjour`, `gpu-relance`, `gpu-rendu-mort` et `gpu-lent` demandent un QEMU avec la carte accélérée
 # (`virtio-gpu-gl-pci`) et une carte de l'hôte qui sait Vulkan
 # (`/dev/dri/renderD*`) : sinon ils sont sautés, et c'est dit. GPU_VENUS=1
 # les exige, GPU_VENUS=0 les saute. Les scénarios `gpu-opale*` demandent
@@ -16,7 +16,7 @@ work=target/essai-gpu
 mkdir -p "$work"
 
 plain=(gpu-2d gpu-curseur gpu-taille gpu-absente gpu-tables gpu-mort gpu-repos)
-venus=(gpu-venus gpu-relance gpu-rendu-mort gpu-lent)
+venus=(gpu-venus gpu-bonjour gpu-relance gpu-rendu-mort gpu-lent)
 wanted=("$@")
 if [[ ${#wanted[@]} -eq 0 ]]; then
     wanted=("${plain[@]}")
@@ -46,6 +46,7 @@ features() {
     gpu-mort | gpu-relance) echo quartz-gpud/essai-mort ;;
     gpu-repos) echo quartz-gpud/essai-reveils ;;
     gpu-rendu-mort) echo quartz-render/essai-mort ;;
+    gpu-bonjour) echo quartz-gpud/essai-echange ;;
     gpu-lent) echo quartz-render/essai-lent quartz-gpud/essai-lent ;;
     *)
         echo "scénario inconnu : $1" >&2

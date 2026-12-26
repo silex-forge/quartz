@@ -39,6 +39,15 @@
 //! ensuite dans son blob. Les rectangles disent ce qui a changé depuis
 //! l'image montrée ; aucun : tout.
 //!
+//! **Deux refus, deux conduites.** [`STATUS_BLOB_TAKEN`] : le moteur a repris
+//! cette image pour la réécrire. L'écran n'a pas changé et porte toujours sa
+//! dernière image : le compositeur ne présente **pas** la sienne, il montre
+//! l'image suivante du moteur. [`STATUS_NO_BLOB`] : l'offre est finie, l'écran
+//! est noir ou va l'être : le compositeur revient à l'image de balayage.
+//! **Avant d'y revenir, il la recompose en entier** : pendant que le moteur
+//! dessinait, ses pages n'ont pas suivi, et peuvent dater d'avant un
+//! verrouillage. Une image qu'il a rendue au moteur ne se redemande pas.
+//!
 //! **Le retour à l'image de balayage est toujours demandé** : une
 //! présentation ordinaire ([`OP_PRESENT`], même sans zone) la ramène
 //! entière. Quand l'offre finit d'elle-même (moteur mort, session fermée),
@@ -46,7 +55,7 @@
 //! si les pages du compositeur sont à jour, et elles peuvent porter ce
 //! qu'un écran verrouillé cachait. Le compositeur l'apprend par
 //! [`STATUS_NO_BLOB`] à la présentation suivante, ou par le moteur qui ne
-//! lui répond plus, et présente.
+//! lui répond plus, recompose tout et présente.
 //!
 //! **Le curseur appartient au pilote** : une image de 64 × 64 pixels
 //! `0xAARRGGBB` que le compositeur remplit, puis forme, place, cache. Le
@@ -111,6 +120,9 @@ pub const STATUS_DENIED: u64 = 6;
 /// État : aucune image offerte de ce numéro et de cette définition ; l'écran
 /// n'a pas changé.
 pub const STATUS_NO_BLOB: u64 = 7;
+/// Le moteur de rendu a repris cette image pour la réécrire : l'écran n'a pas
+/// changé, montrer la suivante. Ne pas revenir à l'image de balayage.
+pub const STATUS_BLOB_TAKEN: u64 = 8;
 
 /// Rectangles d'un message, au plus.
 pub const RECTS_PER_CALL: usize = 3;
@@ -639,12 +651,15 @@ pub fn present<L: Link>(link: &mut L, rects: &[RawRect]) -> Result<Presented, Er
 /// englobe toutes les suivantes.
 ///
 /// Le blob est à l'écran jusqu'au retour de cet appel, fait une fois la
-/// copie finie : d'ici là, le moteur de rendu ne doit pas le réécrire.
+/// copie finie. Un moteur de rendu ne le réécrit qu'après l'avoir repris
+/// (`accel::OP_BLOB_TAKE`), ce que le pilote n'accorde pas pendant la copie.
 ///
 /// # Errors
 ///
-/// [`Error`] ; [`Error::Refused`] avec [`STATUS_NO_BLOB`] : l'offre n'est
-/// plus, présenter l'image de balayage ; [`STATUS_DEVICE`] : la carte
+/// [`Error`] ; [`Error::Refused`] avec [`STATUS_BLOB_TAKEN`] : reprise par le
+/// moteur, garder l'écran et montrer la suivante ; [`STATUS_NO_BLOB`] : l'offre
+/// n'est plus, recomposer l'image de balayage en entier, puis la présenter ;
+/// [`STATUS_DEVICE`] : la carte
 /// refuse, l'écran garde son image ou passe à la neutre.
 pub fn show_blob<L: Link>(
     link: &mut L,

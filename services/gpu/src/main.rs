@@ -213,6 +213,14 @@ mod slow {
 /// Des soumissions sans barrière, pour le scénario `gpu-opale-retenu` : la
 /// carte répond avant de les avoir exécutées, et la création suivante
 /// retient sa file de contrôle.
+#[cfg(feature = "essai-echange")]
+mod exchanged {
+    /// Marque lue dans l'image de démarrage : cette construction n'est pas
+    /// livrable.
+    #[used]
+    static TEST_BUILD: [u8; 37] = *b"QUARTZ-TEST-BUILD: gpu essai-echange\n";
+}
+
 #[cfg(feature = "essai-sans-barriere")]
 mod unfenced {
     /// Marque lue dans l'image de démarrage : cette construction n'est pas
@@ -1519,7 +1527,7 @@ fn serve(
     driver: &mut Driver,
     buffer: &mut Buffer,
     call: &Call,
-    showable: impl Fn(u32) -> Option<Offer>,
+    showable: impl Fn(u32) -> Result<Offer, u64>,
 ) -> Result<Words, Fault> {
     let refused = |fault| match fault {
         Fault::Refused => Ok(gpu::status(gpu::STATUS_DEVICE)),
@@ -1552,12 +1560,13 @@ fn serve(
         }
         Action::ShowBlob { resource, rects } => {
             let fits = |offer: &Offer| Some((offer.width, offer.height)) == driver.mode();
-            match showable(resource).filter(fits) {
-                Some(offer) => match driver.show_blob(offer, &rects) {
+            let shown = showable(resource);
+            match shown.and_then(|offer| fits(&offer).then_some(offer).ok_or(gpu::STATUS_NO_BLOB)) {
+                Ok(offer) => match driver.show_blob(offer, &rects) {
                     Ok((count, pixels)) => Ok(Server::presented(count, pixels)),
                     Err(fault) => refused(fault),
                 },
-                None => Ok(gpu::status(gpu::STATUS_NO_BLOB)),
+                Err(refusal) => Ok(gpu::status(refusal)),
             }
         }
         Action::CursorSet { hot_x, hot_y } => match driver.cursor_set(hot_x, hot_y) {
@@ -1657,6 +1666,12 @@ impl Accel {
         let Some(handle) = self.lifeline else {
             return;
         };
+        if self.server.at_rest() {
+            // Session fermée : il n'y a plus rien à rendre à sa mort.
+            let _ = handle_close(handle);
+            self.lifeline = None;
+            return;
+        }
         if now < self.next_sweep {
             return;
         }
@@ -2106,6 +2121,10 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         let relieved = interrupts
             && irq::relieve(|| follow(driver.as_mut(), &mut server, &mut buffer)).is_some();
         let deadline = if relieved { now } else { deadline };
+        // Ce que laisse l'échange avec le gestionnaire que fait un changement
+        // de définition, juste avant la réception.
+        #[cfg(feature = "essai-echange")]
+        buffer.accept(0);
         let card = driver.as_ref().map(|driver| &driver.card);
         let deadline = deadline.min(accel.wake(card, now, interrupts));
         #[cfg(feature = "essai-reveils")]

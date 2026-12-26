@@ -37,6 +37,7 @@
 //! | offrir un blob à l'écran | [`OP_BLOB_OFFER`], ressource, largeur et hauteur, octets par ligne | état, **aussitôt** |
 //! | reprendre une image offerte | [`OP_BLOB_TAKE`], ressource, 0, 0 | état, **aussitôt** |
 //! | soumettre | [`OP_SUBMIT`], 0, 0, 0, et les octets joints | état |
+//! | au revoir | [`OP_BYE`], 0, 0, 0 | état : tout est rendu à la carte, contexte compris |
 //! | l'issue | [`OP_RESULT`], 0, 0, 0 | [`STATUS_PENDING`] tant que la carte n'a pas fini |
 //!
 //! Une demande à la fois : tant que l'issue de la précédente n'est pas
@@ -45,9 +46,11 @@
 //!
 //! « Bonjour » ouvre une session : le pilote rend d'abord à la carte tout
 //! ce que tenait la session d'avant, puis crée le contexte. Le **témoin de
-//! vie** est une mémoire que le client paie : quand elle rend
-//! `PeerClosed`, le client est mort, et le pilote ferme la session
-//! ([`Server::client_gone`]). Une soumission tient dans les octets d'un
+//! vie** est une mémoire que le client dit payer : quand elle rend
+//! `PeerClosed`, son payeur est mort, et le pilote ferme la session
+//! ([`Server::client_gone`]). Cela ne prouve pas que le client le soit : il a
+//! choisi cette mémoire. « Au revoir » ferme la session sans en ouvrir une
+//! autre, pour un client qui n'a plus rien à rendre. Une soumission tient dans les octets d'un
 //! message ([`MAX_SUBMIT_BYTES`]) : hors de son anneau, qui est dans un
 //! blob, le moteur de rendu ne soumet que quelques dizaines d'octets.
 //!
@@ -114,7 +117,9 @@
 //! qu'aucune copie n'en est en cours, car le pilote ne sert une demande
 //! qu'une fois finie, barrière reçue, la copie d'avant. Reprise, elle ne se
 //! montre plus ([`Server::showable`]) avant d'être offerte de nouveau, à
-//! l'identique ; l'écran garde la copie déjà faite. Un client qui suit ce
+//! l'identique ; l'écran garde la copie déjà faite. Le détenteur de l'écran
+//! qui la demande reçoit `gpu::STATUS_BLOB_TAKEN`, et non
+//! `gpu::STATUS_NO_BLOB`, qui dit l'offre finie. Un client qui suit ce
 //! protocole n'est donc jamais copié pendant qu'il écrit.
 //!
 //! **Limite** : le pilote refuse de montrer, il ne peut pas empêcher
@@ -141,6 +146,8 @@ pub const OP_RESULT: u64 = 5;
 pub const OP_BLOB_OFFER: u64 = 6;
 /// Reprendre une image remise, pour la réécrire.
 pub const OP_BLOB_TAKE: u64 = 7;
+/// Fermer la session, sans en ouvrir une autre.
+pub const OP_BYE: u64 = 8;
 
 /// Fait.
 pub const STATUS_OK: u64 = 0;
@@ -159,8 +166,8 @@ pub const STATUS_DEVICE: u64 = 5;
 /// [`OP_RESULT`].
 pub const STATUS_PENDING: u64 = 6;
 
-/// La fenêtre est épuisée pour ce client : ses plages ne resservent
-/// qu'après sa mort.
+/// La fenêtre est épuisée : une plage confiée ne ressert qu'après la relance
+/// du pilote. Relancer le client n'y change rien.
 pub const STATUS_WINDOW: u64 = 7;
 
 /// Drapeau d'un blob : le client le projette. Le seul servi.
@@ -506,6 +513,7 @@ enum Request {
     Create,
     Destroy,
     Submit,
+    Bye,
 }
 
 /// L'issue d'une demande, pas encore cherchée.
@@ -652,13 +660,26 @@ impl Server {
             .find(|blob| blob.is(u64::from(resource)))
     }
 
-    /// L'image offerte de cette ressource, si le client ne l'a pas reprise :
-    /// la seule qui se montre.
+    /// L'image offerte de cette ressource, si elle se montre.
+    ///
+    /// # Errors
+    ///
+    /// Ce qu'on répond au détenteur de l'écran : `gpu::STATUS_BLOB_TAKEN`, le
+    /// client l'a reprise ; `gpu::STATUS_NO_BLOB`, aucune offre.
+    pub fn showable(&self, resource: u32) -> Result<Offer, u64> {
+        match self.offering(resource) {
+            Some(blob) if !blob.handed => Err(crate::gpu::STATUS_BLOB_TAKEN),
+            found => found
+                .and_then(|blob| blob.offer)
+                .ok_or(crate::gpu::STATUS_NO_BLOB),
+        }
+    }
+
+    /// Rien n'est tenu à la carte et personne n'attend d'issue : le témoin de
+    /// vie ne sert plus.
     #[must_use]
-    pub fn showable(&self, resource: u32) -> Option<Offer> {
-        self.offering(resource)
-            .filter(|blob| blob.handed)
-            .and_then(|blob| blob.offer)
+    pub fn at_rest(&self) -> bool {
+        !self.held() && self.request.is_none() && self.work == Work::Idle
     }
 
     /// Le client reprend l'image d'un de ses blobs, pour la réécrire. Rien à
@@ -783,7 +804,7 @@ impl Server {
             | (
                 [OP_BLOB_DESTROY | OP_BLOB_TAKE, _, 0, 0]
                 | [OP_BLOB_OFFER, ..]
-                | [OP_RESULT, 0, 0, 0],
+                | [OP_RESULT | OP_BYE, 0, 0, 0],
                 0,
                 0,
             ) => true,
@@ -828,6 +849,12 @@ impl Server {
                 self.work = Work::Greeting;
             }
             return Action::Hello;
+        }
+        if call.words[0] == OP_BYE {
+            self.request = Some(Request::Bye);
+            self.open = false;
+            self.closing = Some(false);
+            return Action::Started;
         }
         if !self.open {
             return refuse(STATUS_BAD_REQUEST);
@@ -931,6 +958,8 @@ impl Server {
             self.closing = None;
             if hello {
                 self.work = Work::Greeting;
+            } else {
+                self.finish(Request::Bye, Outcome::Words(status(STATUS_OK)));
             }
         }
     }

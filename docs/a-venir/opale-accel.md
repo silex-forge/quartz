@@ -437,8 +437,11 @@ Sans qu'un pixel passe par le processeur, et sans donner l'écran au moteur.
 - **Remise et restitution** : offrir remet l'image. Pour la réécrire, le
   moteur la **reprend** (`accel::OP_BLOB_TAKE`) : le pilote répond une fois sa
   dernière copie finie, barrière reçue, et refuse de la montrer
-  (`STATUS_NO_BLOB`) jusqu'à ce qu'elle soit offerte de nouveau. L'écran garde
-  la copie déjà faite. `opaled` le suit depuis Opale 0.12.2.
+  (`STATUS_BLOB_TAKEN`) jusqu'à ce qu'elle soit offerte de nouveau. L'écran garde
+  la copie déjà faite. **Au compositeur** : `STATUS_BLOB_TAKEN` ne change rien,
+  il montre l'image suivante ; `STATUS_NO_BLOB` dit l'offre finie, et il
+  **recompose en entier** son image 2D avant de la présenter (ses pages
+  peuvent dater d'avant un verrouillage). `opaled` le suit depuis Opale 0.12.2.
   **Ce que cela ne tient pas** : le pilote refuse de montrer, il n'empêche
   pas d'écrire. Un moteur qui écrit une image remise pendant la copie, par sa
   projection ou par Vulkan, met à l'écran un mélange de ses propres images.
@@ -517,7 +520,7 @@ de 96 fonctions, le journal dit que la fenêtre n'a pas pu être jugée.
 
 ### N3 — marques des constructions d'essai
 
-`essai-lent`, `essai-sans-barriere`, `essai-tables` et les programmes
+`essai-lent`, `essai-sans-barriere`, `essai-echange`, `essai-tables` et les programmes
 `quartz-render` et `quartz-victim` portent `QUARTZ-TEST-BUILD`.
 `scripts/marques-essai.py` l'exige des sources (`check.sh`) et des
 binaires construits (`services.sh`). Il nomme trois fonctionnalités encore
@@ -617,9 +620,19 @@ sur carte d'essai seulement, `tests/stage.rs`).
 - **Bonjour après un changement de définition** : l'échange avec le
   gestionnaire remettait à zéro le nombre de poignées acceptées, et le bonjour
   suivant était refusé. `accept(1)` est dit juste avant la réception. Essai :
-  `gpu-venus` avec un tel échange simulé à chaque tour, rouge avant, vert
-  après (essai fait à la main, non gardé).
+  scénario `gpu-bonjour`, qui remet ce nombre à zéro avant chaque réception,
+  rouge avant, vert après.
 - **Image neutre et contexte de copie refusés** : plus rien de définitif.
   L'image neutre est redemandée à chaque présentation, et ce qui en reste
   défait d'abord ; le contexte, après un changement de définition. Pages
   impossibles à reprendre au changement de définition : le pilote finit.
+
+## Corrections de la troisième relecture (`b4d0784`)
+
+- **Deux refus distincts** pour le compositeur : reprise passagère
+  (`STATUS_BLOB_TAKEN`) et offre finie (`STATUS_NO_BLOB`).
+- **Au revoir** (`accel::OP_BYE`) : ferme la session et rend le contexte sans
+  en ouvrir une autre. Redire bonjour en laissait un vide, que gardait un
+  moteur qui n'avait plus rien à faire. Le pilote lâche alors son témoin de vie.
+- **Relancer le pilote** pour retrouver la fenêtre n'est sûr que si le moteur
+  finit aussi : un ancien moteur vivant garderait ses projections.

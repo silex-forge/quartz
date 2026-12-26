@@ -36,6 +36,9 @@ essai-lent = []
 # Soumissions sans barrière, pour le scénario `gpu-opale-retenu` (l'hôte
 # retient alors la file de contrôle) : jamais livré.
 essai-sans-barriere = []
+# Plus aucune poignée acceptée juste avant chaque réception, comme après un
+# changement de définition, pour le scénario `gpu-bonjour` : jamais livré.
+essai-echange = []
 
 [lints]
 workspace = true

@@ -1310,7 +1310,7 @@ def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
 # --- Carte graphique (virtio-gpu 2D) ---------------------------------------
 
 GPU_VARIANTS = ("gpu-2d", "gpu-absente", "gpu-curseur", "gpu-taille", "gpu-mort", "gpu-repos",
-                "gpu-tables", "gpu-venus", "gpu-rendu-mort", "gpu-lent", "gpu-relance", "gpu-opale",
+                "gpu-tables", "gpu-venus", "gpu-bonjour", "gpu-rendu-mort", "gpu-lent", "gpu-relance", "gpu-opale",
                 "gpu-opale-sans", "gpu-opale-bloque", "gpu-opale-retenu", "gpu-opale-bureau")
 # Fenêtre de l'hôte de la carte accélérée de `gpu-venus`, en Mio.
 VENUS_WINDOW_MIB = 256
@@ -1544,6 +1544,9 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     `check_gpu_size`.
 
     `gpu-venus` : la même chose sur une carte accélérée (`venus_machine`).
+    `gpu-bonjour` : comme `gpu-venus`, chaque réception du pilote précédée de
+    ce que laisse un changement de définition (`essai-echange`) : le bonjour
+    du moteur de rendu, et sa poignée, sont pris quand même.
     Le gestionnaire trouve la fenêtre de l'hôte dans les capacités de
     mémoire partagée de la carte et la confie au pilote, qui négocie les
     trois fonctionnalités de l'accélération et lit le capset de Venus
@@ -1587,7 +1590,7 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         finally:
             machine.close()
     width, height = 1280, 800
-    venus = variant == "gpu-venus"
+    venus = variant in ("gpu-venus", "gpu-bonjour")
     machine = (venus_machine if venus else gpu_machine)(esp, work, width, height)
     try:
         machine.refused = ["witness: FAILED", "render: FAILED", "gpu: FAILED", "panic"]
@@ -1939,6 +1942,7 @@ def check_gpu_opale_desk(esp: pathlib.Path, work: pathlib.Path) -> int:
             variant, "QUARTZ_OPALE_BUREAU", f"-{len(shown) - 1}.ppm"))
         machine.expect(r"^gpu: renderer image ended, neutral image shown$")
         machine.expect(r"^presente: output taken back is refused$")
+        machine.expect(r"^presente: newest output given back first, used again$")
         machine.expect(r"^presente: desk closed$")
         opale_compare(variant, work, "neutre", neutral)
         again = machine.expect(r"^presente: own image presented again$")

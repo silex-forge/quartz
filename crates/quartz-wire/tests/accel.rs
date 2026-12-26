@@ -16,11 +16,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use quartz_essai::campaign;
 use quartz_wire::accel::{
     Action, Answer, CAPSET_VENUS, Duty, FLAG_MAPPABLE, LABEL, Limits, MAX_BLOBS, MAX_CAPSET_BYTES,
-    MAX_SUBMIT_BYTES, OP_BLOB_CREATE, OP_BLOB_DESTROY, OP_BLOB_OFFER, OP_BLOB_TAKE, OP_HELLO,
-    OP_RESULT, OP_SUBMIT, Offer, RESOURCE_FIRST, Route, STATUS_BAD_REQUEST, STATUS_BUSY,
+    MAX_SUBMIT_BYTES, OP_BLOB_CREATE, OP_BLOB_DESTROY, OP_BLOB_OFFER, OP_BLOB_TAKE, OP_BYE,
+    OP_HELLO, OP_RESULT, OP_SUBMIT, Offer, RESOURCE_FIRST, Route, STATUS_BAD_REQUEST, STATUS_BUSY,
     STATUS_DENIED, STATUS_DEVICE, STATUS_NONE, STATUS_OK, STATUS_PENDING, STATUS_WINDOW, Server,
     Silence, Step, opening, pump, route, silence, sole_renderer, status,
 };
+use quartz_wire::gpu::{STATUS_BLOB_TAKEN, STATUS_NO_BLOB};
 use quartz_wire::{Call, Words};
 
 const CLIENT: u64 = 7;
@@ -52,6 +53,7 @@ fn refused(refusal: u64) -> Action {
 const PENDING: Action = Action::Reply([STATUS_PENDING, 0, 0, 0]);
 const RESULT: Words = [OP_RESULT, 0, 0, 0];
 const HELLO: Words = [OP_HELLO, 0, 0, 0];
+const BYE: Words = [OP_BYE, 0, 0, 0];
 
 /// La carte d'essai : elle tient ce que l'hôte tiendrait, refuse ce qu'on
 /// lui dit de refuser, et juge chaque commande (une commande qui n'a pas
@@ -505,7 +507,7 @@ fn a_request_that_is_not_of_the_protocol_is_refused() {
         shaped([OP_SUBMIT, 1, 0, 0], 8, 0),
         shaped([OP_SUBMIT, 0, 0, 1], 8, 0),
         shaped([0, 0, 0, 0], 0, 0),
-        shaped([8, 0, 0, 0], 0, 0),
+        shaped([9, 0, 0, 0], 0, 0),
         // Une offre avec des octets, ou une poignée.
         shaped([OP_BLOB_OFFER, 0x100, pack(8, 8), 32], 4, 0),
         shaped([OP_BLOB_OFFER, 0x100, pack(8, 8), 32], 0, 1),
@@ -1424,23 +1426,25 @@ fn an_image_taken_back_is_not_shown_until_handed_again() {
     for id in [resource, other] {
         assert_eq!(ask(&mut server, offer(id, 8)), refused(STATUS_OK));
     }
-    assert_eq!(server.showable(resource), server.offered(resource));
+    assert_eq!(server.showable(resource).ok(), server.offered(resource));
     // Reprise, aussitôt et sans la carte ; redite, sans effet.
     for _ in 0..2 {
         assert_eq!(ask(&mut server, take(resource)), refused(STATUS_OK));
         assert_eq!(server.step(), None);
-        assert_eq!(server.showable(resource), None);
+        // Reprise, pas finie : le détenteur de l'écran sait la différence.
+        assert_eq!(server.showable(resource), Err(STATUS_BLOB_TAKEN));
         assert!(server.offered(resource).is_some(), "la copie montrée finit");
-        assert!(server.showable(other).is_some());
+        assert!(server.showable(other).is_ok());
+        assert_eq!(server.showable(0x999), Err(STATUS_NO_BLOB));
     }
     // Une remise d'une autre forme est refusée et ne remet rien.
     assert_eq!(
         ask(&mut server, offer(resource, 4)),
         refused(STATUS_BAD_REQUEST)
     );
-    assert_eq!(server.showable(resource), None);
+    assert_eq!(server.showable(resource), Err(STATUS_BLOB_TAKEN));
     assert_eq!(ask(&mut server, offer(resource, 8)), refused(STATUS_OK));
-    assert!(server.showable(resource).is_some());
+    assert!(server.showable(resource).is_ok());
     // La forme de la demande, et la session d'abord.
     for bad in [
         [OP_BLOB_TAKE, u64::from(resource), 1, 0],
@@ -1448,13 +1452,64 @@ fn an_image_taken_back_is_not_shown_until_handed_again() {
     ] {
         assert_eq!(ask(&mut server, bad), refused(STATUS_BAD_REQUEST));
     }
-    assert!(server.showable(resource).is_some());
+    assert!(server.showable(resource).is_ok());
     server.client_gone();
-    assert_eq!(server.showable(resource), None);
+    assert_eq!(server.showable(resource), Err(STATUS_NO_BLOB));
     assert_eq!(
         ask(&mut server, take(resource)),
         refused(STATUS_BAD_REQUEST)
     );
+}
+
+/// Un client qui n'a plus rien à rendre ferme sa session : tout est repris,
+/// le contexte aussi, et aucun autre n'est créé.
+#[test]
+fn a_farewell_gives_everything_back_and_opens_nothing() {
+    let (mut server, mut card) = greeted();
+    blob(&mut server, &mut card, PAGE);
+    blob(&mut server, &mut card, PAGE);
+    assert!(!server.at_rest());
+    card.take();
+    assert_eq!(ask(&mut server, BYE), Action::Started);
+    assert_eq!(ask(&mut server, RESULT), PENDING);
+    assert_eq!(ask(&mut server, HELLO), refused(STATUS_BUSY));
+    card.pump(&mut server);
+    assert!(!card.context && card.created.is_empty() && !server.held());
+    assert!(!card.take().contains(&Step::ContextCreate));
+    // L'issue pas encore cherchée : le témoin de vie sert encore.
+    assert!(!server.at_rest());
+    assert_eq!(ask(&mut server, RESULT), refused(STATUS_OK));
+    assert!(server.at_rest());
+    let create = [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE];
+    assert_eq!(ask(&mut server, create), refused(STATUS_BAD_REQUEST));
+    // Redit sans rien tenir : bon, sans rien demander à la carte.
+    assert_eq!(ask(&mut server, BYE), Action::Started);
+    card.pump(&mut server);
+    assert_eq!(card.take(), []);
+    assert_eq!(ask(&mut server, RESULT), refused(STATUS_OK));
+    // La session suivante s'ouvre ; ses plages ne resservent pas.
+    assert_eq!(ask(&mut server, HELLO), Action::Hello);
+    card.pump(&mut server);
+    assert!(matches!(ask(&mut server, RESULT), Action::Greet(_)));
+    assert_eq!(blob(&mut server, &mut card, PAGE).1, 2 * PAGE);
+    // Mort avant d'avoir cherché l'issue : le suivant n'attend pas.
+    assert_eq!(ask(&mut server, BYE), Action::Started);
+    server.client_gone();
+    card.pump(&mut server);
+    assert!(server.at_rest());
+    assert_eq!(ask(&mut server, HELLO), Action::Hello);
+    // La forme.
+    assert_eq!(
+        ask(&mut server, [OP_BYE, 1, 0, 0]),
+        refused(STATUS_BAD_REQUEST)
+    );
+    // La carte refuse de rendre : jamais dit bon.
+    let (mut server, mut card) = greeted();
+    card.refuse
+        .push(|step| matches!(step, Step::ContextDestroy));
+    assert_eq!(ask(&mut server, BYE), Action::Started);
+    card.pump(&mut server);
+    assert_eq!(ask(&mut server, RESULT), refused(STATUS_DEVICE));
 }
 
 #[test]
