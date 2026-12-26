@@ -248,9 +248,13 @@ pub trait Disk {
 /// une seconde.
 const SWEEP_NS: u64 = 1_000_000_000;
 
-/// Vrai si la mémoire `handle` rend `PeerClosed` : son payeur est mort.
-/// Le double qui le vérifie est refermé aussitôt ; tout autre refus (droit
-/// absent) laisse la fenêtre à son client.
+/// Vrai sauf si le noyau dit vivant le payeur de la mémoire `handle`.
+///
+/// Il juge la poignée, puis son payeur, avant le droit de la copier et la place
+/// d'une copie : ces refus-là disent qu'il vit. Toute autre erreur vaut sa
+/// mort : `PeerClosed`, mais aussi `InvalidHandle`, quand l'auteur d'une mémoire
+/// dérivée l'a reprise (`memory_revoke`) et que plus rien ne dira la sienne.
+/// Le double qui le vérifie est refermé aussitôt.
 #[must_use]
 pub fn peer_gone(handle: u64) -> bool {
     match handle_duplicate(handle, rights(Rights::READ), 0, 0) {
@@ -258,7 +262,8 @@ pub fn peer_gone(handle: u64) -> bool {
             let _ = handle_close(double);
             false
         }
-        Err(error) => error == Error::PeerClosed,
+        Err(Error::AccessDenied | Error::TableFull | Error::QuotaExceeded) => false,
+        Err(_) => true,
     }
 }
 
@@ -307,7 +312,7 @@ impl Windows {
     }
 
     /// Défait la fenêtre de chaque client parti et libère sa place chez
-    /// `server`. Un client est parti quand sa mémoire rend `PeerClosed` :
+    /// `server`. Un client est parti quand [`peer_gone`] le dit de sa mémoire :
     /// son payeur, le client, est mort (Basalte 0.10.2) ; la projection
     /// faite garde ses pages, mais rien de neuf ne les atteint. Chaque
     /// départ est dit au journal, signé `who`. Rend le nombre de places

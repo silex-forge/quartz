@@ -5,7 +5,8 @@
 #   scripts/gpu.sh [scénario...]
 #
 # Sans argument, tous ceux que la machine peut jouer. `gpu-venus`,
-# `gpu-bonjour`, `gpu-relance`, `gpu-rendu-mort` et `gpu-lent` demandent un QEMU avec la carte accélérée
+# `gpu-bonjour`, `gpu-relance`, `gpu-rendu-mort`,
+# `gpu-reprise`, son contre-essai `gpu-sans-reprise`, `gpu-temoin` et `gpu-lent` demandent un QEMU avec la carte accélérée
 # (`virtio-gpu-gl-pci`) et une carte de l'hôte qui sait Vulkan
 # (`/dev/dri/renderD*`), et `virgl_render_server` : sinon ils sont sautés, et
 # c'est dit. GPU_VENUS=1 les exige, GPU_VENUS=0 les saute ; nommés en argument,
@@ -17,7 +18,7 @@ work=target/essai-gpu
 mkdir -p "$work"
 
 plain=(gpu-2d gpu-curseur gpu-taille gpu-absente gpu-tables gpu-mort gpu-repos)
-venus=(gpu-venus gpu-bonjour gpu-relance gpu-rendu-mort gpu-lent)
+venus=(gpu-venus gpu-bonjour gpu-relance gpu-rendu-mort gpu-reprise gpu-sans-reprise gpu-temoin gpu-lent)
 
 # Venus passe par un programme à part, que virglrenderer lance : sans lui, la
 # carte s'annonce et rien ne répond. Il est rarement dans le PATH : on prend
@@ -68,6 +69,9 @@ features() {
     gpu-mort | gpu-relance) echo quartz-gpud/essai-mort ;;
     gpu-repos) echo quartz-gpud/essai-reveils ;;
     gpu-rendu-mort) echo quartz-render/essai-mort ;;
+    gpu-reprise) echo quartz-render/essai-reprise ;;
+    gpu-sans-reprise) echo quartz-render/essai-reprise quartz-gpud/essai-sans-reprise ;;
+    gpu-temoin) echo quartz-render/essai-temoin quartz-gpud/essai-temoin ;;
     gpu-bonjour) echo quartz-gpud/essai-echange ;;
     gpu-lent) echo quartz-render/essai-lent quartz-gpud/essai-lent ;;
     *)

@@ -30,6 +30,7 @@ pub mod control;
 pub mod display;
 pub mod doorbell;
 pub mod flip;
+pub mod recall;
 pub mod scanout;
 pub mod stage;
 

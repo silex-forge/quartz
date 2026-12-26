@@ -86,17 +86,36 @@
 //!
 //! C'est le pilote qui range les blobs dans la fenêtre ([`Server`]) : l'un
 //! après l'autre, jamais de recouvrement, au plus [`Limits::blobs`] blobs
-//! et [`Limits::bytes`] octets en vie. **Une plage confiée ne ressert plus
-//! tant que vit le pilote** : le client peut garder la projection d'un blob
-//! détruit ou d'une session fermée (le noyau ne sait pas la lui retirer),
-//! et écrirait par elle dans le blob suivant, peut-être offert à l'écran.
-//! Un nouveau « bonjour » n'y change rien. Son témoin de vie mort non plus :
-//! c'est une mémoire que le client a choisie, le noyau ne dit pas qui la
-//! paie, et la mort d'un tiers passerait pour la sienne. Le témoin ferme la
-//! session ([`Server::client_gone`]) ; il ne prouve pas que les projections
-//! sont mortes. Fenêtre épuisée : [`STATUS_WINDOW`], jusqu'à la relance du
-//! pilote. Les numéros de ressource partent de [`RESOURCE_FIRST`]
-//! (au-dessus de ceux du 2D) et ne sont jamais repris.
+//! et [`Limits::bytes`] octets en vie. **Une plage confiée ne ressert qu'une
+//! fois reprise** : le client a pu garder la projection d'un blob détruit ou
+//! d'une session fermée, et écrirait par elle dans le blob suivant. À la
+//! destruction, au « bonjour » suivant, à l'« au revoir » et à la mort du
+//! témoin, dans l'ordre :
+//!
+//! 1. le noyau reprend la mémoire confiée ([`Step::Revoke`]) : plus aucun
+//!    processeur ne la voit, et un accès par une ancienne projection est une
+//!    faute de page de son auteur ;
+//! 2. la carte retire le blob de la fenêtre, le reprend au contexte et le
+//!    libère, et le confirme : la reprise n'arrête que les processeurs ;
+//! 3. la plage ressert.
+//!
+//! Un client projette sa poignée avec `ACCESS_REVOCABLE`, et retire ses
+//! projections **avant** de détruire un blob ou de fermer sa session : après,
+//! y toucher le tue, et sa poignée n'existe plus.
+//!
+//! La reprise peut être longue : c'est le client qui choisit combien de
+//! projections il a faites. Le pilote ne l'attend pas, et passé le délai d'une
+//! commande, la session est condamnée, même si la reprise a fini quand le
+//! pilote s'en aperçoit. Refusée par le noyau, elle laisse la plage
+//! **condamnée** jusqu'à la relance du pilote ([`Server::condemned`]), et la
+//! demande qui l'a causée (destruction, « au revoir », « bonjour ») reçoit
+//! [`STATUS_DEVICE`] : le client a peut-être encore ses projections ; ce qui manque alors à la fenêtre se dit
+//! [`STATUS_WINDOW`]. Plus de [`MAX_BLOBS`] plages condamnées ferment
+//! l'accélération. À la mort du pilote, le noyau reprend tout avant d'annoncer
+//! sa fin.
+//!
+//! Les numéros de ressource partent de [`RESOURCE_FIRST`] (au-dessus de ceux
+//! du 2D) et ne sont jamais repris.
 //!
 //! # Montrer un blob
 //!
@@ -132,7 +151,9 @@ use crate::{Call, Words};
 
 /// Étiquette du protocole (« QA », version 2).
 pub const LABEL: u32 = 0x5141_0002;
-/// Ouvrir une session.
+/// Ouvrir une session. Le témoin de vie est une mémoire que le client paie et
+/// que personne ne peut reprendre, avec les droits lire et projeter ; le
+/// pilote refuse toute autre ([`STATUS_BAD_REQUEST`]).
 pub const OP_HELLO: u64 = 1;
 /// Créer un blob et le recevoir.
 pub const OP_BLOB_CREATE: u64 = 2;
@@ -166,8 +187,8 @@ pub const STATUS_DEVICE: u64 = 5;
 /// [`OP_RESULT`].
 pub const STATUS_PENDING: u64 = 6;
 
-/// La fenêtre est épuisée : une plage confiée ne ressert qu'après la relance
-/// du pilote. Relancer le client n'y change rien.
+/// Aucun trou de la fenêtre n'est assez grand : elle est morcelée, ou des
+/// plages y sont condamnées jusqu'à la relance du pilote.
 pub const STATUS_WINDOW: u64 = 7;
 
 /// Drapeau d'un blob : le client le projette. Le seul servi.
@@ -329,6 +350,15 @@ pub enum Step {
         /// Décalage dans la fenêtre, en octets, multiple d'une page.
         offset: u64,
     },
+    /// Reprendre au client la mémoire confiée : `memory_revoke`, pas une
+    /// commande de la carte. Réponse : [`Answer::Done`], ou
+    /// [`Answer::Refused`].
+    Revoke {
+        /// La case dite par [`Action::Grant`].
+        slot: usize,
+        /// La ressource.
+        resource: u32,
+    },
     /// Retirer le blob de la fenêtre.
     Unmap {
         /// La ressource.
@@ -351,7 +381,7 @@ pub enum Step {
     },
 }
 
-/// Ce que la carte a répondu à une [`Step`].
+/// Ce que la carte, ou le noyau pour [`Step::Revoke`], a répondu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
     /// Fait, sans donnée.
@@ -400,8 +430,8 @@ pub enum Action {
     /// joints.
     Greet(Words),
     /// Issue d'une création : dériver de la fenêtre la poignée de
-    /// `bytes` octets à `offset`, la joindre à ces mots, puis dire
-    /// [`Server::granted`].
+    /// `bytes` octets à `offset`, avec le droit de la reprendre ; en joindre
+    /// une copie sans ce droit à ces mots, puis dire [`Server::granted`].
     Grant {
         /// Case du blob.
         slot: usize,
@@ -464,10 +494,8 @@ struct Blob {
     offset: u64,
     bytes: u64,
     state: State,
-    /// Sa poignée est partie chez le client.
+    /// Sa poignée est partie chez le client, et n'est pas reprise.
     given: bool,
-    /// Où en était la fenêtre avant lui.
-    before: u64,
     /// L'image qu'il porte, offerte au détenteur de l'écran.
     offer: Option<Offer>,
     /// L'image est remise : le client ne l'a pas reprise.
@@ -499,8 +527,8 @@ enum Work {
     /// Créer le blob de cette case : étape 0 (créer), 1 (donner), 2
     /// (projeter) ; après un refus, 10 (reprendre) puis 11 (libérer).
     Create(usize, u8),
-    /// Rendre le blob de cette case : étape 0 (retirer), 1 (reprendre),
-    /// 2 (libérer).
+    /// Rendre le blob de cette case : étape 0 (reprendre au client), 1
+    /// (retirer de la fenêtre), 2 (reprendre au contexte), 3 (libérer).
     Destroy(usize, u8),
     /// Soumettre.
     Submit(u16),
@@ -546,11 +574,14 @@ pub struct Server {
     broken: bool,
     /// Tout rendre à la carte ; vrai : puis créer le contexte (bonjour).
     closing: Option<bool>,
+    /// Le noyau n'a pas repris un blob depuis que la session se ferme.
+    kept: bool,
     request: Option<Request>,
     outcome: Option<Outcome>,
     blobs: [Option<Blob>; MAX_BLOBS],
-    /// Où ranger le prochain blob : jamais en arrière d'une plage confiée.
-    bump: u64,
+    /// Plages que le noyau n'a pas reprises (décalage, octets) : à personne
+    /// jusqu'à la relance.
+    lost: [Option<(u64, u64)>; MAX_BLOBS],
     next: u32,
     refusals: u32,
 }
@@ -581,10 +612,11 @@ impl Server {
             stuck: false,
             broken: false,
             closing: None,
+            kept: false,
             request: None,
             outcome: None,
             blobs: [None; MAX_BLOBS],
-            bump: 0,
+            lost: [None; MAX_BLOBS],
             next: RESOURCE_FIRST,
             refusals: 0,
         }
@@ -627,6 +659,18 @@ impl Server {
             || self.context
             || self.closing.is_some()
             || self.blobs.iter().any(Option::is_some)
+    }
+
+    /// Le noyau est-il en train de reprendre une mémoire confiée ?
+    #[must_use]
+    pub const fn recalling(&self) -> bool {
+        self.flying && matches!(self.work, Work::Destroy(_, 0))
+    }
+
+    /// Octets de la fenêtre condamnés jusqu'à la relance du pilote.
+    #[must_use]
+    pub fn condemned(&self) -> u64 {
+        self.lost.iter().flatten().map(|(_, bytes)| bytes).sum()
     }
 
     /// Refus de la carte depuis le départ.
@@ -717,6 +761,23 @@ impl Server {
         }
     }
 
+    /// Le premier trou de la fenêtre où tiennent `bytes` octets : au début, ou
+    /// juste après une plage prise.
+    fn hole(&self, bytes: u64) -> Option<u64> {
+        let taken = || {
+            let held = self.blobs.iter().flatten();
+            held.map(|blob| (blob.offset, blob.bytes))
+                .chain(self.lost.iter().flatten().copied())
+        };
+        let fits = |start: &u64| {
+            let end = start.saturating_add(bytes);
+            end <= self.window
+                && taken().all(|(at, size)| end <= at || at.saturating_add(size) <= *start)
+        };
+        let after = taken().map(|(at, size)| at.saturating_add(size));
+        core::iter::once(0).chain(after).filter(fits).min()
+    }
+
     fn create(&mut self, bytes: u64, blob: u64) -> Action {
         let refuse = |refusal| Action::Reply(status(refusal));
         let held = self.blobs.iter().flatten();
@@ -728,11 +789,9 @@ impl Server {
         let (true, Some(slot), Some(next)) = (within, free, self.next.checked_add(1)) else {
             return refuse(STATUS_BUSY);
         };
-        let offset = self.bump;
-        let end = offset.saturating_add(bytes);
-        if end > self.window {
+        let Some(offset) = self.hole(bytes) else {
             return refuse(STATUS_WINDOW);
-        }
+        };
         let resource = self.next;
         self.next = next;
         if let Some(entry) = self.blobs.get_mut(slot) {
@@ -743,12 +802,10 @@ impl Server {
                 bytes,
                 state: State::Making,
                 given: false,
-                before: self.bump,
                 offer: None,
                 handed: false,
             });
         }
-        self.bump = end;
         self.work = Work::Create(slot, 0);
         self.request = Some(Request::Create);
         Action::Started
@@ -904,7 +961,7 @@ impl Server {
     }
 
     /// Le témoin de vie du client est mort : tout ce que la session tient
-    /// sera rendu à la carte. Ses plages ne resservent pas pour autant.
+    /// sera repris, puis rendu à la carte.
     pub fn client_gone(&mut self) {
         // Oublier la demande suffit, comme dans [`Server::expired`].
         self.request = None;
@@ -931,10 +988,13 @@ impl Server {
 
     /// Commence à rendre le blob de cette case : il n'est plus au client.
     fn leave(&mut self, slot: usize) {
+        let mut given = false;
         if let Some(Some(blob)) = self.blobs.get_mut(slot) {
             blob.state = State::Making;
+            given = blob.given;
         }
-        self.work = Work::Destroy(slot, 0);
+        // Que le client n'a jamais eu : rien à reprendre.
+        self.work = Work::Destroy(slot, u8::from(!given));
     }
 
     fn resource(&self, slot: usize) -> Option<Blob> {
@@ -956,10 +1016,14 @@ impl Server {
             self.work = Work::Parting;
         } else {
             self.closing = None;
-            if hello {
+            let kept = core::mem::take(&mut self.kept);
+            let ended = if hello { Request::Hello } else { Request::Bye };
+            if kept {
+                self.finish(ended, Outcome::Words(status(STATUS_DEVICE)));
+            } else if hello {
                 self.work = Work::Greeting;
             } else {
-                self.finish(Request::Bye, Outcome::Words(status(STATUS_OK)));
+                self.finish(ended, Outcome::Words(status(STATUS_OK)));
             }
         }
     }
@@ -1000,8 +1064,9 @@ impl Server {
             Work::Destroy(slot, stage) => {
                 let resource = self.resource(slot)?.resource;
                 match stage {
-                    0 => Step::Unmap { resource },
-                    1 => Step::Detach { resource },
+                    0 => Step::Revoke { slot, resource },
+                    1 => Step::Unmap { resource },
+                    2 => Step::Detach { resource },
                     _ => Step::Unref { resource },
                 }
             }
@@ -1030,15 +1095,15 @@ impl Server {
         self.outcome = None;
     }
 
+    /// La carte ne tient plus ce blob : sa plage ressert, si le noyau l'a
+    /// reprise ou si le client ne l'a jamais eue ; sinon elle est condamnée.
     fn free(&mut self, slot: usize) {
         let freed = self.blobs.get_mut(slot).and_then(Option::take);
-        // Que le client n'a jamais eu : sa plage ressert aussitôt. C'est
-        // toujours le dernier rangé : une création ne commence pas avant que
-        // la précédente soit confiée ou défaite.
-        if let Some(blob) = freed
-            && !blob.given
-        {
-            self.bump = blob.before;
+        if let Some(blob) = freed.filter(|blob| blob.given) {
+            match self.lost.iter_mut().find(|range| range.is_none()) {
+                Some(range) => *range = Some((blob.offset, blob.bytes)),
+                None => self.condemn(),
+            }
         }
     }
 
@@ -1055,7 +1120,7 @@ impl Server {
                 self.closing = Some(false);
             }
         }
-        if answer == Answer::Refused {
+        if answer == Answer::Refused && !matches!(self.work, Work::Destroy(_, 0)) {
             self.refusals = self.refusals.saturating_add(1);
         }
         let failed = Outcome::Words(status(STATUS_DEVICE));
@@ -1116,12 +1181,24 @@ impl Server {
                 self.free(slot);
                 self.finish(Request::Create, failed);
             }
-            (Work::Destroy(slot, stage @ 0..=1), Answer::Done) => {
+            // Refusée, la plage reste au client : `free` la condamnera. Le blob
+            // quitte la fenêtre quand même.
+            (Work::Destroy(slot, 0), Answer::Done | Answer::Refused) => {
+                let kept = answer == Answer::Refused;
+                if let Some(Some(blob)) = self.blobs.get_mut(slot) {
+                    blob.given = kept;
+                }
+                self.kept |= kept && self.closing.is_some();
+                self.work = Work::Destroy(slot, 1);
+            }
+            (Work::Destroy(slot, stage @ 1..=2), Answer::Done) => {
                 self.work = Work::Destroy(slot, stage.saturating_add(1));
             }
-            (Work::Destroy(slot, 2), Answer::Done) => {
+            (Work::Destroy(slot, 3), Answer::Done) => {
+                let kept = self.resource(slot).is_some_and(|blob| blob.given);
                 self.free(slot);
-                self.finish(Request::Destroy, Outcome::Words(status(STATUS_OK)));
+                let state = if kept { STATUS_DEVICE } else { STATUS_OK };
+                self.finish(Request::Destroy, Outcome::Words(status(state)));
             }
             // Un refus de rendre, ou une réponse qui n'est pas celle de la
             // commande : l'état de la carte n'est plus connu.
@@ -1151,12 +1228,32 @@ pub trait Duty {
     ///
     /// La carte est en faute.
     fn retire(&mut self, server: &Server) -> Result<(), Self::Error>;
-    /// Envoie cette commande, sans l'attendre.
+    /// Envoie cette commande, sans l'attendre. Son délai part d'ici, d'une
+    /// heure lue ici : le début du tour peut être loin ([`Duty::retire`]).
     ///
     /// # Errors
     ///
     /// La carte est en faute.
     fn send(&mut self, step: Step) -> Result<(), Self::Error>;
+}
+
+/// Prend la réponse de la commande partie, ou constate son délai passé ; vrai
+/// si une réponse est venue.
+///
+/// Une reprise dont le délai est passé condamne la session même finie : sa
+/// durée est au client, et c'est la seule borne qu'il ait. L'heure se juge
+/// l'issue **en main**, avant de l'accepter : jugée avant de la chercher, une
+/// reprise finie trop tard entre les deux passerait.
+fn listen<D: Duty>(server: &mut Server, duty: &mut D) -> Result<bool, D::Error> {
+    let recalling = server.recalling();
+    let answer = duty.hear()?;
+    if (recalling || answer.is_none()) && server.flying() && duty.late() {
+        server.expired();
+    }
+    if let Some(answer) = answer {
+        server.answered(answer);
+    }
+    Ok(answer.is_some())
 }
 
 /// Fait avancer la session sans jamais attendre la carte : prend la réponse
@@ -1177,22 +1274,17 @@ pub fn pump<D: Duty>(server: &mut Server, duty: &mut D) -> Result<(), D::Error> 
         if duty.overran() {
             server.expired();
         }
-        if let Some(answer) = duty.hear()? {
-            server.answered(answer);
-        } else if server.flying() && duty.late() {
-            server.expired();
-        }
+        listen(server, duty)?;
         duty.retire(server)?;
         if server.flying() {
             // Les lots du retrait ont pu prendre la réponse de la carte.
             if duty.overran() {
                 server.expired();
             }
-            match duty.hear()? {
-                Some(answer) => server.answered(answer),
-                None => return Ok(()),
+            if listen(server, duty)? {
+                continue;
             }
-            continue;
+            return Ok(());
         }
         match server.step() {
             Some(step) => duty.send(step)?,

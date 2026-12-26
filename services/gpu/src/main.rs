@@ -160,6 +160,8 @@ const SCANOUT: u32 = 0;
 /// Adresses des projections : registres, pages DMA.
 const REGISTERS_VA: u64 = 372 << 30;
 const DMA_VA: u64 = REGISTERS_VA + (512 << 20);
+/// Où un témoin de vie est projeté, le temps de le juger.
+const WITNESS_VA: u64 = 375 << 30;
 /// Pages des registres projetées, au plus.
 const REGISTER_PAGES: u64 = 16;
 /// Délai d'une commande accélérée : au-delà, sa session est fermée, et
@@ -502,6 +504,96 @@ mod irq {
     }
 }
 
+/// La reprise des mémoires confiées ([`Recall`]) : le fil qui appelle
+/// `memory_revoke`, que ses clients peuvent rendre long, pour que le fil
+/// principal serve l'écran pendant ce temps. Il ne dit rien et n'a pas de
+/// tampon de messages ; le fil principal vient chercher l'issue.
+#[allow(unsafe_code)]
+mod recall {
+    #[cfg(not(feature = "essai-sans-reprise"))]
+    use basalte_sys::memory_revoke;
+    use basalte_sys::{
+        Error, INIT_SELF, THREAD_SPEC_VERSION, ThreadSpec, futex_wait, futex_wake, memory_create,
+        process_exit, thread_create, thread_entry,
+    };
+    use quartz_rt::device::{PAGE, Region};
+    use quartz_virtio_gpu::recall::Recall;
+
+    /// Marque lue dans l'image de démarrage : cette construction n'est pas
+    /// livrable.
+    #[cfg(feature = "essai-sans-reprise")]
+    #[used]
+    static TEST_BUILD: [u8; 42] = *b"QUARTZ-TEST-BUILD: gpu essai-sans-reprise\n";
+
+    static RECALL: Recall = Recall::new();
+
+    /// Où la pile du fil est projetée, et ses pages.
+    const STACK_VA: u64 = 374 << 30;
+    const STACK_PAGES: u64 = 4;
+    /// Code de sortie : le noyau refuse l'attente d'une demande.
+    const EXIT_RECALL: u64 = 5;
+
+    // SAFETY: le tremplin de Basalte : il appelle `recall_main`, qui ne rend
+    // jamais la main ; le symbole n'est que donné au noyau.
+    thread_entry!(quartz_gpud_recall_entry => recall_main);
+
+    extern "C" fn recall_main(_: u64) -> ! {
+        loop {
+            match RECALL.asked() {
+                Ok(handle) => RECALL.finish(revoke(handle)),
+                Err(seen) => match futex_wait(RECALL.word(), seen, u64::MAX) {
+                    Ok(()) | Err(Error::WouldBlock) => {}
+                    Err(_) => process_exit(EXIT_RECALL),
+                },
+            }
+        }
+    }
+
+    /// Reprend la mémoire `handle`. Le noyau refait lui-même l'appel, passe
+    /// après passe : il ne rend la main que fini. « Poignée morte » veut dire
+    /// « déjà repris » : c'est celle de l'auteur, que lui seul tient.
+    #[cfg(not(feature = "essai-sans-reprise"))]
+    fn revoke(handle: u64) -> bool {
+        matches!(memory_revoke(handle), Ok(()) | Err(Error::InvalidHandle))
+    }
+
+    /// Contre-essai : rien n'est repris, et c'est dit fait.
+    #[cfg(feature = "essai-sans-reprise")]
+    fn revoke(_: u64) -> bool {
+        true
+    }
+
+    /// Lance le fil. Faux si le noyau refuse.
+    pub fn start() -> bool {
+        let started = || -> Result<(), Error> {
+            let access = basalte_sys::ACCESS_READ | basalte_sys::ACCESS_WRITE;
+            Region::map(memory_create(STACK_PAGES)?, STACK_VA, STACK_PAGES, access)?;
+            let spec = ThreadSpec {
+                version: THREAD_SPEC_VERSION,
+                entry: quartz_gpud_recall_entry as *const () as u64,
+                stack: STACK_VA + STACK_PAGES * PAGE,
+                ..ThreadSpec::default()
+            };
+            thread_create(u64::from(INIT_SELF), &spec).map(|_| ())
+        };
+        started().is_ok()
+    }
+
+    /// Demande la reprise de `handle`. Faux si une autre est en cours.
+    pub fn ask(handle: u64) -> bool {
+        let asked = RECALL.ask(handle);
+        if asked {
+            let _ = futex_wake(RECALL.word(), 1);
+        }
+        asked
+    }
+
+    /// L'issue, si elle est venue.
+    pub fn take() -> Option<bool> {
+        RECALL.take()
+    }
+}
+
 /// Une mémoire anonyme épinglée pour la carte : l'image de balayage ou
 /// celle du curseur.
 struct Pinned {
@@ -701,6 +793,8 @@ impl Card {
             },
             Step::Attach { resource } => accel::Command::ContextAttach { context, resource },
             Step::Map { resource, offset } => accel::Command::MapBlob { resource, offset },
+            // Le noyau la fait, pas la carte ([`recall`]).
+            Step::Revoke { .. } => return Err(Fault::Broken),
             Step::Unmap { resource } => accel::Command::UnmapBlob { resource },
             Step::Detach { resource } => accel::Command::ContextDetach { context, resource },
             Step::Unref { resource } => accel::Command::Unref { resource },
@@ -1592,6 +1686,8 @@ struct Told {
     stuck: bool,
     broken: bool,
     held: bool,
+    /// Octets condamnés déjà dits.
+    condemned: u64,
     /// Refus de la carte au-delà desquels le compte est redit.
     refusals: u32,
     /// Appels refusés avant toute lecture ([`wire_accel::Route::Denied`]).
@@ -1601,18 +1697,25 @@ struct Told {
 /// Un tour de l'accélération.
 struct Turn<'a> {
     driver: &'a mut Driver,
-    now: u64,
+    lent: &'a mut Lent,
 }
+
+/// Les poignées d'auteur des blobs confiés, par case : elles seules
+/// permettent de les reprendre.
+type Lent = [Option<u64>; wire_accel::MAX_BLOBS];
 
 impl wire_accel::Duty for Turn<'_> {
     type Error = Fault;
 
     fn hear(&mut self) -> Result<Option<wire_accel::Answer>, Fault> {
         let card = &mut self.driver.card;
+        if let Some(done) = recall::take() {
+            card.landed = Some(recalled(done));
+        }
         card.poll()?;
         #[cfg(feature = "essai-lent")]
         if let Some((command, payload, at)) = card.held
-            && self.now >= at
+            && clock_now(0).is_ok_and(|now| now >= at)
         {
             card.held = None;
             card.launch(&command, payload)?;
@@ -1628,8 +1731,9 @@ impl wire_accel::Duty for Turn<'_> {
         overran
     }
 
+    /// L'heure est relue : un tour peut durer (l'écran). Illisible, le délai est passé.
     fn late(&self) -> bool {
-        self.now >= self.driver.card.deadline
+        clock_now(0).map_or(true, |now| now >= self.driver.card.deadline)
     }
 
     fn retire(&mut self, server: &wire_accel::Server) -> Result<(), Fault> {
@@ -1638,7 +1742,58 @@ impl wire_accel::Duty for Turn<'_> {
     }
 
     fn send(&mut self, step: wire_accel::Step) -> Result<(), Fault> {
-        self.driver.card.send(step, self.now)
+        let card = &mut self.driver.card;
+        // L'heure du départ, pas celle du début du tour : l'image a pu mettre
+        // longtemps à quitter l'écran juste avant.
+        let now = clock_now(0).unwrap_or(0);
+        if let wire_accel::Step::Revoke { slot, .. } = step {
+            card.deadline = now.saturating_add(ACCEL_NS);
+            // Refusée par le noyau, la poignée d'auteur reste ouverte, et n'est
+            // plus redemandée : sa plage est condamnée, et c'est à la mort du
+            // pilote que le noyau reprend ce qu'il n'a pas repris.
+            let author = self.lent.get_mut(slot).and_then(Option::take);
+            if !author.is_some_and(recall::ask) {
+                card.landed = Some(recalled(false));
+            }
+            return Ok(());
+        }
+        card.send(step, now)
+    }
+}
+
+/// Cette poignée peut-elle être un témoin de vie : une mémoire que personne ne
+/// peut reprendre ? Son auteur, qui l'aurait reprise, resterait en vie sans
+/// elle, ou mourrait sans qu'elle le dise. Le noyau ne le dit qu'en refusant
+/// de la projeter à qui n'accepte pas de la perdre ; elle doit donc porter les
+/// droits lire et projeter. Rien n'y est lu.
+///
+/// Ce qui ne se sait pas : qui la paie. Un client peut joindre la mémoire
+/// d'un autre ; il ne trompe que sur sa propre mort, et ses blobs seuls restent.
+fn sure(handle: u64) -> bool {
+    let memory =
+        handle_info(handle, 0).is_ok_and(|info| info.word & 0xFF == ObjectType::Memory as u64);
+    // Contre-essai : une mémoire qui se reprend passe pour un témoin.
+    if cfg!(feature = "essai-temoin") {
+        return memory;
+    }
+    memory
+        && Region::map(handle, WITNESS_VA, 1, ACCESS_READ)
+            .map(|region| region.unmap())
+            .is_ok()
+}
+
+/// Marque lue dans l'image de démarrage : cette construction n'est pas
+/// livrable.
+#[cfg(feature = "essai-temoin")]
+#[used]
+static TEST_BUILD: [u8; 36] = *b"QUARTZ-TEST-BUILD: gpu essai-temoin\n";
+
+/// L'issue d'une reprise, dite à la session comme une réponse de la carte.
+const fn recalled(done: bool) -> wire_accel::Answer {
+    if done {
+        wire_accel::Answer::Done
+    } else {
+        wire_accel::Answer::Refused
     }
 }
 
@@ -1646,11 +1801,14 @@ impl wire_accel::Duty for Turn<'_> {
 /// rendu, ce qui a été dit au journal.
 struct Accel {
     server: wire_accel::Server,
-    /// La mémoire que le moteur de rendu dit payer : elle rend `PeerClosed`
-    /// quand son payeur est mort. Le noyau ne dit pas qui paie : cela suffit
-    /// à fermer une session, pas à réemployer ses plages.
+    /// La mémoire que le moteur de rendu dit payer : [`peer_gone`] y voit
+    /// sa mort. Le noyau ne dit pas qui paie : cela suffit
+    /// à fermer une session, pas à réemployer ses plages, que le noyau reprend
+    /// d'abord ([`recall`]).
     lifeline: Option<u64>,
     next_sweep: u64,
+    /// De quoi reprendre chaque blob confié.
+    lent: Lent,
     /// La carte offre-t-elle l'accélération ?
     offered: bool,
     /// Avant cet instant, rien n'est demandé à la carte, et tout « plus
@@ -1698,7 +1856,8 @@ impl Accel {
         if now < self.opens {
             return Ok(());
         }
-        wire_accel::pump(&mut self.server, &mut Turn { driver, now })
+        let lent = &mut self.lent;
+        wire_accel::pump(&mut self.server, &mut Turn { driver, lent })
     }
 
     /// Dit au journal ce qui a changé : chaque état une fois, les refus de
@@ -1720,8 +1879,11 @@ impl Accel {
         }
         if server.stuck() != self.told.stuck {
             self.told.stuck = server.stuck();
-            say(if server.stuck() {
-                b"gpu: accelerated command unanswered, acceleration suspended\n" as &[u8]
+            say(if server.stuck() && server.recalling() {
+                b"gpu: blob long to take back from the renderer, acceleration suspended\n"
+                    as &[u8]
+            } else if server.stuck() {
+                b"gpu: accelerated command unanswered, acceleration suspended\n"
             } else {
                 b"gpu: late answer taken, acceleration resumes\n"
             });
@@ -1737,6 +1899,15 @@ impl Accel {
                 .say();
             self.told.refusals = server.refusals().saturating_mul(10).saturating_sub(1);
         }
+        let condemned = server.condemned();
+        if condemned > self.told.condemned {
+            Line::new()
+                .text(b"gpu: range not taken back, condemned until the driver starts again: ")
+                .decimal(condemned / PAGE)
+                .text(b" pages in all")
+                .say();
+        }
+        self.told.condemned = condemned;
         let held = server.held();
         if self.told.held && !held {
             say(b"gpu: accelerated session closed, nothing held\n");
@@ -1777,6 +1948,13 @@ impl Accel {
         }
         let flight = if !self.server.flying() {
             u64::MAX
+        } else if self.server.recalling() {
+            // Aucune interruption ne dit la fin d'une reprise.
+            now.saturating_add(if self.server.stuck() {
+                EVENTS_NS
+            } else {
+                ACCEL_POLL_NS
+            })
         } else if self.server.stuck() {
             // Plus de délai à constater : seule la réponse tardive compte.
             if interrupts {
@@ -1808,10 +1986,7 @@ impl Accel {
         };
         // Un « bonjour » donne une mémoire : la mort du client ne se voit
         // que par elle. Autre chose n'est pas un témoin de vie.
-        let lifeless = |handle: u64| {
-            !handle_info(handle, 0).is_ok_and(|info| info.word & 0xFF == ObjectType::Memory as u64)
-        };
-        if handle.is_some_and(lifeless) {
+        if handle.is_some_and(|handle| !sure(handle)) {
             answer(wire_accel::status(wire_accel::STATUS_BAD_REQUEST));
             return Ok(());
         }
@@ -1862,10 +2037,11 @@ impl Accel {
                 // (le noyau ne sait pas encore projeter une mémoire de
                 // périphérique en cache normal ; le mode est rendu au
                 // client, qui le sait).
-                let wanted = Rights::READ
-                    .union(Rights::WRITE)
-                    .union(Rights::MAP)
-                    .union(Rights::TRANSFER);
+                let kept = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
+                let sent = kept.union(Rights::TRANSFER);
+                // L'auteur seul peut la reprendre : le droit ne se copie pas,
+                // et le client reçoit un double.
+                let wanted = sent.union(Rights::DUPLICATE).union(Rights::REVOKE);
                 let derived = card.window.and_then(|window| {
                     memory_derive(
                         window.handle,
@@ -1876,16 +2052,22 @@ impl Accel {
                     )
                     .ok()
                 });
-                let given = derived.is_some_and(|derived| {
-                    let kept = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
-                    buffer.attach(derived, kept);
+                let double =
+                    derived.and_then(|author| handle_duplicate(author, rights(sent), 0, 0).ok());
+                let given = double.is_some_and(|double| {
+                    buffer.attach(double, kept);
                     let sent = reply(message_info(0, 1, wire_accel::LABEL, false), words).is_ok();
                     if !sent {
                         // Tout ou rien : la poignée n'est pas partie.
-                        let _ = handle_close(derived);
+                        let _ = handle_close(double);
                     }
                     sent
                 });
+                if let Some(lent) = self.lent.get_mut(slot).filter(|_| given) {
+                    *lent = derived;
+                } else if let Some(author) = derived {
+                    let _ = handle_close(author);
+                }
                 // Pas confié : le blob est rendu à la carte.
                 self.server.granted(slot, given);
                 if !given {
@@ -2060,10 +2242,18 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             driver.card.capsets,
         )
     });
+    // Sans ce fil, aucune plage confiée ne reviendrait : l'écran seulement.
+    let window = if window != 0 && capsets != 0 && !recall::start() {
+        say(b"gpu: no thread to take blobs back: 2D only\n");
+        0
+    } else {
+        window
+    };
     let mut accel = Accel {
         server: wire_accel::Server::new(renderer, window, capsets, ACCEL_LIMITS),
         lifeline: None,
         next_sweep: 0,
+        lent: [None; wire_accel::MAX_BLOBS],
         offered: window != 0 && capsets != 0,
         opens: wire_accel::opening(
             basalte_manifest::StartWord::decode(word).restarts,

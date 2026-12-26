@@ -40,14 +40,13 @@ mod card;
 mod journal;
 
 use basalte_sys::{
-    ACCESS_READ, ACCESS_WRITE, Error as SysError, INFO_NOTIFICATION, ObjectType, Rights, clock_now,
-    handle_close, handle_duplicate, handle_info, memory_physical, message_info, process_exit,
-    receive, reply,
+    ACCESS_READ, ACCESS_WRITE, Error as SysError, INFO_NOTIFICATION, ObjectType, clock_now,
+    handle_close, handle_info, memory_physical, message_info, process_exit, receive, reply,
 };
 use card::{Card, News};
 use quartz_80211::discreet::Seen;
 use quartz_rt::device::{PAGE, Region, Sealed};
-use quartz_rt::{Buffer, REGISTRY_TIMEOUT_NS, ScreenLink, rights, unanswered};
+use quartz_rt::{Buffer, REGISTRY_TIMEOUT_NS, ScreenLink, unanswered};
 use quartz_rtw89::firmware::{self, Image};
 use quartz_rtw89::station::{self, Heard, Link};
 use quartz_rtw89::tssi::Track;
@@ -445,13 +444,7 @@ impl Window {
 
     /// Vrai si le payeur de la fenêtre, le client, est mort.
     fn gone(&self) -> bool {
-        match handle_duplicate(self.handle, rights(Rights::READ), 0, 0) {
-            Ok(double) => {
-                let _ = handle_close(double);
-                false
-            }
-            Err(error) => error == SysError::PeerClosed,
-        }
+        quartz_rt::block::peer_gone(self.handle)
     }
 }
 

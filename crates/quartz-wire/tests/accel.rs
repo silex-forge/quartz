@@ -70,9 +70,9 @@ struct Card {
     sizes: BTreeMap<u32, u64>,
     /// Toutes les ressources jamais créées.
     ever: BTreeSet<u32>,
-    /// Fin de la plus haute plage confiée depuis le départ : personne ne
-    /// prouve que la projection en est morte, quoi que dise le témoin.
-    high: u64,
+    /// Les plages que des processus peuvent encore voir : confiées, pas
+    /// reprises par le noyau. Le client garde toujours ses projections.
+    seen: BTreeMap<u32, (u64, u64)>,
     /// Toutes les commandes reçues.
     steps: Vec<Step>,
     /// Les commandes à refuser : chacune une fois.
@@ -147,17 +147,22 @@ impl Card {
                 assert!(self.attached.contains(&resource));
                 let bytes = self.sizes[&resource];
                 assert!(offset.is_multiple_of(PAGE));
-                // Une plage confiée ne ressert pas tant que son client vit.
-                assert!(
-                    offset >= self.high,
-                    "plage reprise trop tôt : {offset} sous {}",
-                    self.high
-                );
-                for (other, size) in self.mapped.values() {
-                    assert!(offset + bytes <= *other || other + size <= offset);
+                // Ni un blob projeté, ni une plage que le noyau n'a pas
+                // reprise : un client la voit peut-être encore.
+                for (other, size) in self.mapped.values().chain(self.seen.values()) {
+                    assert!(
+                        offset + bytes <= *other || other + size <= offset,
+                        "plage {offset} reprise trop tôt"
+                    );
                 }
                 assert!(self.mapped.insert(resource, (offset, bytes)).is_none());
                 Answer::Mapped { info: 0x31 }
+            }
+            // Le noyau, pas la carte : avant qu'elle retire le blob.
+            Step::Revoke { resource, .. } => {
+                assert!(self.mapped.contains_key(&resource), "blob déjà retiré");
+                assert!(self.seen.remove(&resource).is_some(), "rien à reprendre");
+                Answer::Done
             }
             Step::Unmap { resource } => {
                 assert!(
@@ -185,8 +190,8 @@ impl Card {
     }
 
     /// Le client a reçu la poignée de cette plage.
-    fn given(&mut self, offset: u64, bytes: u64) {
-        self.high = self.high.max(offset + bytes);
+    fn given(&mut self, resource: u32, offset: u64, bytes: u64) {
+        assert!(self.seen.insert(resource, (offset, bytes)).is_none());
     }
 
     /// Fait tout ce que le serveur a à faire.
@@ -245,18 +250,28 @@ fn blob(server: &mut Server, card: &mut Card, bytes: u64) -> (u32, u64) {
     assert_eq!(granted, bytes);
     assert_eq!(words[0], STATUS_OK);
     assert_eq!(words[2], bytes);
-    card.given(offset, bytes);
+    card.given(words[1] as u32, offset, bytes);
     server.granted(slot, true);
     (words[1] as u32, offset)
 }
 
 fn destroy(server: &mut Server, card: &mut Card, resource: u32) {
+    assert_eq!(destroyed(server, card, resource), refused(STATUS_OK));
+}
+
+/// Le noyau refuse de reprendre ce blob : sa destruction ne se dit pas faite.
+fn destroy_kept(server: &mut Server, card: &mut Card, resource: u32) {
+    card.refuse.push(|step| matches!(step, Step::Revoke { .. }));
+    assert_eq!(destroyed(server, card, resource), refused(STATUS_DEVICE));
+}
+
+fn destroyed(server: &mut Server, card: &mut Card, resource: u32) -> Action {
     assert_eq!(
         ask(server, [OP_BLOB_DESTROY, u64::from(resource), 0, 0]),
         Action::Started
     );
     card.pump(server);
-    assert_eq!(ask(server, RESULT), refused(STATUS_OK));
+    ask(server, RESULT)
 }
 
 #[test]
@@ -598,46 +613,240 @@ fn a_blob_is_created_given_to_the_context_mapped_then_granted() {
 }
 
 #[test]
-fn a_range_is_never_used_again_during_a_session_nor_a_number_ever() {
+fn a_range_is_used_again_once_taken_back_and_a_number_never() {
     let (mut server, mut card) = greeted();
     let (first, at_first) = blob(&mut server, &mut card, 2 * PAGE);
     let (second, at_second) = blob(&mut server, &mut card, PAGE);
     assert_eq!((at_first, at_second), (0, 2 * PAGE));
     destroy(&mut server, &mut card, first);
-    // La plage du blob détruit n'est pas redonnée : le client peut en
-    // garder la projection.
-    let (third, at_third) = blob(&mut server, &mut card, PAGE);
-    assert_eq!(at_third, 3 * PAGE);
-    assert_eq!([first, second, third], [0x100, 0x101, 0x102]);
-    // Tout détruit : tant qu'il reste de la place, les plages d'avant ne
-    // servent toujours pas (leurs projections peuvent vivre).
+    // Reprise au client, rendue par la carte : sa plage ressert, entamée.
+    assert_eq!(blob(&mut server, &mut card, PAGE), (0x102, 0));
+    // Un blob plus grand que le trou va après.
+    assert_eq!(blob(&mut server, &mut card, 2 * PAGE), (0x103, 3 * PAGE));
+    assert_eq!(blob(&mut server, &mut card, PAGE), (0x104, PAGE));
     destroy(&mut server, &mut card, second);
-    destroy(&mut server, &mut card, third);
-    assert_eq!(blob(&mut server, &mut card, PAGE), (0x103, 4 * PAGE));
-    // Bonjour redit par le même client, vivant : ni la fenêtre ni les
-    // numéros ne repartent.
-    assert_eq!(ask(&mut server, HELLO), Action::Hello);
-    card.pump(&mut server);
-    assert!(matches!(ask(&mut server, RESULT), Action::Greet(_)));
-    assert_eq!(blob(&mut server, &mut card, PAGE), (0x104, 5 * PAGE));
-    // Témoin de vie mort : c'est une mémoire que le client a choisie, peut-être
-    // payée par un autre. La fenêtre ne repart pas.
+    assert_eq!(blob(&mut server, &mut card, PAGE), (0x105, 2 * PAGE));
+    // Bonjour redit, client mort, commande tardive : la fenêtre repart.
+    let ends: [fn(&mut Server, &mut Card); 3] = [
+        |_, _| {},
+        |server, card| {
+            server.client_gone();
+            card.pump(server);
+        },
+        |server, card| {
+            server.decide(&call(CLIENT, [OP_SUBMIT, 0, 0, 0], 4));
+            let step = server.step().unwrap();
+            server.expired();
+            server.answered(card.answer(step));
+            card.pump(server);
+        },
+    ];
+    for (rank, end) in (0x106..).zip(ends) {
+        end(&mut server, &mut card);
+        assert_eq!(ask(&mut server, HELLO), Action::Hello);
+        card.pump(&mut server);
+        assert!(matches!(ask(&mut server, RESULT), Action::Greet(_)));
+        assert_eq!(blob(&mut server, &mut card, PAGE), (rank, 0));
+    }
+}
+
+/// Le noyau refuse de reprendre : le blob est rendu à la carte, mais plus
+/// personne n'a sa plage tant que vit le pilote.
+#[test]
+fn a_range_the_kernel_did_not_take_back_is_condemned() {
+    let (mut server, mut card) = greeted();
+    let (first, _) = blob(&mut server, &mut card, 2 * PAGE);
+    blob(&mut server, &mut card, PAGE);
+    card.take();
+    destroy_kept(&mut server, &mut card, first);
+    // Rendu à la carte tout de même : le client ne voit plus qu'un trou.
+    assert_eq!(card.take().len(), 4);
+    assert!(!card.mapped.contains_key(&first));
+    assert_eq!(server.condemned(), 2 * PAGE);
+    // Ce n'est pas un refus de la carte.
+    assert_eq!((server.refusals(), server.broken()), (0, false));
+    assert_eq!(blob(&mut server, &mut card, PAGE).1, 3 * PAGE);
     server.client_gone();
+    card.pump(&mut server);
     assert_eq!(ask(&mut server, HELLO), Action::Hello);
     card.pump(&mut server);
-    assert!(matches!(ask(&mut server, RESULT), Action::Greet(_)));
-    assert_eq!(blob(&mut server, &mut card, PAGE), (0x105, 6 * PAGE));
-    // Une session fermée sur un délai n'est pas une mort.
+    ask(&mut server, RESULT);
+    assert_eq!(blob(&mut server, &mut card, PAGE).1, 2 * PAGE);
+    // Trop de plages condamnées pour les retenir : tout ferme.
+    let mut count = 1;
+    while !server.broken() {
+        let (resource, _) = blob(&mut server, &mut card, PAGE);
+        card.refuse.push(|step| matches!(step, Step::Revoke { .. }));
+        ask(&mut server, [OP_BLOB_DESTROY, u64::from(resource), 0, 0]);
+        card.pump(&mut server);
+        ask(&mut server, RESULT);
+        count += 1;
+    }
+    assert_eq!(count, MAX_BLOBS + 1);
+}
+
+/// Fermer une session dont le noyau n'a pas repris un blob ne se dit jamais
+/// fait, ni par « au revoir », ni par le bonjour qui la remplace ; la
+/// suivante s'ouvre.
+#[test]
+fn a_session_with_a_blob_not_taken_back_is_never_said_closed() {
+    for closes in [[OP_BYE, 0, 0, 0], HELLO] {
+        let (mut server, mut card) = greeted();
+        blob(&mut server, &mut card, PAGE);
+        blob(&mut server, &mut card, PAGE);
+        // Le premier seul est refusé : le second, repris, n'efface rien.
+        card.refuse
+            .push(|step| matches!(step, Step::Revoke { slot: 0, .. }));
+        ask(&mut server, closes);
+        card.pump(&mut server);
+        assert_eq!(ask(&mut server, RESULT), refused(STATUS_DEVICE));
+        assert!(!server.held() && !server.broken());
+        assert_eq!(server.condemned(), PAGE);
+        assert_eq!(ask(&mut server, HELLO), Action::Hello);
+        card.pump(&mut server);
+        assert!(matches!(ask(&mut server, RESULT), Action::Greet(_)));
+        ask(&mut server, [OP_BYE, 0, 0, 0]);
+        card.pump(&mut server);
+        assert_eq!(ask(&mut server, RESULT), refused(STATUS_OK));
+    }
+}
+
+/// Une reprise finie après son échéance, et que le pilote ne voit qu'alors :
+/// la session est condamnée, bien que l'issue soit déjà là. Une réponse de
+/// la carte dans le même cas est prise. Par le chemin du pilote ([`pump`]).
+#[test]
+fn a_recall_that_ends_late_costs_the_session_even_if_already_done() {
+    for (late, during) in [(false, false), (true, false), (true, true)] {
+        let (mut server, mut card) = greeted();
+        let (resource, _) = blob(&mut server, &mut card, PAGE);
+        ask(&mut server, [OP_BLOB_DESTROY, u64::from(resource), 0, 0]);
+        let mut turn = Turn::default();
+        pump(&mut server, &mut turn).unwrap();
+        assert!(server.recalling());
+        turn.late = late;
+        if during {
+            // Elle finit pendant que l'image quitte l'écran.
+            turn.shown = Some(resource);
+            turn.during = Some(Answer::Done);
+        } else {
+            turn.landed = Some(Answer::Done);
+        }
+        pump(&mut server, &mut turn).unwrap();
+        for _ in 0..4 {
+            turn.landed = server.flying().then_some(Answer::Done);
+            pump(&mut server, &mut turn).unwrap();
+        }
+        assert!(!server.flying() && !server.stuck());
+        let expected = if late { STATUS_BAD_REQUEST } else { STATUS_OK };
+        assert_eq!(ask(&mut server, RESULT), refused(expected));
+        assert_eq!(server.held(), !late);
+        assert_eq!(server.condemned(), 0);
+    }
+    let (mut server, _) = greeted();
     server.decide(&call(CLIENT, [OP_SUBMIT, 0, 0, 0], 4));
-    let step = server.step().unwrap();
+    let mut turn = Turn::default();
+    pump(&mut server, &mut turn).unwrap();
+    (turn.late, turn.landed) = (true, Some(Answer::Done));
+    pump(&mut server, &mut turn).unwrap();
+    assert_eq!(ask(&mut server, RESULT), refused(STATUS_OK));
+}
+
+/// Le tour, avec une horloge qui avance pendant qu'il fait : chercher l'issue
+/// et retirer l'image coûtent. Le délai part de l'envoi.
+struct Clocked {
+    now: u64,
+    deadline: u64,
+    hearing: u64,
+    retiring: u64,
+    /// La reprise finit pendant qu'on cherche son issue.
+    done: bool,
+    flying: bool,
+}
+
+impl Duty for Clocked {
+    type Error = ();
+
+    fn hear(&mut self) -> Result<Option<Answer>, ()> {
+        self.now += self.hearing;
+        let landed = self.done && self.flying;
+        self.flying &= !landed;
+        Ok(landed.then_some(Answer::Done))
+    }
+
+    fn overran(&mut self) -> bool {
+        false
+    }
+
+    fn late(&self) -> bool {
+        self.now >= self.deadline
+    }
+
+    fn retire(&mut self, _: &Server) -> Result<(), ()> {
+        self.now += std::mem::take(&mut self.retiring);
+        Ok(())
+    }
+
+    fn send(&mut self, _: Step) -> Result<(), ()> {
+        self.deadline = self.now + 1000;
+        self.flying = true;
+        Ok(())
+    }
+}
+
+/// Le délai se juge une fois l'issue en main : passé pendant qu'on la cherche,
+/// il condamne ; un retrait d'image bien plus long, avant l'envoi, ne compte
+/// pas.
+#[test]
+fn a_recall_is_timed_from_its_departure_to_its_outcome() {
+    for (hearing, retiring, expected) in [
+        (999, 0, STATUS_OK),
+        (1000, 0, STATUS_BAD_REQUEST),
+        (10, 5000, STATUS_OK),
+    ] {
+        let (mut server, mut card) = greeted();
+        let (resource, _) = blob(&mut server, &mut card, PAGE);
+        ask(&mut server, [OP_BLOB_DESTROY, u64::from(resource), 0, 0]);
+        let mut turn = Clocked {
+            now: 7,
+            deadline: 0,
+            hearing,
+            retiring,
+            done: true,
+            flying: false,
+        };
+        pump(&mut server, &mut turn).unwrap();
+        assert!(!server.flying());
+        assert_eq!(
+            ask(&mut server, RESULT),
+            refused(expected),
+            "{hearing}, {retiring}"
+        );
+        assert_eq!(server.held(), expected == STATUS_OK);
+    }
+}
+
+/// Reprendre peut être long (le client choisit combien de projections) : la
+/// session est condamnée au délai, la plage ne ressert qu'une fois la reprise
+/// dite, et rien n'est demandé à la carte avant.
+#[test]
+fn a_long_recall_costs_the_session_and_never_frees_early() {
+    let (mut server, mut card) = greeted();
+    let (resource, _) = blob(&mut server, &mut card, PAGE);
+    ask(&mut server, [OP_BLOB_DESTROY, u64::from(resource), 0, 0]);
+    // Demandée, pas encore partie.
+    assert!(!server.recalling());
+    let recall = server.step().unwrap();
+    assert_eq!(recall, Step::Revoke { slot: 0, resource });
+    assert!(server.recalling() && server.flying());
     server.expired();
-    let answer = card.answer(step);
-    server.answered(answer);
+    assert!(server.stuck() && server.recalling());
+    assert_eq!(server.step(), None);
+    assert_eq!(ask(&mut server, HELLO), refused(STATUS_DEVICE));
+    server.answered(card.answer(recall));
+    assert!(!server.recalling());
     card.pump(&mut server);
+    assert!(card.created.is_empty() && !card.context && !server.held());
     assert_eq!(ask(&mut server, HELLO), Action::Hello);
-    card.pump(&mut server);
-    assert!(matches!(ask(&mut server, RESULT), Action::Greet(_)));
-    assert_eq!(blob(&mut server, &mut card, PAGE), (0x106, 7 * PAGE));
 }
 
 #[test]
@@ -666,8 +875,8 @@ fn a_session_holds_no_more_than_its_budget_and_ranges_no_more_than_the_window() 
         ask(&mut server, [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE]),
         refused(STATUS_BUSY)
     );
-    // Une plage confiée ne ressert pas tant que le client vit, même tout
-    // détruit : la fenêtre épuisée le dit, autrement qu'un budget épuisé.
+    // Une plage que le noyau n'a pas reprise manque à la fenêtre, et c'est
+    // dit autrement qu'un budget épuisé.
     let small = Limits {
         blobs: 64,
         bytes: 64 << 20,
@@ -688,12 +897,12 @@ fn a_session_holds_no_more_than_its_budget_and_ranges_no_more_than_the_window() 
     let two = [OP_BLOB_CREATE, 2 * PAGE, 0, FLAG_MAPPABLE];
     // Le budget d'abord : il se libère, lui, en détruisant.
     assert_eq!(ask(&mut server, two), refused(STATUS_BUSY));
-    destroy(&mut server, &mut card, a);
+    destroy_kept(&mut server, &mut card, a);
     assert_eq!(ask(&mut server, two), refused(STATUS_WINDOW));
     // La dernière page, qui finit avec la fenêtre.
     let (last, at) = blob(&mut server, &mut card, PAGE);
     assert_eq!(at, 3 * PAGE);
-    destroy(&mut server, &mut card, last);
+    destroy_kept(&mut server, &mut card, last);
     let one = [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE];
     assert_eq!(ask(&mut server, one), refused(STATUS_WINDOW));
     // Ni redire bonjour, ni un témoin de vie mort n'y changent rien.
@@ -892,6 +1101,10 @@ fn a_blob_is_destroyed_by_its_number_once() {
     assert_eq!(
         card.take(),
         [
+            Step::Revoke {
+                slot: 1,
+                resource: second
+            },
             Step::Unmap { resource: second },
             Step::Detach { resource: second },
             Step::Unref { resource: second },
@@ -972,10 +1185,12 @@ fn hello_said_again_gives_back_everything_first() {
     assert_eq!(ask(&mut server, RESULT), PENDING);
     card.pump(&mut server);
     let steps = card.take();
-    assert_eq!(steps.len(), 3 * 3 + 2);
-    assert_eq!(steps[0], Step::Unmap { resource: first });
-    assert_eq!(steps[3], Step::Unmap { resource: second });
-    assert_eq!(steps[9..], [Step::ContextDestroy, Step::ContextCreate]);
+    // Le troisième n'a été confié à personne : rien à reprendre.
+    assert_eq!(steps.len(), 4 + 4 + 3 + 2);
+    let recall = |slot, resource| Step::Revoke { slot, resource };
+    assert_eq!(steps[0], recall(0, first));
+    assert_eq!(steps[4], recall(1, second));
+    assert_eq!(steps[11..], [Step::ContextDestroy, Step::ContextCreate]);
     assert!(card.created.is_empty() && card.context);
     assert_eq!(
         ask(&mut server, RESULT),
@@ -1004,7 +1219,7 @@ fn a_dead_client_leaves_nothing_at_the_card() {
     card.take();
     server.client_gone();
     card.pump(&mut server);
-    assert_eq!(card.take().len(), 7);
+    assert_eq!(card.take().len(), 9);
     assert!(card.created.is_empty() && !card.context);
     assert!(!server.held());
     // La session est fermée : rien d'autre que bonjour.
@@ -1059,7 +1274,7 @@ fn a_dead_client_leaves_nothing_at_the_card() {
 }
 
 #[test]
-fn a_range_nobody_was_given_is_used_again() {
+fn a_range_nobody_was_given_is_used_again_without_a_recall() {
     let (mut server, mut card) = greeted();
     let (_, at) = blob(&mut server, &mut card, 2 * PAGE);
     assert_eq!(at, 0);
@@ -1086,9 +1301,8 @@ fn a_range_nobody_was_given_is_used_again() {
     card.pump(&mut server);
     let (third, at) = blob(&mut server, &mut card, PAGE);
     assert_eq!(at, 2 * PAGE);
-    // Confiée une fois, elle ne revient pas.
     destroy(&mut server, &mut card, third);
-    assert_eq!(blob(&mut server, &mut card, PAGE).1, 3 * PAGE);
+    assert_eq!(blob(&mut server, &mut card, PAGE).1, 2 * PAGE);
 }
 
 #[test]
@@ -1145,7 +1359,7 @@ fn a_command_the_card_never_answers_costs_the_session_only() {
     server.answered(card.answer(step));
     assert!(!server.stuck());
     card.pump(&mut server);
-    assert_eq!(card.take().len(), 1 + 3 + 1);
+    assert_eq!(card.take().len(), 1 + 4 + 1);
     assert!(card.created.is_empty() && !card.context);
     assert!(!server.held() && !server.broken());
     // L'issue de la soumission n'est plus due ; bonjour est permis.
@@ -1247,7 +1461,7 @@ fn a_hostile_client_and_a_slow_card_never_break_the_window() {
                         seen.push(words[1]);
                         let given = rng.below(6) != 0;
                         if given {
-                            card.given(offset, bytes);
+                            card.given(resource, offset, bytes);
                         }
                         server.granted(slot, given);
                     }
@@ -1323,6 +1537,8 @@ fn a_hostile_client_and_a_slow_card_never_break_the_window() {
                 assert_eq!(server.step(), None);
             }
         }
+        // Une plage vue d'un client n'est jamais celle d'un autre blob : la
+        // carte d'essai le vérifie à chaque projection.
         // À la fin, un client mort ne laisse rien, sauf carte condamnée.
         if let Some(step) = flying.take() {
             let answer = card.answer(step);
@@ -1487,11 +1703,11 @@ fn a_farewell_gives_everything_back_and_opens_nothing() {
     card.pump(&mut server);
     assert_eq!(card.take(), []);
     assert_eq!(ask(&mut server, RESULT), refused(STATUS_OK));
-    // La session suivante s'ouvre ; ses plages ne resservent pas.
+    // La session suivante s'ouvre ; les plages, reprises, resservent.
     assert_eq!(ask(&mut server, HELLO), Action::Hello);
     card.pump(&mut server);
     assert!(matches!(ask(&mut server, RESULT), Action::Greet(_)));
-    assert_eq!(blob(&mut server, &mut card, PAGE).1, 2 * PAGE);
+    assert_eq!(blob(&mut server, &mut card, PAGE).1, 0);
     // Mort avant d'avoir cherché l'issue : le suivant n'attend pas.
     assert_eq!(ask(&mut server, BYE), Action::Started);
     server.client_gone();
@@ -1524,7 +1740,7 @@ fn an_offer_ends_before_its_blob_leaves_the_window() {
     offer(&mut server, resource);
     ask(&mut server, [OP_BLOB_DESTROY, u64::from(resource), 0, 0]);
     assert_eq!(server.offered(resource), None);
-    assert_eq!(server.step(), Some(Step::Unmap { resource }));
+    assert_eq!(server.step(), Some(Step::Revoke { slot: 0, resource }));
     // Client mort, bonjour redit, commande sans réponse : avant que rien
     // ne parte à la carte.
     for end in [
@@ -1589,8 +1805,8 @@ impl Duty for Turn {
     }
 
     fn send(&mut self, step: Step) -> Result<(), ()> {
-        if let (Some(shown), Step::Unmap { resource }) = (self.shown, step) {
-            assert_ne!(shown, resource, "rendu à la carte, encore montré");
+        if let (Some(shown), Step::Revoke { resource, .. }) = (self.shown, step) {
+            assert_ne!(shown, resource, "repris, encore montré");
         }
         self.sent.push(step);
         // Un délai neuf pour elle.
@@ -1642,7 +1858,7 @@ fn an_answer_that_lands_while_the_image_leaves_is_taken_at_once() {
     turn.during = Some(Answer::Done);
     pump(&mut server, &mut turn).unwrap();
     assert!(!server.stuck());
-    assert!(matches!(turn.sent[..], [Step::Unmap { .. }]));
+    assert!(matches!(turn.sent[..], [Step::Revoke { .. }]));
     // De même une condamnation, dite pendant le retrait.
     let (mut server, mut turn) = showing();
     server.client_gone();

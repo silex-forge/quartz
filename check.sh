@@ -148,6 +148,8 @@ services() {
         "quartz-devmgr/essai-mort quartz-witness/sans-gestionnaire" \
         "quartz-devmgr/essai-tables quartz-witness/gpu" \
         "quartz-witness/gpu quartz-render/essai-mort" \
+        "quartz-witness/gpu quartz-render/essai-reprise quartz-gpud/essai-sans-reprise" \
+        "quartz-witness/gpu quartz-render/essai-temoin quartz-gpud/essai-temoin" \
         "quartz-witness/gpu quartz-gpud/essai-lent quartz-render/essai-lent" \
         quartz-gpud/essai-sans-barriere quartz-gpud/essai-echange; do
         CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \

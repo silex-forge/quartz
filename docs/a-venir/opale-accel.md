@@ -260,14 +260,14 @@ Basalte (OB-6) et contenue en attendant.
   rendre (UNMAP, DETACH, UNREF, CTX_DESTROY : m1, m5) ou répond autre
   chose que ce qui est attendu condamne l'accélération de la même façon
   (`broken`) : on ne sait plus ce que la fenêtre porte.
-- **Témoin de vie (M4)** : `OP_HELLO` exige une poignée, une mémoire que
+- **Témoin de vie (M4)** (resserré à la 0.41.0, dernière section) : `OP_HELLO` exige une poignée, une mémoire que
   le client paie. Le pilote la regarde une fois par seconde
   (`quartz_rt::block::peer_gone`, rendu public) : `PeerClosed`, et tout
   est rendu à la carte (`Server::client_gone`). Limite dite : le noyau ne
   dit pas qui paie une mémoire. Un client qui joint celle d'un autre n'est
   pas vu mort, ou est cru mort trop tôt : sa session se ferme, ce qui ne nuit
   qu'à lui, et rien d'autre n'en est conclu (voir la fenêtre).
-- **Fenêtre (M3)** : une plage confiée n'est **jamais reprise tant que vit
+- **Fenêtre (M3)** (remplacé à la 0.41.0, dernière section) : une plage confiée n'est **jamais reprise tant que vit
   le pilote** (rangement à la suite), ni par un nouveau bonjour, ni après la
   mort du témoin de vie ; les numéros de ressource ne sont jamais repris. La
   projection gardée d'un blob détruit ne donne donc sur aucun autre blob.
@@ -362,7 +362,8 @@ Basalte (OB-6) et contenue en attendant.
 - Le moteur de rendu ne reçoit de Silex que des poignées réduites à ses
   blobs ; ni la fenêtre, ni un décalage, ni une adresse, ni le DMA, ni
   l'écran.
-- **Non révocable aujourd'hui (M3)** : une poignée de blob et ses
+- **Non révocable (M3), levé à la 0.41.0** (« Reprise des blobs », dernière
+  section ; ce qui suit ne vaut que jusqu'à la 0.40.2) : une poignée de blob et ses
   projections survivent à la destruction du blob, à la fermeture de la
   session et à la mort du pilote (Basalte 0.33 à 0.35 : une mémoire
   dérivée vit tant qu'une poignée ou une projection la tient ; rien ne
@@ -636,3 +637,70 @@ sur carte d'essai seulement, `tests/stage.rs`).
   moteur qui n'avait plus rien à faire. Le pilote lâche alors son témoin de vie.
 - **Relancer le pilote** pour retrouver la fenêtre n'est sûr que si le moteur
   finit aussi : un ancien moteur vivant garderait ses projections.
+
+## Reprise des blobs (0.41.0, Basalte 0.38.1)
+
+OB-6 est livrée : la quarantaine sans condition (M3, puis seconde relecture)
+est levée. Cette section corrige les précédentes.
+
+- **Confier.** Le pilote dérive chaque blob de la fenêtre avec le droit
+  `REVOKE`, garde cette poignée, et envoie un double sans ce droit. Le client
+  projette avec `ACCESS_REVOCABLE`, sans quoi le noyau refuse.
+- **Reprendre**, à la destruction, au bonjour suivant, à l'au revoir et à la
+  mort du témoin de vie, dans l'ordre : l'image quitte l'écran ;
+  `memory_revoke` (plus aucun processeur ne voit la plage) ; la carte retire le
+  blob de la fenêtre, le reprend au contexte et le libère ; sa dernière réponse
+  venue, la plage ressert. L'ordre compte : la révocation n'arrête pas la
+  carte, et une plage rendue par la carte seule resterait visible du client.
+- **Sans attendre.** `memory_revoke` se refait dans le noyau jusqu'au bout et ne
+  rend jamais `WouldBlock` ; sa durée dépend du nombre de projections que le
+  client a faites. Un fil à part l'appelle (`quartz_virtio_gpu::recall`), le fil
+  principal sert l'écran. Au-delà du délai d'une commande (une seconde, comptée
+  du départ de la reprise au moment où le pilote en tient l'issue), la session
+  est condamnée, même si la reprise a fini entre-temps ; elle est rendue quand la reprise finit.
+- **Refus du noyau** : le blob est rendu à la carte, mais sa plage est
+  condamnée jusqu'à la relance du pilote, et c'est dit au journal. La demande
+  qui l'a causé (détruire, au revoir, bonjour) reçoit `STATUS_DEVICE`, jamais
+  `STATUS_OK` : le client a peut-être encore ses projections. Après un bonjour
+  refusé ainsi, le suivant ouvre une session. La poignée d'auteur reste
+  ouverte sans être redemandée : le noyau reprend à la mort du pilote. Au-delà
+  de 64 plages condamnées, l'accélération se ferme.
+- **Témoin de vie.** Une mémoire que son auteur peut reprendre ne dirait pas sa
+  mort : le pilote projette le témoin sans `ACCESS_REVOCABLE`, ce que le noyau
+  refuse d'une telle mémoire, et répond alors `STATUS_BAD_REQUEST`. Le témoin
+  porte donc les droits lire et projeter. Ensuite, toute réponse du noyau qui ne
+  dit pas le payeur vivant vaut sa mort (`peer_gone`), pour ce pilote comme pour
+  les services de blocs et de réseau. Reste indécidable : qui paie.
+- **Mort du pilote** : le noyau reprend tout avant d'annoncer sa fin ; le pilote
+  relancé trouve une fenêtre que personne ne voit. Un moteur vivant qui touche
+  un ancien blob, son anneau compris, en meurt.
+- **Rangement** : le premier trou assez grand.
+
+**L'image 2D et le curseur ne se reprennent pas et ne s'effacent pas.** Ce sont
+des mémoires anonymes, jamais rangées dans la fenêtre. Un compositeur relancé
+sous la même étiquette d'appel (`init` relance un service sans la changer)
+reçoit **la même mémoire, avec la dernière image et le dernier curseur** de
+celui d'avant, peut-être d'avant un verrouillage ; l'écran les montre jusqu'à sa
+première présentation. Une autre étiquette reçoit `STATUS_BUSY` tant que vit le
+pilote : la place n'est pas rendue à la mort de son détenteur. À l'assemblage :
+un seul service tient `endpoint:gpu` avec l'écran ; à son départ, il efface
+l'image et le curseur, et présente, avant toute autre chose ; en changer demande
+de relancer le pilote.
+
+Limites : le refus du noyau n'est joué que sur le modèle ; deux
+processus vivants ne se partagent pas la fenêtre, donc `gpu-reprise` fait tenir
+l'ancienne projection et le nouveau blob par le même ; rien derrière l'IOMMU ;
+la reprise d'un blob projeté 4 000 fois a pris 3,2 puis 3,4 ms, de la demande du client à
+l'issue lue, carte comprise (deux mesures, 2026-12-26, sous QEMU avec KVM,
+quatre processeurs ; `gpu-reprise` l'écrit au journal, sans seuil). Le noyau
+permet 4 096 projections par processus, tout compris : l'essai s'arrête 96 plus
+bas, et un client qui irait au bout n'en ajouterait pas plus. Une reprise
+partagée entre plusieurs processus n'est pas mesurée. Le fil qui écrit pendant
+`gpu-reprise` écrit encore après la demande de reprise (compteur lu avant et
+après) ; qu'une écriture tombe à l'instant même de la révocation n'est pas
+observé ;
+une fenêtre morcelée peut refuser un grand blob (`STATUS_WINDOW`) alors que le
+total suffirait.
+
+Quota : une poignée gardée meurt avec son blob, les 4 Mio qui les payaient (n2
+de la seconde relecture) ne sont plus qu'une marge ; le quota reste à 28 Mio.

@@ -15,8 +15,8 @@ chemins = ["services/partition/Cargo.toml"]
 [[dependance]]
 nom = "basalte"
 url = "https://github.com/silex-forge/basalte"
-sha = "409cf00ea57f32a222f00c02597d5c133c48e77a"
-version = "0.33.0"
+sha = "3fbda4b79c1efba1e417fd7c38750ea1117895c9"
+version = "0.38.1"
 licence = "MIT OR Apache-2.0"
 nature = "frere"
 chemins = ["basalte.rev"]

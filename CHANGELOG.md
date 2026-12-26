@@ -3,6 +3,50 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.41.0 — 2026-12-26 · « Prêté, donc repris »
+
+Sujet sensible (mémoire partagée avec la carte, démontage de projections).
+**Rupture pour le moteur de rendu** : un blob se projette désormais avec
+`ACCESS_REVOCABLE`. Opale jusqu'à la 0.13.0 ne le fait pas : elle n'obtient
+aucune mémoire de ce pilote.
+
+- **La fenêtre de la carte ressert.** Jusqu'ici chaque fermeture de session la
+  consommait : 256 Mio tenaient huit sessions en 1080p, deux en 4K, et un
+  bureau ferme la sienne à chaque verrouillage. Le pilote reprend maintenant
+  chaque blob au moteur de rendu (`memory_revoke`), attend que la carte
+  confirme l'avoir retiré, puis redonne la plage.
+- **Une projection gardée est une faute de page** de celui qui y touche, plus
+  jamais une vue sur le blob suivant.
+- **L'écran n'attend pas la reprise**, que le client peut rendre longue : un fil
+  à part la fait. Une seconde après son départ, si le pilote n'en tient pas
+  l'issue, la session est condamnée, elle seule.
+- **Limite qui reste** : si le noyau refuse de reprendre une plage, elle est
+  condamnée jusqu'à la relance du pilote (`gpu: range not taken back,
+  condemned…`), et manque à la fenêtre ; plus de 64, l'accélération se ferme. La
+  demande qui l'a causé reçoit `STATUS_DEVICE`, jamais `STATUS_OK`.
+- **Témoin de vie** : une mémoire que son auteur peut reprendre est refusée au
+  bonjour (elle ne dirait pas sa mort) ; le témoin doit porter les droits lire et
+  projeter. Pour tous les services qui guettent la mort d'un client (carte
+  graphique, disque, réseau, Wi-Fi), toute réponse du noyau qui ne dit pas le
+  payeur vivant vaut sa mort, et non plus `PeerClosed` seul.
+- À la mort du pilote, le noyau reprend tous les blobs avant sa relance : un
+  moteur de rendu qui touche encore les siens en meurt.
+- **À savoir** : l'image 2D et le curseur ne se reprennent pas et ne s'effacent
+  pas. Un compositeur relancé sous la même étiquette retrouve la dernière image
+  de celui d'avant ; une autre étiquette reçoit `STATUS_BUSY`.
+- Scénario `gpu-reprise`, sur quatre processeurs : douze blobs d'un quart de la
+  fenêtre à la suite, chaque ancienne projection sondée ; un blob projeté 4 000
+  fois (96 sous le plafond de 4 096 du noyau), toutes sondées ; vingt blobs
+  repris à un fil qui y écrit sans relâche, arrêté chaque fois par une faute de
+  page ; vingt sessions de 95 Mio (trois images de
+  3840 × 2160 et un anneau), chaque page écrite et relue, les quatre
+  projections de la session d'avant sondées à leur première et à leur dernière
+  page. `gpu-sans-reprise` : le même contre un pilote qui ne reprend rien, qui
+  doit être pris. `gpu-temoin` : un témoin repris par son auteur. Les trois
+  demandent une carte Venus ; la CI publique n'en a pas et dit les sauter.
+- **Non essayé** : un refus du noyau de reprendre n'est joué que sur le modèle.
+- Basalte 0.38.1 épinglé (0.33.0 avant).
+
 ## 0.40.2 — 2026-12-26 · « Le verrou, comparé »
 
 Aucun pilote ne change : essais seuls.

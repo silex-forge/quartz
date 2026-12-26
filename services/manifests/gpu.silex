@@ -82,9 +82,9 @@ restart = 5/30s
 # Le pilote virtio-gpu : son point de réception et un point d'appel vers
 # le gestionnaire, dont le droit ne permet que la classe 03.80.00
 # (affichage « autre »). Son quota paie l'image de balayage épinglée (2560 × 1600 :
-# 16 Mio) et celle du curseur, et 4 Mio pour les objets des poignées de
-# blob que le moteur de rendu garde après les avoir détruites (128 octets
-# chacune, au plus 32 767 : sa table de poignées). Seul le compositeur (ici, le témoin) en
+# 16 Mio) et celle du curseur. Les 4 Mio de plus payaient les poignées de blob
+# que le moteur de rendu gardait ; depuis la 0.41.0 elles meurent avec le blob
+# (Basalte 0.38.1), et ces 4 Mio sont une marge. Seul le compositeur (ici, le témoin) en
 # reçoit le point d'appel de l'écran. `endpoint:render` nomme le moteur de
 # rendu : le pilote ne sert l'accélération qu'à lui, et ne lui sert
 # qu'elle (il ne se sert jamais de ce point d'appel, seul le nom compte).

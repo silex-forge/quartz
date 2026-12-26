@@ -36,13 +36,12 @@ use core::sync::atomic::{Ordering, fence};
 
 use basalte_manifest::Cap;
 use basalte_sys::{
-    ACCESS_READ, ACCESS_WRITE, Error as SysError, INFO_NOTIFICATION, ObjectType, Rights, clock_now,
-    handle_close, handle_duplicate, handle_info, memory_physical, message_info, process_exit,
-    receive, reply,
+    ACCESS_READ, ACCESS_WRITE, Error as SysError, INFO_NOTIFICATION, ObjectType, clock_now,
+    handle_close, handle_info, memory_physical, message_info, process_exit, receive, reply,
 };
 use quartz_rt::device::{PAGE, Region};
 use quartz_rt::virtio::{Dma, Mmio, Slot, enable, located, reset};
-use quartz_rt::{Buffer, REGISTRY_TIMEOUT_NS, ScreenLink, rights, unanswered};
+use quartz_rt::{Buffer, REGISTRY_TIMEOUT_NS, ScreenLink, unanswered};
 use quartz_virtio::features::EVENT_IDX;
 use quartz_virtio::transport::{NO_VECTOR, Registers, Transport};
 use quartz_virtio_net::{CONFIG_BYTES, Config, MAX_FRAME, Receiver, Transmitter, WANTED};
@@ -354,13 +353,7 @@ impl Window {
 
     /// Vrai si le payeur de la fenêtre, le client, est mort.
     fn gone(&self) -> bool {
-        match handle_duplicate(self.handle, rights(Rights::READ), 0, 0) {
-            Ok(double) => {
-                let _ = handle_close(double);
-                false
-            }
-            Err(error) => error == SysError::PeerClosed,
-        }
+        quartz_rt::block::peer_gone(self.handle)
     }
 }
 

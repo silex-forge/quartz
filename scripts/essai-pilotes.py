@@ -127,7 +127,7 @@ class Machine:
     def __init__(self, esp: pathlib.Path, work: pathlib.Path, machine: str = "q35",
                  devices: tuple[str, ...] = (), drives: tuple[str, ...] = (),
                  netdevs: tuple[str, ...] = (), memory: str = "256M",
-                 extra: tuple[str, ...] = ()):
+                 extra: tuple[str, ...] = (), cores: int = 1):
         code, variables = firmware()
         work.mkdir(parents=True, exist_ok=True)
         self.serial = work / "serie.log"
@@ -151,7 +151,7 @@ class Machine:
         if IOMMU and not kvm:
             machine += ",kernel-irqchip=split"
         self.qemu = subprocess.Popen([
-            "qemu-system-x86_64", "-machine", machine, *cpu, "-m", memory,
+            "qemu-system-x86_64", "-machine", machine, *cpu, "-m", memory, "-smp", str(cores),
             "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
             "-drive", f"if=pflash,format=raw,file={own_variables}",
             "-drive", f"format=raw,file=fat:rw:{esp}",
@@ -1310,7 +1310,8 @@ def check_wifi(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
 # --- Carte graphique (virtio-gpu 2D) ---------------------------------------
 
 GPU_VARIANTS = ("gpu-2d", "gpu-absente", "gpu-curseur", "gpu-taille", "gpu-mort", "gpu-repos",
-                "gpu-tables", "gpu-venus", "gpu-bonjour", "gpu-rendu-mort", "gpu-lent", "gpu-relance", "gpu-opale",
+                "gpu-tables", "gpu-venus", "gpu-bonjour", "gpu-rendu-mort", "gpu-reprise",
+                "gpu-sans-reprise", "gpu-temoin", "gpu-lent", "gpu-relance", "gpu-opale",
                 "gpu-opale-sans", "gpu-opale-bloque", "gpu-opale-retenu", "gpu-opale-bureau")
 # Fenêtre de l'hôte de la carte accélérée de `gpu-venus`, en Mio.
 VENUS_WINDOW_MIB = 256
@@ -1496,7 +1497,7 @@ def gpu_machine(esp: pathlib.Path, work: pathlib.Path, width: int, height: int,
                    devices=(f"virtio-gpu-pci,id=gpu0,addr=03.0,xres={width},yres={height}{platform}",))
 
 
-def venus_machine(esp: pathlib.Path, work: pathlib.Path, width: int, height: int) -> Machine:
+def venus_machine(esp: pathlib.Path, work: pathlib.Path, width: int, height: int, cores: int = 1) -> Machine:
     """La machine de `gpu_machine`, la carte virtio-gpu étant accélérée :
     moteur de rendu de l'hôte (virglrenderer, sans écran : `egl-headless`),
     Venus, blobs, et une fenêtre de l'hôte de `VENUS_WINDOW_MIB` Mio. Les
@@ -1504,7 +1505,7 @@ def venus_machine(esp: pathlib.Path, work: pathlib.Path, width: int, height: int
     IOMMU : la carte accélérée n'est pas éprouvée derrière lui ici."""
     if IOMMU:
         raise SystemExit("gpu-venus : variante sans IOMMU")
-    return Machine(esp, work, machine="q35,memory-backend=mem", memory="512M",
+    return Machine(esp, work, machine="q35,memory-backend=mem", memory="512M", cores=cores,
                    devices=(f"virtio-gpu-gl-pci,id=gpu0,addr=03.0,xres={width},yres={height},"
                             f"venus=on,blob=on,hostmem={VENUS_WINDOW_MIB}M",),
                    extra=("-object", "memory-backend-memfd,id=mem,size=512M",
@@ -1568,7 +1569,7 @@ def check_gpu(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         return check_gpu_idle(esp, work)
     if variant == "gpu-tables":
         return check_gpu_tables(esp, work)
-    if variant in ("gpu-rendu-mort", "gpu-lent"):
+    if variant in ("gpu-rendu-mort", "gpu-reprise", "gpu-sans-reprise", "gpu-temoin", "gpu-lent"):
         return check_gpu_accel(esp, work, variant)
     if variant == "gpu-relance":
         return check_gpu_rest(esp, work)
@@ -1772,8 +1773,8 @@ def renderer_session(machine: Machine, pages: int) -> None:
     contexte créé chez l'hôte, capset reçu ; chaque poignée de blob jugée
     (taille et droits exacts, ni double, ni morceau plus grand, ni page de
     plus) ; deux blobs à part, écrits et relus ; une soumission relayée ;
-    blobs détruits, et la projection gardée du premier ne voit pas le blob
-    créé ensuite."""
+    blobs détruits, et la projection gardée du premier, dont la plage sert
+    déjà au blob suivant, est une faute de page."""
     machine.expect(rf"^render: hello, capset of \d+ bytes, first word \d+, "
                    rf"window of {pages} pages$")
     machine.expect(r"^render: blob handles of the exact size, rights read, write, map$")
@@ -1781,7 +1782,7 @@ def renderer_session(machine: Machine, pages: int) -> None:
                    r"written and read back$")
     if "essai-mort" not in machine.features:
         machine.expect(r"^render: submission relayed, (taken|refused) by the card$")
-        machine.expect(r"^render: blobs destroyed, a kept mapping does not see the next blob$")
+        machine.expect(r"^render: blobs destroyed, a kept mapping is a page fault$")
         machine.expect(r"^render: session reopened$")
 
 
@@ -1805,6 +1806,31 @@ def check_gpu_accel(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     témoin de vie, rend à la carte les blobs et le contexte, et l'écran
     reste servi.
 
+    `gpu-reprise` (moteur de rendu construit avec `essai-reprise`) : il
+    garde la projection de chaque blob qu'il rend. Douze blobs d'un quart de
+    la fenêtre s'y suivent, donc aux mêmes places : chaque fois, le suivant
+    est écrit, l'ancienne projection lue sur un fil à part est une faute de
+    page, et le suivant est intact. De même pour un blob projeté 4 000 fois
+    (chacune sondée) et d'une session à la suivante. La machine a quatre
+    processeurs : vingt fois, un fil écrit sans relâche dans un blob pendant
+    qu'il est repris ; il s'arrête d'une faute de page et le blob suivant, à la
+    même place, ne change pas. Vingt séances se suivent alors, chacune avec
+    la mémoire d'un écran de 3840 × 2160 (95 Mio d'une fenêtre de 256), chaque
+    page écrite puis relue ; les quatre projections de la précédente sont
+    sondées à leur première et à leur dernière page. Enfin il y touche sans relais : il en meurt,
+    le pilote non, et l'écran reste servi. Ce que cela ne prouve pas : deux
+    processus vivants ne se partagent pas la fenêtre (le manifeste nomme un
+    seul moteur de rendu), c'est le même qui tient l'ancienne projection et
+    le nouveau blob ; un refus du noyau de reprendre n'est joué que sur le
+    modèle (`quartz-wire`).
+
+    `gpu-sans-reprise` : le même moteur, sur un pilote qui ne reprend rien
+    (`essai-sans-reprise`) ; il doit le voir.
+
+    `gpu-temoin` (les deux construits avec `essai-temoin`) : un témoin de vie
+    que son auteur reprend, une demande en cours. Un pilote livré le refuse au
+    bonjour ; celui-ci l'accepte, et doit tenir sa disparition pour une mort.
+
     `gpu-lent` (pilote et moteur de rendu construits avec `essai-lent`) :
     le pilote retient trois secondes la lecture du capset, puis une
     soumission, et n'envoie jamais une autre : pour la session, des
@@ -1819,10 +1845,19 @@ def check_gpu_accel(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
     file de contrôle de QEMU est l'affaire de `gpu-opale-retenu`."""
     width, height = 1280, 800
     pages = VENUS_WINDOW_MIB * 256
-    machine = venus_machine(esp, work, width, height)
-    machine.features = "essai-mort" if variant == "gpu-rendu-mort" else "essai-lent"
+    recall = variant in ("gpu-reprise", "gpu-sans-reprise")
+    machine = venus_machine(esp, work, width, height, cores=4 if recall else 1)
+    machine.features = {"gpu-rendu-mort": "essai-mort", "gpu-lent": "essai-lent",
+                        "gpu-temoin": "essai-temoin"}.get(variant, "essai-reprise")
     try:
         gpu_started(machine, width, height)
+        if variant == "gpu-sans-reprise":
+            # Le contre-essai : un pilote qui ne reprend rien doit être pris.
+            machine.refused = ["witness: FAILED", "gpu: FAILED", "panic", "a kept mapping is a page fault"]
+            machine.expect(r"^render: FAILED a mapping kept past its blob is still readable$")
+            print("gpu-sans-reprise : le pilote ne reprend rien et le dit fait ; le moteur de "
+                  "rendu lit encore l'ancienne projection, et l'essai le voit")
+            return 0
         machine.expect(r"^gpu: acceleration kept for the renderer the manifest names$")
         machine.expect(r"^witness: acceleration denied to the compositor$")
         machine.expect(r"^render: screen denied to the renderer$")
@@ -1840,6 +1875,48 @@ def check_gpu_accel(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
             print("gpu-rendu-mort : moteur de rendu mort avec deux blobs ; le pilote l'a vu à "
                   "son témoin de vie, a rendu blobs et contexte à la carte sans un refus, et "
                   "l'écran est resté servi, pilote jamais relancé")
+            return 0
+        if variant == "gpu-temoin":
+            renderer_session(machine, pages)
+            # Le pilote peut voir le témoin parti avant que le moteur de rendu
+            # n'ait dit l'avoir repris : ces deux lignes n'ont pas d'ordre.
+            lost = machine.expect(r"^render: witness taken back, one request left behind$")
+            machine.expect(r"^gpu: renderer gone, \d+ blobs to give back to the card$")
+            machine.expect(r"^render: hello accepted after a lost witness$", lost.end())
+            screen_served(machine, variant)
+            print("gpu-temoin : témoin de vie repris par son auteur, une création jamais relevée ; "
+                  "le pilote l'a tenu pour mort, a tout repris, et le bonjour suivant passe")
+            return 0
+        if variant == "gpu-reprise":
+            machine.expect(r"^smp: 4 cpus online")
+            renderer_session(machine, pages)
+            machine.expect(r"^render: a witness that can be taken back is refused$")
+            machine.expect(r"^render: 12 blobs of a quarter window in turn, each kept mapping a "
+                           r"page fault$")
+            machine.expect(r"^render: blob mapped 4000 times, every mapping a page fault$")
+            took = machine.expect(r"^render: blob mapped 4000 times taken back in (\d+) us, card included$")
+            racing = machine.expect(r"^render: 20 blobs taken back from a writing thread, each stopped "
+                                    r"by a page fault, (\d+) seen writing after the request$")
+            machine.expect(r"^render: session closed and reopened, the kept mapping is a page "
+                           r"fault$")
+            machine.expect(r"^render: 20 sessions in turn, each given and writing 24332 pages$")
+            touched = machine.expect(r"^render: touching a kept mapping without a net$")
+            # Vivant après y avoir touché, il dirait « FAILED » avant de finir.
+            machine.expect(r"^gpu: accelerated session closed, nothing held$", touched.end())
+            machine.expect(r"^init: render ended$", touched.end())
+            screen_served(machine, variant)
+            for line in ("render: FAILED", "gpu: accelerated commands refused",
+                         "gpu: card does not give back", "gpu: range not taken back",
+                         "acceleration suspended"):
+                if line in machine.log():
+                    raise SystemExit(f"{variant} : « {line} » dans le journal")
+            print(f"gpu-reprise (quatre processeurs ; 4 000 projections reprises en {took[1]} us ; "
+                  f"écrivain encore actif après la demande {racing[1]} fois sur 20) : témoin révocable refusé ; douze blobs d'un quart "
+                  "de la fenêtre à la suite, un blob projeté 4000 fois, toutes sondées ; vingt blobs "
+                  "repris à un fil qui y écrit ; une session rouverte ; vingt séances de 95 Mio "
+                  "écrites et relues à chaque page, leurs quatre projections sondées aux deux bouts : "
+                  "chaque projection gardée est une faute de page, chaque blob suivant intact ; le moteur de rendu meurt d'y toucher, "
+                  "l'écran reste servi, pilote jamais relancé")
             return 0
         # Le capset tarde : l'accélération attend, l'écran non (le témoin
         # a déjà peint et présenté, `gpu_started`).

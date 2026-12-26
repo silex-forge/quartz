@@ -39,6 +39,10 @@ essai-sans-barriere = []
 # Plus aucune poignée acceptée juste avant chaque réception, comme après un
 # changement de définition, pour le scénario `gpu-bonjour` : jamais livré.
 essai-echange = []
+essai-sans-reprise = []
+# Un témoin de vie que son auteur peut reprendre est accepté, pour voir ce que
+# fait le pilote quand il disparaît (`gpu-temoin`) : jamais livré.
+essai-temoin = []
 
 [lints]
 workspace = true

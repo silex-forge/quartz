@@ -20,6 +20,10 @@ essai-mort = []
 # Pour le scénario `gpu-lent` : il soumet les commandes que le pilote,
 # construit avec `essai-lent`, retient trois secondes ou toujours.
 essai-lent = []
+essai-reprise = []
+# Pour le scénario `gpu-temoin` : il reprend le témoin de vie qu'il a joint, que
+# le pilote construit avec `essai-temoin` accepte.
+essai-temoin = []
 
 [dependencies]
 basalte-sys = { path = "../../target/basalte/user/sys" }
