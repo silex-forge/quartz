@@ -100,6 +100,10 @@ impl Host {
         let forced = self.refuse.iter().position(|refuse| refuse(command));
         if let Some(at) = forced {
             self.refuse.remove(at);
+            // Une copie refusée a pu écrire quand même.
+            if is_submit(command) && !is_typing(payload) {
+                self.submit(payload);
+            }
             if let (Command::Accel(accel::Command::Submit { .. }), Some(context)) =
                 (command, self.context.as_mut())
             {
@@ -181,7 +185,7 @@ impl Host {
         if context.lost {
             return false;
         }
-        if words[0] == 10 << 16 | 49 {
+        if is_typing(payload) {
             let known = context.attached.contains(&words[1]);
             if known {
                 self.typed.insert(words[1]);
@@ -272,12 +276,33 @@ const fn is_submit(command: &Command) -> bool {
     matches!(command, Command::Accel(accel::Command::Submit { .. }))
 }
 
+/// La soumission qui type un blob, et non une copie.
+fn is_typing(payload: &[u8]) -> bool {
+    payload.starts_with(&(10_u32 << 16 | 49).to_le_bytes())
+}
+
+/// Une copie, et non la soumission qui type un blob (44 octets).
+const fn is_copy(command: &Command) -> bool {
+    matches!(command, Command::Accel(accel::Command::Submit { bytes, .. }) if *bytes != 44)
+}
+
 const fn is_flush(command: &Command) -> bool {
     matches!(command, Command::Flush { .. })
 }
 
 const fn is_scanout(command: &Command) -> bool {
     matches!(command, Command::SetScanout { .. })
+}
+
+/// Une bascule vers une image de balayage, la neutre à part.
+const fn is_flip(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::SetScanout {
+            id: FRONT | BACK,
+            ..
+        }
+    )
 }
 
 const fn is_destroy(command: &Command) -> bool {
@@ -582,6 +607,78 @@ fn a_present_all_off_screen_keeps_track_of_what_is_shown() {
         .retire(|resource| resource == left, &mut host)
         .unwrap();
     assert_eq!(host.screen(), only(BLACK));
+}
+
+/// Une autre image que la montrée, dite changée hors de l'écran seulement,
+/// est montrée en entier.
+#[test]
+fn another_image_all_off_screen_is_shown_whole() {
+    let (mut stage, mut host) = started();
+    assert!(show(&mut stage, &mut host, A, &ALL));
+    assert!(show(&mut stage, &mut host, B, &OUTSIDE));
+    assert_eq!(host.screen(), only(20));
+}
+
+/// La première image d'un moteur remplace celle du client en entier, même
+/// dite changée dans un coin : aucun pixel du client ne s'y mêle.
+#[test]
+fn the_first_renderer_image_replaces_the_whole_client_image() {
+    let (mut stage, mut host) = started();
+    // La cachée n'a plus qu'un coin de retard.
+    for _ in 0..2 {
+        stage.add(CORNER.into_iter());
+        assert!(stage.present(&mut host).unwrap().is_some());
+    }
+    assert!(show(&mut stage, &mut host, A, &CORNER));
+    assert_eq!(host.screen(), only(10));
+}
+
+/// Une copie refusée a pu écrire dans la cachée : rien n'en paraît avec
+/// l'image suivante.
+#[test]
+fn a_refused_copy_leaves_nothing_in_the_next_image() {
+    let (mut stage, mut host) = started();
+    assert!(show(&mut stage, &mut host, B, &ALL));
+    // Assez d'images pour que la cachée n'ait plus qu'un coin de retard.
+    assert!(show(&mut stage, &mut host, A, &ALL));
+    for _ in 0..3 {
+        assert!(show(&mut stage, &mut host, A, &CORNER));
+    }
+    host.refuse.push(is_submit);
+    assert!(!show(&mut stage, &mut host, B, &ALL));
+    assert!(show(&mut stage, &mut host, A, &CORNER));
+    assert_eq!(host.screen(), only(10), "reste d'une copie refusée");
+}
+
+/// La bascule du client d'issue incertaine : l'hôte montre peut-être la
+/// cachée. L'image du moteur n'y est copiée qu'une fois l'écran neutre.
+#[test]
+fn nothing_is_copied_into_an_image_that_may_be_on_screen() {
+    let (mut stage, mut host) = started();
+    stage.add_all();
+    host.refuse.push(is_flush);
+    assert_eq!(stage.present(&mut host), Ok(None));
+    host.seen.clear();
+    host.refuse.push(is_flip);
+    assert!(!show(&mut stage, &mut host, A, &ALL));
+    assert_eq!(host.seen, only(BLACK), "copie dans l'image montrée");
+}
+
+/// Une fois l'écran neutre, la bascule incertaine d'avant est oubliée :
+/// l'image suivante du client ne remontre pas l'ancienne d'abord.
+#[test]
+fn an_uncertain_flip_is_forgotten_once_the_screen_is_neutral() {
+    let (mut stage, mut host) = started();
+    stage.add_all();
+    host.refuse.push(is_flush);
+    assert_eq!(stage.present(&mut host), Ok(None));
+    host.refuse.push(is_copy);
+    assert!(!show(&mut stage, &mut host, A, &ALL));
+    assert_eq!(host.screen(), only(BLACK));
+    host.guest = 2;
+    host.seen.clear();
+    assert!(stage.present(&mut host).unwrap().is_some());
+    assert_eq!(host.seen, only(2), "ancienne image du client remontrée");
 }
 
 /// M5 : la même image, sans rien de visible à refaire : rien ne part.

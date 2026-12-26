@@ -3,6 +3,21 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.40.1 — 2026-12-26 · « Cinq survivants »
+
+Aucun pilote ne change : essais et découpage de la CI, rouge sur la 0.40.0
+(c3c2fe2), qui n'a pas été étiquetée.
+
+- **Cinq mutants de `stage.rs` survivaient** (ce que l'écran montre). Un essai
+  pour chacun : une autre image dite changée hors de l'écran est montrée en
+  entier ; la première image d'un moteur remplace toute celle du client ; une
+  copie refusée, que l'hôte simulé écrit désormais quand même, ne laisse rien
+  dans l'image suivante ; rien n'est copié dans une image peut-être à
+  l'écran ; une bascule incertaine est oubliée une fois l'écran neutre.
+- **Les mutants de la CI en sept tranches** : `quartz-wire`, seule dans la
+  sienne, y prenait 2 489 s pour un plafond de 1 800 s. Aucun plafond n'est
+  relevé, aucun mutant retiré.
+
 ## 0.40.0 — 2026-12-26 · « La carte dessine »
 
 Sujet sensible (mémoire partagée avec la carte, ce que l'écran montre).
