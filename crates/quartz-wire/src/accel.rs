@@ -35,6 +35,7 @@
 //! | créer un blob | [`OP_BLOB_CREATE`], octets, identifiant, drapeaux | état, ressource, octets, mode de cache, et **une poignée** |
 //! | détruire un blob | [`OP_BLOB_DESTROY`], ressource, 0, 0 | état |
 //! | offrir un blob à l'écran | [`OP_BLOB_OFFER`], ressource, largeur et hauteur, octets par ligne | état, **aussitôt** |
+//! | reprendre une image offerte | [`OP_BLOB_TAKE`], ressource, 0, 0 | état, **aussitôt** |
 //! | soumettre | [`OP_SUBMIT`], 0, 0, 0, et les octets joints | état |
 //! | l'issue | [`OP_RESULT`], 0, 0, 0 | [`STATUS_PENDING`] tant que la carte n'a pas fini |
 //!
@@ -82,15 +83,17 @@
 //!
 //! C'est le pilote qui range les blobs dans la fenêtre ([`Server`]) : l'un
 //! après l'autre, jamais de recouvrement, au plus [`Limits::blobs`] blobs
-//! et [`Limits::bytes`] octets en vie. **Une plage confiée ne ressert pas
-//! tant que le client vit** : il peut garder la projection d'un blob
+//! et [`Limits::bytes`] octets en vie. **Une plage confiée ne ressert plus
+//! tant que vit le pilote** : le client peut garder la projection d'un blob
 //! détruit ou d'une session fermée (le noyau ne sait pas la lui retirer),
 //! et écrirait par elle dans le blob suivant, peut-être offert à l'écran.
-//! Un nouveau « bonjour » du même client n'y change rien ; sa mort, dite
-//! par son témoin de vie ([`Server::client_gone`]), si : ses projections
-//! sont mortes avec lui. Fenêtre épuisée : [`STATUS_WINDOW`], et le client
-//! n'a plus qu'à finir, pour être relancé. Les numéros de ressource partent
-//! de [`RESOURCE_FIRST`] (au-dessus de ceux du 2D) et ne sont jamais repris.
+//! Un nouveau « bonjour » n'y change rien. Son témoin de vie mort non plus :
+//! c'est une mémoire que le client a choisie, le noyau ne dit pas qui la
+//! paie, et la mort d'un tiers passerait pour la sienne. Le témoin ferme la
+//! session ([`Server::client_gone`]) ; il ne prouve pas que les projections
+//! sont mortes. Fenêtre épuisée : [`STATUS_WINDOW`], jusqu'à la relance du
+//! pilote. Les numéros de ressource partent de [`RESOURCE_FIRST`]
+//! (au-dessus de ceux du 2D) et ne sont jamais repris.
 //!
 //! # Montrer un blob
 //!
@@ -105,12 +108,20 @@
 //! celle du pilote, et ce que le moteur y écrit ensuite ne se voit pas avant
 //! la présentation suivante.
 //!
-//! **Remise et restitution** : le blob est à l'écran depuis l'envoi de
-//! `gpu::OP_SHOW_BLOB` jusqu'à sa réponse, faite une fois la copie finie
-//! (barrière). Un moteur de rendu ne le réécrit pas entre les deux : il
-//! attend que le détenteur de l'écran lui dise la restitution. Rien ne l'y
-//! force : un moteur qui triche mêle deux de ses propres images, ce qu'il
-//! peut toujours dessiner, et n'y gagne aucun pixel d'un autre.
+//! **Remise et restitution.** [`OP_BLOB_OFFER`] remet l'image : le client
+//! ne l'écrit plus, et elle se montre autant de fois que le détenteur de
+//! l'écran le demande. [`OP_BLOB_TAKE`] la reprend : [`STATUS_OK`] dit
+//! qu'aucune copie n'en est en cours, car le pilote ne sert une demande
+//! qu'une fois finie, barrière reçue, la copie d'avant. Reprise, elle ne se
+//! montre plus ([`Server::showable`]) avant d'être offerte de nouveau, à
+//! l'identique ; l'écran garde la copie déjà faite. Un client qui suit ce
+//! protocole n'est donc jamais copié pendant qu'il écrit.
+//!
+//! **Limite** : le pilote refuse de montrer, il ne peut pas empêcher
+//! d'écrire. Un client qui écrit une image remise, par sa projection ou par
+//! Vulkan, pendant la copie, mêle à l'écran deux de ses propres images. Il
+//! n'y gagne aucun pixel d'un autre ; il y faudrait une mémoire que l'hôte
+//! ou le noyau sache lui retirer.
 
 use crate::{Call, Words};
 
@@ -128,6 +139,8 @@ pub const OP_SUBMIT: u64 = 4;
 pub const OP_RESULT: u64 = 5;
 /// Offrir un blob au détenteur de l'écran.
 pub const OP_BLOB_OFFER: u64 = 6;
+/// Reprendre une image remise, pour la réécrire.
+pub const OP_BLOB_TAKE: u64 = 7;
 
 /// Fait.
 pub const STATUS_OK: u64 = 0;
@@ -450,6 +463,8 @@ struct Blob {
     before: u64,
     /// L'image qu'il porte, offerte au détenteur de l'écran.
     offer: Option<Offer>,
+    /// L'image est remise : le client ne l'a pas reprise.
+    handed: bool,
 }
 
 impl Blob {
@@ -526,11 +541,8 @@ pub struct Server {
     request: Option<Request>,
     outcome: Option<Outcome>,
     blobs: [Option<Blob>; MAX_BLOBS],
-    /// Où ranger le prochain blob : jamais en arrière tant que vit un client
-    /// à qui une plage a été confiée.
+    /// Où ranger le prochain blob : jamais en arrière d'une plage confiée.
     bump: u64,
-    /// Aucun client vivant n'a reçu de plage.
-    vacant: bool,
     next: u32,
     refusals: u32,
 }
@@ -565,7 +577,6 @@ impl Server {
             outcome: None,
             blobs: [None; MAX_BLOBS],
             bump: 0,
-            vacant: true,
             next: RESOURCE_FIRST,
             refusals: 0,
         }
@@ -629,15 +640,42 @@ impl Server {
     /// dans une session ouverte.
     #[must_use]
     pub fn offered(&self, resource: u32) -> Option<Offer> {
+        self.offering(resource).and_then(|blob| blob.offer)
+    }
+
+    /// Le blob offert de cette ressource.
+    fn offering(&self, resource: u32) -> Option<&Blob> {
         self.blobs
             .iter()
             .flatten()
-            .filter(|blob| self.open && blob.state == State::Live)
-            .filter_map(|blob| blob.offer)
-            .find(|offer| offer.resource == resource)
+            .filter(|blob| self.open && blob.offer.is_some())
+            .find(|blob| blob.is(u64::from(resource)))
     }
 
-    /// Le client offre une image d'un de ses blobs.
+    /// L'image offerte de cette ressource, si le client ne l'a pas reprise :
+    /// la seule qui se montre.
+    #[must_use]
+    pub fn showable(&self, resource: u32) -> Option<Offer> {
+        self.offering(resource)
+            .filter(|blob| blob.handed)
+            .and_then(|blob| blob.offer)
+    }
+
+    /// Le client reprend l'image d'un de ses blobs, pour la réécrire. Rien à
+    /// attendre : la copie d'une image se fait en entier entre deux demandes.
+    fn take(&mut self, resource: u64) -> u64 {
+        let mut blobs = self.blobs.iter_mut().flatten();
+        match blobs.find(|blob| blob.is(resource)) {
+            Some(blob) if blob.offer.is_some() => {
+                blob.handed = false;
+                STATUS_OK
+            }
+            Some(_) => STATUS_BAD_REQUEST,
+            None => STATUS_NONE,
+        }
+    }
+
+    /// Le client offre, ou remet, une image d'un de ses blobs.
     fn offer(&mut self, resource: u64, size: u64, stride: u64) -> u64 {
         let found = self
             .blobs
@@ -651,17 +689,10 @@ impl Server {
             // L'hôte ne sait pas changer l'image que porte un blob.
             Some(offer) if blob.offer.is_none_or(|before| before == offer) => {
                 blob.offer = Some(offer);
+                blob.handed = true;
                 STATUS_OK
             }
             _ => STATUS_BAD_REQUEST,
-        }
-    }
-
-    /// Plus rien n'est tenu : la fenêtre repart du début, si personne n'en
-    /// garde de projection.
-    const fn rewind(&mut self) {
-        if self.vacant {
-            self.bump = 0;
         }
     }
 
@@ -693,6 +724,7 @@ impl Server {
                 given: false,
                 before: self.bump,
                 offer: None,
+                handed: false,
             });
         }
         self.bump = end;
@@ -748,9 +780,13 @@ impl Server {
         // La forme d'abord : une demande qui n'est pas du protocole.
         let sound = match (call.words, call.bytes, call.handles) {
             ([OP_HELLO, 0, 0, 0], 0, 1)
-            | ([OP_BLOB_DESTROY, _, 0, 0] | [OP_BLOB_OFFER, ..] | [OP_RESULT, 0, 0, 0], 0, 0) => {
-                true
-            }
+            | (
+                [OP_BLOB_DESTROY | OP_BLOB_TAKE, _, 0, 0]
+                | [OP_BLOB_OFFER, ..]
+                | [OP_RESULT, 0, 0, 0],
+                0,
+                0,
+            ) => true,
             ([OP_BLOB_CREATE, bytes, _, flags], 0, 0) => {
                 flags == FLAG_MAPPABLE
                     && bytes != 0
@@ -789,7 +825,6 @@ impl Server {
             if self.held() {
                 self.closing = Some(true);
             } else {
-                self.rewind();
                 self.work = Work::Greeting;
             }
             return Action::Hello;
@@ -800,6 +835,7 @@ impl Server {
         match call.words {
             [OP_BLOB_CREATE, bytes, blob, _] => self.create(bytes, blob),
             [OP_BLOB_OFFER, resource, size, stride] => refuse(self.offer(resource, size, stride)),
+            [OP_BLOB_TAKE, resource, ..] => refuse(self.take(resource)),
             [OP_BLOB_DESTROY, resource, ..] => {
                 let found = self
                     .blobs
@@ -835,16 +871,14 @@ impl Server {
         if given {
             blob.state = State::Live;
             blob.given = true;
-            self.vacant = false;
         } else if self.work == Work::Idle && self.closing.is_none() {
             self.leave(slot);
         }
     }
 
-    /// Le client est mort (son témoin de vie le dit) : tout ce que la
-    /// session tient sera rendu à la carte, et la fenêtre resservira.
+    /// Le témoin de vie du client est mort : tout ce que la session tient
+    /// sera rendu à la carte. Ses plages ne resservent pas pour autant.
     pub fn client_gone(&mut self) {
-        self.vacant = true;
         // Oublier la demande suffit, comme dans [`Server::expired`].
         self.request = None;
         self.outcome = None;
@@ -895,7 +929,6 @@ impl Server {
             self.work = Work::Parting;
         } else {
             self.closing = None;
-            self.rewind();
             if hello {
                 self.work = Work::Greeting;
             }

@@ -16,10 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use quartz_essai::campaign;
 use quartz_wire::accel::{
     Action, Answer, CAPSET_VENUS, Duty, FLAG_MAPPABLE, LABEL, Limits, MAX_BLOBS, MAX_CAPSET_BYTES,
-    MAX_SUBMIT_BYTES, OP_BLOB_CREATE, OP_BLOB_DESTROY, OP_BLOB_OFFER, OP_HELLO, OP_RESULT,
-    OP_SUBMIT, Offer, RESOURCE_FIRST, Route, STATUS_BAD_REQUEST, STATUS_BUSY, STATUS_DENIED,
-    STATUS_DEVICE, STATUS_NONE, STATUS_OK, STATUS_PENDING, STATUS_WINDOW, Server, Silence, Step,
-    opening, pump, route, silence, sole_renderer, status,
+    MAX_SUBMIT_BYTES, OP_BLOB_CREATE, OP_BLOB_DESTROY, OP_BLOB_OFFER, OP_BLOB_TAKE, OP_HELLO,
+    OP_RESULT, OP_SUBMIT, Offer, RESOURCE_FIRST, Route, STATUS_BAD_REQUEST, STATUS_BUSY,
+    STATUS_DENIED, STATUS_DEVICE, STATUS_NONE, STATUS_OK, STATUS_PENDING, STATUS_WINDOW, Server,
+    Silence, Step, opening, pump, route, silence, sole_renderer, status,
 };
 use quartz_wire::{Call, Words};
 
@@ -68,8 +68,8 @@ struct Card {
     sizes: BTreeMap<u32, u64>,
     /// Toutes les ressources jamais créées.
     ever: BTreeSet<u32>,
-    /// Fin de la plus haute plage confiée au client vivant : il peut en
-    /// garder la projection, quoi que devienne sa session.
+    /// Fin de la plus haute plage confiée depuis le départ : personne ne
+    /// prouve que la projection en est morte, quoi que dise le témoin.
     high: u64,
     /// Toutes les commandes reçues.
     steps: Vec<Step>,
@@ -185,12 +185,6 @@ impl Card {
     /// Le client a reçu la poignée de cette plage.
     fn given(&mut self, offset: u64, bytes: u64) {
         self.high = self.high.max(offset + bytes);
-    }
-
-    /// Le client est mort : ses projections aussi.
-    fn gone(&mut self, server: &mut Server) {
-        server.client_gone();
-        self.high = 0;
     }
 
     /// Fait tout ce que le serveur a à faire.
@@ -511,7 +505,7 @@ fn a_request_that_is_not_of_the_protocol_is_refused() {
         shaped([OP_SUBMIT, 1, 0, 0], 8, 0),
         shaped([OP_SUBMIT, 0, 0, 1], 8, 0),
         shaped([0, 0, 0, 0], 0, 0),
-        shaped([7, 0, 0, 0], 0, 0),
+        shaped([8, 0, 0, 0], 0, 0),
         // Une offre avec des octets, ou une poignée.
         shaped([OP_BLOB_OFFER, 0x100, pack(8, 8), 32], 4, 0),
         shaped([OP_BLOB_OFFER, 0x100, pack(8, 8), 32], 0, 1),
@@ -624,13 +618,13 @@ fn a_range_is_never_used_again_during_a_session_nor_a_number_ever() {
     card.pump(&mut server);
     assert!(matches!(ask(&mut server, RESULT), Action::Greet(_)));
     assert_eq!(blob(&mut server, &mut card, PAGE), (0x104, 5 * PAGE));
-    // Mort : la fenêtre repart du début, pas les numéros ; même quand le
-    // suivant dit bonjour avant que la carte ait tout repris.
-    card.gone(&mut server);
+    // Témoin de vie mort : c'est une mémoire que le client a choisie, peut-être
+    // payée par un autre. La fenêtre ne repart pas.
+    server.client_gone();
     assert_eq!(ask(&mut server, HELLO), Action::Hello);
     card.pump(&mut server);
     assert!(matches!(ask(&mut server, RESULT), Action::Greet(_)));
-    assert_eq!(blob(&mut server, &mut card, PAGE), (0x105, 0));
+    assert_eq!(blob(&mut server, &mut card, PAGE), (0x105, 6 * PAGE));
     // Une session fermée sur un délai n'est pas une mort.
     server.decide(&call(CLIENT, [OP_SUBMIT, 0, 0, 0], 4));
     let step = server.step().unwrap();
@@ -641,7 +635,7 @@ fn a_range_is_never_used_again_during_a_session_nor_a_number_ever() {
     assert_eq!(ask(&mut server, HELLO), Action::Hello);
     card.pump(&mut server);
     assert!(matches!(ask(&mut server, RESULT), Action::Greet(_)));
-    assert_eq!(blob(&mut server, &mut card, PAGE), (0x106, PAGE));
+    assert_eq!(blob(&mut server, &mut card, PAGE), (0x106, 7 * PAGE));
 }
 
 #[test]
@@ -700,17 +694,17 @@ fn a_session_holds_no_more_than_its_budget_and_ranges_no_more_than_the_window() 
     destroy(&mut server, &mut card, last);
     let one = [OP_BLOB_CREATE, PAGE, 0, FLAG_MAPPABLE];
     assert_eq!(ask(&mut server, one), refused(STATUS_WINDOW));
-    // Redire bonjour n'y change rien ; mourir, si.
+    // Ni redire bonjour, ni un témoin de vie mort n'y changent rien.
     assert_eq!(ask(&mut server, HELLO), Action::Hello);
     card.pump(&mut server);
     ask(&mut server, RESULT);
     assert_eq!(ask(&mut server, one), refused(STATUS_WINDOW));
-    card.gone(&mut server);
+    server.client_gone();
     card.pump(&mut server);
     assert_eq!(ask(&mut server, HELLO), Action::Hello);
     card.pump(&mut server);
     ask(&mut server, RESULT);
-    assert_eq!(blob(&mut server, &mut card, 4 * PAGE).1, 0);
+    assert_eq!(ask(&mut server, one), refused(STATUS_WINDOW));
     // Les bornes ne dépassent pas ce que le serveur sait tenir.
     let wide = Limits {
         blobs: 1000,
@@ -1279,7 +1273,7 @@ fn a_hostile_client_and_a_slow_card_never_break_the_window() {
                     server.decide(&call(CLIENT, words, rng.below(3) as u16));
                 }
                 14 => match rng.below(4) {
-                    0 => card.gone(&mut server),
+                    0 => server.client_gone(),
                     1 => server.expired(),
                     _ => {}
                 },
@@ -1333,7 +1327,7 @@ fn a_hostile_client_and_a_slow_card_never_break_the_window() {
             server.answered(answer);
         }
         card.refuse.clear();
-        card.gone(&mut server);
+        server.client_gone();
         card.pump(&mut server);
         if !server.broken() {
             assert!(
@@ -1409,6 +1403,57 @@ fn a_blob_is_offered_to_the_screen_only_if_the_image_fits_in_it() {
     assert_eq!(
         ask(&mut server, offer(resource, 64, 64, 256)),
         refused(STATUS_OK)
+    );
+}
+
+/// M2 : une image reprise par le moteur ne se montre plus, tant qu'il ne l'a
+/// pas remise ; ce qui est déjà à l'écran (une copie) y reste.
+#[test]
+fn an_image_taken_back_is_not_shown_until_handed_again() {
+    let (mut server, mut card) = greeted();
+    let (resource, _) = blob(&mut server, &mut card, PAGE);
+    let (other, _) = blob(&mut server, &mut card, PAGE);
+    let offer = |resource: u32, side| [OP_BLOB_OFFER, u64::from(resource), pack(side, side), 32];
+    let take = |resource: u32| [OP_BLOB_TAKE, u64::from(resource), 0, 0];
+    // Jamais offerte : rien à reprendre.
+    assert_eq!(
+        ask(&mut server, take(resource)),
+        refused(STATUS_BAD_REQUEST)
+    );
+    assert_eq!(ask(&mut server, take(0x999)), refused(STATUS_NONE));
+    for id in [resource, other] {
+        assert_eq!(ask(&mut server, offer(id, 8)), refused(STATUS_OK));
+    }
+    assert_eq!(server.showable(resource), server.offered(resource));
+    // Reprise, aussitôt et sans la carte ; redite, sans effet.
+    for _ in 0..2 {
+        assert_eq!(ask(&mut server, take(resource)), refused(STATUS_OK));
+        assert_eq!(server.step(), None);
+        assert_eq!(server.showable(resource), None);
+        assert!(server.offered(resource).is_some(), "la copie montrée finit");
+        assert!(server.showable(other).is_some());
+    }
+    // Une remise d'une autre forme est refusée et ne remet rien.
+    assert_eq!(
+        ask(&mut server, offer(resource, 4)),
+        refused(STATUS_BAD_REQUEST)
+    );
+    assert_eq!(server.showable(resource), None);
+    assert_eq!(ask(&mut server, offer(resource, 8)), refused(STATUS_OK));
+    assert!(server.showable(resource).is_some());
+    // La forme de la demande, et la session d'abord.
+    for bad in [
+        [OP_BLOB_TAKE, u64::from(resource), 1, 0],
+        [OP_BLOB_TAKE, u64::from(resource), 0, 1],
+    ] {
+        assert_eq!(ask(&mut server, bad), refused(STATUS_BAD_REQUEST));
+    }
+    assert!(server.showable(resource).is_some());
+    server.client_gone();
+    assert_eq!(server.showable(resource), None);
+    assert_eq!(
+        ask(&mut server, take(resource)),
+        refused(STATUS_BAD_REQUEST)
     );
 }
 

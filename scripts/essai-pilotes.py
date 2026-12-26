@@ -1908,7 +1908,9 @@ def check_gpu_opale_desk(esp: pathlib.Path, work: pathlib.Path) -> int:
     début du nom des PPM). Puis le moteur écrit dans ses deux sorties sans
     que personne présente : l'écran ne change pas. La séance fermée, l'écran
     est à l'image neutre du pilote (tout noir), jusqu'à ce que son détenteur
-    présente la sienne ; de même quand le moteur meurt, son image à l'écran.
+    présente la sienne ; de même quand le détenteur se tait trente secondes,
+    et quand le moteur meurt, son image à l'écran. Une sortie que le moteur a
+    reprise pour la réécrire ne se montre plus.
     La carte n'a refusé aucune commande.
 
     Ce que cela ne prouve pas : rien derrière IOMMU ; une seule taille ;
@@ -1936,17 +1938,26 @@ def check_gpu_opale_desk(esp: pathlib.Path, work: pathlib.Path) -> int:
         opale_compare(variant, work, "sans-presentation", opale_reference(
             variant, "QUARTZ_OPALE_BUREAU", f"-{len(shown) - 1}.ppm"))
         machine.expect(r"^gpu: renderer image ended, neutral image shown$")
+        machine.expect(r"^presente: output taken back is refused$")
         machine.expect(r"^presente: desk closed$")
         opale_compare(variant, work, "neutre", neutral)
         again = machine.expect(r"^presente: own image presented again$")
         opale_compare(variant, work, "apres", before)
+        # Séance muette : fermée par le moteur seul.
+        machine.end += 60
         machine.expect(rf"^presente: desk image {len(shown)} shown from resource ")
+        machine.expect(r"^opaled: session owner silent, session closed$")
+        machine.expect(r"^presente: silent desk closed by its renderer$")
+        opale_compare(variant, work, "neutre-muette", neutral)
+        again = machine.expect(r"^presente: own image presented again$", again.end())
+        opale_compare(variant, work, "apres-muette", before)
+        machine.expect(rf"^presente: desk image {len(shown) + 1} shown from resource ")
         opale_compare(variant, work, "seconde", opale_reference(
             variant, "QUARTZ_OPALE_BUREAU", "-0.ppm"))
         machine.expect(r"^opaled: dies with its image on screen$")
         machine.expect(r"^presente: desk left by its renderer$")
         deadline = time.monotonic() + 20
-        while machine.log().count("gpu: renderer image ended, neutral image shown") < 2:
+        while machine.log().count("gpu: renderer image ended, neutral image shown") < 3:
             if time.monotonic() > deadline:
                 raise SystemExit(f"{variant} : l'image d'un moteur mort est restée")
             time.sleep(0.2)
@@ -1962,8 +1973,8 @@ def check_gpu_opale_desk(esp: pathlib.Path, work: pathlib.Path) -> int:
               f"le processeur, identiques au pixel à leur référence ({held.group(1)} Kio de "
               "carte) : " + " ; ".join(f"ressource {r}, {p} pixels changés, {t} µs"
                                        for r, p, t, _ in shown)
-              + " ; le moteur écrit sans présenter : écran inchangé ; séance fermée, puis moteur "
-              "mort : écran neutre, puis l'image 2D que son détenteur présente")
+              + " ; le moteur écrit sans présenter : écran inchangé ; sortie reprise refusée ; séance "
+              "fermée, puis muette, puis moteur mort : écran neutre, puis l'image 2D que son détenteur présente")
         return 0
     finally:
         machine.close()

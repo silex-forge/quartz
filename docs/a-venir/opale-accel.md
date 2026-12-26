@@ -263,15 +263,17 @@ Basalte (OB-6) et contenue en attendant.
 - **Témoin de vie (M4)** : `OP_HELLO` exige une poignée, une mémoire que
   le client paie. Le pilote la regarde une fois par seconde
   (`quartz_rt::block::peer_gone`, rendu public) : `PeerClosed`, et tout
-  est rendu à la carte (`Server::client_gone`). Limite dite : un client
-  qui joint une mémoire qu'il ne paie pas n'est pas vu mort ; il ne nuit
-  qu'à lui-même (il est le seul client), et son prochain bonjour rend
-  tout.
-- **Fenêtre (M3)** : une plage n'est **jamais reprise pendant une
-  session** (rangement à la suite), les numéros de ressource ne sont
-  jamais repris. La projection gardée d'un blob détruit ne donne donc sur
-  aucun autre blob. Conséquence : une session ne range, en tout, que la
-  taille de la fenêtre (256 Mio sous QEMU) ; un bonjour repart du début.
+  est rendu à la carte (`Server::client_gone`). Limite dite : le noyau ne
+  dit pas qui paie une mémoire. Un client qui joint celle d'un autre n'est
+  pas vu mort, ou est cru mort trop tôt : sa session se ferme, ce qui ne nuit
+  qu'à lui, et rien d'autre n'en est conclu (voir la fenêtre).
+- **Fenêtre (M3)** : une plage confiée n'est **jamais reprise tant que vit
+  le pilote** (rangement à la suite), ni par un nouveau bonjour, ni après la
+  mort du témoin de vie ; les numéros de ressource ne sont jamais repris. La
+  projection gardée d'un blob détruit ne donne donc sur aucun autre blob.
+  Conséquence : toutes les sessions ensemble ne rangent que la taille de la
+  fenêtre (256 Mio sous QEMU) ; ensuite, `STATUS_WINDOW` jusqu'à la relance
+  du pilote.
   Une poignée dont la réponse n'a pas pu partir rend son blob à la carte
   (m2, `Server::granted(slot, false)`).
 
@@ -366,8 +368,8 @@ Basalte (OB-6) et contenue en attendant.
   dérivée vit tant qu'une poignée ou une projection la tient ; rien ne
   retire une projection à un autre processus). Ce qui le contient : un
   seul client, nommé par le manifeste ; aucune plage confiée ne ressert
-  tant que ce client vit, d'une session à l'autre comprise (« Corrections
-  de la relecture de l'image », M1). Ce qui reste ouvert : après la **mort du
+  tant que vit le pilote, quoi que dise le témoin de vie (« Corrections de
+  la seconde relecture »). Ce qui reste ouvert : après la **mort du
   pilote**, le pilote relancé ne sait rien des anciennes poignées ; le
   même moteur de rendu garde des projections sur la fenêtre. Tant qu'un
   seul moteur de rendu existe, il ne lit que sa propre mémoire de l'hôte.
@@ -430,10 +432,18 @@ Sans qu'un pixel passe par le processeur, et sans donner l'écran au moteur.
   quitte l'écran dans le même tour, avant que son blob soit rendu. L'écran
   passe à une **image neutre**, noire, que le pilote paie et que personne
   n'écrit. Fermeture de séance, mort du moteur et bascule refusée passent
-  par là. Le détenteur de l'écran présente ensuite la sienne.
-- **Remise et restitution** : le blob est à l'écran depuis l'envoi
-  d'`OP_SHOW_BLOB` jusqu'à sa réponse ; un moteur honnête ne l'écrit pas
-  entre les deux (`opaled` le tient depuis Opale 0.12.1).
+  par là. Refusée par l'hôte, elle est redemandée à la présentation
+  suivante ; à moitié faite, elle est défaite avant. Le détenteur de l'écran présente ensuite la sienne.
+- **Remise et restitution** : offrir remet l'image. Pour la réécrire, le
+  moteur la **reprend** (`accel::OP_BLOB_TAKE`) : le pilote répond une fois sa
+  dernière copie finie, barrière reçue, et refuse de la montrer
+  (`STATUS_NO_BLOB`) jusqu'à ce qu'elle soit offerte de nouveau. L'écran garde
+  la copie déjà faite. `opaled` le suit depuis Opale 0.12.2.
+  **Ce que cela ne tient pas** : le pilote refuse de montrer, il n'empêche
+  pas d'écrire. Un moteur qui écrit une image remise pendant la copie, par sa
+  projection ou par Vulkan, met à l'écran un mélange de ses propres images.
+  L'empêcher demande que le noyau retire une projection (OB-6), et que l'hôte
+  retire une mémoire à un contexte Venus, ce que virtio-gpu ne sait pas faire.
 - **Hôte sans virgl2** : `gpu: no copy context, images of the renderer not
   shown`, le détenteur reçoit un refus et garde le chemin 2D. Jamais joué.
 - Quatre blobs offerts au plus dans le contexte de copie à la fois.
@@ -575,18 +585,17 @@ Relecture indépendante, deux constats graves, sept moyens, trois mineurs.
   confirmée. Issue de bascule inconnue : image neutre ; neutre refusée : le
   pilote finit, et sa relance reprend l'écran.
 - **Contexte de copie** : une soumission refusée condamne le contexte chez
-  l'hôte ; il est détruit et refait. Sa destruction refusée : plus d'image du
-  moteur jusqu'à la relance.
+  l'hôte ; il est détruit et refait. Sa destruction refusée : aucune image du
+  moteur tant qu'elle ne l'est pas ; elle est redemandée à chaque
+  présentation, et les images reviennent une fois faite.
 - **M1 — quarantaine de la fenêtre** (`accel::Server`) : une plage confiée ne
-  ressert pas tant que le client vit, « bonjour » compris ; sa mort, dite par
-  le témoin de vie, rend tout. Conséquence : un moteur qui rouvre beaucoup de
-  séances épuise la fenêtre (`STATUS_WINDOW`) et doit être relancé. La
-  révocation (OB-6) lèvera cette limite.
+  ressert pas, « bonjour » compris. La mort du client la libérait : retiré à
+  la relecture suivante.
 - **L'image avant le blob** (`accel::pump`) : dans un même tour, l'image
   quitte l'écran avant que son blob soit rendu à la carte.
 - **M2 — écriture pendant la copie** : un moteur hostile n'y gagne rien (il
-  mêle deux de ses images, qu'il peut dessiner mêlées) ; un moteur honnête
-  suit « Remise et restitution ».
+  mêle deux de ses images, qu'il peut dessiner mêlées). La cohérence, elle,
+  demandait un protocole : « Remise et restitution ».
 - **Sonnette** (`doorbell::relieve`) : le pilote regarde s'il peut réarmer les
   interruptions avant de dormir. Câblage dans `quartz-gpud` relu, non joué.
 - **m1** : zones toutes vides, `Presented { 0, 0 }` sans rien envoyer.
@@ -594,3 +603,23 @@ Relecture indépendante, deux constats graves, sept moyens, trois mineurs.
 
 Non prouvé : le refus d'une copie ou d'une bascule par une vraie carte (joué
 sur carte d'essai seulement, `tests/stage.rs`).
+
+## Corrections de la seconde relecture (`83efc2a`)
+
+- **Remise et restitution** : `OP_BLOB_TAKE`, plus haut, et sa limite.
+- **Quarantaine sans condition** : une mémoire payée par un tiers pouvait
+  servir de témoin de vie ; sa mort passait pour celle du moteur, qui gardait
+  ses projections sur des plages redonnées. Basalte (0.33.0) ne dit ni qui paie
+  une mémoire reçue, ni quel processus appelle : la mort du moteur ne se
+  vérifie pas. Elle ne libère donc plus rien. **Coût** : relancer le moteur ne
+  rend plus la fenêtre ; épuisée, l'écran reste au chemin 2D jusqu'à la
+  relance du pilote. La révocation des projections (OB-6) lèvera la limite.
+- **Bonjour après un changement de définition** : l'échange avec le
+  gestionnaire remettait à zéro le nombre de poignées acceptées, et le bonjour
+  suivant était refusé. `accept(1)` est dit juste avant la réception. Essai :
+  `gpu-venus` avec un tel échange simulé à chaque tour, rouge avant, vert
+  après (essai fait à la main, non gardé).
+- **Image neutre et contexte de copie refusés** : plus rien de définitif.
+  L'image neutre est redemandée à chaque présentation, et ce qui en reste
+  défait d'abord ; le contexte, après un changement de définition. Pages
+  impossibles à reprendre au changement de définition : le pilote finit.

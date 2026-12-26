@@ -101,7 +101,8 @@ enum Origin {
 enum Copier {
     /// Pas encore demandé, ou détruit.
     Closed,
-    /// L'hôte n'en veut pas, et rien ne reste chez lui : plus demandé.
+    /// L'hôte n'en veut pas, et rien ne reste chez lui : plus demandé avant
+    /// un changement de définition.
     Refused,
     /// Sa destruction a été refusée : son numéro ne se reprend pas.
     Lost,
@@ -113,8 +114,14 @@ enum Copier {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Neutral {
     Absent,
-    /// L'hôte n'en veut pas : aucune image d'un moteur n'est montrée.
+    /// L'hôte vient de la refuser, et rien n'en reste chez lui : redemandée
+    /// à la prochaine image d'un moteur, qui ne se montre pas sans elle.
     Refused,
+    /// À moitié faite, et l'hôte refuse de la défaire : son numéro ne se
+    /// reprend pas avant. `attached` : il en tient encore les pages.
+    Lost {
+        attached: bool,
+    },
     Ready(Scanout),
 }
 
@@ -157,11 +164,12 @@ impl Stage {
         self.image.as_ref().map(|(flip, _)| flip)
     }
 
-    /// L'hôte a refusé le contexte de copie ou l'image neutre : les images
-    /// d'un moteur de rendu ne sont pas montrées.
+    /// L'hôte a refusé le contexte de copie ou l'image neutre : l'image d'un
+    /// moteur de rendu n'a pas été montrée.
     #[must_use]
-    pub fn refused(&self) -> bool {
-        self.copier == Copier::Refused || self.neutral == Neutral::Refused
+    pub const fn refused(&self) -> bool {
+        matches!(self.copier, Copier::Refused)
+            || matches!(self.neutral, Neutral::Refused | Neutral::Lost { .. })
     }
 
     /// Toute l'image du client est à présenter.
@@ -185,13 +193,35 @@ impl Stage {
         })
     }
 
+    /// Défait ce que l'hôte a de l'image neutre ; faux s'il refuse.
+    fn undo_neutral(&mut self, attached: bool, card: &mut impl Lots) -> Result<bool, Broken> {
+        let id = self.names.neutral;
+        self.neutral = Neutral::Lost { attached };
+        if attached {
+            if !card.run(&[Command::Detach { id }], &[])? {
+                return Ok(false);
+            }
+            self.neutral = Neutral::Lost { attached: false };
+        }
+        let done = card.run(&[Command::Unref { id }], &[])?;
+        if done {
+            self.neutral = Neutral::Refused;
+        }
+        Ok(done)
+    }
+
     /// Fait au besoin l'image neutre, sans la montrer ; faux si l'hôte la
-    /// refuse : ce qui en est créé est défait.
+    /// refuse : ce qui en est créé est défait. Chaque étape a sa réponse : on
+    /// sait ce qu'il y a à défaire.
     fn ready_neutral(&mut self, card: &mut impl Lots) -> Result<bool, Broken> {
         match self.neutral {
             Neutral::Ready(_) => return Ok(true),
-            Neutral::Refused => return Ok(false),
-            Neutral::Absent => {}
+            Neutral::Lost { attached } => {
+                if !self.undo_neutral(attached, card)? {
+                    return Ok(false);
+                }
+            }
+            Neutral::Absent | Neutral::Refused => {}
         }
         self.neutral = Neutral::Refused;
         let mode = self.flip().map(|flip| flip.shown().mode());
@@ -202,25 +232,26 @@ impl Stage {
             return Ok(false);
         };
         let id = image.id();
-        let made = card.run(
-            &[
-                image.create(),
-                Command::Attach { id, entries },
-                Command::Transfer {
-                    id,
-                    rect: image.full(),
-                    offset: 0,
-                },
-            ],
-            &[],
-        )?;
-        if made {
-            self.neutral = Neutral::Ready(image);
-        } else {
-            // Refusés s'il n'y a rien à défaire.
-            card.run(&[Command::Detach { id }, Command::Unref { id }], &[])?;
+        if !card.run(&[image.create()], &[])? {
+            return Ok(false);
         }
-        Ok(made)
+        let mut attached = false;
+        for command in [
+            Command::Attach { id, entries },
+            Command::Transfer {
+                id,
+                rect: image.full(),
+                offset: 0,
+            },
+        ] {
+            if !card.run(&[command], &[])? {
+                self.undo_neutral(attached, card)?;
+                return Ok(false);
+            }
+            attached = true;
+        }
+        self.neutral = Neutral::Ready(image);
+        Ok(true)
     }
 
     /// Montre l'image neutre ; refusée, la carte est en faute.
@@ -369,12 +400,23 @@ impl Stage {
         {
             return Err(Broken);
         }
-        if let Neutral::Ready(image) = self.neutral {
-            let id = image.id();
-            if !card.run(&[Command::Detach { id }, Command::Unref { id }], &[])? {
-                return Err(Broken);
-            }
-            self.neutral = Neutral::Absent;
+        let left = match self.neutral {
+            Neutral::Ready(_) => Some(true),
+            Neutral::Lost { attached } => Some(attached),
+            Neutral::Absent | Neutral::Refused => None,
+        };
+        if let Some(attached) = left {
+            self.undo_neutral(attached, card)?;
+        }
+        match self.neutral {
+            // Ses pages sont encore chez l'hôte.
+            Neutral::Lost { attached: true } => return Err(Broken),
+            // Seul son numéro y reste : défait avant la prochaine.
+            Neutral::Lost { attached: false } => {}
+            _ => self.neutral = Neutral::Absent,
+        }
+        if self.copier == Copier::Refused {
+            self.copier = Copier::Closed;
         }
         self.origin = Origin::Client;
         Ok(())

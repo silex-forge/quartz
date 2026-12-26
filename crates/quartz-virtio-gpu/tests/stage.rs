@@ -399,10 +399,92 @@ fn no_renderer_image_without_a_neutral_one() {
         assert!(!show(&mut stage, &mut host, A, &ALL));
         assert_eq!(host.screen(), only(1));
         assert!(!host.resources.contains_key(&NEUTRAL), "reste à la carte");
-        assert!(!show(&mut stage, &mut host, A, &ALL));
-        assert_eq!(host.screen(), only(1));
+        assert!(!host.pages.contains(&NEUTRAL), "pages encore à la carte");
+        assert!(stage.refused());
         assert!(stage.present(&mut host).unwrap().is_some());
+        // Un refus passager n'interdit rien ensuite.
+        assert!(show(&mut stage, &mut host, A, &ALL));
+        assert_eq!(host.screen(), only(10));
+        assert!(!stage.refused());
     }
+}
+
+const fn is_neutral_unref(command: &Command) -> bool {
+    matches!(command, Command::Unref { id: NEUTRAL })
+}
+
+const fn is_neutral_detach(command: &Command) -> bool {
+    matches!(command, Command::Detach { id: NEUTRAL })
+}
+
+/// Une image neutre à moitié faite, que l'hôte refuse de défaire : rien
+/// d'autre n'est tenté avant qu'elle le soit.
+#[test]
+fn a_neutral_image_that_is_not_undone_is_undone_first() {
+    for undoing in [is_neutral_detach as Refusal, is_neutral_unref] {
+        let (mut stage, mut host) = started();
+        host.refuse
+            .push(|command| matches!(command, Command::Transfer { id: NEUTRAL, .. }));
+        host.refuse.push(undoing);
+        assert!(!show(&mut stage, &mut host, A, &ALL));
+        assert!(host.resources.contains_key(&NEUTRAL));
+        // Toujours refusé : une commande, pas de création du même numéro.
+        host.refuse.push(undoing);
+        let commands = host.commands;
+        assert!(!show(&mut stage, &mut host, A, &ALL));
+        assert_eq!(host.commands, commands + 1);
+        assert_eq!(host.screen(), only(1));
+        assert!(show(&mut stage, &mut host, A, &ALL));
+        assert_eq!(host.screen(), only(10));
+    }
+}
+
+/// Au changement de définition : pages encore chez l'hôte, carte en faute ;
+/// numéro seul, retenté plus tard.
+#[test]
+fn closing_undoes_what_is_left_of_the_neutral_image() {
+    let left = |undoing: Refusal| {
+        let (mut stage, mut host) = started();
+        host.refuse
+            .push(|command| matches!(command, Command::Transfer { id: NEUTRAL, .. }));
+        host.refuse.push(undoing);
+        assert!(!show(&mut stage, &mut host, A, &ALL));
+        (stage, host)
+    };
+    let (mut stage, mut host) = left(is_neutral_detach);
+    host.refuse.push(is_neutral_detach);
+    assert_eq!(stage.close(&mut host), Err(Broken));
+    let (mut stage, mut host) = left(is_neutral_detach);
+    stage.close(&mut host).unwrap();
+    assert!(host.resources.is_empty() && host.pages.is_empty());
+    let (mut stage, mut host) = left(is_neutral_unref);
+    host.refuse.push(is_neutral_unref);
+    stage.close(&mut host).unwrap();
+    let flip = Flip::new(FRONT, BACK, Mode::new(WIDTH, HEIGHT).unwrap()).unwrap();
+    assert_eq!(host.run(&flip.setup(SCANOUT, 1), &[]), Ok(true));
+    assert!(stage.install(flip));
+    assert!(show(&mut stage, &mut host, A, &ALL));
+    assert_eq!(host.screen(), only(10));
+}
+
+/// Un contexte de copie refusé est redemandé après un changement de
+/// définition.
+#[test]
+fn a_refused_copy_context_is_asked_again_after_a_new_mode() {
+    let (mut stage, mut host) = started();
+    host.refuse.push(|command| {
+        matches!(
+            command,
+            Command::Accel(accel::Command::ContextCreate { .. })
+        )
+    });
+    assert!(!show(&mut stage, &mut host, A, &ALL));
+    assert!(!show(&mut stage, &mut host, A, &ALL));
+    stage.close(&mut host).unwrap();
+    let flip = Flip::new(FRONT, BACK, Mode::new(WIDTH, HEIGHT).unwrap()).unwrap();
+    assert_eq!(host.run(&flip.setup(SCANOUT, 1), &[]), Ok(true));
+    assert!(stage.install(flip));
+    assert!(show(&mut stage, &mut host, A, &ALL));
 }
 
 /// M3 : une admission refusée n'est pas retenue comme faite, et ne prend

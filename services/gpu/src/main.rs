@@ -1519,7 +1519,7 @@ fn serve(
     driver: &mut Driver,
     buffer: &mut Buffer,
     call: &Call,
-    offered: impl Fn(u32) -> Option<Offer>,
+    showable: impl Fn(u32) -> Option<Offer>,
 ) -> Result<Words, Fault> {
     let refused = |fault| match fault {
         Fault::Refused => Ok(gpu::status(gpu::STATUS_DEVICE)),
@@ -1552,7 +1552,7 @@ fn serve(
         }
         Action::ShowBlob { resource, rects } => {
             let fits = |offer: &Offer| Some((offer.width, offer.height)) == driver.mode();
-            match offered(resource).filter(fits) {
+            match showable(resource).filter(fits) {
                 Some(offer) => match driver.show_blob(offer, &rects) {
                     Ok((count, pixels)) => Ok(Server::presented(count, pixels)),
                     Err(fault) => refused(fault),
@@ -1637,8 +1637,9 @@ impl wire_accel::Duty for Turn<'_> {
 /// rendu, ce qui a été dit au journal.
 struct Accel {
     server: wire_accel::Server,
-    /// La mémoire que le moteur de rendu paie : elle rend `PeerClosed`
-    /// quand il est mort.
+    /// La mémoire que le moteur de rendu dit payer : elle rend `PeerClosed`
+    /// quand son payeur est mort. Le noyau ne dit pas qui paie : cela suffit
+    /// à fermer une session, pas à réemployer ses plages.
     lifeline: Option<u64>,
     next_sweep: u64,
     /// La carte offre-t-elle l'accélération ?
@@ -1650,14 +1651,6 @@ struct Accel {
 }
 
 impl Accel {
-    /// Un « bonjour » va remplacer le témoin de vie : l'ancien est regardé
-    /// d'abord. Un moteur relancé avant le regard suivant n'est pas celui
-    /// qui est mort, et la fenêtre de celui-là resservira.
-    fn sweep_now(&mut self, now: u64) {
-        self.next_sweep = 0;
-        self.sweep(now);
-    }
-
     /// Regarde, une fois par [`SWEEP_NS`], si le moteur de rendu vit
     /// encore ; mort, tout ce que sa session tient sera rendu à la carte.
     fn sweep(&mut self, now: u64) {
@@ -1806,9 +1799,6 @@ impl Accel {
         if handle.is_some_and(lifeless) {
             answer(wire_accel::status(wire_accel::STATUS_BAD_REQUEST));
             return Ok(());
-        }
-        if call.words[0] == wire_accel::OP_HELLO {
-            self.sweep_now(clock_now(0).unwrap_or(0));
         }
         let pending = wire_accel::status(wire_accel::STATUS_PENDING);
         let device = wire_accel::status(wire_accel::STATUS_DEVICE);
@@ -2092,9 +2082,6 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     };
 
     loop {
-        // Une poignée au plus : le témoin de vie d'un « bonjour ». Toute
-        // autre est refermée sitôt reçue.
-        buffer.accept(1);
         let now = clock_now(0).unwrap_or(0);
         accel.sweep(now);
         if let Some(driver) = driver.as_mut()
@@ -2129,6 +2116,10 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             }
             deadline.min(next_report)
         };
+        // Une poignée au plus : le témoin de vie d'un « bonjour ». Toute
+        // autre est refermée sitôt reçue. Dit ici, au dernier moment : un
+        // échange avec un autre service, plus haut, n'en accepte aucune.
+        buffer.accept(1);
         let message = match receive(endpoint, deadline) {
             Ok(message) if message.info & INFO_NOTIFICATION != 0 => {
                 // Le second fil : une interruption hors d'un lot, peut-être
@@ -2180,7 +2171,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         death.check(&call);
         let words = match driver.as_mut() {
             Some(driver) => match serve(&mut server, driver, &mut buffer, &call, |resource| {
-                accel.server.offered(resource)
+                accel.server.showable(resource)
             }) {
                 Ok(words) => words,
                 Err(_) => {
