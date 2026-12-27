@@ -168,6 +168,28 @@ fn a_controller_that_is_not_one_is_refused() {
     assert_eq!(Controller::start(&mut sim).unwrap_err(), Error::Fatal);
 }
 
+/// Un pilote ne rend ses pages que d'un contrôleur qui dit s'être arrêté.
+#[test]
+fn a_controller_is_stopped_only_when_it_says_so() {
+    let mut sim = Sim::new(512, 8);
+    sim.faults.silent_at = Some(0);
+    // La première commande reste sans réponse : le contrôleur tourne.
+    assert!(Controller::start(&mut sim).is_err());
+    assert!(sim.running());
+    assert!(Controller::stop(&mut sim));
+    assert!(!sim.running());
+
+    let mut sim = Sim::new(512, 8);
+    let _ = started(&mut sim);
+    sim.faults.never_stops = true;
+    assert!(!Controller::stop(&mut sim));
+
+    let mut sim = Sim::new(512, 8);
+    let _ = started(&mut sim);
+    sim.faults.absent = true;
+    assert!(!Controller::stop(&mut sim));
+}
+
 #[test]
 fn a_disk_the_driver_does_not_serve_is_refused() {
     // Des métadonnées par bloc.

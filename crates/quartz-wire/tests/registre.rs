@@ -1660,3 +1660,48 @@ fn a_dead_link_is_told_apart_from_a_refusal_when_taking() {
         );
     }
 }
+
+/// Une réclamation dont la mise en service échoue ne garde rien de
+/// l'arène ; une part déjà confiée, elle, reste à sa fonction : l'ancienne
+/// carte pourrait encore y écrire.
+#[test]
+fn a_failed_claim_gives_its_fresh_pages_back() {
+    let mut registry = Registry::new(8);
+    assert!(registry.push(function(0x0018, XHCI)));
+    assert!(registry.push(function(0x0020, NVME)));
+    let claim = |registry: &mut Registry, class: u32, pages: u64| {
+        registry.decide(&call(
+            u64::from(class),
+            [OP_CLAIM, u64::from(class), 0, pages],
+        ))
+    };
+    assert!(matches!(
+        claim(&mut registry, XHCI, 8),
+        Action::Claim { slot: 0, .. }
+    ));
+    registry.failed(0);
+    // Toute l'arène est de nouveau libre, à une autre taille aussi.
+    assert!(matches!(
+        claim(&mut registry, NVME, 6),
+        Action::Claim { slot: 1, .. }
+    ));
+    registry.claimed(1, Interrupt::Polled, 4096);
+    assert!(matches!(
+        claim(&mut registry, XHCI, 2),
+        Action::Claim { slot: 0, .. }
+    ));
+    registry.failed(0);
+    // Confiée une fois : une nouvelle mise en service qui échoue ne la
+    // rend pas.
+    assert!(matches!(
+        claim(&mut registry, NVME, 6),
+        Action::Claim { slot: 1, .. }
+    ));
+    registry.failed(1);
+    assert_eq!(claim(&mut registry, XHCI, 3), refused(STATUS_BUSY));
+    assert_eq!(claim(&mut registry, NVME, 5), refused(STATUS_BUSY));
+    assert!(matches!(
+        claim(&mut registry, NVME, 6),
+        Action::Claim { slot: 1, .. }
+    ));
+}

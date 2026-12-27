@@ -1,11 +1,15 @@
 //! Les attentes des pilotes : actives pour les microsecondes, en dormant
 //! au-delà, jamais plus de 2 ms d'attente active d'un coup (relecture de
 //! la 0.37.0, M1 : `spin_delay` refuse au-delà, sans attendre).
-#![allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing
+)]
 
 use quartz_wire::delay::{
     Cadence, Clock, Error, Idle, PAUSE_MAX_NS, REST_NS, REST_YIELDS, Rested, SLEEP_FROM_NS,
-    SPIN_MAX_NS, pause, rest,
+    SPIN_MAX_NS, STALLED_WAKES, pause, rest,
 };
 
 /// L'horloge de Basalte, réduite à ce qui compte : `spin_delay` refuse
@@ -266,4 +270,68 @@ fn a_cadence_never_overflows_nor_goes_past_its_slowest() {
     // Bornes à l'envers : la plus lente gagne.
     let mut cadence = Cadence::new(5, 3);
     assert_eq!([cadence.next(true), cadence.next(false)], [3, 3]);
+}
+
+/// Une horloge qui répond sans avancer, ou qui recule ; ses sommeils
+/// rendent la main aussitôt.
+struct Stopped {
+    /// Les heures rendues, la dernière sans fin.
+    hours: Vec<u64>,
+    sleeps: u32,
+}
+
+impl Clock for Stopped {
+    type Error = &'static str;
+    fn now(&mut self) -> Result<u64, Self::Error> {
+        Ok(if self.hours.len() > 1 {
+            self.hours.remove(0)
+        } else {
+            self.hours[0]
+        })
+    }
+    fn spin(&mut self, _: u64) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn sleep_until(&mut self, _: u64) -> Result<(), Self::Error> {
+        self.sleeps += 1;
+        assert!(self.sleeps < 10_000, "l'attente ne finit pas");
+        Ok(())
+    }
+}
+
+#[test]
+fn a_clock_that_answers_but_does_not_advance_ends_the_pause() {
+    let end = 1_000 + 25_000_000;
+    for hours in [
+        vec![1_000],
+        vec![5_000, 4_000, 3_000],
+        vec![1_000, 9_000, 2_000],
+    ] {
+        let mut clock = Stopped { hours, sleeps: 0 };
+        assert_eq!(pause(&mut clock, 25_000_000), Err(Error::Frozen));
+        // Un réveil de plus : celui de la seule avancée.
+        assert!(clock.sleeps <= STALLED_WAKES + 1, "{}", clock.sleeps);
+    }
+    // Lente mais vivante : attendue jusqu'au bout, autant de réveils qu'il
+    // en faut.
+    let hours: Vec<u64> = (0..=1_000).map(|step| 1_000 + step * 25_000).collect();
+    assert_eq!(hours.last(), Some(&end));
+    let mut clock = Stopped { hours, sleeps: 0 };
+    assert!(pause(&mut clock, 25_000_000).is_ok());
+    assert!(clock.sleeps > STALLED_WAKES);
+    // Un réveil sur deux sans avancée : lente, pas arrêtée.
+    let hours = (0..=2_001).map(|step| 1_000 + step / 2 * 25_000).collect();
+    let mut clock = Stopped { hours, sleeps: 0 };
+    assert!(pause(&mut clock, 25_000_000).is_ok());
+}
+
+/// Une échéance saturée voudrait dire « aucune échéance » au noyau.
+#[test]
+fn a_deadline_past_the_end_of_time_is_refused() {
+    let mut clock = Stopped {
+        hours: vec![u64::MAX - 1_000],
+        sleeps: 0,
+    };
+    assert_eq!(pause(&mut clock, 25_000_000), Err(Error::TooLong));
+    assert_eq!(clock.sleeps, 0);
 }

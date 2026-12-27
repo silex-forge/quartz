@@ -418,8 +418,7 @@ struct Window {
 
 impl Window {
     fn release(self) {
-        self.region.unmap();
-        let _ = handle_close(self.handle);
+        self.region.release(self.handle);
     }
 
     /// Projette la mémoire `handle` ; `None` (poignée fermée) si ce n'est

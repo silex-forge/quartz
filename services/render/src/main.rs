@@ -79,6 +79,13 @@ const PAGE: u64 = 4096;
 /// Attente d'une issue, au plus : dix secondes.
 const RESULT_NS: u64 = 10_000_000_000;
 
+/// Retire une projection ; un refus du noyau est un échec du service.
+fn unmapped(region: Region) {
+    if region.unmap().is_err() {
+        fail(b"mapping not removed");
+    }
+}
+
 fn fail(why: &'static [u8]) -> ! {
     // D'un seul coup : ce service n'a pas de journal à lui, et la ligne d'un
     // autre se glissait entre deux morceaux.
@@ -160,6 +167,7 @@ fn hello(buffer: &mut Buffer, lifeline: u64, retry: impl Fn(u64) -> bool) -> Ans
 /// c'est ainsi qu'une projection reprise se constate sans en mourir.
 #[allow(unsafe_code)]
 mod probe {
+    use super::unmapped;
     use basalte_sys::{
         ACCESS_READ, ACCESS_WRITE, INIT_SELF, THREAD_SPEC_VERSION, ThreadSpec, handle_close,
         memory_create, notification_create, thread_create, thread_entry, thread_exit,
@@ -260,7 +268,7 @@ mod probe {
             // Fini, ses piles ne servent plus.
             wait(ended, u64::MAX)?;
             for region in stacks {
-                region.unmap();
+                unmapped(region);
             }
             for handle in [thread, ended, stack, fault] {
                 let _ = handle_close(handle);
@@ -283,7 +291,7 @@ mod probe {
             ACCESS_READ, ACCESS_WRITE, AtomicU32, AtomicU64, INIT_SELF, Ordering, PAGE, PAGE_FAULT,
             PAGES, Region, THREAD_SPEC_VERSION, ThreadSpec, handle_close, memory_create,
             notification_create, store, thread_create, thread_entry, thread_exit,
-            thread_set_fault_handler, wait,
+            thread_set_fault_handler, unmapped, wait,
         };
 
         const STACK_VA: u64 = 381 << 30;
@@ -372,7 +380,7 @@ mod probe {
                     return false;
                 }
                 for region in self.stacks {
-                    region.unmap();
+                    unmapped(region);
                 }
                 for handle in self.handles.into_iter().chain([self.ended]) {
                     let _ = handle_close(handle);
@@ -448,7 +456,7 @@ fn shareable(buffer: &mut Buffer) {
     if tell(buffer, LOOK, None) != [STATUS_OK, 1, u64::from(MARK), 0] {
         fail(b"blob lost by its receiver before its end");
     }
-    region.unmap();
+    unmapped(region);
     if destroy(buffer, resource) != [STATUS_OK, 0, 0, 0] {
         fail(b"shareable blob destroy");
     }
@@ -462,7 +470,7 @@ fn shareable(buffer: &mut Buffer) {
     if tell(buffer, LOOK, None) != [STATUS_OK, 0, 0, 0] || next.region.read32(0) != 0x0D0D_0005 {
         fail(b"a receiver sees the next blob");
     }
-    next.region.unmap();
+    unmapped(next.region);
     if destroy(buffer, next.resource) != [STATUS_OK, 0, 0, 0] {
         fail(b"next blob destroy");
     }
@@ -733,9 +741,9 @@ fn session(buffer: &mut Buffer, lifeline: u64) -> Option<(u64, u64)> {
         fail(b"submission");
     }
     say(b"render: submission relayed, taken by the card\n");
-    ring.region.unmap();
-    other.region.unmap();
-    next.region.unmap();
+    unmapped(ring.region);
+    unmapped(other.region);
+    unmapped(next.region);
     for handle in [ring.handle, other.handle, next.handle] {
         let _ = handle_close(handle);
     }
@@ -913,8 +921,8 @@ fn raced(buffer: &mut Buffer, pages: u64) {
         if destroy(buffer, resource) != [STATUS_OK, 0, 0, 0] {
             fail(b"blob destroy");
         }
-        before.unmap();
-        after.unmap();
+        unmapped(before);
+        unmapped(after);
     }
     if racing == 0 {
         fail(b"the thread never wrote after a request");
@@ -1028,7 +1036,7 @@ fn sessions(buffer: &mut Buffer, lifeline: u64, opened: (u64, u64)) {
         for ((va, region), pages) in kept.replace(given).into_iter().flatten().zip(sizes) {
             taken_back(va);
             taken_back(va.saturating_add(pages.saturating_sub(1).saturating_mul(PAGE)));
-            region.unmap();
+            unmapped(region);
         }
         for (rank, ((_, region), pages)) in (0..).zip(kept.iter().flatten().zip(sizes)) {
             for page in 0..pages {

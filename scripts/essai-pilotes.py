@@ -1136,6 +1136,26 @@ def check_network_death(esp: pathlib.Path, work: pathlib.Path) -> int:
         machine.close()
 
 
+def check_network_refused(esp: pathlib.Path, work: pathlib.Path) -> int:
+    """`reseau-refus` (`quartz-netd/essai-refus`) : la mise en service de la
+    carte virtio-net échoue une fois ses files et sa mémoire DMA en place.
+    Le pilote la remet à zéro, elle le confirme, et tout est rendu ; il
+    reste en vie, sans carte. Sous IOMMU, le domaine de la carte est rendu
+    aussi : la mémoire n'est pas restée projetée ou tenue."""
+    machine = Machine(esp, work, netdevs=("user,id=net1,restrict=on",),
+                      devices=("virtio-net-pci,disable-legacy=on,netdev=net1,romfile=,"
+                               "mac=52:54:00:12:34:56",))
+    try:
+        machine.refused = ["net: FAILED", "panic", "mapping not removed", "memory kept"]
+        refused = machine.expect(
+            r"^net: card at [0-9a-f]{2}:[0-9a-f]{2}\.\d refused \(does not start\)$")
+        machine.expect(r"^net: refused card reset, its memory returned$", refused.end())
+        print("reseau-refus : carte refusée en marche, remise à zéro confirmée, mémoire rendue")
+        return 0
+    finally:
+        machine.close()
+
+
 def config_writes(trace: str, card: str, start: str) -> tuple[int, int]:
     """Écritures dans l'espace de configuration de la fonction `card`
     (`00:01.0`), avant et après que le port série a émis `start`. La trace
@@ -1168,7 +1188,11 @@ def check_intel_display(esp: pathlib.Path, work: pathlib.Path, name: str) -> int
     `igd-adoption` (de plus, `quartz-devmgr/essai-adoption` et
     `quartz-igdd/essai-ecriture`) : le gestionnaire l'adopte ; le noyau
     refuse au service une projection en écriture, et l'examen s'arrête à la
-    version de l'affichage.
+    version de l'affichage ; puis le service tente d'écrire dans un registre
+    par la projection de l'examen lui-même, et la faute de page l'arrête.
+
+    Ce qui est prouvé de l'écriture des registres est donc qu'aucune ne peut
+    passer par cette projection, la seule du service ; QEMU n'en compte pas.
 
     Partout, rien n'est écrit dans l'espace de configuration de la carte
     VGA, d'après QEMU lui-même : un écran allumé s'y éteindrait."""
@@ -1185,19 +1209,21 @@ def check_intel_display(esp: pathlib.Path, work: pathlib.Path, name: str) -> int
             r"^igd: GMD_ID_DISPLAY=0x[0-9a-f]{8}$",
             r"^igd: screen not understood \((?:display version not supported|registers do not answer)\)$",
             r"^igd: verdict: would abstain \(.+\)$",
-            r"^igd: dry run finished, nothing written$",
+            r"^igd: dry run finished, card not written by this driver$",
+            r"^igd: trial: writing a register through the lent mapping$",
         ],
     }[name]
     traced = work / "qemu.trace"
     machine = Machine(esp, work, extra=("-trace", "pci_cfg_write", "-trace", "serial_write",
                                         "-D", str(traced)))
     try:
-        machine.refused = ["FAILED", "panic", "GRANTED"]
+        machine.refused = ["FAILED", "panic", "GRANTED", "PASSED", "card changed"]
         machine.expect(r"^devmgr: chip table read, 4 chip rights$")
         machine.expect(r"^fb: screen \d+x\d+ ready$")
         for line in said:
-            machine.expect(line)
-        machine.expect(r"^init: igd ended$")
+            last = machine.expect(line)
+        # Après l'écriture tentée, seule une faute de page termine le service.
+        machine.expect(r"^init: igd ended$", last.end())
         before = machine.screen(work / "avant.ppm")
         time.sleep(2)
         after = machine.screen(work / "apres.ppm")
@@ -2641,6 +2667,8 @@ IOMMU_DMA = {
     # projeter : sa dernière poignée finie, le domaine est rendu, et
     # personne ne la reprend (`restart = never`, le pilote reste).
     "wifi-intel-quota-part": (1, 1),
+    # Carte refusée en marche : sa mémoire rendue, le domaine aussi.
+    "reseau-refus": (1, 1),
     **{variant: (1, 0) for variant in (
         "disque", "disque-4k", "disque-ecrit", "disque-muet", "gpu-2d", "gpu-curseur",
         "gpu-repos", "gpu-tables", "gpu-taille", "livre", "partition", "partition-autre-type", "partition-chevauche",
@@ -2651,7 +2679,7 @@ IOMMU_DMA = {
 # Domaines rendus pour de bon, sans pilote relancé après : le départ non
 # confirmé, dont le pilote sort une fois la maîtrise du bus coupée, et la
 # part que le pilote n'a pu projeter faute de quota.
-IOMMU_FOR_GOOD = {"wifi-intel-depart", "wifi-intel-quota-part"}
+IOMMU_FOR_GOOD = {"wifi-intel-depart", "wifi-intel-quota-part", "reseau-refus"}
 # Pages de tables de l'IOMMU que toutes les épingles font payer au
 # gestionnaire, au plus : lue dans quartz_wire::registry, jamais recopiée.
 PIN_TABLES_MAX = int(re.search(
@@ -2746,7 +2774,7 @@ def main() -> int:
 def run() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "entrees"
-    known = ("entrees", "mort", "ecran", "sans-controleur", "livre", "reseau", "reseau-mort", "wifi",
+    known = ("entrees", "mort", "ecran", "sans-controleur", "livre", "reseau", "reseau-mort", "reseau-refus", "wifi",
              "igd-absente", "igd-leurre", "igd-adoption",
              "wifi-absente", "wifi-config", "wifi-intel-absente", "wifi-intel-leurre", "wifi-intel-quota",
              "wifi-intel-quota-leurre", "wifi-intel-quota-part", "wifi-intel-depart", "wifi-intel-depart-garde",
@@ -2780,6 +2808,8 @@ def run() -> int:
         return check_wifi(pathlib.Path(sys.argv[1]), work, variant)
     if variant == "reseau":
         return check_network(pathlib.Path(sys.argv[1]), work)
+    if variant == "reseau-refus":
+        return check_network_refused(pathlib.Path(sys.argv[1]), work)
     if variant == "reseau-mort":
         return check_network_death(pathlib.Path(sys.argv[1]), work)
     if variant == "sans-controleur":

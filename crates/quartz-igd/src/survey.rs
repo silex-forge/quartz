@@ -1,10 +1,14 @@
 //! L'examen entier : ce que la carte dit, et ce qu'une reprise en ferait.
 
-use crate::{Abstain, Firmware, Pipe, Plan, Registers, Stolen, examine, look, regs, stolen};
+use crate::{Abstain, Firmware, Pipe, Plan, Registers, Stolen, examine, regs, screen, stolen};
 
 /// Combien de temps le balayage est regardé : une demi-seconde, comme le
 /// relevé fait sous Linux.
 pub const WATCH_NS: u64 = 500_000_000;
+/// Au plus un rafraîchissement par milliseconde.
+const FASTEST_NS: u64 = 1_000_000;
+/// Au moins un par dixième de seconde.
+const SLOWEST_NS: u64 = 100_000_000;
 
 /// L'horloge.
 pub trait Clock {
@@ -27,6 +31,11 @@ pub struct Refreshed {
 /// à s'abstenir.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Outcome {
+    /// Les registres, lus d'un trait au début ([`dump`]).
+    pub tape: Tape,
+    /// Vrai si la carte est la même au début et à la fin : alimentation,
+    /// écran, mémoire volée. Sinon, le relevé ne vaut rien.
+    pub steady: bool,
     /// L'écran du micrologiciel.
     pub firmware: Result<Firmware, Abstain>,
     /// La mémoire volée.
@@ -38,51 +47,80 @@ pub struct Outcome {
     pub verdict: Result<Plan, Abstain>,
 }
 
-/// Examine la carte. Rien n'est écrit : `card` ne sait que lire.
+/// Examine la carte. Rien n'y est écrit : `card` ne sait que lire. Les
+/// registres sont lus d'un trait, et l'état est relu à la fin : un examen
+/// pris sur une carte qui change est une abstention.
 pub fn survey(card: &mut (impl Registers + Clock)) -> Outcome {
-    let firmware = examine(card);
-    // Une carte d'une autre version range autre chose à ces adresses.
-    let stolen = match firmware {
-        Err(why @ (Abstain::Unreachable | Abstain::Version)) => Err(why),
-        _ => stolen(card),
-    };
-    let watched = firmware.map(|firmware| watch(card, &firmware));
+    let before = state(card);
+    let tape = Tape::record(card);
+    let watched = before
+        .firmware
+        .and_then(|firmware| watch(card, &firmware).map_or_else(|| Err(Abstain::Clock), Ok));
+    let steady = state(card) == before;
+    let State {
+        firmware, stolen, ..
+    } = before;
     let verdict = match (firmware, watched, stolen) {
+        _ if !steady => Err(Abstain::Changed),
         (Err(why), ..) | (_, Err(why) | Ok((_, Err(why))), _) | (.., Err(why)) => Err(why),
         (Ok(firmware), Ok((_, Ok(()))), Ok(stolen)) => Plan::new(&firmware, &stolen),
     };
     Outcome {
+        tape,
+        steady,
         firmware,
         stolen,
-        refreshed: watched.ok().and_then(|(refreshed, _)| refreshed),
+        refreshed: watched.ok().map(|(refreshed, _)| refreshed),
         verdict,
     }
 }
 
-/// Regarde l'écran [`WATCH_NS`] : il doit avancer, et rester ce qu'il est.
+/// Ce qui ne doit pas changer pendant l'examen.
+#[derive(PartialEq, Eq)]
+struct State {
+    wells: Result<u32, Abstain>,
+    firmware: Result<Firmware, Abstain>,
+    stolen: Result<Stolen, Abstain>,
+}
+
+fn state(card: &mut impl Registers) -> State {
+    let firmware = examine(card);
+    // Une carte d'une autre version range autre chose à ces adresses.
+    let (wells, stolen) = match firmware {
+        Err(why @ (Abstain::Unreachable | Abstain::Version)) => (Err(why), Err(why)),
+        _ => (screen::wells(card), stolen(card)),
+    };
+    State {
+        wells,
+        firmware,
+        stolen,
+    }
+}
+
+/// Regarde l'écran [`WATCH_NS`] : il doit avancer, à un rythme d'écran.
+/// `None` sans horloge. Qu'il reste ce qu'il est, [`survey`] le voit.
 fn watch(
     card: &mut (impl Registers + Clock),
     firmware: &Firmware,
-) -> (Option<Refreshed>, Result<(), Abstain>) {
-    let (first, started) = (look(card, firmware), card.now());
+) -> Option<(Refreshed, Result<(), Abstain>)> {
+    let counter = firmware.pipe.at(regs::PIPE_FRMCOUNT);
+    let (first, started) = (card.read(counter), card.now()?);
     card.pause(WATCH_NS);
-    let (last, ended) = (look(card, firmware), card.now());
-    let refreshed = started
-        .zip(ended)
-        .and_then(|(started, ended)| ended.checked_sub(started))
-        .map(|ns| Refreshed {
-            frames: last.frame.wrapping_sub(first.frame),
-            ns,
-        });
-    let settled = [first, last]
-        .iter()
-        .all(|seen| seen.intact && seen.armed == firmware.surface && seen.live == firmware.surface);
-    let state = match refreshed {
-        _ if !settled => Err(Abstain::Changed),
-        Some(Refreshed { frames, ns }) if frames != 0 && ns != 0 => Ok(()),
-        _ => Err(Abstain::Still),
+    let (last, ended) = (card.read(counter), card.now()?);
+    let ns = ended.checked_sub(started)?;
+    // Un compteur qui recule fait ici un nombre immense, refusé plus bas.
+    let frames = last.wrapping_sub(first);
+    let told = u64::from(frames);
+    let state = if ns < WATCH_NS {
+        Err(Abstain::Clock)
+    } else if frames == 0 {
+        Err(Abstain::Still)
+    } else if told > ns / FASTEST_NS || told < ns / SLOWEST_NS {
+        Err(Abstain::Rate)
+    } else {
+        Ok(())
     };
-    (refreshed, state)
+    Some((Refreshed { frames, ns }, state))
 }
 
 /// Un registre lu, pour le journal.
@@ -96,15 +134,86 @@ pub struct Reading {
     pub name: &'static [u8],
     /// Sa valeur.
     pub value: u32,
+    /// Les bits de sa valeur qui disent une adresse physique.
+    pub hidden: u32,
+}
+
+impl Reading {
+    /// Les huit chiffres hexadécimaux de sa valeur ; ceux d'une adresse
+    /// physique (`hidden`) sont des étoiles, sauf si `bases`.
+    #[must_use]
+    pub fn digits(&self, bases: bool) -> [&'static [u8]; 8] {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        [28_u32, 24, 20, 16, 12, 8, 4, 0].map(|shift| {
+            if !bases && self.hidden >> shift & 0xF != 0 {
+                return &b"*"[..];
+            }
+            usize::try_from(self.value >> shift & 0xF)
+                .ok()
+                .and_then(|digit| DIGITS.get(digit..=digit))
+                .unwrap_or(b"?")
+        })
+    }
+}
+
+/// Lectures d'un relevé, au plus : 13 registres communs et leurs trois
+/// contrôles, puis par tuyau 16 registres, son transcodeur, 5 plans de 7
+/// registres et le contrôle de 4 d'entre eux.
+const TAPE: usize = 16 + 4 * (16 + 1 + 5 * 7 + 4);
+
+/// Les lectures d'un relevé, dans l'ordre où [`dump`] les fait : de quoi le
+/// redire sans relire la carte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tape {
+    values: [u32; TAPE],
+}
+
+impl Tape {
+    fn record(card: &mut impl Registers) -> Self {
+        let mut tape = Self {
+            values: [u32::MAX; TAPE],
+        };
+        let mut slots = tape.values.iter_mut();
+        dump(
+            &mut Through(|offset| {
+                let value = card.read(offset);
+                if let Some(slot) = slots.next() {
+                    *slot = value;
+                }
+                value
+            }),
+            &mut |_| {},
+        );
+        tape
+    }
+
+    /// Redit le relevé à `out`, comme [`dump`].
+    pub fn tell(&self, out: &mut impl FnMut(Reading)) {
+        let mut values = self.values.iter();
+        dump(
+            &mut Through(|_| values.next().copied().unwrap_or(u32::MAX)),
+            out,
+        );
+    }
+}
+
+/// Des registres lus par une fonction.
+struct Through<F>(F);
+
+impl<F: FnMut(u32) -> u32> Registers for Through<F> {
+    fn read(&mut self, offset: u32) -> u32 {
+        (self.0)(offset)
+    }
 }
 
 /// Énumère l'état brut à `out`, dans l'ordre du relevé fait sous Linux :
 /// les registres communs, puis chaque tuyau alimenté, puis son plan 1 et
 /// ses autres plans allumés. D'une carte muette ou d'une autre version,
-/// seule la version est lue ; un tuyau sans courant ne l'est pas.
+/// seule la version est lue ; un tuyau sans courant ne l'est pas, ni aucun
+/// si la carte peut s'endormir ou si ses puits d'alimentation sont muets.
 pub fn dump(card: &mut impl Registers, out: &mut impl FnMut(Reading)) {
     let version = card.read(regs::GMD_ID_DISPLAY);
-    let known = crate::screen::is_known(version);
+    let known = screen::is_known(version);
     let common = if known { regs::COMMON.len() } else { 1 };
     for (name, offset) in regs::COMMON.into_iter().take(common) {
         out(Reading {
@@ -112,12 +221,15 @@ pub fn dump(card: &mut impl Registers, out: &mut impl FnMut(Reading)) {
             plane: 0,
             name,
             value: card.read(offset),
+            hidden: regs::physical_bits(offset),
         });
     }
     if !known {
         return;
     }
-    let wells = card.read(regs::PWR_WELL_CTL1);
+    let Ok(wells) = screen::wells(card) else {
+        return;
+    };
     for pipe in Pipe::ALL {
         if wells & regs::PWR_WELL_COMMON == 0 || wells & pipe.well() == 0 {
             continue;
@@ -128,6 +240,7 @@ pub fn dump(card: &mut impl Registers, out: &mut impl FnMut(Reading)) {
                 plane,
                 name,
                 value,
+                hidden: 0,
             });
         };
         for (name, offset) in regs::PIPE {

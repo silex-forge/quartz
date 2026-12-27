@@ -16,9 +16,13 @@ bench = false
 
 [features]
 # Pour le scénario `igd-adoption` seulement : demande au noyau de projeter en
-# écriture les registres prêtés, et dit sa réponse. Un service livré ne le
-# demande jamais.
+# écriture les registres prêtés et dit sa réponse ; puis, l'examen fini, y
+# écrit pour de vrai, ce qui doit terminer le service par une faute de page.
+# Un service livré ne fait ni l'un ni l'autre.
 essai-ecriture = []
+# Écrit au journal les bases physiques de la mémoire volée, masquées sinon :
+# pour les comparer au relevé fait sous Linux. Jamais livré.
+essai-adresses = []
 
 [dependencies]
 basalte-manifest = { path = "../../target/basalte/lib/manifest" }

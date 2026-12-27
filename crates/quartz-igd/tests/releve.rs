@@ -15,7 +15,7 @@ mod commun;
 
 use commun::{Card, DATA, HEIGHT, HOME, TABLE, WIDTH};
 use quartz_essai::campaign;
-use quartz_igd::{Abstain, Pipe, Stolen, examine, look, regs, stolen};
+use quartz_igd::{Abstain, Pipe, Stolen, examine, regs, stolen};
 
 #[test]
 fn l_ecran_du_micrologiciel_est_decrit() {
@@ -139,28 +139,6 @@ fn les_registres_d_un_tuyau_eteint_ne_sont_pas_lus() {
         }
     }
     assert!(examine(&mut Strict(Card::new())).is_ok());
-}
-
-#[test]
-fn le_regard_dit_ce_qui_a_change() {
-    let mut card = Card::new();
-    let firmware = examine(&mut card).unwrap();
-    let seen = look(&mut card, &firmware);
-    assert!(seen.intact);
-    assert_eq!((seen.armed, seen.live, seen.frame), (HOME, HOME, 100));
-    for register in [
-        regs::PLANE_CTL,
-        regs::PLANE_STRIDE,
-        regs::PLANE_SIZE,
-        regs::PLANE_POS,
-        regs::PLANE_OFFSET,
-        regs::TRANSCONF,
-    ] {
-        let mut card = Card::new();
-        let kept = card.registers.get(&register).copied().unwrap_or(0);
-        card.set(register, kept ^ 1);
-        assert!(!look(&mut card, &firmware).intact, "{register:#x}");
-    }
 }
 
 #[test]

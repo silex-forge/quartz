@@ -69,7 +69,131 @@ fn un_balayage_fige_ou_sans_horloge_est_une_abstention() {
     card.timeless = true;
     let outcome = survey(&mut card);
     assert_eq!(outcome.refreshed, None);
-    assert_eq!(outcome.verdict, Err(Abstain::Still));
+    assert_eq!(outcome.verdict, Err(Abstain::Clock));
+}
+
+/// Un compteur qui recule, qui bondit, qui se traîne, ou une attente
+/// écourtée ne prouvent aucun balayage.
+#[test]
+fn un_compteur_ou_une_duree_invraisemblables_sont_une_abstention() {
+    // Le compteur part de 100 ; l'attente dure 500 ms.
+    for (count, verdict) in [
+        (99, Err(Abstain::Rate)),
+        (u32::MAX, Err(Abstain::Rate)),
+        (100 + 501, Err(Abstain::Rate)),
+        (100 + 500, Ok(())),
+        (100 + 5, Ok(())),
+        (100 + 4, Err(Abstain::Rate)),
+        (100, Err(Abstain::Still)),
+    ] {
+        let mut card = Card::new();
+        card.later = Some((regs::PIPE_FRMCOUNT, count));
+        assert_eq!(survey(&mut card).verdict.map(|_| ()), verdict, "{count}");
+    }
+    let mut card = Card::new();
+    card.hasty = true;
+    let outcome = survey(&mut card);
+    assert_eq!(outcome.refreshed.unwrap().ns, WATCH_NS / 10);
+    assert_eq!(outcome.verdict, Err(Abstain::Clock));
+}
+
+/// Un relevé pris sur un état qui a changé ne vaut rien : c'est dit, et
+/// c'est une abstention, même si l'écran n'était déjà pas compris.
+#[test]
+fn un_etat_qui_change_ailleurs_que_sur_le_plan_est_vu() {
+    for change in [
+        (regs::PWR_WELL_CTL1, 1 | 1 << 10 | 1 << 14),
+        (regs::PWR_WELL_CTL1, 1 | 1 << 10 | 1 << 11),
+        (regs::PWR_WELL_CTL1, u32::MAX),
+        (regs::DC_STATE_EN, 1),
+        (regs::PSR_CTL, 1 << 31),
+        (regs::FBC_CTL_A, 1 << 31),
+        (regs::PLANE_CTL + 0x200, 1 << 31),
+        (regs::GGC, 3 << 8 | 0xC0),
+        (regs::GMD_ID_DISPLAY, u32::MAX),
+    ] {
+        let mut card = Card::new();
+        card.later = Some(change);
+        let outcome = survey(&mut card);
+        assert!(!outcome.steady, "{change:x?}");
+        assert_eq!(outcome.verdict, Err(Abstain::Changed), "{change:x?}");
+    }
+    // Un réglage du plan ou du tuyau, même d'un bit qui ne décide de rien.
+    for register in [
+        regs::PLANE_CTL,
+        regs::PLANE_STRIDE,
+        regs::PLANE_SIZE,
+        regs::PLANE_POS,
+        regs::PLANE_OFFSET,
+        regs::TRANSCONF,
+    ] {
+        let mut card = Card::new();
+        let kept = card.registers.get(&register).copied().unwrap_or(0);
+        card.later = Some((register, kept ^ 1 << 19));
+        assert_eq!(
+            survey(&mut card).verdict,
+            Err(Abstain::Changed),
+            "{register:#x}"
+        );
+    }
+    assert!(survey(&mut Card::new()).steady);
+}
+
+/// Les puits d'alimentation : un registre muet n'allume pas tous les
+/// tuyaux, et rien n'est lu d'un tuyau quand la carte peut s'endormir.
+#[test]
+fn des_puits_muets_ou_une_carte_qui_peut_dormir_arretent_le_releve() {
+    for (register, value, why) in [
+        (regs::PWR_WELL_CTL1, u32::MAX, Abstain::Unreachable),
+        (regs::DC_STATE_EN, u32::MAX, Abstain::Unreachable),
+        (regs::DC_STATE_EN, 2, Abstain::PowerSaving),
+    ] {
+        let mut card = Card::new();
+        card.set(register, value);
+        assert_eq!(readings(&mut card).len(), regs::COMMON.len());
+        assert_eq!(survey(&mut card).verdict, Err(why));
+        assert!(!card.reads.contains(&regs::TRANSCONF), "{register:x}");
+    }
+}
+
+/// Le relevé est pris d'un trait, avant l'attente, puis redit sans relire
+/// la carte.
+#[test]
+fn le_releve_garde_ce_qu_il_a_lu() {
+    let mut card = Card::new();
+    card.set(regs::PLANE_CTL + 0x200, 1 << 31 | 7);
+    let direct = readings(&mut card);
+    card.later = Some((regs::PIPESRC, 0));
+    let outcome = survey(&mut card);
+    let read = card.reads.len();
+    let mut kept = Vec::new();
+    outcome.tape.tell(&mut |reading| kept.push(reading));
+    assert_eq!(kept, direct);
+    assert_eq!(card.reads.len(), read);
+}
+
+/// Les bases physiques ne sortent qu'à qui les demande.
+#[test]
+fn les_bases_physiques_sont_masquees() {
+    let mut card = Card::new();
+    card.set(regs::STOLEN_RESERVED, 0x6800_0181);
+    card.set(regs::STOLEN_RESERVED + 4, 0x12);
+    let all = readings(&mut card);
+    let text = |name: &[u8], bases| {
+        let found = all.iter().find(|r| r.name == name).unwrap();
+        String::from_utf8(found.digits(bases).concat()).unwrap()
+    };
+    assert_eq!(text(b"STOLEN_RESERVED", false), "***00181");
+    assert_eq!(text(b"STOLEN_RESERVED", true), "68000181");
+    assert_eq!(text(b"STOLEN_RESERVED_HI", false), "********");
+    assert_eq!(text(b"GSMBASE", false), "***00000");
+    assert_eq!(text(b"GSMBASE_HI", false), "********");
+    assert_eq!(text(b"DSMBASE", false), "***00000");
+    assert_eq!(text(b"DSMBASE_HI", false), "********");
+    // Ni la taille, ni l'adresse graphique ne sont des bases physiques.
+    assert_eq!(text(b"GGC", false), "000004c0");
+    assert_eq!(text(b"SURF", false), "f0000000");
+    assert_eq!(all.iter().filter(|r| r.hidden != 0).count(), 6);
 }
 
 /// Constat I13 : l'état ne doit pas changer pendant l'examen.
@@ -166,7 +290,33 @@ fn fuzz_l_examen_reste_dans_les_registres_pretes() {
             card.set(register, source.next_u32());
         }
         assert!(readings(&mut card).len() <= 13 + 4 * (16 + 5 * 7));
-        let _ = survey(&mut card);
+        let outcome = survey(&mut card);
+        let direct = readings(&mut card);
+        let mut kept = Vec::new();
+        outcome.tape.tell(&mut |reading| kept.push(reading));
+        assert_eq!(kept, direct);
         assert!(card.reads.iter().all(|&at| at % 4 == 0 && at < 2 << 20));
     });
+}
+
+/// Le relevé le plus long, tout allumé, tient dans ce qui est gardé.
+#[test]
+fn le_plus_long_releve_est_garde_entier() {
+    let mut card = Card::new();
+    card.set(regs::PWR_WELL_CTL1, 1 | 0x55 << 10);
+    for pipe in [Pipe::A, Pipe::B, Pipe::C, Pipe::D] {
+        card.set(pipe.at(regs::TRANSCONF), 0xC000_0000);
+        for plane in 0..regs::PLANES {
+            let at = regs::PLANE_CTL + plane * regs::PLANE_STEP;
+            card.set(pipe.at(at), 1 << 31 | plane);
+            card.set(pipe.at(at + 0x2C), pipe as u32 * 16 + plane);
+        }
+    }
+    let direct = readings(&mut card);
+    assert_eq!(direct.len(), 13 + 4 * (16 + 5 * 7));
+    let mut kept = Vec::new();
+    survey(&mut card)
+        .tape
+        .tell(&mut |reading| kept.push(reading));
+    assert_eq!(kept, direct);
 }

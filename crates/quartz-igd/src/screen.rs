@@ -86,6 +86,20 @@ pub(crate) const fn is_known(version: u32) -> bool {
     version >> 22 == 14 && version >> 14 & 0xFF == 0
 }
 
+/// Les puits d'alimentation d'un affichage connu : tout à un n'est pas un
+/// état, et une carte qui peut s'endormir ne tient pas le sien.
+pub(crate) fn wells(card: &mut impl Registers) -> Result<u32, Abstain> {
+    let saving = card.read(regs::DC_STATE_EN);
+    let wells = card.read(regs::PWR_WELL_CTL1);
+    if saving == u32::MAX || wells == u32::MAX {
+        Err(Abstain::Unreachable)
+    } else if saving & regs::DC_STATE_ANY != 0 {
+        Err(Abstain::PowerSaving)
+    } else {
+        Ok(wells)
+    }
+}
+
 /// Le seul tuyau allumé, d'un affichage que l'on connaît et qui répond.
 fn lit(card: &mut impl Registers) -> Result<Pipe, Abstain> {
     let version = card.read(regs::GMD_ID_DISPLAY);
@@ -95,10 +109,7 @@ fn lit(card: &mut impl Registers) -> Result<Pipe, Abstain> {
     if !is_known(version) {
         return Err(Abstain::Version);
     }
-    if card.read(regs::DC_STATE_EN) & regs::DC_STATE_ANY != 0 {
-        return Err(Abstain::PowerSaving);
-    }
-    let wells = card.read(regs::PWR_WELL_CTL1);
+    let wells = wells(card)?;
     if wells & regs::PWR_WELL_COMMON == 0 {
         return Err(Abstain::NoPipe);
     }
@@ -188,31 +199,4 @@ fn plane(card: &mut impl Registers, pipe: Pipe, step: u32) -> Result<Firmware, A
         step,
         kept,
     })
-}
-
-/// Un coup d'œil à la carte, pendant l'examen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Seen {
-    /// L'adresse posée par le micrologiciel.
-    pub armed: u32,
-    /// L'adresse que le balayage lit.
-    pub live: u32,
-    /// Le compteur de rafraîchissements.
-    pub frame: u32,
-    /// Les réglages du micrologiciel sont tels que relevés.
-    pub intact: bool,
-}
-
-/// Regarde la carte.
-pub fn look(card: &mut impl Registers, firmware: &Firmware) -> Seen {
-    let pipe = firmware.pipe;
-    // Le compteur d'abord : une adresse lue ensuite ne peut pas dater
-    // d'avant lui.
-    let frame = card.read(pipe.at(regs::PIPE_FRMCOUNT));
-    Seen {
-        armed: card.read(pipe.at(regs::PLANE_SURF)),
-        live: card.read(pipe.at(regs::PLANE_SURFLIVE)),
-        frame,
-        intact: kept(card, pipe) == firmware.kept,
-    }
 }

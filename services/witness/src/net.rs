@@ -169,8 +169,7 @@ fn attempt(endpoint: u64, buffer: &mut Buffer) -> Result<(), Lost> {
         fail(b"network window not mapped")
     };
     let lost = |window: Region| {
-        window.unmap();
-        let _ = handle_close(memory);
+        window.release(memory);
         Err(Lost::Driver)
     };
     if client.attach(&mut link, memory, WINDOW_BYTES).is_err() {

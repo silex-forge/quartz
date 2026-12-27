@@ -295,8 +295,7 @@ impl Windows {
 
     fn release(&mut self, slot: usize) {
         if let Some(window) = self.slots.get_mut(slot).and_then(Option::take) {
-            window.region.unmap();
-            let _ = handle_close(window.handle);
+            window.region.release(window.handle);
         }
     }
 
@@ -358,10 +357,11 @@ impl Windows {
                 *place = Some(Window { handle, region });
                 bytes
             }
-            (region, _) => {
-                if let Some(region) = region {
-                    region.unmap();
-                }
+            (Some(region), None) => {
+                region.release(handle);
+                0
+            }
+            (None, _) => {
                 let _ = handle_close(handle);
                 0
             }

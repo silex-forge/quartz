@@ -43,7 +43,7 @@ use quartz_pci::{
     ADOPTED_BYTES, Address, Bar, BarKind, Charge, ConfigAccess, Function, Identity, Permit,
     Refusal, inspect, scan,
 };
-use quartz_rt::device::{Config, Functions, PAGE, Sealed, Tables, attach, device, ecam};
+use quartz_rt::device::{Config, Functions, PAGE, Sealed, Tables, device, ecam};
 use quartz_rt::{Buffer, Line, Say, entry_refused_line, kernel_why, place, rights, say};
 use quartz_virtio::transport::{Span, locate, locate_shared, memory_bases};
 use quartz_wire::chips::{self, Chips, is_chip_right};
@@ -178,9 +178,6 @@ mod trial {
 struct Device {
     /// Première page et pages de la mémoire des registres.
     registers: (u64, u64),
-    /// Adresse physique de sa page de configuration : la mémoire DMA
-    /// donnée au pilote n'est ouverte qu'à elle (IOMMU).
-    config: u64,
     /// Sa place sur le bus (bus, puis périphérique et fonction), pour le
     /// journal.
     address: u16,
@@ -199,6 +196,18 @@ struct Device {
     /// d'affichage adoptée telle quelle, dont rien ne s'écrit et dont les
     /// registres ne se prêtent qu'en lecture.
     permit: Option<Permit>,
+}
+
+impl Device {
+    /// Ouvre la mémoire DMA `memory` à cette seule fonction (IOMMU). Faux
+    /// si le noyau refuse, ou sans [`Permit`] : une carte adoptée n'est
+    /// jamais attachée, son balayage serait coupé.
+    fn attach(&self, functions: Option<&Functions>, memory: u64) -> bool {
+        self.permit
+            .as_ref()
+            .zip(functions)
+            .is_some_and(|(permit, functions)| functions.attach(permit, memory).is_ok())
+    }
 }
 
 /// Des trames de la machine : numéro de la première, et leur nombre.
@@ -236,7 +245,14 @@ fn forget(previous: Device) {
 /// (relecture de la 0.36.0, M1). Une épingle ne se transmet pas
 /// (Basalte) : le pilote épingle la même mémoire de son côté pour en lire
 /// les adresses. `lent` est toujours fermée.
-fn lend(roots: &Roots, device: &mut Device, rank: usize, lent: u64, held: u64) -> Option<u64> {
+fn lend(
+    roots: &Roots,
+    functions: Option<&Functions>,
+    device: &mut Device,
+    rank: usize,
+    lent: u64,
+    held: u64,
+) -> Option<u64> {
     if let Some((old, _)) = device.pins.get_mut(rank).and_then(Option::take) {
         let _ = handle_close(old);
     }
@@ -281,7 +297,7 @@ fn lend(roots: &Roots, device: &mut Device, rank: usize, lent: u64, held: u64) -
         let _ = handle_close(pin);
         return None;
     }
-    if attach(roots.device, device.config, pin).is_err() {
+    if !device.attach(functions, pin) {
         lent_line(device.address, pages, b" NOT attached, refused");
         let _ = handle_close(pin);
         return None;
@@ -379,8 +395,7 @@ fn program(
         entries.write32(at.saturating_add(4), high);
         entries.write32(at.saturating_add(8), data);
         entries.write32(at.saturating_add(12), 0);
-        entries.unmap();
-        let _ = handle_close(handle);
+        entries.release(handle);
         // Validation (bit 31 du mot de la capacité), masque de fonction
         // (bit 30) levé.
         let offset = u16::from(msix.offset);
@@ -451,7 +466,7 @@ fn charge(
     });
     match decided {
         Charge::BringUp(permit) => bring_up(roots, functions, address, permit),
-        Charge::Adopt(base) => take_lit(functions, address, at, base),
+        Charge::Adopt(base) => take_lit(address, base),
         Charge::Refuse(why) => {
             refuse(address, why.why());
             None
@@ -468,10 +483,9 @@ use trial::adopting as decide;
 /// écriture, ni dans son espace de configuration ni dans ses registres. Ni
 /// interruption, ni mémoire DMA, ni épingle : l'attacher à l'IOMMU couperait
 /// ce que le balayage lit.
-fn take_lit(functions: &Functions, address: u16, at: Address, base: u64) -> Option<Charged> {
+fn take_lit(address: u16, base: u64) -> Option<Charged> {
     let device = Device {
         registers: (base / PAGE, ADOPTED_BYTES / PAGE),
-        config: functions.config_base(at)?,
         address,
         interrupt: None,
         pins: [None; PIN_SLOTS],
@@ -492,7 +506,6 @@ fn bring_up(
 ) -> Option<Charged> {
     // (la fenêtre de l'hôte, s'il y en a une, est dans `Device::window`)
     let refuse = |why| refuse(address, why);
-    let config_base = functions.config_base(permit.address())?;
     let mut config = functions.open(&permit)?;
     let Ok(function) = inspect(&mut config) else {
         refuse(b"configuration space");
@@ -535,7 +548,6 @@ fn bring_up(
     let device = Device {
         permit: Some(permit),
         registers: (bar.address / PAGE, pages),
-        config: config_base,
         address,
         interrupt: interrupt.map(|(irq, _)| irq),
         pins: [None; PIN_SLOTS],
@@ -1028,7 +1040,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 let device = devices.get_mut(slot).and_then(Option::as_mut);
                 let given = match (device, lent.take()) {
                     (Some(device), Some(lent)) if device.permit.is_some() => {
-                        lend(&roots, device, rank, lent, held)
+                        lend(&roots, functions.as_ref(), device, rank, lent, held)
                     }
                     (_, Some(lent)) => {
                         let _ = handle_close(lent);
@@ -1069,12 +1081,11 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                         let (first, pages) = (u64::from(first), u64::from(pages));
                         memory_derive(roots.arena, first, pages, wanted, CACHE_UNCACHED)
                             .ok()
-                            .and_then(|handle| match attach(roots.device, device.config, handle) {
-                                Ok(()) => {
+                            .and_then(|handle| {
+                                if device.attach(functions.as_ref(), handle) {
                                     dma_line(device.address, pages, b" attached");
                                     Some(handle)
-                                }
-                                Err(_) => {
+                                } else {
                                     dma_line(device.address, pages, b" NOT attached, refused");
                                     let _ = handle_close(handle);
                                     None

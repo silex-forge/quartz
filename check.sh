@@ -143,6 +143,7 @@ services() {
         quartz-witness/partition quartz-witness/reseau quartz-witness/gpu quartz-gpud/essai-mort \
         "quartz-witness/gpu quartz-gpud/essai-reveils" \
         "quartz-witness/reseau quartz-netd/essai-mort" \
+        quartz-netd/essai-refus quartz-igdd/essai-adresses \
         "quartz-nvmed/ecriture quartz-nvmed/essai-lent" quartz-nvmed/essai-muet \
         "quartz-devmgr/essai-muet quartz-witness/sans-gestionnaire" \
         "quartz-devmgr/essai-adoption quartz-igdd/essai-ecriture" \

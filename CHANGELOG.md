@@ -14,13 +14,26 @@ livré, et son droit n'ouvre rien à qui ne tient pas `registry:0x02030000`.
   (affichage 14.00 : 8086:7d55 et 8086:7d51). Le service lit l'écran que le
   micrologiciel a allumé et écrit au journal les registres, sous les noms du
   relevé fait sous Linux, puis ce qu'il en comprend : tuyau, taille, pas, adresse
-  de l'image, avancée du balayage, place de la mémoire volée, entrées de table
+  de l'image, avancée du balayage, taille de la mémoire volée, entrées de table
   qu'une reprise viserait, et le verdict (reprise permise par les registres, ou la
   raison de s'abstenir). Puis il se termine ; l'écran reste à `quartz-fbd`.
-- **Aucune écriture n'est possible dans la carte.** Le gestionnaire ne prête d'une
-  carte allumée que ses registres, sans droit d'écriture, et le noyau refuse de les
-  projeter autrement (essayé sous QEMU) ; `quartz_igd` ne connaît que « lire » ; ni
-  table d'adresses, ni mémoire volée, ni DMA, ni interruption ne sont confiées.
+- **Le pilote n'écrit ni dans les registres, ni dans la table, ni dans la
+  configuration de la carte.** Le gestionnaire ne prête d'une carte allumée que ses
+  registres, sans droit d'écriture ; sous QEMU, le noyau refuse de les projeter
+  autrement, et une écriture par la projection du service est une faute de page.
+  `quartz_igd` ne connaît que « lire » ; ni table d'adresses, ni mémoire volée, ni
+  DMA, ni interruption ne sont confiées. La promesse s'arrête à ce pilote : la
+  console du noyau, elle, peint les lignes du journal dans l'image du micrologiciel
+  tant que personne ne l'a prise.
+- **L'état est relu à la fin.** Les registres sont lus d'un trait, avant d'être
+  écrits au journal ; si l'alimentation, l'écran ou la mémoire volée ont changé
+  entre le début et la fin, le journal le dit et le verdict est une abstention. Des
+  puits d'alimentation muets (tout à un), une carte qui peut s'endormir, un
+  compteur d'images qui recule ou bondit, une attente écourtée : abstention aussi.
+- **Le journal de l'examen est privé, à ne pas publier brut** : il dit la définition
+  et les durées de la dalle. Les bases physiques de la mémoire volée y sont
+  masquées (`GSMBASE=0x***00000`), sauf dans une construction d'essai
+  (`quartz-igdd/essai-adresses`).
 - **Une carte d'affichage ne se met jamais en service** : mesurer ses BAR ou
   programmer une interruption l'éteindrait. `quartz_pci::charge` en décide d'après
   l'inventaire **et** la relecture ; si les deux diffèrent, pour quelque fonction
@@ -30,20 +43,33 @@ livré, et son droit n'ouvre rien à qui ne tient pas `registry:0x02030000`.
 - **Écrire dans une configuration PCI demande un `Permit`**, que `charge` ne
   fait que pour la fonction à mettre en service ; le reste du temps, le
   gestionnaire projette ces pages en lecture seule.
-- **Cartes réseau et graphique virtio** : une mise en service qui échoue rend les
-  projections, les poignées, l'interruption et la fenêtre de l'hôte, gardées
-  jusque-là pour la vie du pilote.
+- **Cartes virtio (réseau, graphique) et NVMe** : une mise en service qui échoue
+  arrête d'abord la carte et attend qu'elle le confirme, puis rend projections,
+  poignées, interruption et fenêtre de l'hôte. Une carte qui ne confirme pas peut
+  encore viser sa mémoire : tout reste alors au pilote, et le journal le dit.
+  Scénario `reseau-refus`, avec et sans IOMMU.
+- **Une réclamation qui échoue rend sa part de l'arène DMA**, si elle n'avait
+  encore été confiée à personne.
+- **Une attente finit toujours** : `quartz_wire::delay::pause` rend `Error::Frozen`
+  quand l'horloge répond sans avancer (16 réveils de suite).
 - `rt::device::Region` n'est plus `Copy` (**rupture** pour qui la copie) : une
-  projection retirée ne peut plus servir ; `Region::lasting` donne une vue partagée.
+  projection retirée ne peut plus servir. `Region::unmap` rend l'erreur du noyau ;
+  `Region::release` retire la projection puis ferme la poignée, et la garde si le
+  retrait est refusé. `rt::virtio::Mapped` tient une carte projetée : ses vues
+  l'empruntent, elle ne peut être rendue tant qu'il en reste une.
+  `device::attach` devient `Functions::attach`, qui demande un `Permit`.
   Une région en lecture seule ignore les écritures, une projection refusée à
   mi-chemin est défaite. `Config` ne se construit plus que par `Functions::open`.
 - Scénarios `igd-absente`, `igd-leurre` et `igd-adoption` (manifeste `igd`) :
   l'écran ne change pas d'un pixel, et QEMU compte zéro écriture dans l'espace de
-  configuration de la carte après le départ de Silex.
+  configuration de la carte après le départ de Silex. QEMU ne compte pas les
+  écritures de registres : là, la preuve est la projection sans droit d'écriture.
 - **Ce qui n'est pas prouvé** : aucune vraie carte n'a été lue. Sous QEMU, l'examen
   s'arrête à la version de l'affichage ; le reste n'est joué que sur une carte
   simulée. Que l'image du micrologiciel se suive dans la table d'adresses n'est pas
-  vérifié : la table n'est pas lue.
+  vérifié : la table n'est pas lue. Ni une carte virtio qui ne confirme pas sa remise
+  à zéro, ni les échecs du pilote graphique et du pilote NVMe n'ont été provoqués
+  dans une machine.
 
 ## 0.42.0 — 2026-12-27 · « La place d'un grand écran »
 

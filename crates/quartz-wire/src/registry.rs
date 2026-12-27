@@ -501,6 +501,8 @@ struct Entry {
     /// Vrai dès la première réclamation : la part de l'arène, peut-être
     /// vide, est fixée.
     placed: bool,
+    /// Sa part vient d'être choisie et n'a encore été confiée à personne.
+    fresh: bool,
     first: u32,
     pages: u32,
     registers: u64,
@@ -622,6 +624,7 @@ impl Registry {
                     claimed: false,
                     owner: 0,
                     placed: false,
+                    fresh: false,
                     first: 0,
                     pages: 0,
                     registers: 0,
@@ -848,6 +851,7 @@ impl Registry {
                 return refuse(STATUS_BUSY);
             };
             entry.placed = true;
+            entry.fresh = true;
             entry.first = self.next;
             entry.pages = pages;
             self.next = end;
@@ -900,6 +904,7 @@ impl Registry {
         match self.entries.get_mut(slot) {
             Some(Some(entry)) if sound && entry.claimed && !entry.ready => {
                 entry.ready = true;
+                entry.fresh = false;
                 entry.interrupt = interrupt;
                 entry.registers = registers;
                 entry.layout = layout;
@@ -938,9 +943,17 @@ impl Registry {
     }
 
     /// La réponse à [`Action::Claim`] quand la mise en service échoue :
-    /// la fonction n'est tenue par personne.
+    /// la fonction n'est tenue par personne. Une part de l'arène choisie
+    /// pour cette réclamation est rendue ; une part déjà confiée reste à la
+    /// fonction, que l'ancienne carte pourrait encore viser.
     pub fn failed(&mut self, slot: usize) -> Words {
         if let Some(Some(entry)) = self.entries.get_mut(slot) {
+            // La dernière choisie : les réclamations se servent une à une.
+            if entry.fresh && entry.first.checked_add(entry.pages) == Some(self.next) {
+                self.next = entry.first;
+                entry.placed = false;
+                entry.fresh = false;
+            }
             entry.claimed = false;
             entry.ready = false;
         }

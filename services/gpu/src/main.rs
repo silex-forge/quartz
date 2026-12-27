@@ -67,13 +67,13 @@ use core::sync::atomic::{Ordering, fence};
 
 use basalte_manifest::Cap;
 use basalte_sys::{
-    ACCESS_READ, ACCESS_WRITE, Error as SysError, INFO_NOTIFICATION, ObjectType, Rights, clock_now,
-    handle_close, handle_duplicate, handle_info, memory_create, memory_derive, memory_physical,
-    memory_pin, memory_pin_page, message_info, process_exit, receive, reply, spin_delay,
+    ACCESS_READ, Error as SysError, INFO_NOTIFICATION, ObjectType, Rights, clock_now, handle_close,
+    handle_duplicate, handle_info, memory_create, memory_derive, memory_pin, memory_pin_page,
+    message_info, process_exit, receive, reply, spin_delay,
 };
 use quartz_rt::block::peer_gone;
-use quartz_rt::device::{Lasting, PAGE, Region};
-use quartz_rt::virtio::{Dma, Mmio, Slot, enable, located, reset};
+use quartz_rt::device::{PAGE, Region};
+use quartz_rt::virtio::{Dma, Mapped, Mmio, Places, Slot, enable, located, reset};
 use quartz_rt::{
     Buffer, HardwareText, Line, REGISTRY_TIMEOUT_NS, Say, ScreenLink, place, rights, say,
     unanswered, unanswered_line,
@@ -604,20 +604,20 @@ impl Pinned {
 }
 
 /// La carte en service.
-struct Card {
+struct Card<'a> {
     transport: Transport,
-    common: Mmio,
-    notify: Mmio,
-    device: Mmio,
+    common: Mmio<'a>,
+    notify: Mmio<'a>,
+    device: Mmio<'a>,
     control: Control<CONTROL>,
-    control_ring: Dma,
-    slots: Dma,
+    control_ring: Dma<'a>,
+    slots: Dma<'a>,
     control_notify: u32,
     cursor: Cursor<CURSOR>,
-    cursor_ring: Dma,
-    cursor_area: Dma,
+    cursor_ring: Dma<'a>,
+    cursor_area: Dma<'a>,
     cursor_notify: u32,
-    entries: Dma,
+    entries: Dma<'a>,
     entries_address: u64,
     /// La part de l'arène : l'autorité des épingles du pilote.
     dma: u64,
@@ -639,10 +639,10 @@ struct Card {
     /// pilote ne les lit pas (c'est le moteur de rendu qui les jugera).
     capset: [u8; accel::MAX_CAPSET_BYTES as usize],
     /// La page des octets d'une soumission, et son adresse pour la carte.
-    submit: Dma,
+    submit: Dma<'a>,
     submit_address: u64,
     /// La page des octets soumis au contexte de copie.
-    copy: Dma,
+    copy: Dma<'a>,
     copy_address: u64,
     /// L'adresse des pages noires.
     blank_address: u64,
@@ -674,8 +674,8 @@ enum Fault {
     Broken,
 }
 
-impl Card {
-    fn notify(notify: &mut Mmio, offset: u32, queue: u16) {
+impl Card<'_> {
+    fn notify(notify: &mut Mmio<'_>, offset: u32, queue: u16) {
         fence(Ordering::SeqCst);
         notify.write16(offset, queue);
     }
@@ -1016,7 +1016,7 @@ impl Card {
         let mut runs = Runs::new();
         let mut count = 0_u64;
         let mut fits = true;
-        let mut write = |run: quartz_virtio_gpu::scanout::Run, entries: &mut Dma| {
+        let mut write = |run: quartz_virtio_gpu::scanout::Run, entries: &mut Dma<'_>| {
             let at = count.saturating_mul(ENTRY_BYTES as u64);
             fits &= count < MAX_ENTRIES
                 && u32::try_from(at).is_ok_and(|at| {
@@ -1117,7 +1117,7 @@ impl From<Broken> for Fault {
     }
 }
 
-impl Lots for Card {
+impl Lots for Card<'_> {
     fn run(&mut self, commands: &[Command], payload: &[u8]) -> Result<bool, Broken> {
         if !payload.is_empty() {
             self.load(payload).map_err(|_| Broken)?;
@@ -1192,13 +1192,34 @@ fn host_window(link: &mut ScreenLink<'_>, claim: &Claim) -> Option<Granted> {
     }
 }
 
-/// Réclame la carte, la remet à zéro et la met en service ; `endpoint` est
-/// le point d'appel du pilote, où le second fil lève la notification des
-/// interruptions. `None`, avec la raison au journal : pas de carte.
-fn bring_up(link: &mut ScreenLink<'_>, endpoint: u64) -> Option<(Card, u16, bool)> {
+/// Une carte réclamée et projetée, et ce qu'elle tient en plus.
+struct Claimed {
+    claim: Claim,
+    mapped: Mapped,
+    /// La part de l'arène : l'autorité des épingles du pilote.
+    dma: u64,
+    vector: Option<u64>,
+}
+
+impl Claimed {
+    /// La carte est refusée : remise à zéro, elle rend tout ; sinon tout
+    /// reste au pilote.
+    fn release(self, window: Option<Granted>) {
+        if self.mapped.release() {
+            for handle in [self.vector, window.map(|window| window.handle)] {
+                handle.into_iter().for_each(|handle| {
+                    let _ = handle_close(handle);
+                });
+            }
+        }
+    }
+}
+
+/// Réclame la carte et la projette. `None`, avec la raison au journal : pas
+/// de carte.
+fn claim_card(link: &mut ScreenLink<'_>) -> Option<Claimed> {
     let (claim, layout) = claim_virtio(link)?;
-    let address = claim.address;
-    let refuse = |why| card_refused(address, why);
+    let refuse = |why| card_refused(claim.address, why);
     let Ok(registers) = registry::take(link, &claim, What::Registers) else {
         refuse(b"registers not given");
         return None;
@@ -1208,51 +1229,30 @@ fn bring_up(link: &mut ScreenLink<'_>, endpoint: u64) -> Option<(Card, u16, bool
         let _ = handle_close(registers);
         return None;
     };
+    let places = Places {
+        registers: REGISTERS_VA,
+        register_pages: (claim.registers / PAGE).min(REGISTER_PAGES),
+        dma: DMA_VA,
+        dma_pages: PAGES,
+    };
+    let mapped = match Mapped::new(layout, registers, dma, places) {
+        Ok(mapped) => mapped,
+        Err(why) => {
+            refuse(why);
+            return None;
+        }
+    };
     // Une interruption MSI-X, si le gestionnaire en a programmé une ;
     // virtio n'a pas de vecteur sans MSI-X : la file est alors relue.
     let vector = (claim.interrupt == Interrupt::MsiX)
         .then(|| registry::take(link, &claim, What::Interrupt).ok())
         .flatten();
-    let mut held = Held {
+    Some(Claimed {
+        claim,
+        mapped,
         dma,
         vector,
-        window: None,
-    };
-    let access = ACCESS_READ | ACCESS_WRITE;
-    let pages = (claim.registers / PAGE).min(REGISTER_PAGES);
-    let Ok(mapped) = Region::map(registers, REGISTERS_VA, pages, access) else {
-        refuse(b"registers not mapped");
-        let _ = handle_close(registers);
-        let _ = handle_close(dma);
-        held.close();
-        return None;
-    };
-    let memory = memory_physical(dma)
-        .and_then(|physical| Ok((Region::map(dma, DMA_VA, PAGES, access)?, physical)));
-    let Ok((memory, physical)) = memory else {
-        refuse(b"DMA pages not mapped");
-        mapped.unmap();
-        let _ = handle_close(registers);
-        let _ = handle_close(dma);
-        held.close();
-        return None;
-    };
-    let ((views, registers_kept), (memory, memory_kept)) = (mapped.lasting(), memory.lasting());
-    let card = start_card(
-        link,
-        (claim, layout),
-        (views, memory, physical),
-        &mut held,
-        endpoint,
-    );
-    // Une carte en service garde tout pour la vie du pilote ; sinon, plus
-    // aucune vue n'existe et tout est rendu.
-    if card.is_none() {
-        registers_kept.give_up(registers);
-        memory_kept.give_up(dma);
-        held.close();
-    }
-    card
+    })
 }
 
 /// Dit pourquoi la carte ne sert pas.
@@ -1264,43 +1264,31 @@ fn card_refused(address: u16, why: &'static [u8]) {
         .say();
 }
 
-/// Ce qu'une carte tient en plus de ses projections.
-struct Held {
-    /// La part de l'arène, rendue avec sa projection.
-    dma: u64,
-    vector: Option<u64>,
-    window: Option<Granted>,
-}
-
-impl Held {
-    /// Rend l'interruption et la fenêtre de l'hôte.
-    fn close(self) {
-        for handle in [self.vector, self.window.map(|window| window.handle)] {
-            handle.into_iter().for_each(|handle| {
-                let _ = handle_close(handle);
-            });
-        }
-    }
-}
-
-/// Remet la carte à zéro et la met en service, ses registres et ses pages
-/// DMA projetés. `None`, avec la raison au journal : elle ne sert pas.
-fn start_card(
+/// Remet la carte projetée à zéro et la met en service ; `endpoint` est le
+/// point d'appel du pilote, où le second fil lève la notification des
+/// interruptions. `None`, avec la raison au journal : elle ne sert pas, et
+/// l'appelant rend `claimed` et la fenêtre de l'hôte prise dans `granted`.
+fn start_card<'a>(
     link: &mut ScreenLink<'_>,
-    (claim, layout): (Claim, VirtioLayout),
-    (registers, memory, physical): (Lasting, Lasting, u64),
-    held: &mut Held,
+    claimed: &'a Claimed,
+    granted: &mut Option<Granted>,
     endpoint: u64,
-) -> Option<(Card, u16, bool)> {
+) -> Option<(Card<'a>, u16, bool)> {
+    let Claimed {
+        claim,
+        ref mapped,
+        dma,
+        vector,
+    } = *claimed;
+    let (layout, physical) = (mapped.layout(), mapped.physical());
     let address = claim.address;
     let refuse = |why| card_refused(address, why);
-    let (dma, vector) = (held.dma, held.vector);
-    let mut common = Mmio::new(registers, layout.common);
-    let Some(device) = layout.device.map(|region| Mmio::new(registers, region)) else {
+    let mut common = mapped.structure(layout.common);
+    let Some(device) = layout.device.map(|region| mapped.structure(region)) else {
         refuse(b"no device configuration");
         return None;
     };
-    let mut transport = Transport::new(&located(&layout));
+    let mut transport = Transport::new(&located(layout));
     if !reset(&mut transport, &mut common) {
         refuse(b"does not reset");
         return None;
@@ -1316,7 +1304,7 @@ fn start_card(
     let window = accel::offered(features)
         .then(|| host_window(link, &claim))
         .flatten();
-    held.window = window;
+    *granted = window;
     let event_index = features.bits() & EVENT_IDX != 0;
     // Le vecteur annonce les retours de la file de contrôle et les
     // changements de la configuration ; celle du curseur n'en a pas (le
@@ -1328,8 +1316,8 @@ fn start_card(
         return None;
     }
     let control_vector = if msix { VECTOR } else { NO_VECTOR };
-    let mut control_ring = Dma::new(memory, CONTROL_RING_PAGE, 1);
-    let mut cursor_ring = Dma::new(memory, CURSOR_RING_PAGE, 1);
+    let mut control_ring = mapped.pages(CONTROL_RING_PAGE, 1);
+    let mut cursor_ring = mapped.pages(CURSOR_RING_PAGE, 1);
     let area = |page: u64| physical.saturating_add(page.saturating_mul(PAGE));
     let queues = transport.queue_count();
     let control = (queues >= 2)
@@ -1383,17 +1371,17 @@ fn start_card(
     let mut card = Card {
         transport,
         common,
-        notify: Mmio::new(registers, layout.notify),
+        notify: mapped.structure(layout.notify),
         device,
         control,
         control_ring,
-        slots: Dma::new(memory, SLOTS_PAGE, SLOTS_PAGES),
+        slots: mapped.pages(SLOTS_PAGE, SLOTS_PAGES),
         control_notify,
         cursor,
         cursor_ring,
-        cursor_area: Dma::new(memory, CURSOR_AREA_PAGE, 1),
+        cursor_area: mapped.pages(CURSOR_AREA_PAGE, 1),
         cursor_notify,
-        entries: Dma::new(memory, ENTRIES_PAGE, ENTRIES_PAGES),
+        entries: mapped.pages(ENTRIES_PAGE, ENTRIES_PAGES),
         entries_address: area(ENTRIES_PAGE),
         dma,
         manager: link.endpoint,
@@ -1403,9 +1391,9 @@ fn start_card(
         window,
         capsets: 0,
         capset: [0; accel::MAX_CAPSET_BYTES as usize],
-        submit: Dma::new(memory, SUBMIT_PAGE, 1),
+        submit: mapped.pages(SUBMIT_PAGE, 1),
         submit_address: area(SUBMIT_PAGE),
-        copy: Dma::new(memory, COPY_PAGE, 1),
+        copy: mapped.pages(COPY_PAGE, 1),
         copy_address: area(COPY_PAGE),
         blank_address: area(BLANK_PAGE),
         flying: false,
@@ -1420,7 +1408,7 @@ fn start_card(
         slowed: false,
     };
     // Noires, avant que la carte serve.
-    let mut blank = Dma::new(memory, BLANK_PAGE, BLANK_PAGES);
+    let mut blank = mapped.pages(BLANK_PAGE, BLANK_PAGES);
     for page in 0..BLANK_PAGES {
         let at = u32::try_from(page.saturating_mul(PAGE)).unwrap_or(u32::MAX);
         if blank.store(at, &[0; 4096]).is_err() {
@@ -1443,8 +1431,8 @@ fn start_card(
 }
 
 /// Le pilote en service : la carte, ce que la sortie montre, le curseur.
-struct Driver {
-    card: Card,
+struct Driver<'a> {
+    card: Card<'a>,
     /// L'image du client, celle d'un moteur de rendu, ou la neutre.
     stage: Stage,
     /// Les pages de l'image du client.
@@ -1460,7 +1448,7 @@ struct Driver {
     hot: (u32, u32),
 }
 
-impl Driver {
+impl Driver<'_> {
     fn mode(&self) -> Option<(u32, u32)> {
         self.stage.flip().map(|flip| {
             let mode = flip.shown().mode();
@@ -1678,7 +1666,7 @@ fn grant(buffer: &mut Buffer, memory: u64, words: Words) -> Words {
 /// ou la carte en faute.
 fn serve(
     server: &mut Server,
-    driver: &mut Driver,
+    driver: &mut Driver<'_>,
     buffer: &mut Buffer,
     call: &Call,
     showable: impl Fn(u32) -> Result<Offer, u64>,
@@ -1755,8 +1743,8 @@ struct Told {
 }
 
 /// Un tour de l'accélération.
-struct Turn<'a> {
-    driver: &'a mut Driver,
+struct Turn<'a, 'c> {
+    driver: &'a mut Driver<'c>,
     lent: &'a mut Lent,
     /// Une reprise que le noyau n'a pas prise : son issue est déjà connue.
     unasked: Option<()>,
@@ -1766,7 +1754,7 @@ struct Turn<'a> {
 /// permettent de les reprendre.
 type Lent = [Option<u64>; wire_accel::MAX_BLOBS];
 
-impl wire_accel::Duty for Turn<'_> {
+impl wire_accel::Duty for Turn<'_, '_> {
     type Error = Fault;
 
     fn hear(&mut self) -> Result<Option<wire_accel::Answer>, Fault> {
@@ -1842,8 +1830,7 @@ fn sure(handle: u64) -> bool {
     }
     memory
         && Region::map(handle, WITNESS_VA, 1, ACCESS_READ)
-            .map(|region| region.unmap())
-            .is_ok()
+            .is_ok_and(|region| region.unmap().is_ok())
 }
 
 /// Marque lue dans l'image de démarrage : cette construction n'est pas
@@ -1912,7 +1899,7 @@ impl Accel {
 
     /// Fait avancer la session sans jamais attendre la carte
     /// ([`wire_accel::pump`]).
-    fn pump(&mut self, driver: &mut Driver, now: u64) -> Result<(), Fault> {
+    fn pump(&mut self, driver: &mut Driver<'_>, now: u64) -> Result<(), Fault> {
         if now < self.opens {
             return Ok(());
         }
@@ -1933,7 +1920,7 @@ impl Accel {
 
     /// Fait un pas de la première image d'un moteur ([`Stage::prepare`]), s'il
     /// est dû ([`Ahead::due`]).
-    fn prepare(&mut self, driver: &mut Driver, now: u64) -> Result<(), Fault> {
+    fn prepare(&mut self, driver: &mut Driver<'_>, now: u64) -> Result<(), Fault> {
         if core::mem::take(&mut self.greeted) {
             driver.stage.expect();
         }
@@ -2014,7 +2001,7 @@ impl Accel {
 
     /// Jusqu'à quand le pilote peut dormir sans rien manquer de
     /// l'accélération.
-    fn wake(&self, card: Option<&Card>, now: u64, interrupts: bool) -> u64 {
+    fn wake(&self, card: Option<&Card<'_>>, now: u64, interrupts: bool) -> u64 {
         let sweep = if self.lifeline.is_some() {
             self.next_sweep
         } else {
@@ -2060,7 +2047,7 @@ impl Accel {
     /// est gardée.
     fn serve(
         &mut self,
-        card: Option<&mut Card>,
+        card: Option<&mut Card<'_>>,
         buffer: &mut Buffer,
         call: &Call,
         handle: &mut Option<u64>,
@@ -2186,16 +2173,12 @@ const fn is_power_of_ten(count: u32) -> bool {
     }
 }
 
-/// Réclame la carte et montre sa première image ; `None` : pas de carte.
-fn start(buffer: &mut Buffer, manager: u64, endpoint: u64) -> Option<Driver> {
-    let (mut card, address, edid) = bring_up(
-        &mut ScreenLink {
-            endpoint: manager,
-            buffer,
-            timeout: Some(REGISTRY_TIMEOUT_NS),
-        },
-        endpoint,
-    )?;
+/// Montre la première image de la carte mise en service à `address` ;
+/// `None` : pas d'écran.
+fn start<'a>(
+    buffer: &mut Buffer,
+    (mut card, address, edid): (Card<'a>, u16, bool),
+) -> Option<Driver<'a>> {
     let line = place(Line::new().text(b"gpu: virtio-gpu at "), address);
     let mode = match card.mode() {
         Ok(Some(mode)) => mode,
@@ -2258,14 +2241,14 @@ fn start(buffer: &mut Buffer, manager: u64, endpoint: u64) -> Option<Driver> {
 /// Suit les changements de définition de la carte signalés par une
 /// interruption : relit, puis relit encore si une interruption a sonné
 /// pendant les lots de la relecture (un second changement).
-fn settle(mut driver: Option<&mut Driver>, server: &mut Server, buffer: &mut Buffer) {
+fn settle(mut driver: Option<&mut Driver<'_>>, server: &mut Server, buffer: &mut Buffer) {
     if !irq::settle(|| follow(driver.as_deref_mut(), server, buffer)) {
         say(b"gpu: display keeps changing, left to the next call\n");
     }
 }
 
 /// Suit un changement de définition de la carte.
-fn follow(driver: Option<&mut Driver>, server: &mut Server, buffer: &mut Buffer) {
+fn follow(driver: Option<&mut Driver<'_>>, server: &mut Server, buffer: &mut Buffer) {
     if let Some(driver) = driver {
         match driver.follow(buffer) {
             Ok(Some(mode)) => server.set_mode(Some(mode)),
@@ -2302,7 +2285,26 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         fail(b"no registry capability", EXIT_KERNEL)
     };
 
-    let mut driver = start(&mut buffer, manager, endpoint);
+    let mut link = ScreenLink {
+        endpoint: manager,
+        buffer: &mut buffer,
+        timeout: Some(REGISTRY_TIMEOUT_NS),
+    };
+    let claimed = claim_card(&mut link);
+    let mut window = None;
+    let started = claimed
+        .as_ref()
+        .and_then(|claimed| start_card(&mut link, claimed, &mut window, endpoint));
+    // Une carte refusée ne garde rien : plus aucune vue ne l'emprunte.
+    let started = if let Some(started) = started {
+        Some(started)
+    } else {
+        if let Some(claimed) = claimed {
+            claimed.release(window);
+        }
+        None
+    };
+    let mut driver = started.and_then(|started| start(&mut buffer, started));
     // Sur interruption, rien n'est relu à échéance : le pilote dort tant
     // que personne ne l'appelle et que la carte ne change pas.
     let interrupts = driver.as_ref().is_some_and(|driver| driver.card.interrupts);

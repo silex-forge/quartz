@@ -108,6 +108,19 @@ pub const DSMBASE: u32 = 0x10_80C0;
 pub const STOLEN_RESERVED: u32 = 0x10_82C0;
 /// Base de la partie réservée : bits 63 à 20.
 pub const STOLEN_RESERVED_BASE: u64 = 0xFFF_FFFF_FFFF << 20;
+/// Les bits du registre `offset` qui disent une adresse physique de la
+/// machine : le journal les tait.
+#[must_use]
+pub const fn physical_bits(offset: u32) -> u32 {
+    match offset {
+        GSMBASE | DSMBASE | STOLEN_RESERVED => 0xFFF0_0000,
+        GSMBASE_HI | DSMBASE_HI | STOLEN_RESERVED_HI => u32::MAX,
+        _ => 0,
+    }
+}
+const GSMBASE_HI: u32 = GSMBASE + 4;
+const DSMBASE_HI: u32 = DSMBASE + 4;
+const STOLEN_RESERVED_HI: u32 = STOLEN_RESERVED + 4;
 /// Vaut 1 quand le micrologiciel a ouvert la mémoire volée au processeur.
 pub const STOLEN_ACCESS: u32 = 0x13_8914;
 
@@ -126,11 +139,11 @@ pub const COMMON: [Named; 13] = [
     (b"FBC_CTL_B", FBC_CTL_B),
     (b"GGC", GGC),
     (b"GSMBASE", GSMBASE),
-    (b"GSMBASE_HI", GSMBASE + 4),
+    (b"GSMBASE_HI", GSMBASE_HI),
     (b"DSMBASE", DSMBASE),
-    (b"DSMBASE_HI", DSMBASE + 4),
+    (b"DSMBASE_HI", DSMBASE_HI),
     (b"STOLEN_RESERVED", STOLEN_RESERVED),
-    (b"STOLEN_RESERVED_HI", STOLEN_RESERVED + 4),
+    (b"STOLEN_RESERVED_HI", STOLEN_RESERVED_HI),
     (b"STOLEN_ACCESS", STOLEN_ACCESS),
 ];
 

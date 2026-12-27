@@ -25,9 +25,9 @@ mod stolen;
 mod survey;
 
 pub use plan::{GUARD_PAGES, Plan, SAVED_PAGES};
-pub use screen::{Firmware, Pipe, Seen, examine, look};
+pub use screen::{Firmware, Pipe, examine};
 pub use stolen::{Stolen, stolen};
-pub use survey::{Clock, Outcome, Reading, Refreshed, WATCH_NS, dump, survey};
+pub use survey::{Clock, Outcome, Reading, Refreshed, Tape, WATCH_NS, dump, survey};
 
 /// Taille d'une page, de la mémoire comme de la table d'adresses.
 pub const PAGE: u64 = 4096;
@@ -78,8 +78,12 @@ pub enum Abstain {
     StolenUnknown,
     /// Pas la place de deux images.
     Room,
-    /// Le balayage n'avance pas, ou l'horloge ne le dit pas.
+    /// Le balayage n'avance pas.
     Still,
+    /// Le compteur de rafraîchissements recule, bondit ou se traîne.
+    Rate,
+    /// L'horloge ne répond pas, ou l'attente a été écourtée.
+    Clock,
     /// L'état a changé pendant l'examen.
     Changed,
 }
@@ -108,6 +112,8 @@ impl Abstain {
             Self::StolenUnknown => b"stolen memory not where expected",
             Self::Room => b"no room for two images",
             Self::Still => b"screen does not refresh",
+            Self::Rate => b"refresh rate not believable",
+            Self::Clock => b"clock does not tell the time",
             Self::Changed => b"screen changed while examined",
         }
     }

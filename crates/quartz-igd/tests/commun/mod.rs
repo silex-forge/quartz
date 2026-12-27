@@ -32,6 +32,8 @@ pub struct Card {
     pub frozen: bool,
     /// Vrai : l'horloge ne répond pas.
     pub timeless: bool,
+    /// Vrai : l'attente rend la main au dixième de sa durée.
+    pub hasty: bool,
     /// Ce qui change pendant l'attente.
     pub later: Option<(u32, u32)>,
     now: u64,
@@ -65,6 +67,7 @@ impl Card {
             registers,
             frozen: false,
             timeless: false,
+            hasty: false,
             later: None,
             now: 1_000,
             reads: Vec::new(),
@@ -89,6 +92,7 @@ impl Clock for Card {
     }
 
     fn pause(&mut self, ns: u64) {
+        let ns = if self.hasty { ns / 10 } else { ns };
         self.now += ns;
         if !self.frozen {
             let frame = self.registers[&regs::PIPE_FRMCOUNT];

@@ -10,17 +10,24 @@
 //! et ce qu'une reprise de l'écran ferait, puis se termine. Il ne sert
 //! personne : l'écran reste au tampon du micrologiciel.
 //!
-//! Rien ne peut être écrit dans la carte d'ici : le gestionnaire ne prête
+//! Ce pilote n'écrit ni dans les registres, ni dans la table d'adresses, ni
+//! dans la configuration de la carte : le gestionnaire ne prête
 //! d'une carte allumée que ses registres, sans droit d'écriture ; ce service
 //! les projette en lecture, et `quartz_igd` ne connaît que
 //! [`Registers::read`]. Ni table d'adresses, ni mémoire volée, ni part DMA,
-//! ni interruption ne lui sont confiées.
+//! ni interruption ne lui sont confiées. La promesse s'arrête là : le reste
+//! de la machine n'est pas immobile (la console du noyau, par exemple, peint
+//! ces lignes dans l'image du micrologiciel tant que personne ne l'a prise).
+//!
+//! **Le journal est privé, à ne pas publier brut** : il dit la définition et
+//! les durées de la dalle. Les bases physiques de la mémoire volée y sont
+//! masquées, sauf dans une construction d'essai (`essai-adresses`).
 #![no_std]
 #![no_main]
 
 use basalte_manifest::Cap;
 use basalte_sys::{ACCESS_READ, clock_now, handle_close, process_exit};
-use quartz_igd::{Clock, Outcome, Pipe, Reading, Registers, dump, survey};
+use quartz_igd::{Clock, Outcome, Pipe, Reading, Registers, Tape, survey};
 use quartz_rt::device::{PAGE, Region};
 use quartz_rt::{
     Buffer, Line, REGISTRY_TIMEOUT_NS, Say, ScreenLink, kernel_why, pause, place, say,
@@ -82,19 +89,47 @@ mod trial {
     #[used]
     static TEST_BUILD: [u8; 38] = *b"QUARTZ-TEST-BUILD: igd essai-ecriture\n";
 
+    /// Écrit pour de vrai dans les registres projetés comme le service les
+    /// projette : le processeur doit refuser, par une faute de page qui
+    /// termine ce processus. Passée, le service ne se termine jamais : sa
+    /// fin, qu'`init` annonce, est la preuve de la faute. Le dernier geste de cette construction, sur la
+    /// carte simulée du scénario seulement.
+    #[allow(unsafe_code)]
+    pub fn write_register() -> ! {
+        say(b"igd: trial: writing a register through the lent mapping\n");
+        if let Ok(address) = usize::try_from(REGISTERS_VA) {
+            // SAFETY: l'adresse est alignée et projetée par ce service, sans
+            // droit d'écriture ; aucune référence Rust ne la vise. Si la
+            // projection s'écrivait, seul un registre de la carte simulée
+            // changerait.
+            unsafe { core::ptr::with_exposed_provenance_mut::<u32>(address).write_volatile(0) }
+        }
+        say(b"igd: trial: register write PASSED\n");
+        quartz_rt::mute(super::EXIT_KERNEL)
+    }
+
     /// Demande une projection en écriture ; rien n'est écrit si elle est
     /// accordée.
     pub fn write_mapping(handle: u64) {
         let asked = Region::map(handle, REGISTERS_VA, 1, ACCESS_READ | ACCESS_WRITE);
         say(match asked {
             Ok(region) => {
-                region.unmap();
+                let _ = region.unmap();
                 b"igd: trial: write mapping GRANTED\n" as &[u8]
             }
             Err(_) => b"igd: trial: write mapping refused by the kernel\n",
         });
     }
 }
+
+/// Marque lue dans l'image de démarrage : cette construction, qui écrit les
+/// bases physiques au journal, n'est pas livrable.
+#[cfg(feature = "essai-adresses")]
+#[used]
+static TEST_BUILD: [u8; 38] = *b"QUARTZ-TEST-BUILD: igd essai-adresses\n";
+
+/// Vrai : les bases physiques vont au journal.
+const BASES: bool = cfg!(feature = "essai-adresses");
 
 /// Réclame la carte et projette ses registres ; `None`, la raison au
 /// journal : rien à examiner.
@@ -140,15 +175,6 @@ fn claim(link: &mut ScreenLink<'_>) -> Option<(u16, Card, u64)> {
     }
 }
 
-fn wide(line: Line, value: u64) -> Line {
-    let bytes = value.to_be_bytes();
-    let first = bytes.iter().position(|byte| *byte != 0).unwrap_or(7);
-    bytes
-        .iter()
-        .skip(first)
-        .fold(line.text(b"0x"), |line, byte| line.hex(*byte))
-}
-
 fn word(line: Line, value: u32) -> Line {
     value
         .to_be_bytes()
@@ -172,14 +198,11 @@ fn tell(line: Line) {
 }
 
 /// Écrit au journal les registres lus, sous les noms de `releve.py`.
-fn registers(card: &mut Card) {
+fn registers(tape: &Tape) {
     let mut pending: Option<(Option<Pipe>, u32, Line)> = None;
-    dump(card, &mut |reading: Reading| {
+    tape.tell(&mut |reading: Reading| {
         let Reading {
-            pipe,
-            plane,
-            name,
-            value,
+            pipe, plane, name, ..
         } = reading;
         let line = match pending.take() {
             Some((p, n, line)) if p == pipe && n == plane && line.bytes().len() < LINE_FULL => line,
@@ -196,7 +219,8 @@ fn registers(card: &mut Card) {
                 }
             }
         };
-        let line = word(line.text(b" ").text(name).text(b"="), value);
+        let line = line.text(b" ").text(name).text(b"=0x");
+        let line = reading.digits(BASES).into_iter().fold(line, Line::text);
         pending = Some((pipe, plane, line));
     });
     pending.into_iter().for_each(|(.., line)| tell(line));
@@ -204,6 +228,10 @@ fn registers(card: &mut Card) {
 
 /// Écrit au journal ce que l'examen a trouvé et ce qu'une reprise ferait.
 fn report(outcome: &Outcome) {
+    if !outcome.steady {
+        say(b"igd: card changed while examined: registers above not to be relied on\n");
+        let _ = pause(LINE_NS);
+    }
     tell(match outcome.firmware {
         Ok(screen) => {
             let line = Line::new()
@@ -237,12 +265,9 @@ fn report(outcome: &Outcome) {
     }
     tell(match outcome.stolen {
         Ok(stolen) => {
-            let line = wide(
-                Line::new().text(b"igd: stolen memory: table "),
-                stolen.table,
-            );
-            wide(line.text(b", data "), stolen.data)
-                .text(b", ")
+            // Où elle est ne se dit que par les registres, masqués.
+            Line::new()
+                .text(b"igd: stolen memory where expected, ")
                 .decimal(stolen.bytes >> 20)
                 .text(b" MiB usable")
         }
@@ -304,11 +329,19 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         place(Line::new().text(b"igd: card at "), address)
             .text(b", dry run, registers lent read-only")
             .say();
-        registers(&mut card);
-        report(&survey(&mut card));
-        card.0.unmap();
-        let _ = handle_close(handle);
-        say(b"igd: dry run finished, nothing written\n");
+        // Tout est lu avant d'être dit : une ligne attend le journal.
+        let outcome = survey(&mut card);
+        registers(&outcome.tape);
+        report(&outcome);
+        say(b"igd: dry run finished, card not written by this driver\n");
+        #[cfg(feature = "essai-ecriture")]
+        {
+            // Gardés : la projection doit être là.
+            let _kept = (card, handle);
+            trial::write_register()
+        }
+        #[cfg(not(feature = "essai-ecriture"))]
+        card.0.release(handle);
     }
     // Une fin normale : `init` ne relance pas.
     process_exit(0)

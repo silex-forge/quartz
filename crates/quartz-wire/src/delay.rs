@@ -26,11 +26,19 @@ const _: () = assert!(SLEEP_FROM_NS <= SPIN_MAX_NS);
 /// « aucune échéance ».
 pub const PAUSE_MAX_NS: u64 = 60_000_000_000;
 
+/// Réveils de suite sans que l'horloge avance, au plus : au-delà, elle est
+/// tenue pour arrêtée.
+pub const STALLED_WAKES: u32 = 16;
+
 /// Pourquoi une attente n'a pas été faite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error<E> {
-    /// Plus de [`PAUSE_MAX_NS`] : refusée sans attendre.
+    /// Plus de [`PAUSE_MAX_NS`], ou une échéance que l'horloge ne sait pas
+    /// dire : refusée sans attendre.
     TooLong,
+    /// L'horloge répond, mais n'avance plus ([`STALLED_WAKES`]) : la durée
+    /// n'est pas tenue.
+    Frozen,
     /// L'horloge a refusé.
     Clock(E),
 }
@@ -70,8 +78,10 @@ pub trait Clock {
 ///
 /// # Errors
 ///
-/// [`Error::TooLong`] au-delà de [`PAUSE_MAX_NS`], sans attendre ; sinon
-/// la première erreur de l'horloge : l'attente n'est alors pas faite.
+/// [`Error::TooLong`] au-delà de [`PAUSE_MAX_NS`], sans attendre ;
+/// [`Error::Frozen`] si l'horloge n'avance plus ; sinon la première erreur
+/// de l'horloge : l'attente n'est alors pas faite. Un noyau dont le sommeil
+/// ne rendrait jamais la main n'est pas couvert : rien ici ne tourne plus.
 pub fn pause<C: Clock>(clock: &mut C, ns: u64) -> Result<u64, Error<C::Error>> {
     if ns > PAUSE_MAX_NS {
         return Err(Error::TooLong);
@@ -80,9 +90,20 @@ pub fn pause<C: Clock>(clock: &mut C, ns: u64) -> Result<u64, Error<C::Error>> {
         return Ok(clock.spin(ns).map(|()| ns)?);
     }
     let start = clock.now()?;
-    let deadline = start.saturating_add(ns);
+    let deadline = start
+        .checked_add(ns)
+        .filter(|&deadline| deadline != u64::MAX)
+        .ok_or(Error::TooLong)?;
+    let (mut latest, mut stalled) = (start, 0_u32);
     loop {
         let now = clock.now()?;
+        if now > latest {
+            (latest, stalled) = (now, 0);
+        } else if stalled >= STALLED_WAKES {
+            return Err(Error::Frozen);
+        } else {
+            stalled = stalled.saturating_add(1);
+        }
         match deadline.checked_sub(now) {
             Some(left) if left > SLEEP_FROM_NS => clock.sleep_until(deadline)?,
             Some(left) if left > 0 => {

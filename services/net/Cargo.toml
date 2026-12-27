@@ -26,6 +26,9 @@ quartz-wire = { path = "../../crates/quartz-wire" }
 # Mort sur commande à la première trame, pour le scénario de relance
 # `reseau-mort` : jamais livré.
 essai-mort = []
+# Refuse la carte une fois mise en marche, pour le scénario
+# `reseau-refus` : elle est remise à zéro et sa mémoire rendue. Jamais livré.
+essai-refus = []
 
 [lints]
 workspace = true

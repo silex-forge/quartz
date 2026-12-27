@@ -830,6 +830,13 @@ impl Header {
 /// Le droit d'écrire dans l'espace de configuration d'une fonction. Seul
 /// [`charge`] en fait un, et jamais pour une carte d'affichage peut-être
 /// allumée.
+///
+/// **Ce qu'il prouve, et rien de plus** : au moment de [`charge`], le
+/// [`Segment`] fourni a rendu pour cette adresse l'identité de l'inventaire,
+/// et ce n'est pas celle d'une carte d'affichage à laisser. Il ne dit rien
+/// d'un segment qui mentirait, ni d'une fonction remplacée depuis (Quartz ne
+/// connaît pas le branchement à chaud), et il n'expire pas : c'est au
+/// gestionnaire, seul à tenir la racine des périphériques, de le garder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Permit(Address);
 

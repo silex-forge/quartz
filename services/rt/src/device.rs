@@ -6,6 +6,7 @@
 //! chaque décalage : c'est le seul `unsafe` de ce module, avec la lecture
 //! de la copie des tables.
 
+use crate::{Line, Say};
 use basalte_acpi::PhysicalMemory;
 use basalte_acpi::enumerate::CopyView;
 use basalte_manifest::start::Grant;
@@ -54,7 +55,10 @@ impl Region {
             let count = pages.saturating_sub(done).min(MAP_PAGES);
             let at = va.saturating_add(region.bytes);
             if let Err(error) = memory_map(u64::from(INIT_SELF), handle, at, done, count, access) {
-                region.unmap();
+                // Ce qui n'a pas pu l'être empêche de rendre la mémoire :
+                // l'appelant fermerait la poignée d'une page projetée, que
+                // le noyau garde alors jusqu'à la fin du processus.
+                region.unmap()?;
                 return Err(error);
             }
             region.bytes = region.bytes.saturating_add(count.saturating_mul(PAGE));
@@ -237,65 +241,42 @@ impl Region {
         }
     }
 
-    /// La même projection, pour des vues qui la partagent ([`Lasting`]), et
-    /// de quoi la retirer tant que la mise en service peut échouer
-    /// ([`Settling`]).
-    pub const fn lasting(self) -> (Lasting, Settling) {
-        let shared = Lasting {
-            va: self.va,
-            bytes: self.bytes,
-            writable: self.writable,
-        };
-        (shared, Settling(self))
-    }
-
     /// Retire la projection.
-    pub fn unmap(self) {
+    ///
+    /// # Errors
+    ///
+    /// Le noyau refuse : des pages restent projetées, et leur mémoire ne
+    /// doit pas être rendue. [`Region::release`] s'en charge.
+    pub fn unmap(self) -> Result<(), Error> {
         let pages = self.bytes / PAGE;
         let mut done = 0;
         while done < pages {
             let at = self.va.saturating_add(done.saturating_mul(PAGE));
-            match memory_unmap(u64::from(INIT_SELF), at, pages.saturating_sub(done)) {
-                Ok(count) if count >= 1 => done = done.saturating_add(count),
-                _ => return,
+            match memory_unmap(u64::from(INIT_SELF), at, pages.saturating_sub(done))? {
+                0 => return Err(Error::InvalidArgument),
+                count => done = done.saturating_add(count),
             }
         }
+        Ok(())
     }
-}
 
-/// De quoi retirer une projection partagée ([`Region::lasting`]) : le
-/// pilote le garde le temps de sa mise en service, et l'oublie quand elle
-/// réussit ; la projection reste alors pour la vie du processus.
-#[derive(Debug)]
-#[must_use = "la projection resterait après un échec"]
-pub struct Settling(Region);
-
-impl Settling {
-    /// La mise en service a échoué : retire la projection et ferme sa
-    /// poignée `handle`. Aucune vue ne doit plus servir : un accès serait
-    /// une faute de page.
-    pub fn give_up(self, handle: u64) {
-        self.0.unmap();
-        let _ = handle_close(handle);
-    }
-}
-
-/// Une vue d'une projection qui reste ([`Region::lasting`]) ; elle se copie.
-#[derive(Debug, Clone, Copy)]
-pub struct Lasting {
-    va: u64,
-    bytes: u64,
-    writable: bool,
-}
-
-impl Lasting {
-    /// De quoi lire et écrire, le temps d'un accès ; jamais rendu hors de
-    /// cette crate, où il pourrait être retiré.
-    pub(crate) const fn region(self) -> Region {
-        Region {
-            va: self.va,
-            bytes: self.bytes,
-            writable: self.writable,
+    /// Retire la projection, puis ferme `handle`, la poignée de sa mémoire.
+    /// Faux si le noyau refuse le retrait : la poignée reste alors ouverte,
+    /// et c'est dit au journal.
+    pub fn release(self, handle: u64) -> bool {
+        match self.unmap() {
+            Ok(()) => {
+                let _ = handle_close(handle);
+                true
+            }
+            Err(error) => {
+                Line::new()
+                    .text(b"rt: mapping not removed (")
+                    .text(crate::kernel_why(error))
+                    .text(b"), its memory kept")
+                    .say();
+                false
+            }
         }
     }
 }
@@ -342,30 +323,6 @@ fn derived(
             Err(error)
         }
     }
-}
-
-/// Ouvre la mémoire DMA `dma` (droit `DMA`) à la seule fonction PCI dont
-/// la page de configuration est à l'adresse physique `config`, dérivée de
-/// la racine des périphériques `root` le temps de l'appel : la fonction
-/// passe dans son propre domaine de l'IOMMU, où n'entrent que ses
-/// mémoires attachées (Basalte 0.18.0, `memory_attach`). Sans IOMMU, sans
-/// effet. La fin de la mémoire l'en retire.
-///
-/// # Errors
-///
-/// Le refus du noyau : `Busy` (déjà attachée), `InvalidArgument` (hors de
-/// l'arène ou de l'ECAM).
-pub fn attach(root: u64, config: u64, dma: u64) -> Result<(), Error> {
-    let page = memory_derive(
-        root,
-        config / PAGE,
-        1,
-        device_rights(ACCESS_READ | ACCESS_WRITE),
-        CACHE_UNCACHED,
-    )?;
-    let attached = memory_attach(dma, page);
-    let _ = handle_close(page);
-    attached
 }
 
 /// Une mémoire scellée par le noyau (copie des tables, image de
@@ -535,8 +492,7 @@ impl Functions {
     /// Rend la page projetée.
     pub fn release(&mut self) {
         if let Some((_, region, handle)) = self.current.take() {
-            region.unmap();
-            let _ = handle_close(handle);
+            region.release(handle);
         }
     }
 
@@ -571,6 +527,33 @@ impl Functions {
     /// lecture et en écriture. C'est la seule façon d'en écrire un.
     pub fn open(&mut self, permit: &Permit) -> Option<Config<'_>> {
         self.page(permit.address(), true).map(Config)
+    }
+
+    /// Ouvre la mémoire DMA `dma` (droit `DMA`) à la seule fonction que
+    /// `permit` ouvre : elle passe dans son propre domaine de l'IOMMU, où
+    /// n'entrent que ses mémoires attachées (Basalte 0.18.0,
+    /// `memory_attach`). Sans IOMMU, sans effet. La fin de la mémoire l'en
+    /// retire. Une carte adoptée n'a pas de [`Permit`] : l'attacher
+    /// couperait son balayage.
+    ///
+    /// # Errors
+    ///
+    /// Le refus du noyau : `Busy` (déjà attachée), `InvalidArgument` (hors
+    /// de l'arène ou de l'ECAM).
+    pub fn attach(&self, permit: &Permit, dma: u64) -> Result<(), Error> {
+        let config = self
+            .config_base(permit.address())
+            .ok_or(Error::InvalidArgument)?;
+        let page = memory_derive(
+            self.root,
+            config / PAGE,
+            1,
+            device_rights(ACCESS_READ | ACCESS_WRITE),
+            CACHE_UNCACHED,
+        )?;
+        let attached = memory_attach(dma, page);
+        let _ = handle_close(page);
+        attached
     }
 }
 

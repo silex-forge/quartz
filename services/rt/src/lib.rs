@@ -160,6 +160,7 @@ pub fn rest() -> delay::Rested {
 pub fn pause(ns: u64) -> Result<u64, Error> {
     delay::pause(&mut Kernel, ns).map_err(|error| match error {
         delay::Error::TooLong => Error::InvalidArgument,
+        delay::Error::Frozen => Error::TimedOut,
         delay::Error::Clock(error) => error,
     })
 }

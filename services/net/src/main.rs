@@ -37,10 +37,10 @@ use core::sync::atomic::{Ordering, fence};
 use basalte_manifest::Cap;
 use basalte_sys::{
     ACCESS_READ, ACCESS_WRITE, Error as SysError, INFO_NOTIFICATION, ObjectType, clock_now,
-    handle_close, handle_info, memory_physical, message_info, process_exit, receive, reply,
+    handle_close, handle_info, message_info, process_exit, receive, reply,
 };
-use quartz_rt::device::{Lasting, PAGE, Region};
-use quartz_rt::virtio::{Dma, Mmio, Slot, enable, located, reset};
+use quartz_rt::device::{PAGE, Region};
+use quartz_rt::virtio::{Dma, Mapped, Mmio, Places, Slot, enable, located, reset};
 use quartz_rt::{Buffer, REGISTRY_TIMEOUT_NS, ScreenLink, unanswered};
 use quartz_virtio::features::EVENT_IDX;
 use quartz_virtio::transport::{NO_VECTOR, Registers, Transport};
@@ -86,25 +86,25 @@ fn fail(why: &'static [u8], code: u64) -> ! {
 }
 
 /// La carte en service.
-struct Card {
+struct Card<'a> {
     transport: Transport,
-    common: Mmio,
-    notify: Mmio,
-    device: Mmio,
+    common: Mmio<'a>,
+    notify: Mmio<'a>,
+    device: Mmio<'a>,
     receiver: Receiver<RX>,
-    rx_ring: Dma,
-    rx_area: Dma,
+    rx_ring: Dma<'a>,
+    rx_area: Dma<'a>,
     rx_notify: u32,
     transmitter: Transmitter<TX>,
-    tx_ring: Dma,
-    tx_area: Dma,
+    tx_ring: Dma<'a>,
+    tx_area: Dma<'a>,
     tx_notify: u32,
     config: Config,
 }
 
-impl Card {
+impl Card<'_> {
     /// Prévient la carte de la file `queue`, à `offset` des notifications.
-    fn notify(notify: &mut Mmio, offset: u32, queue: u16) {
+    fn notify(notify: &mut Mmio<'_>, offset: u32, queue: u16) {
         fence(Ordering::SeqCst);
         notify.write16(offset, queue);
     }
@@ -185,12 +185,11 @@ fn claim_virtio(link: &mut ScreenLink<'_>) -> Option<(Claim, VirtioLayout)> {
     None
 }
 
-/// Réclame la carte, la remet à zéro et la met en service. `None`, avec
-/// la raison au journal : pas de carte.
-fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Card, u16)> {
+/// Réclame la carte et la projette, avec sa place. `None`, avec la raison
+/// au journal : pas de carte.
+fn claim_card(link: &mut ScreenLink<'_>) -> Option<(Mapped, u16)> {
     let (claim, layout) = claim_virtio(link)?;
-    let address = claim.address;
-    let refuse = |why| journal::refused(address, why);
+    let refuse = |why| journal::refused(claim.address, why);
     let Ok(registers) = registry::take(link, &claim, What::Registers) else {
         refuse(b"registers not given");
         return None;
@@ -200,48 +199,30 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Card, u16)> {
         let _ = handle_close(registers);
         return None;
     };
-    let access = ACCESS_READ | ACCESS_WRITE;
-    let pages = (claim.registers / PAGE).min(REGISTER_PAGES);
-    let Ok(mapped) = Region::map(registers, REGISTERS_VA, pages, access) else {
-        refuse(b"registers not mapped");
-        let _ = handle_close(registers);
-        let _ = handle_close(dma);
-        return None;
+    let places = Places {
+        registers: REGISTERS_VA,
+        register_pages: (claim.registers / PAGE).min(REGISTER_PAGES),
+        dma: DMA_VA,
+        dma_pages: PAGES,
     };
-    let memory = memory_physical(dma)
-        .and_then(|physical| Ok((Region::map(dma, DMA_VA, PAGES, access)?, physical)));
-    let Ok((memory, physical)) = memory else {
-        refuse(b"DMA pages not mapped");
-        mapped.unmap();
-        let _ = handle_close(registers);
-        let _ = handle_close(dma);
-        return None;
-    };
-    let ((views, registers_kept), (memory, memory_kept)) = (mapped.lasting(), memory.lasting());
-    let card = start_card(address, &layout, views, memory, physical);
-    // Une carte en service garde tout pour la vie du pilote ; sinon, plus
-    // aucune vue n'existe et tout est rendu.
-    if card.is_none() {
-        registers_kept.give_up(registers);
-        memory_kept.give_up(dma);
+    match Mapped::new(layout, registers, dma, places) {
+        Ok(mapped) => Some((mapped, claim.address)),
+        Err(why) => {
+            refuse(why);
+            None
+        }
     }
-    card.map(|card| (card, address))
 }
 
-/// Remet la carte à zéro et la met en service, ses registres et ses pages
-/// DMA projetés. `None`, avec la raison au journal : elle ne sert pas.
-fn start_card(
-    address: u16,
-    layout: &VirtioLayout,
-    registers: Lasting,
-    memory: Lasting,
-    physical: u64,
-) -> Option<Card> {
+/// Remet la carte projetée à zéro et la met en service. `None`, avec la
+/// raison au journal : elle ne sert pas, et l'appelant rend `mapped`.
+fn start_card(address: u16, mapped: &Mapped) -> Option<Card<'_>> {
     let refuse = |why| journal::refused(address, why);
+    let (layout, physical) = (mapped.layout(), mapped.physical());
     // Les plages viennent du gestionnaire, vérifiées contre les registres
     // annoncés ; la projection en garde au plus `REGISTER_PAGES`.
-    let mut common = Mmio::new(registers, layout.common);
-    let Some(mut device) = layout.device.map(|region| Mmio::new(registers, region)) else {
+    let mut common = mapped.structure(layout.common);
+    let Some(mut device) = layout.device.map(|region| mapped.structure(region)) else {
         refuse(b"no device configuration");
         return None;
     };
@@ -265,10 +246,10 @@ fn start_card(
         return None;
     };
     let event_index = features.bits() & EVENT_IDX != 0;
-    let mut rx_ring = Dma::new(memory, RX_RING_PAGE, 1);
-    let mut tx_ring = Dma::new(memory, TX_RING_PAGE, 1);
-    let rx_area = Dma::new(memory, RX_AREA_PAGE, RX_AREA_PAGES);
-    let tx_area = Dma::new(memory, TX_AREA_PAGE, TX_AREA_PAGES);
+    let mut rx_ring = mapped.pages(RX_RING_PAGE, 1);
+    let mut tx_ring = mapped.pages(TX_RING_PAGE, 1);
+    let rx_area = mapped.pages(RX_AREA_PAGE, RX_AREA_PAGES);
+    let tx_area = mapped.pages(TX_AREA_PAGE, TX_AREA_PAGES);
     let area = |page: u64| physical.saturating_add(page.saturating_mul(PAGE));
     let queues = transport.queue_count();
     let rx = (queues >= 2)
@@ -318,7 +299,7 @@ fn start_card(
     let mut card = Card {
         transport,
         common,
-        notify: Mmio::new(registers, layout.notify),
+        notify: mapped.structure(layout.notify),
         device,
         receiver,
         rx_ring,
@@ -330,7 +311,8 @@ fn start_card(
         tx_notify,
         config,
     };
-    if card.transport.driver_ok(&mut card.common).is_err() || !card.refresh() {
+    let started = card.transport.driver_ok(&mut card.common).is_ok() && card.refresh();
+    if cfg!(feature = "essai-refus") || !started {
         refuse(b"does not start");
         return None;
     }
@@ -346,8 +328,7 @@ struct Window {
 
 impl Window {
     fn release(self) {
-        self.region.unmap();
-        let _ = handle_close(self.handle);
+        self.region.release(self.handle);
     }
 
     /// Projette la mémoire `handle` ; `None` (poignée fermée) si ce n'est
@@ -386,7 +367,7 @@ impl Window {
 /// Fait de `call` ce que `server` décide, sur `card`.
 fn serve(
     server: &mut Server,
-    card: &mut Card,
+    card: &mut Card<'_>,
     window: &mut Option<Window>,
     call: &Call,
     received: Option<u64>,
@@ -450,6 +431,13 @@ fn serve(
     }
 }
 
+/// Marque lue dans l'image de démarrage : cette construction, qui refuse sa
+/// carte une fois mise en marche (scénario `reseau-refus`), n'est pas
+/// livrable.
+#[cfg(feature = "essai-refus")]
+#[used]
+static TEST_BUILD: [u8; 35] = *b"QUARTZ-TEST-BUILD: net essai-refus\n";
+
 #[cfg(feature = "essai-mort")]
 mod death {
     //! Mort sur commande, pour le scénario de relance `reseau-mort`.
@@ -506,12 +494,24 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         fail(b"no registry capability", EXIT_KERNEL)
     };
 
-    let mut found = bring_up(&mut ScreenLink {
+    let claimed = claim_card(&mut ScreenLink {
         endpoint: manager,
         buffer: &mut buffer,
         timeout: Some(REGISTRY_TIMEOUT_NS),
-    })
-    .map(|(card, address)| {
+    });
+    let started = claimed
+        .as_ref()
+        .and_then(|(mapped, address)| Some((start_card(*address, mapped)?, *address)));
+    // Une carte refusée ne garde rien : plus aucune vue ne l'emprunte.
+    let started = if let Some(started) = started {
+        Some(started)
+    } else {
+        if let Some((mapped, _)) = claimed {
+            let _ = mapped.release();
+        }
+        None
+    };
+    let mut found = started.map(|(card, address)| {
         let (mac, link_up) = (card.config.mac(), card.config.link_up());
         journal::card(address, Masked::of(mac), link_up);
         (Server::new(mac, link_up), card)
