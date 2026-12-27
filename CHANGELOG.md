@@ -3,6 +3,18 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.44.1 — 2026-12-27 · « Miri en treize tranches »
+
+Outillage seulement : ni le code, ni les essais, ni les services ne changent.
+
+- **`tests/accel.rs` de `quartz-wire` a sa propre tranche de Miri**, la treizième. La
+  CI de la 0.44.0 (a5709f5) jouait la tranche 7 en 1 265 s pour un plafond de
+  1 080 s, tous les essais verts ; ce fichier en prenait 666. D'après les durées de ce
+  run, chaque tranche tient sous 65 % de son plafond, inchangé. Le plafond local de la
+  nouvelle est de 900 s, et non de 570 s : le fichier prend 669 s ici, et une tranche ne
+  coupe pas un fichier.
+- README et manuel : nombre de tranches de Miri et des mutants remis à jour.
+
 ## 0.44.0 — 2026-12-27 · « Reprendre l'écran, et le rendre »
 
 Sujet sensible (écrire dans une carte allumée ; prêter une table qui peut viser

@@ -83,7 +83,7 @@ tranche 7 570 1080
 # 8 192 trames comptées une à une ; allégé sous Miri (WORST_PAGES, raison
 # dans l'essai), 783 s puis 118 s de l'horloge de Miri ici : il rejoint la
 # tranche 7.
-7 quartz-wire registre fenetre volee accel
+7 quartz-wire registre fenetre volee
 
 # quartz-virtio-gpu seul (0.38.1) : 554 s de l'horloge de Miri dans la
 # tranche 5 de 66abee0 comme de d3cdda9 (800 s et 838 s en tout).
@@ -132,3 +132,14 @@ tranche 11 570 1080
 # la table sont relues mot à mot.
 tranche 12 570 1080
 12 quartz-igd
+
+# tests/accel.rs de quartz-wire seul (0.44.1) : la CI de a5709f5 (run
+# 52167143455) a joué la tranche 7 en 1 265 s, au-delà de son plafond, aucun
+# essai en défaut. En temps réel, d'après les horodatages de ce run : accel.rs
+# 666 s, le reste de la tranche 7 ~600 s. Un fichier ne se coupe pas ici :
+# 62 % du plafond de la CI pour lui, 56 % pour la tranche 7 ; la plus longue
+# des autres, la 9, y prend 685 s (63 %). Ici, 669 s sur les cœurs 0-3 :
+# au-delà des 570 s locaux des autres tranches, d'où un plafond local propre
+# à celle-ci, tant que les essais du fichier ne sont pas séparés en deux.
+tranche 13 900 1080
+13 quartz-wire accel
