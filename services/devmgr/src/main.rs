@@ -42,6 +42,8 @@ use basalte_sys::{
     interrupt_msi_message, memory_derive, memory_pin, memory_pin_page, message_info, process_exit,
     receive, reply,
 };
+#[cfg(feature = "essai-reprise")]
+use quartz_igd::takeover::First;
 use quartz_pci::{
     ADOPTED_BYTES, Address, Bar, BarKind, Charge, ConfigAccess, Function, Identity, Permit,
     Refusal, inspect, scan,
@@ -810,7 +812,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let arena_pages = handle_info(roots.arena, 0).map_or(0, |info| info.bytes / PAGE);
 
     #[cfg(feature = "essai-reprise")]
-    let mut opened_once = false;
+    let mut first = First::new(basalte_manifest::StartWord::decode(word).restarts);
     let mut registry = Registry::new(u32::try_from(arena_pages).unwrap_or(u32::MAX));
     // La table des droits par puce, par la seule entrée de l'image que le
     // manifeste donne (`boot-entry:chip_rights`), lue une fois. Absente,
@@ -985,14 +987,14 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                         if device.permit.is_none() {
                             registry.adopted(slot);
                             #[cfg(feature = "essai-reprise")]
-                            if let Some(kept) = kept.as_mut()
-                                // Une fois : à une seconde réclamation,
-                                // l'écran n'est peut-être plus celui du
-                                // micrologiciel.
-                                && !core::mem::replace(&mut opened_once, true)
-                            {
-                                kept.opened = opening::find(roots.device, kept, functions.as_ref())
-                                    .filter(|gate| registry.open(slot, gate.stolen_bytes()));
+                            if let Some(kept) = kept.as_mut() {
+                                kept.opened = opening::find(
+                                    roots.device,
+                                    kept,
+                                    functions.as_ref(),
+                                    first.take(),
+                                )
+                                .filter(|gate| registry.open(slot, gate.stolen_bytes()));
                             }
                         }
                         // La fenêtre de l'hôte : gardée seulement si le

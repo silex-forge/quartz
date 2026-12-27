@@ -92,7 +92,8 @@ Un pilote relancé ne rend rien. Une fiche en mémoire volée le permettrait, ma
 peut survivre à un redémarrage : si le premier pilote meurt avant de l'effacer, le
 suivant suivrait celle d'un démarrage précédent. Un gestionnaire relancé pendant que
 notre image est montrée n'aide pas non plus : il a oublié celle du micrologiciel, et
-refuse d'y revenir.
+n'ouvre plus la carte (`First`, d'après les relances que dit `init`), pas même pour
+y revenir.
 
 **Bloquant avant tout branchement au bureau** : un pilote mort y figerait l'écran, et
 l'image restée peut tromper (D12). Piste, plus simple qu'une identité de démarrage : **le
@@ -119,4 +120,6 @@ service de confiance, jamais par le pilote.
 Chaque entrée de table est comparée avant d'être écrite, mais la table n'offre pas
 d'échange indivisible : un autre qui écrirait entre les deux serait écrasé sans que cela
 se voie. Aucun autre service n'a cette table ; restent la carte et ses
-microcontrôleurs.
+microcontrôleurs. De même, le gestionnaire relit l'écran avant d'écrire : un écran changé
+par un autre juste après, puis demandé au retour, serait refusé, et la table resterait à
+nous.

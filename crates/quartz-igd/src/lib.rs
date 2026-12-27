@@ -29,7 +29,7 @@ mod stolen;
 mod survey;
 pub mod takeover;
 
-pub use gate::{Gate, Lent, PAGES_PROVEN_FREE, Part};
+pub use gate::{Gate, Lent, PAGES_PROVEN_FREE, Part, register_page};
 pub use plan::{ENTRIES_MAX, GUARD_PAGES, Plan};
 pub use screen::{Firmware, Pipe, examine};
 pub use stolen::{Stolen, stolen};
@@ -95,6 +95,9 @@ pub enum Abstain {
     /// L'image du micrologiciel n'est pas d'un seul tenant en mémoire volée,
     /// d'après la table d'adresses.
     HomeUnknown,
+    /// La carte a déjà été ouverte, ou le service a été relancé : l'image
+    /// montrée n'est peut-être plus celle du micrologiciel.
+    Again,
 }
 
 impl Abstain {
@@ -125,6 +128,7 @@ impl Abstain {
             Self::Clock => b"clock does not tell the time",
             Self::Changed => b"screen changed while examined",
             Self::HomeUnknown => b"firmware image not found through the address table",
+            Self::Again => b"opened before, or this service was started again",
         }
     }
 }

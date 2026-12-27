@@ -17,7 +17,8 @@ use basalte_sys::{
     ACCESS_READ, ACCESS_WRITE, CACHE_UNCACHED, CACHE_WRITE_COMBINING, Rights, handle_close,
     memory_derive,
 };
-use quartz_igd::{Gate, Part, Registers, regs};
+use quartz_igd::takeover::First;
+use quartz_igd::{Gate, Part, Registers, register_page, regs};
 use quartz_pci::Address;
 use quartz_rt::device::{Functions, PAGE, Region};
 use quartz_rt::{Line, Say, place, rights, say};
@@ -33,17 +34,27 @@ static TEST_BUILD: [u8; 40] = *b"QUARTZ-TEST-BUILD: devmgr essai-reprise\n";
 /// La page de registres lue, le temps d'une lecture.
 const DISPLAY_VA: u64 = 348 << 30;
 
-/// Les registres de la carte dont le BAR 0 commence à la page `first`, lus
-/// par une page projetée sans droit d'écriture.
+/// Les registres de la carte, `pages` pages depuis `first`, lus par une page
+/// projetée sans droit d'écriture ; hors de là, rien ne répond.
 struct Card {
     root: u64,
     first: u64,
+    pages: u64,
+}
+
+impl Card {
+    const fn of(root: u64, device: &Device) -> Self {
+        let (first, pages) = device.registers;
+        Self { root, first, pages }
+    }
 }
 
 impl Registers for Card {
     fn read(&mut self, offset: u32) -> u32 {
         let wanted = rights(Rights::READ.union(Rights::MAP));
-        let page = self.first.saturating_add(u64::from(offset >> 12));
+        let Some(page) = register_page(self.first, self.pages, offset) else {
+            return u32::MAX;
+        };
         let Ok(handle) = memory_derive(self.root, page, 1, wanted, CACHE_UNCACHED) else {
             return u32::MAX;
         };
@@ -68,7 +79,12 @@ fn confined(device: &Device, functions: Option<&Functions>) -> bool {
 
 /// La porte de `device`, si la carte peut être ouverte ; sinon la raison au
 /// journal.
-pub fn find(root: u64, device: &Device, functions: Option<&Functions>) -> Option<Gate> {
+pub fn find(
+    root: u64,
+    device: &Device,
+    functions: Option<&Functions>,
+    first: Option<First>,
+) -> Option<Gate> {
     let line = || place(Line::new().text(b"devmgr: "), device.address);
     let closed = |why| {
         line()
@@ -81,11 +97,7 @@ pub fn find(root: u64, device: &Device, functions: Option<&Functions>) -> Option
     if !confined(device, functions) {
         return closed(b"its DMA is not confined");
     }
-    let mut card = Card {
-        root,
-        first: device.registers.0,
-    };
-    match Gate::find(&mut card) {
+    match Gate::find(&mut Card::of(root, device), first) {
         Ok(gate) => {
             let how: &[u8] = if gate.writes() {
                 b" OPENED FOR WRITING, trial build: address table, stolen memory, image address"
@@ -112,7 +124,8 @@ pub fn show(
 ) -> bool {
     let write = || {
         let gate = device.opened?;
-        if !gate.shows(pipe, surface, || confined(device, functions)) {
+        let mut card = Card::of(root, device);
+        if !gate.shows(pipe, surface, &mut card, || confined(device, functions)) {
             return None;
         }
         let page = u64::from(DISPLAY_PLANE).checked_add(u64::from(pipe))?;
@@ -149,8 +162,10 @@ pub fn lend(
         (What::StolenMemory, 0) => (Part::Memory, CACHE_WRITE_COMBINING),
         _ => return None,
     };
-    let Some(lent) = device.opened?.lend(part, || confined(device, functions)) else {
-        say(b"devmgr: display memory not lent for writing\n");
+    let Some(lent) = device.opened?.lend(part, &mut Card::of(root, device), || {
+        confined(device, functions)
+    }) else {
+        say(b"devmgr: display memory not lent\n");
         return None;
     };
     let read = Rights::READ.union(Rights::MAP);

@@ -50,14 +50,15 @@ une image fixe, montrée dix secondes, puis l'écran rendu.
   (`What::DisplayRegisters`, par suites, `DISPLAY_RUNS`). Prendre ses registres en
   bloc est refusé. **Rupture pour un pilote tiers** de carte adoptée ; aucun
   n'existe.
-- **`quartz-devmgr/essai-reprise`** ouvre la carte, une fois par vie du gestionnaire,
-  au seul droit par puce, si le noyau dit son DMA traduit (`dma_confined`). La table
+- **`quartz-devmgr/essai-reprise`** ouvre la carte une seule fois, par le premier
+  gestionnaire du démarrage (relancé, il n'ouvre rien), au seul droit par puce, si le noyau dit son DMA traduit (`dma_confined`). La table
   d'adresses se confie en lecture ; en écriture, elle et la mémoire volée ne se
   confient que porte ouverte. L'adresse de l'image, c'est **le gestionnaire qui
   l'écrit** (`OP_SHOW`) : sur le tuyau allumé, et pour deux images seulement, celle du
   micrologiciel et celle qu'il calcule lui-même, entières dans la table. Le
-  confinement est relu avant chaque prêt en écriture et chaque image nouvelle, jamais
-  pour revenir à celle du micrologiciel. Aucune page de registres ne se prête en
+  confinement, et l'écran, qui doit être resté celui de la réclamation, sont relus avant
+  chaque prêt en écriture et chaque image nouvelle, jamais pour revenir à celle du
+  micrologiciel. Aucune page de registres ne se prête en
   écriture : celle du plan porte aussi le transcodeur et des moteurs qui écrivent
   d'autres registres.
 - **Basalte 0.44.1** (`0426086`) : dit si le DMA d'une carte est confiné, confie la

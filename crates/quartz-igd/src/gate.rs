@@ -3,6 +3,7 @@
 //! pilote** : le gestionnaire n'exécute que ce que cette porte rend, et la
 //! carte simulée des essais emploie la même.
 
+use crate::takeover::First;
 use crate::{Abstain, PAGE, Pipe, Plan, Registers, Stolen, examine, stolen};
 
 /// Les pages de mémoire volée où une image se dessinerait sont-elles
@@ -39,8 +40,20 @@ pub struct Lent {
     pub writable: bool,
 }
 
+/// La page physique du registre à `offset` d'une carte dont les registres
+/// commencent à la page `first` et en comptent `pages`.
+#[must_use]
+pub fn register_page(first: u64, pages: u64, offset: u32) -> Option<u64> {
+    let page = u64::from(offset >> 12);
+    if page < pages {
+        first.checked_add(page)
+    } else {
+        None
+    }
+}
+
 /// Une carte jugée à sa réclamation, et ce qu'elle laisse demander.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Gate {
     stolen: Stolen,
     pipe: Pipe,
@@ -52,14 +65,17 @@ pub struct Gate {
 }
 
 impl Gate {
-    /// Juge la carte, écran du micrologiciel allumé.
+    /// Juge la carte, écran du micrologiciel allumé. `first` : ce que le
+    /// premier processus du gestionnaire a, et une seule fois. Relancé, ou à
+    /// une seconde réclamation, il prendrait notre image pour celle du
+    /// micrologiciel.
     ///
     /// # Errors
     ///
-    /// L'écran, la mémoire volée ou la place ne sont pas ce que l'on
+    /// [`Abstain::Again`] ; ou l'écran, la mémoire volée ou la place ne sont pas ce que l'on
     /// comprend.
-    pub fn find(card: &mut impl Registers) -> Result<Self, Abstain> {
-        Self::judged(card, PAGES_PROVEN_FREE)
+    pub fn find(card: &mut impl Registers, first: Option<First>) -> Result<Self, Abstain> {
+        Self::judged(card, first, PAGES_PROVEN_FREE)
     }
 
     /// La même, pages supposées libres : pour la carte simulée.
@@ -68,11 +84,24 @@ impl Gate {
     ///
     /// Comme [`Self::find`].
     #[cfg(feature = "simulation")]
-    pub fn supposing_free(card: &mut impl Registers) -> Result<Self, Abstain> {
-        Self::judged(card, true)
+    pub fn supposing_free(
+        card: &mut impl Registers,
+        first: Option<First>,
+    ) -> Result<Self, Abstain> {
+        Self::judged(card, first, true)
     }
 
-    fn judged(card: &mut impl Registers, writes: bool) -> Result<Self, Abstain> {
+    fn judged(
+        card: &mut impl Registers,
+        first: Option<First>,
+        writes: bool,
+    ) -> Result<Self, Abstain> {
+        let First { .. } = first.ok_or(Abstain::Again)?;
+        Self::seen(card, writes)
+    }
+
+    /// La porte que l'écran montré à cet instant donnerait.
+    fn seen(card: &mut impl Registers, writes: bool) -> Result<Self, Abstain> {
         let stolen = stolen(card)?;
         let firmware = examine(card)?;
         let plan = Plan::new(&firmware, &stolen)?;
@@ -110,15 +139,26 @@ impl Gate {
         self.writes
     }
 
+    /// L'écran est-il encore celui de la réclamation ? Sinon, le pilote en a
+    /// jugé un autre, et demanderait un retour que la porte n'admet pas.
+    fn holds(&self, card: &mut impl Registers) -> bool {
+        Self::seen(card, self.writes) == Ok(*self)
+    }
+
     /// La plage à confier pour `part` ; `None` : refusé. `confined` relit
     /// l'état de l'IOMMU, au moment de confier.
-    pub fn lend(&self, part: Part, confined: impl FnOnce() -> bool) -> Option<Lent> {
+    pub fn lend(
+        &self,
+        part: Part,
+        card: &mut impl Registers,
+        confined: impl FnOnce() -> bool,
+    ) -> Option<Lent> {
         let writable = part != Part::TableToRead;
         let (base, bytes) = match part {
             Part::TableToRead | Part::Table => (self.stolen.table, TABLE_BYTES),
             Part::Memory => (self.stolen.data, self.stolen.bytes),
         };
-        (!writable || self.writes && confined()).then_some(Lent {
+        (confined() && (!writable || self.writes && self.holds(card))).then_some(Lent {
             base,
             bytes,
             writable,
@@ -126,10 +166,17 @@ impl Gate {
     }
 
     /// L'adresse `surface` peut-elle être écrite pour le tuyau `pipe` ? Le
-    /// retour à l'image du micrologiciel ne dépend jamais de `confined`.
-    pub fn shows(&self, pipe: u8, surface: u32, confined: impl FnOnce() -> bool) -> bool {
+    /// retour à l'image du micrologiciel ne dépend jamais de `confined`, ni de
+    /// ce que la carte montre.
+    pub fn shows(
+        &self,
+        pipe: u8,
+        surface: u32,
+        card: &mut impl Registers,
+        confined: impl FnOnce() -> bool,
+    ) -> bool {
         self.writes
             && pipe == self.pipe as u8
-            && (surface == self.home || surface == self.image && confined())
+            && (surface == self.home || surface == self.image && confined() && self.holds(card))
     }
 }

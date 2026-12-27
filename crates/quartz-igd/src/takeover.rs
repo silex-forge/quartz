@@ -144,9 +144,9 @@ impl Beat {
     }
 }
 
-/// La preuve que ce processus est le premier de ce démarrage. Un pilote
-/// relancé n'en a pas : il ne peut ni reprendre l'écran, ni savoir ce qui
-/// reste à rendre.
+/// La preuve que ce processus, pilote ou gestionnaire, est le premier de son
+/// service depuis le démarrage. Relancé, il n'en a pas : l'image à l'écran
+/// n'est peut-être plus celle du micrologiciel, et il ne peut pas le savoir.
 #[derive(Debug)]
 pub struct First(());
 

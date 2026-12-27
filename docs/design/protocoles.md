@@ -459,9 +459,11 @@ Les prêts en écriture et « montrer » passent par la porte du gestionnaire
 noyau ne dit plus le DMA de la carte traduit. « Montrer » fait écrire par le
 gestionnaire l'adresse du plan principal, sur le seul tuyau qu'il a vu allumé, et pour
 deux images seulement : celle du micrologiciel, toujours permise porte ouverte, et celle
-qu'il calcule (`Plan`). Une carte ne s'ouvre qu'une fois par vie du gestionnaire. La page de ce registre ne se prête pas : elle porte aussi le
-transcodeur et des moteurs qui exécutent une liste d'écritures lue en mémoire. Un
-refus ou une réponse perdue ne prouve pas que rien n'a été écrit.
+qu'il calcule (`Plan`). Écrire et montrer une image nouvelle demandent aussi que l'écran
+soit resté celui de la réclamation. Une carte ne s'ouvre qu'une fois, par un gestionnaire
+qui n'a pas été relancé. La page de ce registre ne se prête pas : elle porte aussi le
+transcodeur et des moteurs qui exécutent une liste d'écritures lue en mémoire. Un refus
+ou une réponse perdue ne prouve pas que rien n'a été écrit.
 
 Sinon, l'état 2. Une nouvelle réclamation referme tout, mais ne reprend pas les
 poignées déjà confiées.

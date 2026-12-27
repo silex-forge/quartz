@@ -139,8 +139,8 @@ pub const OP_PIN: u64 = 5;
 /// sortie du pilote (relecture de b054d21, p2). Le gestionnaire la rouvre
 /// à la prochaine réclamation.
 pub const OP_QUIESCE: u64 = 6;
-/// Demande : montrer, sur le tuyau `mots[2]` d'une carte allumée et ouverte
-/// en écriture, l'image à l'adresse graphique `mots[3]`. Le gestionnaire
+/// Demande : montrer, sur le tuyau `mots[2]` d'une carte allumée et ouverte,
+/// l'image à l'adresse graphique `mots[3]`. Le gestionnaire
 /// écrit ce seul registre : sa page en porte d'autres, dont des moteurs qui
 /// exécutent une liste d'écritures lue en mémoire.
 pub const OP_SHOW: u64 = 7;
@@ -573,7 +573,7 @@ struct Entry {
     window: u64,
     /// Une carte d'affichage allumée, adoptée telle quelle.
     lit: bool,
-    /// Octets de mémoire volée ; 0 : la carte n'est pas ouverte en écriture.
+    /// Octets de mémoire volée ; 0 : la carte n'est pas ouverte.
     stolen: u64,
 }
 
@@ -1077,9 +1077,11 @@ impl Registry {
         }
     }
 
-    /// Ouvre en écriture la carte adoptée de la case `slot`, dont la mémoire
-    /// volée fait `bytes` octets : la table d'adresses et cette mémoire pourront
-    /// être prises, et l'image du tuyau allumé demandée ([`OP_SHOW`]). `false`, rien n'est ouvert :
+    /// Ouvre la carte adoptée de la case `slot`, dont la mémoire volée fait
+    /// `bytes` octets : la table d'adresses, cette mémoire et l'image du tuyau
+    /// allumé ([`OP_SHOW`]) pourront être **demandées**. Ce qui est confié, en
+    /// lecture ou en écriture, le gestionnaire en décide à chaque demande
+    /// (`quartz_igd::Gate`). `false`, rien n'est ouvert :
     /// fonction qui n'est pas adoptée, pas une carte intégrée d'Intel, tenue
     /// par un autre droit qu'un droit par puce ; mémoire vide, qui n'est pas
     /// faite de pages entières ou de plus de [`STOLEN_MAX`]. Une nouvelle
@@ -1240,13 +1242,12 @@ pub fn take_table_to_write<L: Link>(link: &mut L, claim: &Claim) -> Result<u64, 
 }
 
 /// Demande l'image à l'adresse graphique `surface` sur le tuyau `pipe` d'une
-/// carte ouverte en écriture. Une erreur ne dit pas que rien n'a été écrit :
+/// carte ouverte. Une erreur ne dit pas que rien n'a été écrit :
 /// la demande a pu passer et la réponse se perdre.
 ///
 /// # Errors
 ///
-/// [`Error`] ([`STATUS_NONE`] : le gestionnaire n'ouvre pas cette carte en
-/// écriture ; [`STATUS_DEVICE`] : sa porte refuse cette image, ou
+/// [`Error`] ([`STATUS_NONE`] : le gestionnaire n'ouvre pas cette carte ; [`STATUS_DEVICE`] : sa porte refuse cette image, ou
 /// l'écriture n'est pas confirmée).
 pub fn show<L: Link>(
     link: &mut L,

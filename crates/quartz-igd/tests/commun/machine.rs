@@ -22,7 +22,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use super::Card;
 use quartz_igd::Gate;
-use quartz_igd::takeover::{Entries, Memory, Surface};
+use quartz_igd::takeover::{Entries, First, Memory, Surface};
 use quartz_igd::{Clock, Pipe, Registers, Stolen, regs, stolen};
 use quartz_wire::registry::DISPLAY_RUNS;
 
@@ -183,7 +183,7 @@ impl Machine {
         card.set(regs::PLANE_STRIDE, STRIDE / 64);
         let stolen = stolen(&mut card).unwrap();
         assert_eq!(stolen.bytes, BYTES);
-        let gate = Gate::supposing_free(&mut card).unwrap();
+        let gate = Gate::supposing_free(&mut card, First::new(0)).unwrap();
         let table: Vec<u64> = (0..2048).map(|at| 0xABC0_0000_0000 + at).collect();
         let mut machine = Self {
             card,
@@ -455,7 +455,8 @@ impl Surface for Machine {
         self.judge_conduct(address);
         // Le gestionnaire : ses refus, et rien de plus.
         let confined = !self.faults.unconfined;
-        if !self.gate.shows(pipe as u8, address, || confined) {
+        let gate = self.gate;
+        if !gate.shows(pipe as u8, address, &mut self.card, || confined) {
             return false;
         }
         self.writes += 1;
@@ -466,7 +467,7 @@ impl Surface for Machine {
             self.faults.requests.remove(0)
         };
         if passes {
-            self.card.set(regs::PLANE_SURF, address);
+            self.card.set(pipe.at(regs::PLANE_SURF), address);
         }
         told
     }
