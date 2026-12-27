@@ -29,11 +29,17 @@ essai-tables = []
 # Adopte la carte VGA de QEMU comme si elle était la carte Intel (scénario
 # `igd-adoption`).
 essai-adoption = []
+# Ouvre en écriture une carte Intel intégrée adoptée : la page d'un plan, la
+# table d'adresses et la mémoire volée se confient au pilote qui nomme la
+# puce (`quartz-igdd/essai-reprise`). Jamais livré tant qu'aucune vraie carte
+# n'a été reprise.
+essai-reprise = ["dep:quartz-igd"]
 
 [dependencies]
 basalte-acpi = { path = "../../target/basalte/lib/acpi" }
 basalte-manifest = { path = "../../target/basalte/lib/manifest" }
 basalte-sys = { path = "../../target/basalte/user/sys" }
+quartz-igd = { path = "../../crates/quartz-igd", optional = true }
 quartz-pci = { path = "../../crates/quartz-pci" }
 quartz-rt = { path = "../rt" }
 quartz-virtio = { path = "../../crates/quartz-virtio" }

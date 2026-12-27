@@ -188,7 +188,7 @@ fn a_request_that_is_not_exactly_one_of_the_protocol_is_refused() {
         [OP_CLAIM, u64::from(XHCI), 0, DMA_PAGES_MAX + 1],
         [OP_CLAIM, u64::from(XHCI), 0, u64::MAX],
         [OP_TAKE, 0x0018, 0, 0],
-        [OP_TAKE, 0x0018, 5, 0],
+        [OP_TAKE, 0x0018, 9, 0],
         [OP_TAKE, 0x0018, 1, 1],
     ] {
         assert_eq!(registry.decide(&call(SERIAL, words)), bad, "{words:?}");
@@ -225,6 +225,7 @@ fn a_claimed_function_gives_its_three_capabilities_to_its_holder_only() {
                 slot: 0,
                 address: 0x0018,
                 what,
+                rank: 0,
                 first: 0,
                 pages: 309
             }
@@ -273,6 +274,7 @@ fn a_claimed_function_gives_its_three_capabilities_to_its_holder_only() {
             slot: 1,
             address: 0x0020,
             what: What::Dma,
+            rank: 0,
             first: 309,
             pages: 38
         }
@@ -652,7 +654,8 @@ impl Manager {
                 let bytes = match what {
                     What::Registers => 0x4000,
                     What::Dma => u64::from(pages) * 4096,
-                    What::Interrupt | What::HostWindow => 0,
+                    // Jamais d'une fonction ordinaire (`volee.rs`).
+                    _ => 0,
                 };
                 self.next_handle += 1;
                 let handle = Granted {

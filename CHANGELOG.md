@@ -3,6 +3,55 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.44.0 — 2026-12-27 · « Reprendre l'écran, et le rendre »
+
+Sujet sensible (écrire dans une carte allumée ; prêter une table qui peut viser
+toute la mémoire physique). Le chemin d'écriture existe, **en construction
+d'essai seulement** ; le service livré reste le passage à blanc. **Rien n'a été
+essayé sur une vraie carte** : tout est prouvé sur une carte simulée, sauf
+l'abstention, jouée aussi sous QEMU. La bascule des images du bureau n'y est pas :
+une image fixe, montrée dix secondes, puis l'écran rendu.
+
+- **`quartz_igd::takeover` reprend l'écran allumé par le micrologiciel, montre
+  une image et rend tout.** Il n'écrit qu'un registre, l'adresse du plan ; le
+  reste va dans la fin de la mémoire volée (image, table gardée, fiche) et dans des
+  entrées de table inutilisées. Avant la première entrée : l'écran jugé de nouveau,
+  image, table gardée et fiche **relues depuis la mémoire de la carte**. Chaque
+  entrée est confirmée avant la suivante. Après la bascule, la carte doit balayer
+  la nouvelle adresse, avancer, et ne signaler ni lecture refusée ni
+  sous-alimentation nouvelle.
+- **Un seul chemin rend l'écran**, à la fin, au doute et après une mort. Un pilote
+  **relancé** ne fait que rendre, d'après une fiche datée de ce démarrage dont tout
+  concorde (tuyau, réglages, alignement, chaque page de l'image, somme de la table
+  gardée) ; au premier lancement, une fiche trouvée n'est jamais suivie. Une carte
+  introuvable après une relance est un échec à réessayer, pas « rien à rendre ».
+  Dix essais par processus, trois relances, puis l'état laissé est dit et plus rien
+  n'est écrit.
+- **La carte simulée refuse tout ce qui n'est pas prévu** : adresse, valeur, ordre
+  ou nombre d'écritures, barrière manquante, appel après la mort du pilote. L'écran
+  y est jugé sur ses pixels. La mort est jouée à chaque écriture, à l'aller et au
+  retour. Ces essais ont été écrits **après** le code qu'ils jugent : une liste de
+  mutants les éprouve à leur tour (11 sur 92 y ont d'abord survécu, chacun a reçu
+  son essai). Miri n'en joue que sept, trop longs sinon ; la crate interdit
+  `unsafe`.
+- **Une carte allumée ne prête plus que quinze pages de registres**, celles que
+  l'examen lit, au lieu de 2 Mio, toujours sans droit d'écriture
+  (`What::DisplayRegisters`, par suites, `DISPLAY_RUNS`). Prendre ses registres en
+  bloc est refusé. **Rupture pour un pilote tiers** de carte adoptée ; aucun
+  n'existe.
+- **`quartz-devmgr/essai-reprise`** ouvre la carte en écriture : la page du plan
+  d'**un** tuyau, la table d'adresses, la mémoire volée, au seul droit par puce. La
+  page du plan contient d'autres registres que l'adresse : c'est le pilote, non le
+  noyau, qui n'en écrit qu'un. Sans unité de l'IOMMU qui couvre la carte dans la
+  table ACPI, rien n'est ouvert ; que le noyau l'ait mise en marche, aucun service
+  ne peut le vérifier (`docs/design/dettes.md`, D7).
+- **`quartz-igdd/essai-reprise`** et le manifeste `igd-reprise` montrent l'image
+  fixe. `scripts/marques-essai.py livree` refuse ces deux fonctionnalités dans la
+  construction livrée. Nouveau scénario `igd-reprise` : sur la carte de QEMU, qui
+  n'a pas de mémoire volée, le gestionnaire n'ouvre rien et le pilote s'abstient.
+- Le noyau doit encore apprendre à confier la mémoire volée : d'ici là, sur une
+  vraie carte, il la refuse et le pilote s'abstient.
+
 ## 0.43.0 — 2026-12-27 · « Lire l'écran »
 
 Sujet sensible (un droit nouveau sur les registres d'une carte allumée). Un

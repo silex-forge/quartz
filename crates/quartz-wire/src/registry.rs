@@ -44,13 +44,22 @@
 //! de [`REGISTERS_MAX`], aux seules fonctions d'affichage, et sa taille
 //! (au plus [`WINDOW_MAX`]) est dite dans la réponse.
 //!
+//! Une carte d'affichage que le micrologiciel a **allumée** ne se met pas en
+//! service, et ses registres ne se prêtent pas en bloc : seules les pages
+//! utiles ([`DISPLAY_RUNS`]), en lecture ([`What::DisplayRegisters`]).
+//! L'écrire demande que le gestionnaire l'ait ouverte ([`Registry::open`]),
+//! ce qu'aucun gestionnaire livré ne fait : alors seulement se prennent la
+//! page de l'adresse du plan d'**un** tuyau ([`What::DisplayPlane`]), la
+//! table d'adresses et la mémoire que le micrologiciel a prise à la mémoire
+//! vive, la **mémoire volée**, au seul droit par puce.
+//!
 //! Cinq demandes, étiquette de protocole [`LABEL`], aucun octet joint, une
 //! poignée jointe à la seule demande « épingler » :
 //!
 //! | Demande | Mots | Réponse |
 //! |---|---|---|
 //! | réclamer | [`OP_CLAIM`], classe, rang, pages DMA | état, adresse et interruption, octets des registres, pages DMA |
-//! | prendre | [`OP_TAKE`], adresse, quoi, 0 | état, octets, 0, 0 et **une poignée** |
+//! | prendre | [`OP_TAKE`], adresse, quoi, rang | état, octets, 0, 0 et **une poignée** |
 //! | décrire virtio | [`OP_VIRTIO`], adresse, partie, 0 | état, décalage, longueur, multiplicateur |
 //! | lister | [`OP_LIST`], quoi, rang, 0 | état, puis deux mots selon [`Listed`], 0 |
 //! | épingler | [`OP_PIN`], adresse, rang, 0 et **une poignée** | état, octets, 0, 0 |
@@ -240,6 +249,37 @@ pub const WINDOW_MAX: u64 = 16 << 30;
 /// Octets des registres d'une fonction, au plus : 16 Mio.
 pub const REGISTERS_MAX: u64 = 1 << 24;
 
+/// Les pages de registres d'une carte d'affichage allumée qui se prêtent :
+/// première page et nombre, par suites. Ce sont celles que `quartz-igd`
+/// lit, et rien d'autre : compression et alimentation, version, transcodeurs
+/// des quatre tuyaux, tuyaux et plans, réunion des tuyaux, mémoire volée,
+/// son ouverture.
+pub const DISPLAY_RUNS: [(u16, u16); 7] = [
+    (0x43, 3),
+    (0x51, 1),
+    (0x60, 4),
+    (0x70, 4),
+    (0x78, 1),
+    (0x108, 1),
+    (0x138, 1),
+];
+/// La page de l'adresse du plan principal du tuyau A ; les tuyaux se
+/// suivent.
+pub const DISPLAY_PLANE: u16 = 0x70;
+/// Tuyaux d'une carte.
+pub const DISPLAY_PIPES: u8 = 4;
+/// Octets de la table d'adresses d'une carte graphique intégrée : 8 Mio,
+/// toujours.
+pub const STOLEN_TABLE_BYTES: u64 = 8 << 20;
+/// Octets de mémoire volée confiés, au plus : 512 Mio.
+pub const STOLEN_MAX: u64 = 512 << 20;
+/// Classe d'une carte graphique compatible VGA, celle des cartes
+/// intégrées.
+const CLASS_VGA: u32 = 0x03_00_00;
+/// Le seul fabricant dont la mémoire volée est décrite par les registres
+/// que lit le gestionnaire.
+const STOLEN_VENDOR: u16 = 0x8086;
+
 const PAGE: u64 = 4096;
 
 /// Comment le contrôleur prévient son pilote.
@@ -277,6 +317,20 @@ pub enum What {
     /// La fenêtre de l'hôte d'une carte graphique (lecture, écriture,
     /// projection ; jamais d'adresse physique) : voir [`take_window`].
     HostWindow = 4,
+    /// Une suite de pages de registres d'une carte allumée, celle de rang
+    /// `rang` dans [`DISPLAY_RUNS`] (lecture, projection) : voir
+    /// [`take_display`].
+    DisplayRegisters = 5,
+    /// La page de l'adresse du plan principal du tuyau de rang `rang`
+    /// (lecture, écriture, projection), d'un seul tuyau par réclamation :
+    /// voir [`take_plane`].
+    DisplayPlane = 6,
+    /// La table d'adresses d'une carte graphique intégrée (lecture,
+    /// écriture, projection ; [`STOLEN_TABLE_BYTES`]).
+    StolenTable = 7,
+    /// Sa mémoire volée, sans la partie réservée à la carte (lecture,
+    /// écriture, projection, écriture combinée) : voir [`take_stolen`].
+    StolenMemory = 8,
 }
 
 impl What {
@@ -286,6 +340,10 @@ impl What {
             2 => Self::Dma,
             3 => Self::Interrupt,
             4 => Self::HostWindow,
+            5 => Self::DisplayRegisters,
+            6 => Self::DisplayPlane,
+            7 => Self::StolenTable,
+            8 => Self::StolenMemory,
             _ => return None,
         })
     }
@@ -511,6 +569,39 @@ struct Entry {
     layout: Option<VirtioLayout>,
     /// Octets de la fenêtre de l'hôte ; 0 : aucune.
     window: u64,
+    /// Une carte d'affichage allumée, adoptée telle quelle.
+    lit: bool,
+    /// Octets de mémoire volée ; 0 : la carte n'est pas ouverte en écriture.
+    stolen: u64,
+    /// Le tuyau dont la page du plan a été confiée.
+    plane: Option<u8>,
+}
+
+impl Entry {
+    /// `what` se prend-il d'une carte dans cet état ? Une carte allumée ne
+    /// prête pas ses registres en bloc, et les siens ne se prennent
+    /// d'aucune autre.
+    fn lends(&self, what: What, rank: u8) -> bool {
+        match what {
+            What::Registers => !self.lit,
+            What::DisplayRegisters => self.lit,
+            What::DisplayPlane => self.stolen != 0 && self.plane.is_none_or(|kept| kept == rank),
+            What::StolenTable | What::StolenMemory => self.stolen != 0,
+            What::Dma | What::Interrupt | What::HostWindow => true,
+        }
+    }
+}
+
+/// Le rang que porte une demande de `what`, s'il est de ceux qu'elle admet.
+fn rank_of(what: u64, rank: u64) -> Option<u8> {
+    let most = match What::from_word(what)? {
+        What::DisplayRegisters => DISPLAY_RUNS.len(),
+        What::DisplayPlane => usize::from(DISPLAY_PIPES),
+        _ => 1,
+    };
+    u8::try_from(rank)
+        .ok()
+        .filter(|&rank| usize::from(rank) < most)
 }
 
 /// Ce que le service doit faire d'un appel.
@@ -538,6 +629,8 @@ pub enum Action {
         address: u16,
         /// Ce qu'il faut confier.
         what: What,
+        /// La suite de pages, ou le tuyau, d'une carte allumée ; 0 sinon.
+        rank: u8,
         /// Première page de sa part de l'arène DMA.
         first: u32,
         /// Pages de sa part de l'arène DMA.
@@ -632,6 +725,9 @@ impl Registry {
                     ready: false,
                     layout: None,
                     window: 0,
+                    lit: false,
+                    stolen: 0,
+                    plane: None,
                 });
                 true
             }
@@ -688,8 +784,8 @@ impl Registry {
         };
         match call.words {
             [OP_CLAIM, class, index, pages] => self.claim(right, class, index, pages),
-            [OP_TAKE, address, what, 0] => {
-                let Some(what) = What::from_word(what) else {
+            [OP_TAKE, address, what, rank] => {
+                let Some((what, rank)) = What::from_word(what).zip(rank_of(what, rank)) else {
                     return refuse(STATUS_BAD_REQUEST);
                 };
                 match self.held(right, address) {
@@ -697,7 +793,8 @@ impl Registry {
                     Some((_, entry))
                         if what == What::Interrupt && entry.interrupt == Interrupt::Polled
                             || what == What::HostWindow && entry.window == 0
-                            || what == What::Dma && entry.pages == 0 =>
+                            || what == What::Dma && entry.pages == 0
+                            || !entry.lends(what, rank) =>
                     {
                         refuse(STATUS_NONE)
                     }
@@ -710,10 +807,16 @@ impl Registry {
                         {
                             kept.window = 0;
                         }
+                        if what == What::DisplayPlane
+                            && let Some(Some(kept)) = self.entries.get_mut(slot)
+                        {
+                            kept.plane = Some(rank);
+                        }
                         Action::Take {
                             slot,
                             address: entry.function.address,
                             what,
+                            rank,
                             first: entry.first,
                             pages: entry.pages,
                         }
@@ -862,6 +965,9 @@ impl Registry {
         entry.owner = right.label();
         entry.ready = false;
         entry.window = 0;
+        entry.lit = false;
+        entry.stolen = 0;
+        entry.plane = None;
         Action::Claim {
             slot,
             address: entry.function.address,
@@ -936,6 +1042,40 @@ impl Registry {
                     && PIN_CLASSES.contains(&entry.function.class) =>
             {
                 entry.window = bytes;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Dit que la fonction en service de la case `slot` est une carte
+    /// d'affichage allumée, adoptée telle quelle : ses registres ne se
+    /// prennent plus que page par page. Une nouvelle réclamation l'oublie.
+    pub fn adopted(&mut self, slot: usize) {
+        if let Some(Some(entry)) = self.entries.get_mut(slot) {
+            entry.lit = entry.ready;
+        }
+    }
+
+    /// Ouvre en écriture la carte adoptée de la case `slot`, dont la mémoire
+    /// volée fait `bytes` octets : la page d'un plan, la table d'adresses et
+    /// cette mémoire pourront être prises. `false`, rien n'est ouvert :
+    /// fonction qui n'est pas adoptée, pas une carte intégrée d'Intel, tenue
+    /// par un autre droit qu'un droit par puce ; mémoire vide, qui n'est pas
+    /// faite de pages entières ou de plus de [`STOLEN_MAX`]. Une nouvelle
+    /// réclamation la referme.
+    pub fn open(&mut self, slot: usize, bytes: u64) -> bool {
+        let sound = bytes != 0 && bytes.is_multiple_of(PAGE) && bytes <= STOLEN_MAX;
+        match self.entries.get_mut(slot) {
+            Some(Some(entry))
+                if sound
+                    && entry.ready
+                    && entry.lit
+                    && is_chip_right(entry.owner)
+                    && entry.function.class == CLASS_VGA
+                    && entry.function.vendor == STOLEN_VENDOR =>
+            {
+                entry.stolen = bytes;
                 true
             }
             _ => false,
@@ -1034,7 +1174,7 @@ pub fn claim<L: Link>(
     }
 }
 
-/// Prend `what` de la fonction réclamée : la poignée, dans la table du
+/// Prend `what` (rang 0) de la fonction réclamée : la poignée, dans la table du
 /// client. La taille d'une mémoire est vérifiée contre ce que le
 /// gestionnaire a annoncé et contre ce que le noyau en dit.
 ///
@@ -1042,18 +1182,61 @@ pub fn claim<L: Link>(
 ///
 /// [`Error`] ; une poignée qui n'est pas celle attendue est fermée.
 pub fn take<L: Link>(link: &mut L, claim: &Claim, what: What) -> Result<u64, Error<L::Error>> {
-    if what == What::HostWindow {
-        // Sa taille n'est pas connue d'avance : jugée à part.
-        return take_window(link, claim).map(|granted| granted.handle);
-    }
-    let (reply, handle) = link
-        .call_for_handle(LABEL, [OP_TAKE, u64::from(claim.address), what as u64, 0])
-        .map_err(Error::Link)?;
     let expected = match what {
         What::Registers => claim.registers,
         What::Dma => claim.dma_pages.saturating_mul(PAGE),
-        What::Interrupt | What::HostWindow => 0,
+        What::StolenTable => STOLEN_TABLE_BYTES,
+        // La première suite, le premier tuyau.
+        What::DisplayRegisters => return take_display(link, claim, 0),
+        What::DisplayPlane => PAGE,
+        What::Interrupt => 0,
+        // Leur taille n'est pas connue d'avance : jugée à part.
+        What::HostWindow => return take_window(link, claim).map(|granted| granted.handle),
+        What::StolenMemory => return take_stolen(link, claim).map(|granted| granted.handle),
     };
+    take_exact(link, claim, (what, 0), expected)
+}
+
+/// Prend la suite de pages de rang `run` de [`DISPLAY_RUNS`] d'une carte
+/// d'affichage allumée, en lecture.
+///
+/// # Errors
+///
+/// [`Error`] ([`STATUS_NONE`] : la carte n'est pas de celles-là).
+pub fn take_display<L: Link>(link: &mut L, claim: &Claim, run: u8) -> Result<u64, Error<L::Error>> {
+    let pages = DISPLAY_RUNS
+        .get(usize::from(run))
+        .map_or(0, |&(_, pages)| u64::from(pages));
+    let bytes = pages.saturating_mul(PAGE);
+    take_exact(link, claim, (What::DisplayRegisters, run), bytes)
+}
+
+/// Prend, en écriture, la page de l'adresse du plan principal du tuyau de
+/// rang `pipe` : le seul registre qu'un pilote de l'écran écrit est dedans,
+/// d'autres aussi.
+///
+/// # Errors
+///
+/// [`Error`] ([`STATUS_NONE`] : le gestionnaire n'ouvre pas cette carte en
+/// écriture, ou la page d'un autre tuyau a déjà été prise).
+pub fn take_plane<L: Link>(link: &mut L, claim: &Claim, pipe: u8) -> Result<u64, Error<L::Error>> {
+    take_exact(link, claim, (What::DisplayPlane, pipe), PAGE)
+}
+
+/// Prend ce dont la taille est connue d'avance.
+fn take_exact<L: Link>(
+    link: &mut L,
+    claim: &Claim,
+    (what, rank): (What, u8),
+    expected: u64,
+) -> Result<u64, Error<L::Error>> {
+    let words = [
+        OP_TAKE,
+        u64::from(claim.address),
+        what as u64,
+        u64::from(rank),
+    ];
+    let (reply, handle) = link.call_for_handle(LABEL, words).map_err(Error::Link)?;
     match (reply, handle) {
         ([STATUS_OK, bytes, 0, 0], Some(granted))
             if bytes == expected && granted.bytes == expected =>
@@ -1080,19 +1263,36 @@ pub fn take<L: Link>(link: &mut L, claim: &Claim, what: What) -> Result<u64, Err
 /// [`Error`] ([`STATUS_NONE`] : la carte n'a pas de fenêtre) ; une poignée
 /// qui n'est pas celle attendue est fermée.
 pub fn take_window<L: Link>(link: &mut L, claim: &Claim) -> Result<Granted, Error<L::Error>> {
-    let words = [
-        OP_TAKE,
-        u64::from(claim.address),
-        What::HostWindow as u64,
-        0,
-    ];
+    take_sized(link, claim, What::HostWindow, WINDOW_MAX)
+}
+
+/// Prend la mémoire volée d'une carte graphique intégrée : la poignée et
+/// sa taille, jugée comme celle de la fenêtre ([`take_window`]), de
+/// [`STOLEN_MAX`] au plus.
+///
+/// # Errors
+///
+/// [`Error`] ([`STATUS_NONE`] : pas de mémoire volée à confier) ; une
+/// poignée qui n'est pas celle attendue est fermée.
+pub fn take_stolen<L: Link>(link: &mut L, claim: &Claim) -> Result<Granted, Error<L::Error>> {
+    take_sized(link, claim, What::StolenMemory, STOLEN_MAX)
+}
+
+/// Prend une mémoire dont la taille n'est pas connue d'avance.
+fn take_sized<L: Link>(
+    link: &mut L,
+    claim: &Claim,
+    what: What,
+    most: u64,
+) -> Result<Granted, Error<L::Error>> {
+    let words = [OP_TAKE, u64::from(claim.address), what as u64, 0];
     let (reply, handle) = link.call_for_handle(LABEL, words).map_err(Error::Link)?;
     match (reply, handle) {
         ([STATUS_OK, bytes, 0, 0], Some(granted))
             if granted.bytes == bytes
                 && bytes != 0
                 && bytes.is_multiple_of(PAGE)
-                && bytes <= WINDOW_MAX =>
+                && bytes <= most =>
         {
             Ok(granted)
         }

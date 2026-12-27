@@ -86,6 +86,7 @@ fn a_display_function_in_service_gives_its_window_to_its_holder_only() {
             slot: 0,
             address: 0x0018,
             what: What::HostWindow,
+            rank: 0,
             first: 0,
             pages: 8
         }

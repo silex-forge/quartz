@@ -31,6 +31,9 @@
 #![no_std]
 #![no_main]
 
+#[cfg(feature = "essai-reprise")]
+mod opening;
+
 use basalte_acpi::PhysicalMemory;
 use basalte_acpi::enumerate::CopyView;
 use basalte_manifest::Cap;
@@ -48,9 +51,9 @@ use quartz_rt::{Buffer, Line, Say, entry_refused_line, kernel_why, place, rights
 use quartz_virtio::transport::{Span, locate, locate_shared, memory_bases};
 use quartz_wire::chips::{self, Chips, is_chip_right};
 use quartz_wire::registry::{
-    self, Action, FUNCTIONS, Interrupt, LABEL, PIN_PAGES_MAX, PIN_TABLES_MAX, PINS, REGISTERS_MAX,
-    Region, Registry, STATUS_DEVICE, STATUS_OK, VirtioLayout, What, granted, pin_fits, pin_tables,
-    status,
+    self, Action, DISPLAY_RUNS, FUNCTIONS, Interrupt, LABEL, PIN_PAGES_MAX, PIN_TABLES_MAX, PINS,
+    REGISTERS_MAX, Region, Registry, STATUS_DEVICE, STATUS_OK, VirtioLayout, What, granted,
+    pin_fits, pin_tables, status,
 };
 use quartz_wire::{Call, Words};
 
@@ -196,6 +199,10 @@ struct Device {
     /// d'affichage adoptée telle quelle, dont rien ne s'écrit et dont les
     /// registres ne se prêtent qu'en lecture.
     permit: Option<Permit>,
+    /// Où est sa mémoire volée : une carte adoptée que cette construction
+    /// d'essai ouvre en écriture.
+    #[cfg(feature = "essai-reprise")]
+    stolen: Option<quartz_igd::Stolen>,
 }
 
 impl Device {
@@ -491,6 +498,8 @@ fn take_lit(address: u16, base: u64) -> Option<Charged> {
         pins: [None; PIN_SLOTS],
         window: None,
         permit: None,
+        #[cfg(feature = "essai-reprise")]
+        stolen: None,
     };
     Some((device, Interrupt::Polled, None))
 }
@@ -547,6 +556,8 @@ fn bring_up(
     let interrupt = interrupt(roots, &mut config, &function);
     let device = Device {
         permit: Some(permit),
+        #[cfg(feature = "essai-reprise")]
+        stolen: None,
         registers: (bar.address / PAGE, pages),
         address,
         interrupt: interrupt.map(|(irq, _)| irq),
@@ -968,6 +979,15 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                             Some(layout) => registry.claimed_virtio(slot, kind, bytes, layout),
                             None => registry.claimed(slot, kind, bytes),
                         };
+                        // Une carte allumée ne prête que quelques pages.
+                        if device.permit.is_none() {
+                            registry.adopted(slot);
+                            #[cfg(feature = "essai-reprise")]
+                            if let Some(kept) = kept.as_mut() {
+                                kept.stolen = opening::find(roots.device, kept, tables.as_ref())
+                                    .filter(|stolen| registry.open(slot, stolen.bytes));
+                            }
+                        }
                         // La fenêtre de l'hôte : gardée seulement si le
                         // registre l'admet (fonction d'affichage en
                         // service, taille bornée).
@@ -1053,6 +1073,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             Action::Take {
                 slot,
                 what,
+                rank,
                 first,
                 pages,
                 ..
@@ -1060,17 +1081,31 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 let memory = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
                 let device = devices.get_mut(slot).and_then(Option::as_mut);
                 let derived = match (what, device) {
-                    (What::Registers, Some(device)) => {
+                    (What::Registers, Some(device)) if device.permit.is_some() => {
                         let (first, pages) = device.registers;
-                        // Une carte allumée ne se prête qu'en lecture.
-                        let kept = match device.permit {
-                            Some(_) => memory,
-                            None => Rights::READ.union(Rights::MAP),
-                        };
-                        let wanted = rights(kept.union(Rights::TRANSFER));
+                        let wanted = rights(memory.union(Rights::TRANSFER));
                         memory_derive(roots.device, first, pages, wanted, CACHE_UNCACHED)
                             .ok()
-                            .map(|handle| (handle, kept, pages.saturating_mul(PAGE)))
+                            .map(|handle| (handle, memory, pages.saturating_mul(PAGE)))
+                    }
+                    // D'une carte allumée, les seules pages que son pilote
+                    // lit, et sans droit d'écriture.
+                    (What::DisplayRegisters, Some(device)) if device.permit.is_none() => {
+                        DISPLAY_RUNS
+                            .get(usize::from(rank))
+                            .and_then(|&(run, pages)| {
+                                let first = device.registers.0.checked_add(u64::from(run))?;
+                                let kept = Rights::READ.union(Rights::MAP);
+                                let wanted = rights(kept.union(Rights::TRANSFER));
+                                let pages = u64::from(pages);
+                                memory_derive(roots.device, first, pages, wanted, CACHE_UNCACHED)
+                                    .ok()
+                                    .map(|handle| (handle, kept, pages.saturating_mul(PAGE)))
+                            })
+                    }
+                    #[cfg(feature = "essai-reprise")]
+                    (What::DisplayPlane | What::StolenTable | What::StolenMemory, Some(device)) => {
+                        opening::lend(roots.device, device, what, rank)
                     }
                     // La mémoire DMA n'est ouverte qu'à la fonction du
                     // pilote (son domaine de l'IOMMU) ; si le noyau
@@ -1111,8 +1146,9 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                     (What::Interrupt, Some(device)) => {
                         device.interrupt.take().map(|irq| (irq, Rights::RECEIVE, 0))
                     }
-                    // Pas de mémoire DMA pour une carte allumée.
-                    (What::Dma, Some(_)) | (_, None) => None,
+                    // Ni registres en bloc ni mémoire DMA pour une carte
+                    // allumée ; rien d'elle ne s'écrit.
+                    (_, Some(_) | None) => None,
                 };
                 match derived {
                     Some((handle, kept, bytes)) => {

@@ -12,9 +12,12 @@
 //! - [`stolen`] situe la mémoire volée d'après les registres ;
 //! - [`Plan`] calcule les entrées de table qu'une reprise viserait.
 //!
-//! **Aucune écriture n'est exprimable** : la carte n'est vue qu'à travers
-//! [`Registers`], qui ne sait que lire. Tout ce que la carte dit est tenu
-//! pour hostile. Ni allocation, ni entrée-sortie, ni `unsafe`.
+//! **L'examen ne sait pas écrire** : il ne voit la carte qu'à travers
+//! [`Registers`], qui ne sait que lire. Reprendre l'écran ([`takeover`]) est
+//! un module à part, qui demande en plus la table d'adresses, la mémoire
+//! volée et l'adresse du plan : seul un service d'essai les lui donne. Tout
+//! ce que la carte dit est tenu pour hostile. Ni allocation, ni
+//! entrée-sortie, ni `unsafe`.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -23,6 +26,7 @@ pub mod regs;
 mod screen;
 mod stolen;
 mod survey;
+pub mod takeover;
 
 pub use plan::{GUARD_PAGES, Plan, SAVED_PAGES};
 pub use screen::{Firmware, Pipe, examine};
@@ -86,6 +90,9 @@ pub enum Abstain {
     Clock,
     /// L'état a changé pendant l'examen.
     Changed,
+    /// L'image du micrologiciel n'est pas d'un seul tenant en mémoire volée,
+    /// d'après la table d'adresses.
+    HomeUnknown,
 }
 
 impl Abstain {
@@ -115,6 +122,7 @@ impl Abstain {
             Self::Rate => b"refresh rate not believable",
             Self::Clock => b"clock does not tell the time",
             Self::Changed => b"screen changed while examined",
+            Self::HomeUnknown => b"firmware image not found through the address table",
         }
     }
 }

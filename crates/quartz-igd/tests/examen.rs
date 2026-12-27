@@ -11,9 +11,12 @@
 
 mod commun;
 
+use std::collections::BTreeSet;
+
 use commun::{Card, HOME};
 use quartz_essai::campaign;
-use quartz_igd::{Abstain, Pipe, Reading, Refreshed, WATCH_NS, dump, regs, survey};
+use quartz_igd::{Abstain, Pipe, Reading, Refreshed, WATCH_NS, dump, examine, regs, survey};
+use quartz_wire::registry::{DISPLAY_PLANE, DISPLAY_RUNS};
 
 #[test]
 fn un_ecran_compris_donne_un_plan() {
@@ -411,4 +414,42 @@ fn le_plus_long_releve_est_garde_entier() {
         .tape
         .tell(&mut |reading| kept.push(reading));
     assert_eq!(kept, direct);
+}
+
+/// Le gestionnaire ne prête d'une carte allumée que quelques pages de
+/// registres : l'examen n'en lit pas d'autre, sur aucun tuyau, et chaque
+/// page prêtée sert (celle de 0x44000, à la reprise seulement).
+#[test]
+fn l_examen_ne_lit_que_les_pages_pretees() {
+    let mut pages = BTreeSet::from([regs::DE_PIPE_ISR >> 12]);
+    for pipe in 0..4 {
+        let mut card = Card::new();
+        let lit = [
+            regs::TRANSCONF,
+            regs::TRANS_DDI_FUNC_CTL,
+            regs::PIPESRC,
+            regs::PLANE_CTL,
+            regs::PLANE_STRIDE,
+            regs::PLANE_SIZE,
+            regs::PLANE_SURF,
+            regs::PLANE_SURFLIVE,
+            regs::PIPE_FRMCOUNT,
+        ];
+        let values = lit.map(|register| card.registers.remove(&register).unwrap());
+        for (register, value) in lit.into_iter().zip(values) {
+            card.set(register + pipe * 0x1000, value);
+        }
+        // L'horloge de la carte simulée compte sur le tuyau A.
+        card.set(regs::PIPE_FRMCOUNT, 100);
+        card.set(regs::PWR_WELL_CTL1, 1 | 1 << (10 + 2 * pipe));
+        assert!(examine(&mut card).is_ok(), "tuyau {pipe}");
+        let _ = survey(&mut card);
+        pages.extend(card.reads.iter().map(|offset| offset >> 12));
+    }
+    let lent: BTreeSet<u32> = DISPLAY_RUNS
+        .iter()
+        .flat_map(|&(first, pages)| u32::from(first)..u32::from(first + pages))
+        .collect();
+    assert_eq!(pages, lent);
+    assert_eq!(regs::PLANE_SURF >> 12, u32::from(DISPLAY_PLANE));
 }

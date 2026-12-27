@@ -51,3 +51,32 @@ disent rien d'un écran qui changerait puis reviendrait pendant l'examen.
 
 Ses limites sont écrites sur le type (`quartz_pci::Permit`). À revoir le jour où
 Quartz connaîtra le branchement à chaud.
+
+## D7 — Le confinement de la carte Intel n'est pas vérifiable
+
+`services/devmgr/src/opening.rs` (essai seulement) n'ouvre la carte que si une
+unité de l'IOMMU la couvre dans la table ACPI. Le noyau ne dit à aucun service s'il
+a mis cette unité en marche, ni si le domaine de la carte est en place. Sans elle,
+qui écrit la table d'adresses peut faire lire et écrire toute la mémoire physique à
+la carte. À demander à Basalte ; d'ici là, lire son journal avant tout essai.
+
+## D8 — La réservation du GSC dans la mémoire volée n'est pas lue
+
+`MTL_GSCPSMI_BASEADDR` (contournement 14019821291 d'i915, média 13.0) réserve une
+part de la mémoire volée. Le registre n'est sûr à lire que moteur média réveillé :
+le pilote ne le lit pas, et se tient à l'écart de la fin de la mémoire. Que cette
+marge couvre la réservation **n'est pas démontré**. À relever sous Linux avant tout
+essai qui écrit.
+
+## D9 — Une faute brève de la carte peut passer
+
+Après la bascule, le pilote lit l'état instantané des interruptions du tuyau
+(`GEN8_DE_PIPE_ISR`), qu'il n'acquitte jamais. Une lecture refusée entre deux
+regards ne s'y voit pas ; la sous-alimentation, elle, reste marquée.
+
+## D10 — Le service qui reprend l'écran n'est essayé qu'en s'abstenant
+
+La reprise, la mort et le retour sont joués sur la carte simulée de `quartz-igd`.
+Le module `services/igd/src/takeover.rs` (projections, relance, code de sortie)
+n'est exécuté sous QEMU que jusqu'à son abstention : aucune carte de QEMU n'a de
+mémoire volée.

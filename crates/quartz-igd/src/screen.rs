@@ -30,13 +30,18 @@ impl Pipe {
         1_u32.wrapping_shl(index.wrapping_mul(2))
     }
 
+    /// L'état de ses interruptions.
+    pub(crate) const fn faults(self) -> u32 {
+        regs::DE_PIPE_ISR.wrapping_add((self as u32).wrapping_mul(0x10))
+    }
+
     pub(crate) const fn joined(self) -> u32 {
         regs::DSS_CTL1.wrapping_add((self as u32).wrapping_mul(0x200))
     }
 }
 
 /// Les réglages qui ne doivent pas changer pendant l'examen.
-const KEPT: [u32; 6] = [
+pub(crate) const KEPT: [u32; 6] = [
     regs::PLANE_CTL,
     regs::PLANE_STRIDE,
     regs::PLANE_SIZE,
@@ -61,7 +66,7 @@ pub struct Firmware {
     pub surface: u32,
     /// Pas de fabrication de l'affichage (8 : C0, 12 : D0).
     pub step: u32,
-    kept: [u32; KEPT.len()],
+    pub(crate) kept: [u32; KEPT.len()],
 }
 
 fn kept(card: &mut impl Registers, pipe: Pipe) -> [u32; KEPT.len()] {
@@ -75,6 +80,15 @@ fn kept(card: &mut impl Registers, pipe: Pipe) -> [u32; KEPT.len()] {
 ///
 /// La première raison de ne pas reprendre l'écran.
 pub fn examine(card: &mut impl Registers) -> Result<Firmware, Abstain> {
+    let (firmware, live) = observe(card)?;
+    (live == firmware.surface)
+        .then_some(firmware)
+        .ok_or(Abstain::Moving)
+}
+
+/// Comme [`examine`], une bascule en cours admise : l'adresse demandée est
+/// [`Firmware::surface`], celle que le balayage lit est rendue à côté.
+pub(crate) fn observe(card: &mut impl Registers) -> Result<(Firmware, u32), Abstain> {
     let pipe = lit(card)?;
     modes(card, pipe)?;
     let step = card.read(regs::GMD_ID_DISPLAY) & 0x3F;
@@ -148,7 +162,7 @@ fn modes(card: &mut impl Registers, pipe: Pipe) -> Result<(), Abstain> {
     Ok(())
 }
 
-fn plane(card: &mut impl Registers, pipe: Pipe, step: u32) -> Result<Firmware, Abstain> {
+fn plane(card: &mut impl Registers, pipe: Pipe, step: u32) -> Result<(Firmware, u32), Abstain> {
     let kept = kept(card, pipe);
     let [control, stride, size, place, offset, _] = kept;
     if control & regs::ENABLE == 0 {
@@ -187,10 +201,11 @@ fn plane(card: &mut impl Registers, pipe: Pipe, step: u32) -> Result<Firmware, A
         return Err(Abstain::Place);
     }
     let surface = card.read(pipe.at(regs::PLANE_SURF));
-    if surface & 0xFFF != 0 || card.read(pipe.at(regs::PLANE_SURFLIVE)) != surface {
+    if surface & 0xFFF != 0 {
         return Err(Abstain::Moving);
     }
-    Ok(Firmware {
+    let live = card.read(pipe.at(regs::PLANE_SURFLIVE));
+    let firmware = Firmware {
         pipe,
         width,
         height,
@@ -198,5 +213,39 @@ fn plane(card: &mut impl Registers, pipe: Pipe, step: u32) -> Result<Firmware, A
         surface,
         step,
         kept,
-    })
+    };
+    Ok((firmware, live))
+}
+
+/// Un coup d'œil à la carte, avant et après une bascule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Seen {
+    /// L'adresse demandée, que la carte prendra ou a prise.
+    pub armed: u32,
+    /// L'adresse que le balayage lit.
+    pub live: u32,
+    /// Le compteur de rafraîchissements.
+    pub frame: u32,
+    /// Les réglages du micrologiciel sont tels que relevés.
+    pub intact: bool,
+    /// Lectures de mémoire refusées ou en retard, telles que la carte les
+    /// dit ([`regs::PIPE_FAULTS`], [`regs::UNDERRUN_ANY`]).
+    pub trouble: u64,
+}
+
+/// Regarde la carte.
+pub(crate) fn look(card: &mut impl Registers, firmware: &Firmware) -> Seen {
+    let pipe = firmware.pipe;
+    // Le compteur d'abord : une adresse lue ensuite ne peut pas dater
+    // d'avant lui.
+    let frame = card.read(pipe.at(regs::PIPE_FRMCOUNT));
+    let faults = card.read(pipe.faults()) & regs::PIPE_FAULTS;
+    let underrun = card.read(pipe.at(regs::UNDERRUN_DBG1)) & regs::UNDERRUN_ANY;
+    Seen {
+        armed: card.read(pipe.at(regs::PLANE_SURF)),
+        live: card.read(pipe.at(regs::PLANE_SURFLIVE)),
+        frame,
+        intact: kept(card, pipe) == firmware.kept,
+        trouble: u64::from(faults) << 32 | u64::from(underrun),
+    }
 }

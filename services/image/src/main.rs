@@ -331,7 +331,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(found, 1);
+        // Le passage à blanc, et l'essai de reprise.
+        assert_eq!(found, 2);
     }
 
     /// Le passage à blanc : le service `igd` livré n'a pas de quoi écrire
@@ -354,6 +355,10 @@ mod tests {
             assert!(!shipped.contains(word), "{word}");
         }
         assert_eq!(shipped.matches("Region::map(").count(), 1);
+        // Ce qui écrit est à part, et absent d'une construction livrée.
+        assert!(shipped.contains("#[cfg(feature = \"essai-reprise\")]\nmod takeover;"));
+        let gestionnaire = include_str!("../../devmgr/src/main.rs");
+        assert!(gestionnaire.contains("#[cfg(feature = \"essai-reprise\")]\nmod opening;"));
     }
 
     #[test]

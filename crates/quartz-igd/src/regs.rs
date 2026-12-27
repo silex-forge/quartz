@@ -91,6 +91,20 @@ pub const STRIDE_MASK: u32 = 0xFFF;
 /// Octets d'une unité de pas d'une image linéaire.
 pub const STRIDE_UNIT: u32 = 64;
 
+/// État des interruptions du tuyau A, lu et jamais acquitté ; les tuyaux se
+/// suivent tous les 0x10. `intel_display_regs.h`.
+pub const DE_PIPE_ISR: u32 = 0x4_4400;
+/// Lectures de mémoire refusées à un plan, au curseur ou au
+/// microcontrôleur du tuyau (bits 25, 24, 20, 18 et 11 à 7 :
+/// `gen8_de_pipe_fault_mask`, `intel_display_irq.c`), et sous-alimentation
+/// (bit 31).
+pub const PIPE_FAULTS: u32 = 1 << 31 | 1 << 25 | 1 << 24 | 1 << 20 | 1 << 18 | 0x1F << 7;
+/// Sous-alimentation constatée, plan par plan, gardée jusqu'à ce qu'on
+/// l'efface : on ne l'efface pas. `intel_display_regs.h`.
+pub const UNDERRUN_DBG1: u32 = 0x7_0064;
+/// Ses quatre champs.
+pub const UNDERRUN_ANY: u32 = 0x3F3F_3F3F;
+
 /// Contrôle du curseur. `intel_cursor_regs.h`.
 pub const CURSOR_CTL: u32 = 0x7_0080;
 /// Mode du curseur ; nul : éteint.
@@ -124,7 +138,11 @@ const STOLEN_RESERVED_HI: u32 = STOLEN_RESERVED + 4;
 /// Vaut 1 quand le micrologiciel a ouvert la mémoire volée au processeur.
 pub const STOLEN_ACCESS: u32 = 0x13_8914;
 
-/// Adresse qu'une entrée de table peut porter, bits 45 à 12. `intel_gtt.h`.
+/// Entrée de table : présente. `intel_gtt.h`, comme les suivants.
+pub const PTE_PRESENT: u64 = 1;
+/// Entrée de table : adresse relative à la base de la table globale.
+pub const PTE_LOCAL: u64 = 2;
+/// Adresse qu'une entrée de table peut porter, bits 45 à 12.
 pub const PTE_ADDRESS: u64 = 0x3FFF_FFFF_F000;
 
 /// Un registre et son nom, celui du relevé fait sous Linux.
@@ -170,7 +188,6 @@ pub const PIPE: [Named; 15] = [
 
 const PSR_STATUS: u32 = 0x6_0840;
 const PSR2_STATUS: u32 = 0x6_0940;
-const UNDERRUN_DBG1: u32 = 0x7_0064;
 
 /// Le registre `offset`, de l'un des tuyaux, dit-il un état qui bouge de
 /// lui-même sur une carte dont personne ne touche les réglages ? Lui seul

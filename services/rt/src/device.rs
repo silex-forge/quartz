@@ -21,6 +21,15 @@ pub const PAGE: u64 = 4096;
 /// Pages projetées par appel au noyau, au plus.
 const MAP_PAGES: u64 = 512;
 
+/// Vide les tampons d'écriture combinée : ce qui a été écrit avant est
+/// parti avant toute écriture d'après (SDM d'Intel, volume 3, 13.3.1).
+#[allow(unsafe_code)]
+pub fn drain() {
+    // SAFETY: `sfence` ne touche ni mémoire ni registre ; SSE est de base
+    // sur x86-64.
+    unsafe { core::arch::x86_64::_mm_sfence() }
+}
+
 /// Des pages projetées, dont l'accès est vérifié à chaque décalage.
 ///
 /// Ni `Copy` ni `Clone` : [`Region::unmap`] consomme la seule valeur qui
@@ -113,6 +122,30 @@ impl Region {
             // projetée en écriture, et aucune référence Rust ne vise ces
             // pages.
             unsafe { core::ptr::with_exposed_provenance_mut::<u32>(address).write_volatile(value) }
+        }
+    }
+
+    /// Lit 64 bits à `offset`, d'un seul accès ; tout à un hors de la
+    /// région.
+    #[allow(unsafe_code)]
+    #[must_use]
+    pub fn read64(&self, offset: u64) -> u64 {
+        match self.address(offset, 8) {
+            // SAFETY: comme `read32`, pour huit octets alignés.
+            Some(address) => unsafe {
+                core::ptr::with_exposed_provenance::<u64>(address).read_volatile()
+            },
+            None => u64::MAX,
+        }
+    }
+
+    /// Écrit 64 bits à `offset`, d'un seul accès ; rien hors de la région, ni
+    /// dans une région en lecture seule.
+    #[allow(unsafe_code)]
+    pub fn write64(&self, offset: u64, value: u64) {
+        if let Some(address) = self.writing(offset, 8) {
+            // SAFETY: comme `write32`, pour huit octets alignés.
+            unsafe { core::ptr::with_exposed_provenance_mut::<u64>(address).write_volatile(value) }
         }
     }
 

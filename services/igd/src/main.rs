@@ -10,14 +10,18 @@
 //! et ce qu'une reprise de l'écran ferait, puis se termine. Il ne sert
 //! personne : l'écran reste au tampon du micrologiciel.
 //!
-//! Ce pilote n'écrit ni dans les registres, ni dans la table d'adresses, ni
+//! Livré, ce pilote n'écrit ni dans les registres, ni dans la table d'adresses, ni
 //! dans la configuration de la carte : le gestionnaire ne prête
-//! d'une carte allumée que ses registres, sans droit d'écriture ; ce service
-//! les projette en lecture, et `quartz_igd` ne connaît que
+//! d'une carte allumée que quinze pages de registres, sans droit d'écriture ;
+//! ce service les projette en lecture, et `quartz_igd` ne connaît que
 //! [`Registers::read`]. Ni table d'adresses, ni mémoire volée, ni part DMA,
 //! ni interruption ne lui sont confiées. La promesse s'arrête là : le reste
 //! de la machine n'est pas immobile (la console du noyau, par exemple, peint
 //! ces lignes dans l'image du micrologiciel tant que personne ne l'a prise).
+//!
+//! Une construction d'essai (`essai-reprise`), jamais livrée, reprend ensuite
+//! l'écran le temps d'une image fixe : tout ce qui écrit est dans
+//! `takeover.rs`.
 //!
 //! **Le journal est privé, à ne pas publier brut** : il dit la définition et
 //! les durées de la dalle. Les bases physiques de la mémoire volée y sont
@@ -25,22 +29,22 @@
 #![no_std]
 #![no_main]
 
+#[cfg(feature = "essai-reprise")]
+mod takeover;
+
 use basalte_manifest::Cap;
 use basalte_sys::{ACCESS_READ, clock_now, handle_close, process_exit};
 use quartz_igd::{Clock, Outcome, Pipe, Reading, Registers, Tape, survey};
-use quartz_rt::device::{PAGE, Region};
+use quartz_rt::device::Region;
 use quartz_rt::{
     Buffer, Line, REGISTRY_TIMEOUT_NS, Say, ScreenLink, kernel_why, pause, place, say,
 };
-use quartz_wire::registry::{self, What};
+use quartz_wire::registry::{self, Claim, DISPLAY_RUNS};
 
 /// Classe des cartes graphiques compatibles VGA.
 const CLASS_VGA: u32 = 0x03_00_00;
 /// Où les registres sont projetés.
 const REGISTERS_VA: u64 = 376 << 30;
-/// Ce qui en est projeté : tous ceux de `quartz_igd::regs`. Le gestionnaire
-/// ne prête pas plus d'une carte allumée.
-const REGISTERS_BYTES: u64 = 2 << 20;
 
 /// Attente après chaque ligne : le compte rendu d'une carte à quatre écrans
 /// dépasse ce qu'un journal accepte d'un coup (4 Kio, puis 2 par seconde).
@@ -58,12 +62,32 @@ fn fail(why: &'static [u8]) -> ! {
     process_exit(EXIT_KERNEL)
 }
 
-/// Les registres de la carte, projetés en lecture, et l'horloge.
-struct Card(Region);
+/// Les pages de registres prêtées, projetées en lecture à leur décalage
+/// dans le BAR, et l'horloge.
+struct Card([Option<(Region, u64)>; DISPLAY_RUNS.len()]);
 
 impl Registers for Card {
+    /// Un registre d'une page qui n'est pas prêtée se lit tout à un, sans
+    /// que la carte soit touchée.
     fn read(&mut self, offset: u32) -> u32 {
-        self.0.read32(u64::from(offset))
+        self.0
+            .iter()
+            .flatten()
+            .zip(DISPLAY_RUNS)
+            .find_map(|((region, _), (first, _))| {
+                let within = u64::from(offset).checked_sub(u64::from(first) << 12)?;
+                (within < region.bytes()).then(|| region.read32(within))
+            })
+            .unwrap_or(u32::MAX)
+    }
+}
+
+impl Card {
+    /// Rend toutes les pages.
+    fn release(self) {
+        for (region, handle) in self.0.into_iter().flatten() {
+            region.release(handle);
+        }
     }
 }
 
@@ -97,7 +121,9 @@ mod trial {
     #[allow(unsafe_code)]
     pub fn write_register() -> ! {
         say(b"igd: trial: writing a register through the lent mapping\n");
-        if let Ok(address) = usize::try_from(REGISTERS_VA) {
+        let [(first, _), ..] = super::DISPLAY_RUNS;
+        let run = REGISTERS_VA.saturating_add(u64::from(first) << 12);
+        if let Ok(address) = usize::try_from(run) {
             // SAFETY: l'adresse est alignée et projetée par ce service, sans
             // droit d'écriture ; aucune référence Rust ne la vise. Si la
             // projection s'écrivait, seul un registre de la carte simulée
@@ -133,7 +159,7 @@ const BASES: bool = cfg!(feature = "essai-adresses");
 
 /// Réclame la carte et projette ses registres ; `None`, la raison au
 /// journal : rien à examiner.
-fn claim(link: &mut ScreenLink<'_>) -> Option<(u16, Card, u64)> {
+fn claim(link: &mut ScreenLink<'_>) -> Option<(Claim, Card)> {
     let refused = |why| {
         Line::new()
             .text(b"igd: card not examined (")
@@ -158,21 +184,25 @@ fn claim(link: &mut ScreenLink<'_>) -> Option<(u16, Card, u64)> {
         }
         Err(_) => return refused(b"refused by the device manager"),
     };
-    if claim.registers < REGISTERS_BYTES {
-        return refused(b"registers too short");
-    }
-    let Ok(handle) = registry::take(link, &claim, What::Registers) else {
-        return refused(b"registers refused by the device manager");
-    };
-    #[cfg(feature = "essai-ecriture")]
-    trial::write_mapping(handle);
-    match Region::map(handle, REGISTERS_VA, REGISTERS_BYTES / PAGE, ACCESS_READ) {
-        Ok(region) => Some((claim.address, Card(region), handle)),
-        Err(_) => {
-            let _ = handle_close(handle);
-            refused(b"registers not mapped")
+    let mut card = Card([const { None }; DISPLAY_RUNS.len()]);
+    for ((slot, rank), (first, pages)) in card.0.iter_mut().zip(0..).zip(DISPLAY_RUNS) {
+        let Ok(handle) = registry::take_display(link, &claim, rank) else {
+            card.release();
+            return refused(b"registers refused by the device manager");
+        };
+        #[cfg(feature = "essai-ecriture")]
+        if rank == 0 {
+            trial::write_mapping(handle);
         }
+        let va = REGISTERS_VA.saturating_add(u64::from(first) << 12);
+        let Ok(region) = Region::map(handle, va, u64::from(pages), ACCESS_READ) else {
+            let _ = handle_close(handle);
+            card.release();
+            return refused(b"registers not mapped");
+        };
+        *slot = Some((region, handle));
     }
+    Some((claim, card))
 }
 
 fn word(line: Line, value: u32) -> Line {
@@ -325,8 +355,14 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         buffer: &mut buffer,
         timeout: Some(REGISTRY_TIMEOUT_NS),
     };
-    if let Some((address, mut card, handle)) = claim(&mut link) {
-        place(Line::new().text(b"igd: card at "), address)
+    // Un pilote relancé ne fait que rendre ce que le précédent a pris.
+    #[cfg(feature = "essai-reprise")]
+    takeover::after_death(
+        &mut link,
+        basalte_manifest::StartWord::decode(word).restarts,
+    );
+    if let Some((claim, mut card)) = claim(&mut link) {
+        place(Line::new().text(b"igd: card at "), claim.address)
             .text(b", dry run, registers lent read-only")
             .say();
         // Tout est lu avant d'être dit : une ligne attend le journal.
@@ -337,11 +373,13 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         #[cfg(feature = "essai-ecriture")]
         {
             // Gardés : la projection doit être là.
-            let _kept = (card, handle);
+            let _kept = card;
             trial::write_register()
         }
-        #[cfg(not(feature = "essai-ecriture"))]
-        card.0.release(handle);
+        #[cfg(all(feature = "essai-reprise", not(feature = "essai-ecriture")))]
+        takeover::run(&mut link, &claim, card);
+        #[cfg(not(any(feature = "essai-ecriture", feature = "essai-reprise")))]
+        card.release();
     }
     // Une fin normale : `init` ne relance pas.
     process_exit(0)

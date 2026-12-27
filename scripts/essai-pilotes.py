@@ -1191,6 +1191,12 @@ def check_intel_display(esp: pathlib.Path, work: pathlib.Path, name: str) -> int
     version de l'affichage ; puis le service tente d'écrire dans un registre
     par la projection de l'examen lui-même, et la faute de page l'arrête.
 
+    `igd-reprise` (manifeste et construction d'essai `igd-reprise`, même
+    adoption) : la carte de QEMU n'a ni mémoire volée ni affichage 14.00. Le
+    gestionnaire ne l'ouvre pas en écriture, et le pilote d'essai s'abstient
+    avant toute écriture. La reprise elle-même ne s'essaie que sur la carte
+    simulée de `quartz-igd`.
+
     Ce qui est prouvé de l'écriture des registres est donc qu'aucune ne peut
     passer par cette projection, la seule du service ; QEMU n'en compte pas.
 
@@ -1212,12 +1218,21 @@ def check_intel_display(esp: pathlib.Path, work: pathlib.Path, name: str) -> int
             r"^igd: dry run finished, card not written by this driver$",
             r"^igd: trial: writing a register through the lent mapping$",
         ],
+        "igd-reprise": [
+            r"^devmgr: 00:01\.0 given to class 03\.00\.00, no interrupt$",
+            r"^devmgr: 00:01\.0 not opened for writing \("
+            + ("stolen memory closed to the processor" if IOMMU else "no IOMMU covers it, .+")
+            + r"\)$",
+            r"^igd: dry run finished, card not written by this driver$",
+            r"^igd: takeover: not tried, nothing written \(stolen memory closed to the processor\)$",
+        ],
     }[name]
     traced = work / "qemu.trace"
     machine = Machine(esp, work, extra=("-trace", "pci_cfg_write", "-trace", "serial_write",
                                         "-D", str(traced)))
     try:
-        machine.refused = ["FAILED", "panic", "GRANTED", "PASSED", "card changed"]
+        machine.refused = ["FAILED", "panic", "GRANTED", "PASSED", "card changed",
+                           "OPENED FOR WRITING"]
         machine.expect(r"^devmgr: chip table read, 4 chip rights$")
         machine.expect(r"^fb: screen \d+x\d+ ready$")
         for line in said:
@@ -2656,7 +2671,7 @@ def check_gpu_death(esp: pathlib.Path, work: pathlib.Path) -> int:
 # refusé : chaque scénario dit ce qu'il attend.
 IOMMU_DMA = {
     **{variant: (0, 0) for variant in (
-        "ecran", "entrees", "igd-absente", "igd-leurre", "igd-adoption", "gestionnaire-mort", "gestionnaire-muet", "gestionnaire-muet-gpu",
+        "ecran", "entrees", "igd-absente", "igd-leurre", "igd-adoption", "igd-reprise", "gestionnaire-mort", "gestionnaire-muet", "gestionnaire-muet-gpu",
         "gestionnaire-muet-wifi", "gpu-absente",
         "mort", "sans-controleur", "wifi-absente", "wifi-intel-absente", "wifi-intel-quota",
         "wifi-intel-quota-leurre")},
@@ -2775,7 +2790,7 @@ def run() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "entrees"
     known = ("entrees", "mort", "ecran", "sans-controleur", "livre", "reseau", "reseau-mort", "reseau-refus", "wifi",
-             "igd-absente", "igd-leurre", "igd-adoption",
+             "igd-absente", "igd-leurre", "igd-adoption", "igd-reprise",
              "wifi-absente", "wifi-config", "wifi-intel-absente", "wifi-intel-leurre", "wifi-intel-quota",
              "wifi-intel-quota-leurre", "wifi-intel-quota-part", "wifi-intel-depart", "wifi-intel-depart-garde",
              *USB_VARIANTS,
@@ -2792,7 +2807,7 @@ def run() -> int:
         return check_silent(pathlib.Path(sys.argv[1]), work, variant)
     if variant in PARTITION_VARIANTS:
         return check_partition(pathlib.Path(sys.argv[1]), work, variant)
-    if variant in ("igd-absente", "igd-leurre", "igd-adoption"):
+    if variant in ("igd-absente", "igd-leurre", "igd-adoption", "igd-reprise"):
         return check_intel_display(pathlib.Path(sys.argv[1]), work, variant)
     if variant == "wifi-intel-absente":
         return check_intel_wifi(pathlib.Path(sys.argv[1]), work)

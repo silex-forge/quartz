@@ -23,6 +23,10 @@ essai-ecriture = []
 # Écrit au journal les bases physiques de la mémoire volée, masquées sinon :
 # pour les comparer au relevé fait sous Linux. Jamais livré.
 essai-adresses = []
+# Après l'examen, reprend l'écran le temps d'une image fixe, puis le rend.
+# Demande `quartz-devmgr/essai-reprise` et le manifeste `igd-reprise`. Jamais
+# livré tant qu'aucune vraie carte n'a été reprise.
+essai-reprise = []
 
 [dependencies]
 basalte-manifest = { path = "../../target/basalte/lib/manifest" }

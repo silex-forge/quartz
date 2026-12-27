@@ -377,7 +377,7 @@ qu'ils n'ont pas de contrôleur.
 | Appel | Mots | Réponse |
 |---|---|---|
 | réclamer (1) | `[1, classe sur 24 bits, rang, pages DMA]` | `[0, adresse \| interruption << 16, octets des registres, pages DMA]` ; `[2, 0, 0, 0]` : aucune fonction de cette classe à ce rang |
-| prendre (2) | `[2, adresse, quoi, 0]` | `[0, octets, 0, 0]` et **une** poignée |
+| prendre (2) | `[2, adresse, quoi, rang]` ; rang 0 sauf pour `quoi` 5 et 6 | `[0, octets, 0, 0]` et **une** poignée |
 | lister (4) | `[4, quoi, rang, 0]` | `[0, mot, mot, 0]` ; `[2, 0, 0, 0]` au-delà de la dernière ligne |
 | épingler (5) | `[5, adresse, rang, 0]` et **une** poignée | `[0, octets, 0, 0]` |
 
@@ -439,6 +439,21 @@ l'arène, avec une interruption neuve. Deux services qui tiendraient la
 même étiquette seraient, pour le registre, le même demandeur. Une puce
 qu'un droit par puce nomme est réservée à ce droit : le droit de la classe
 nue ne la compte ni ne la prend (0.37.0).
+
+**Carte d'affichage allumée (0.44.0).** Une carte que le micrologiciel a
+allumée est adoptée telle quelle : `quoi` 1 y rend l'état 2, et ses registres se
+prennent par suites de pages, `quoi` 5, rang de 0 à 6 (`DISPLAY_RUNS` : pages
+`0x43`-`0x45`, `0x51`, `0x60`-`0x63`, `0x70`-`0x73`, `0x78`, `0x108`, `0x138`),
+droits lire et projeter seulement. Un gestionnaire **d'essai** peut l'ouvrir en
+écriture (`Registry::open`) pour un droit par puce ; alors, et seulement alors :
+
+| `quoi` | Rang | Ce qui est confié (lire, écrire, projeter) |
+|---|---|---|
+| 6 | tuyau, 0 à 3 | la page `0x70 + rang`, qui porte l'adresse du plan principal ; un seul tuyau par réclamation. Le reste de la page est inscriptible aussi |
+| 7 | 0 | la table d'adresses, 8 Mio ; elle peut viser toute la mémoire physique, l'IOMMU est la seule barrière |
+| 8 | 0 | la mémoire volée, sans la part réservée ; 512 Mio au plus, écriture combinée |
+
+Sinon, l'état 2. Une nouvelle réclamation referme tout.
 
 ```rust
 let claim = registry::claim(&mut link, 0x0C_03_30, 0, PAGES)?;   // Ok(None) : aucun

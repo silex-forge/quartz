@@ -57,7 +57,8 @@ dependances.toml), drivers/gpu/drm/i915, fichiers sous licence MIT :
 display/skl_universal_plane_regs.h, display/intel_display_regs.h,
 display/intel_psr_regs.h, display/intel_cursor_regs.h,
 display/intel_fbc_regs.h, display/intel_vrr_regs.h,
-display/intel_vdsc_regs.h, i915_reg.h, gt/intel_gtt.h et, pour la
+display/intel_vdsc_regs.h, i915_reg.h, gt/intel_gtt.h, pour les fautes de
+lecture display/intel_display_irq.c (gen8_de_pipe_fault_mask) et, pour la
 garde, display/skl_universal_plane.c. Le décodage de GGC et de STOLEN_RESERVED
 dans src/stolen.rs suit gem/i915_gem_stolen.c. Lus pour comprendre la carte,
 sans reprise de code : gt/intel_ggtt.c, i915_utils.c et i915_initial_plane.c,
