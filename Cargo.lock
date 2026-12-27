@@ -40,7 +40,6 @@ name = "quartz-igd"
 version = "0.43.0"
 dependencies = [
  "quartz-essai",
- "quartz-fb",
 ]
 
 [[package]]

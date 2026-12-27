@@ -1155,51 +1155,61 @@ def config_writes(trace: str, card: str, start: str) -> tuple[int, int]:
     return before, after
 
 
-def check_intel_display(esp: pathlib.Path, work: pathlib.Path, decoy: bool) -> int:
-    """`igd-absente` et `igd-leurre` (manifeste `igd`) : aucune machine
-    d'essai n'a la carte Intel ; le pilote d'affichage s'abstient, le dit,
-    et l'écran du micrologiciel reste au pixel près ce qu'il était.
+def check_intel_display(esp: pathlib.Path, work: pathlib.Path, name: str) -> int:
+    """`igd-absente`, `igd-leurre` et `igd-adoption` (manifeste `igd`) :
+    aucune machine d'essai n'a la carte Intel ; l'examen en lecture seule
+    n'écrit rien, le dit, et l'écran du micrologiciel reste au pixel près ce
+    qu'il était.
 
     `igd-absente` : la carte VGA de QEMU, de la même classe, n'est pas
     donnée à son droit par puce. `igd-leurre` (image construite avec
-    QUARTZ_IGD_LEURRE=1) : elle l'est ; ses registres ne disent rien de
-    connu, le pilote la laisse au micrologiciel sans demander de mémoire
-    volée.
+    QUARTZ_IGD_LEURRE=1) : elle l'est, et le gestionnaire livré la refuse
+    sans lire un seul de ses registres : elle n'est pas d'Intel.
+    `igd-adoption` (de plus, `quartz-devmgr/essai-adoption` et
+    `quartz-igdd/essai-ecriture`) : le gestionnaire l'adopte ; le noyau
+    refuse au service une projection en écriture, et l'examen s'arrête à la
+    version de l'affichage.
 
-    Dans les deux cas, rien n'est écrit dans l'espace de configuration de la
-    carte VGA, d'après QEMU lui-même : un écran allumé s'y éteindrait."""
-    name = "igd-leurre" if decoy else "igd-absente"
+    Partout, rien n'est écrit dans l'espace de configuration de la carte
+    VGA, d'après QEMU lui-même : un écran allumé s'y éteindrait."""
+    said = {
+        "igd-absente": [r"^igd: no supported card$"],
+        "igd-leurre": [
+            r"^devmgr: 00:01\.0 refused \(display card not supported, left as it is\)$",
+            r"^igd: card not examined \(refused by the device manager\)$",
+        ],
+        "igd-adoption": [
+            r"^devmgr: 00:01\.0 given to class 03\.00\.00, no interrupt$",
+            r"^igd: trial: write mapping refused by the kernel$",
+            r"^igd: card at 00:01\.0, dry run, registers lent read-only$",
+            r"^igd: GMD_ID_DISPLAY=0x[0-9a-f]{8}$",
+            r"^igd: screen not understood \((?:display version not supported|registers do not answer)\)$",
+            r"^igd: verdict: would abstain \(.+\)$",
+            r"^igd: dry run finished, nothing written$",
+        ],
+    }[name]
     traced = work / "qemu.trace"
     machine = Machine(esp, work, extra=("-trace", "pci_cfg_write", "-trace", "serial_write",
                                         "-D", str(traced)))
     try:
-        machine.refused = ["FAILED", "panic", "screen taken over"]
+        machine.refused = ["FAILED", "panic", "GRANTED"]
         machine.expect(r"^devmgr: chip table read, 4 chip rights$")
         machine.expect(r"^fb: screen \d+x\d+ ready$")
-        if decoy:
-            # Le gestionnaire a lu les registres de la carte adoptée.
-            machine.expect(r"^devmgr: 00:01\.0 no stolen memory to lend "
-                           r"\(stolen memory closed to the processor\)$")
-            machine.expect(r"^devmgr: 00:01\.0 given to class 03\.00\.00, no interrupt$")
-            said = machine.expect(r"^igd: card at \S+ left to the firmware image "
-                                  r"\((stolen memory closed to the processor)\)$").group(1)
-        else:
-            said = machine.expect(r"^igd: (no supported card)$").group(1)
+        for line in said:
+            machine.expect(line)
+        machine.expect(r"^init: igd ended$")
         before = machine.screen(work / "avant.ppm")
         time.sleep(2)
         after = machine.screen(work / "apres.ppm")
         if before != after or not any(before[2]):
             raise SystemExit(f"{name} : l'écran a changé, ou il est noir")
-        log = machine.log()
-        if log.count("igd: ") != 1:
-            raise SystemExit(f"{name} : le pilote a parlé plus d'une fois\n{log[-3000:]}")
         early, late = config_writes(traced.read_text(errors="replace"), "00:01.0",
                                     "devmgr: chip table read")
         if not early or late:
             raise SystemExit(f"{name} : {late} écritures dans la configuration de la carte "
                              f"allumée (et {early} du micrologiciel)")
-        print(f"{name} : le pilote s'abstient (« {said} »), l'écran {after[0]}x{after[1]} du "
-              "micrologiciel est inchangé, aucune écriture dans la configuration de la carte "
+        print(f"{name} : l'examen se termine, l'écran {after[0]}x{after[1]} du micrologiciel est "
+              "inchangé, aucune écriture dans la configuration de la carte "
               f"({early} par le micrologiciel, avant)")
         return 0
     finally:
@@ -2620,7 +2630,7 @@ def check_gpu_death(esp: pathlib.Path, work: pathlib.Path) -> int:
 # refusé : chaque scénario dit ce qu'il attend.
 IOMMU_DMA = {
     **{variant: (0, 0) for variant in (
-        "ecran", "entrees", "igd-absente", "igd-leurre", "gestionnaire-mort", "gestionnaire-muet", "gestionnaire-muet-gpu",
+        "ecran", "entrees", "igd-absente", "igd-leurre", "igd-adoption", "gestionnaire-mort", "gestionnaire-muet", "gestionnaire-muet-gpu",
         "gestionnaire-muet-wifi", "gpu-absente",
         "mort", "sans-controleur", "wifi-absente", "wifi-intel-absente", "wifi-intel-quota",
         "wifi-intel-quota-leurre")},
@@ -2737,7 +2747,7 @@ def run() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "entrees"
     known = ("entrees", "mort", "ecran", "sans-controleur", "livre", "reseau", "reseau-mort", "wifi",
-             "igd-absente", "igd-leurre",
+             "igd-absente", "igd-leurre", "igd-adoption",
              "wifi-absente", "wifi-config", "wifi-intel-absente", "wifi-intel-leurre", "wifi-intel-quota",
              "wifi-intel-quota-leurre", "wifi-intel-quota-part", "wifi-intel-depart", "wifi-intel-depart-garde",
              *USB_VARIANTS,
@@ -2754,8 +2764,8 @@ def run() -> int:
         return check_silent(pathlib.Path(sys.argv[1]), work, variant)
     if variant in PARTITION_VARIANTS:
         return check_partition(pathlib.Path(sys.argv[1]), work, variant)
-    if variant in ("igd-absente", "igd-leurre"):
-        return check_intel_display(pathlib.Path(sys.argv[1]), work, variant == "igd-leurre")
+    if variant in ("igd-absente", "igd-leurre", "igd-adoption"):
+        return check_intel_display(pathlib.Path(sys.argv[1]), work, variant)
     if variant == "wifi-intel-absente":
         return check_intel_wifi(pathlib.Path(sys.argv[1]), work)
     if variant == "wifi-intel-leurre":

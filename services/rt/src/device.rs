@@ -13,21 +13,12 @@ use basalte_sys::{
     ACCESS_READ, ACCESS_WRITE, CACHE_UNCACHED, Error, INIT_SELF, Rights, handle_close, handle_info,
     memory_attach, memory_derive, memory_map, memory_unmap,
 };
-use quartz_pci::{Address, Ecam, Segment};
+use quartz_pci::{Address, Ecam, Permit, Segment};
 
 /// Taille d'une page.
 pub const PAGE: u64 = 4096;
 /// Pages projetées par appel au noyau, au plus.
 const MAP_PAGES: u64 = 512;
-
-/// Vide les tampons d'écriture combinée : ce qui a été écrit avant est
-/// parti avant toute écriture d'après (SDM d'Intel, volume 3, 13.3.1).
-#[allow(unsafe_code)]
-pub fn drain() {
-    // SAFETY: `sfence` ne touche ni mémoire ni registre ; SSE est de base
-    // sur x86-64.
-    unsafe { core::arch::x86_64::_mm_sfence() }
-}
 
 /// Des pages projetées, dont l'accès est vérifié à chaque décalage.
 ///
@@ -178,56 +169,6 @@ impl Region {
         }
     }
 
-    /// Lit 64 bits à `offset`, d'un seul accès ; tout à un hors de la
-    /// région.
-    #[allow(unsafe_code)]
-    #[must_use]
-    pub fn read64(&self, offset: u64) -> u64 {
-        match self.address(offset, 8) {
-            // SAFETY: comme `read32`, pour huit octets alignés.
-            Some(address) => unsafe {
-                core::ptr::with_exposed_provenance::<u64>(address).read_volatile()
-            },
-            None => u64::MAX,
-        }
-    }
-
-    /// Écrit 64 bits à `offset`, d'un seul accès ; rien hors de la région.
-    #[allow(unsafe_code)]
-    pub fn write64(&self, offset: u64, value: u64) {
-        if let Some(address) = self.writing(offset, 8) {
-            // SAFETY: comme `write32`, pour huit octets alignés.
-            unsafe { core::ptr::with_exposed_provenance_mut::<u64>(address).write_volatile(value) }
-        }
-    }
-
-    /// Copie à `offset` les `len` octets de `source` à `from`, sans passer
-    /// par un tampon : de quoi porter une image d'une mémoire partagée à la
-    /// carte. Les trois sont des multiples de quatre ; faux, sans rien
-    /// écrire, sinon ou si une plage sort de sa région.
-    #[must_use]
-    pub fn copy(&self, offset: u64, source: &Self, from: u64, len: usize) -> bool {
-        let bytes = len as u64;
-        let aligned = (offset | from | bytes).is_multiple_of(4);
-        if !aligned || !self.writable || !self.holds(offset, len) || !source.holds(from, len) {
-            return false;
-        }
-        // Par huit octets quand les deux côtés s'y prêtent ensemble.
-        let wide = (offset ^ from).is_multiple_of(8);
-        let mut at: u64 = 0;
-        while at < bytes {
-            let (to, read) = (offset.saturating_add(at), from.saturating_add(at));
-            if wide && to.is_multiple_of(8) && bytes.saturating_sub(at) >= 8 {
-                self.write64(to, source.read64(read));
-                at = at.saturating_add(8);
-            } else {
-                self.write32(to, source.read32(read));
-                at = at.saturating_add(4);
-            }
-        }
-        true
-    }
-
     /// Copie dans `bytes` ce qui est à `offset`. Chaque champ aligné de 2
     /// ou 4 octets est lu d'un seul accès, jamais déchiré. Faux, sans rien
     /// lire, si la plage sort de la région.
@@ -296,15 +237,16 @@ impl Region {
         }
     }
 
-    /// La même projection, pour toute la vie du processus : plusieurs vues
-    /// peuvent la partager, et plus personne ne peut la retirer.
-    #[must_use]
-    pub const fn lasting(self) -> Lasting {
-        Lasting {
+    /// La même projection, pour des vues qui la partagent ([`Lasting`]), et
+    /// de quoi la retirer tant que la mise en service peut échouer
+    /// ([`Settling`]).
+    pub const fn lasting(self) -> (Lasting, Settling) {
+        let shared = Lasting {
             va: self.va,
             bytes: self.bytes,
             writable: self.writable,
-        }
+        };
+        (shared, Settling(self))
     }
 
     /// Retire la projection.
@@ -321,8 +263,24 @@ impl Region {
     }
 }
 
-/// Une projection que rien ne retire plus ([`Region::lasting`]) ; elle se
-/// copie donc sans risque.
+/// De quoi retirer une projection partagée ([`Region::lasting`]) : le
+/// pilote le garde le temps de sa mise en service, et l'oublie quand elle
+/// réussit ; la projection reste alors pour la vie du processus.
+#[derive(Debug)]
+#[must_use = "la projection resterait après un échec"]
+pub struct Settling(Region);
+
+impl Settling {
+    /// La mise en service a échoué : retire la projection et ferme sa
+    /// poignée `handle`. Aucune vue ne doit plus servir : un accès serait
+    /// une faute de page.
+    pub fn give_up(self, handle: u64) {
+        self.0.unmap();
+        let _ = handle_close(handle);
+    }
+}
+
+/// Une vue d'une projection qui reste ([`Region::lasting`]) ; elle se copie.
 #[derive(Debug, Clone, Copy)]
 pub struct Lasting {
     va: u64,
@@ -342,24 +300,42 @@ impl Lasting {
     }
 }
 
-/// Droits `READ | WRITE | MAP`, comme le noyau les attend.
-fn device_rights() -> u64 {
-    crate::rights(Rights::READ.union(Rights::WRITE).union(Rights::MAP))
+/// Droits d'une page de périphérique, comme le noyau les attend : lire et
+/// projeter, écrire aussi si `access` le demande.
+fn device_rights(access: u64) -> u64 {
+    let read = Rights::READ.union(Rights::MAP);
+    crate::rights(if access & ACCESS_WRITE != 0 {
+        read.union(Rights::WRITE)
+    } else {
+        read
+    })
 }
 
 /// Dérive de la racine des périphériques les pages qui couvrent
-/// `[address, address + len)` et les projette à `va`. Rend la région, le
-/// décalage du premier octet demandé, et la poignée dérivée.
+/// `[address, address + len)` et les projette à `va`, en lecture et en
+/// écriture. Rend la région, le décalage du premier octet demandé, et la
+/// poignée dérivée.
 ///
 /// # Errors
 ///
 /// La plage n'est pas dérivable, ou la projection est refusée.
 pub fn device(root: u64, address: u64, len: u64, va: u64) -> Result<(Region, u64, u64), Error> {
+    derived(root, address, len, va, ACCESS_READ | ACCESS_WRITE)
+}
+
+/// Comme [`device`], avec les seuls droits qu'il faut à `access`.
+fn derived(
+    root: u64,
+    address: u64,
+    len: u64,
+    va: u64,
+    access: u64,
+) -> Result<(Region, u64, u64), Error> {
     let first = address / PAGE;
     let end = address.checked_add(len).ok_or(Error::InvalidArgument)?;
     let pages = end.div_ceil(PAGE).saturating_sub(first);
-    let handle = memory_derive(root, first, pages, device_rights(), CACHE_UNCACHED)?;
-    match Region::map(handle, va, pages, ACCESS_READ | ACCESS_WRITE) {
+    let handle = memory_derive(root, first, pages, device_rights(access), CACHE_UNCACHED)?;
+    match Region::map(handle, va, pages, access) {
         Ok(region) => Ok((region, address % PAGE, handle)),
         Err(error) => {
             let _ = handle_close(handle);
@@ -380,7 +356,13 @@ pub fn device(root: u64, address: u64, len: u64, va: u64) -> Result<(Region, u64
 /// Le refus du noyau : `Busy` (déjà attachée), `InvalidArgument` (hors de
 /// l'arène ou de l'ECAM).
 pub fn attach(root: u64, config: u64, dma: u64) -> Result<(), Error> {
-    let page = memory_derive(root, config / PAGE, 1, device_rights(), CACHE_UNCACHED)?;
+    let page = memory_derive(
+        root,
+        config / PAGE,
+        1,
+        device_rights(ACCESS_READ | ACCESS_WRITE),
+        CACHE_UNCACHED,
+    )?;
     let attached = memory_attach(dma, page);
     let _ = handle_close(page);
     attached
@@ -528,7 +510,8 @@ pub fn ecam(view: &mut CopyView<'_>) -> Option<(Ecam, u8, u8)> {
 }
 
 /// Les fonctions d'un segment, par les pages ECAM dérivées de la racine
-/// des périphériques : une page projetée à la fois, à `va`.
+/// des périphériques : une page projetée à la fois, à `va`, en lecture
+/// seule sauf sur présentation d'un [`Permit`] ([`Functions::open`]).
 #[derive(Debug)]
 pub struct Functions {
     root: u64,
@@ -565,28 +548,42 @@ impl Functions {
     }
 
     /// La page de configuration de `address`, projetée ; `None` si elle
-    /// n'est pas dérivable.
-    pub fn page(&mut self, address: Address) -> Option<&Region> {
-        if self.current.as_ref().is_none_or(|(at, ..)| *at != address) {
+    /// n'est pas dérivable. En lecture seule, sauf si `write` ; une page
+    /// projetée autrement que demandé est rendue d'abord.
+    fn page(&mut self, address: Address, write: bool) -> Option<&Region> {
+        let held =
+            |(at, region, _): &(Address, Region, u64)| *at == address && region.writable == write;
+        if !self.current.as_ref().is_some_and(held) {
             self.release();
             let base = self.ecam.function_base(address)?;
-            let (region, _, handle) = device(self.root, base, PAGE, self.va).ok()?;
+            let access = if write {
+                ACCESS_READ | ACCESS_WRITE
+            } else {
+                ACCESS_READ
+            };
+            let (region, _, handle) = derived(self.root, base, PAGE, self.va, access).ok()?;
             self.current = Some((address, region, handle));
         }
         self.current.as_ref().map(|(_, region, _)| region)
+    }
+
+    /// L'espace de configuration de la fonction que `permit` ouvre, en
+    /// lecture et en écriture. C'est la seule façon d'en écrire un.
+    pub fn open(&mut self, permit: &Permit) -> Option<Config<'_>> {
+        self.page(permit.address(), true).map(Config)
     }
 }
 
 impl Segment for Functions {
     fn read(&mut self, address: Address, offset: u16) -> u32 {
-        self.page(address)
+        self.page(address, false)
             .map_or(u32::MAX, |page| page.read32(u64::from(offset)))
     }
 }
 
 /// L'espace de configuration d'une fonction, en lecture et en écriture.
 #[derive(Debug, Clone, Copy)]
-pub struct Config<'a>(pub &'a Region);
+pub struct Config<'a>(&'a Region);
 
 impl quartz_pci::ConfigAccess for Config<'_> {
     fn read(&mut self, offset: u16) -> u32 {

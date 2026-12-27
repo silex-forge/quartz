@@ -35,14 +35,13 @@ use basalte_acpi::PhysicalMemory;
 use basalte_acpi::enumerate::CopyView;
 use basalte_manifest::Cap;
 use basalte_sys::{
-    CACHE_UNCACHED, CACHE_WRITE_COMBINING, ObjectType, Rights, handle_close, handle_info,
-    interrupt_create, interrupt_msi_message, memory_derive, memory_pin, memory_pin_page,
-    message_info, process_exit, receive, reply,
+    CACHE_UNCACHED, ObjectType, Rights, handle_close, handle_info, interrupt_create,
+    interrupt_msi_message, memory_derive, memory_pin, memory_pin_page, message_info, process_exit,
+    receive, reply,
 };
-use quartz_igd::Stolen;
 use quartz_pci::{
-    ADOPTED_BYTES, Address, Bar, BarKind, Charge, ConfigAccess, Function, adopt, inspect, look,
-    scan,
+    ADOPTED_BYTES, Address, Bar, BarKind, Charge, ConfigAccess, Function, Identity, Permit,
+    Refusal, inspect, scan,
 };
 use quartz_rt::device::{Config, Functions, PAGE, Sealed, Tables, attach, device, ecam};
 use quartz_rt::{Buffer, Line, Say, entry_refused_line, kernel_why, place, rights, say};
@@ -50,8 +49,8 @@ use quartz_virtio::transport::{Span, locate, locate_shared, memory_bases};
 use quartz_wire::chips::{self, Chips, is_chip_right};
 use quartz_wire::registry::{
     self, Action, FUNCTIONS, Interrupt, LABEL, PIN_PAGES_MAX, PIN_TABLES_MAX, PINS, REGISTERS_MAX,
-    Region, Registry, STATUS_DEVICE, STATUS_OK, STOLEN_TABLE_BYTES, VirtioLayout, What, granted,
-    pin_fits, pin_tables, status,
+    Region, Registry, STATUS_DEVICE, STATUS_OK, VirtioLayout, What, granted, pin_fits, pin_tables,
+    status,
 };
 use quartz_wire::{Call, Words};
 
@@ -80,9 +79,6 @@ const CONFIG_VA: u64 = 345 << 30;
 const MSIX_VA: u64 = 346 << 30;
 /// Où la table des droits par puce est projetée.
 const CHIPS_VA: u64 = 347 << 30;
-/// Les registres d'une carte graphique intégrée, le temps de lire où est
-/// sa mémoire volée.
-const DISPLAY_VA: u64 = 348 << 30;
 
 /// Code de sortie : appel au noyau refusé (le superviseur relance).
 const EXIT_KERNEL: u64 = 4;
@@ -100,10 +96,16 @@ fn fail(why: &'static [u8]) -> ! {
 #[used]
 static TEST_BUILD: [u8; 39] = *b"QUARTZ-TEST-BUILD: devmgr essai-tables\n";
 
-#[cfg(any(feature = "essai-muet", feature = "essai-mort"))]
+#[cfg(any(
+    feature = "essai-muet",
+    feature = "essai-mort",
+    feature = "essai-adoption"
+))]
 mod trial {
-    //! Un gestionnaire muet ou tué, pour les scénarios de ses clients.
+    //! Un gestionnaire muet ou tué, pour les scénarios de ses clients ; ou
+    //! qui adopte la carte VGA de QEMU.
 
+    #[cfg(any(feature = "essai-muet", feature = "essai-mort"))]
     use quartz_rt::say;
 
     /// Marque lue dans l'image de démarrage : cette construction n'est pas
@@ -132,6 +134,43 @@ mod trial {
         say(b"devmgr: killed by the scenario\n");
         basalte_sys::process_exit(3)
     }
+
+    #[cfg(feature = "essai-adoption")]
+    #[used]
+    static TEST_ADOPTION: [u8; 41] = *b"QUARTZ-TEST-BUILD: devmgr essai-adoption\n";
+
+    /// `quartz_pci::charge`, qui adopte aussi la carte VGA de QEMU
+    /// (1234:1111) : ses registres sont lus à travers un segment qui la fait
+    /// passer pour la carte Intel. Le reste du chemin est celui d'une image
+    /// livrée.
+    #[cfg(feature = "essai-adoption")]
+    pub fn adopting(
+        functions: &mut super::Functions,
+        at: super::Address,
+        listed: super::Identity,
+        named: bool,
+    ) -> super::Charge {
+        struct Disguise<'a>(&'a mut super::Functions);
+        impl quartz_pci::Segment for Disguise<'_> {
+            fn read(&mut self, address: super::Address, offset: u16) -> u32 {
+                match (offset, quartz_pci::Segment::read(self.0, address, offset)) {
+                    (0, DECOY) => INTEL,
+                    (_, value) => value,
+                }
+            }
+        }
+        const DECOY: u32 = 0x1111_1234;
+        const INTEL: u32 = 0x7D55_8086;
+        if (listed.vendor, listed.device) != (0x1234, 0x1111) {
+            return quartz_pci::charge(functions, at, listed, named);
+        }
+        let listed = super::Identity {
+            vendor: 0x8086,
+            device: 0x7D55,
+            ..listed
+        };
+        quartz_pci::charge(&mut Disguise(functions), at, listed, named)
+    }
 }
 
 /// Ce que le gestionnaire garde d'une fonction mise en service.
@@ -156,12 +195,10 @@ struct Device {
     /// graphique accélérée (région partagée virtio d'identifiant 1), si
     /// elle en a une et que le registre l'a admise.
     window: Option<HostWindow>,
-    /// La mémoire volée d'une carte graphique intégrée, si elle en a une
-    /// et que le registre l'a admise.
-    stolen: Option<Stolen>,
-    /// Une carte d'affichage adoptée ([`adopt`]) : rien ne s'écrit dans sa
-    /// configuration, et elle reste où elle est dans l'IOMMU.
-    lit: bool,
+    /// Le droit d'écrire dans sa configuration ; `None` : une carte
+    /// d'affichage adoptée telle quelle, dont rien ne s'écrit et dont les
+    /// registres ne se prêtent qu'en lecture.
+    permit: Option<Permit>,
 }
 
 /// Des trames de la machine : numéro de la première, et leur nombre.
@@ -385,14 +422,15 @@ fn refuse(address: u16, why: &'static [u8]) {
 /// structures virtio.
 type Charged = (Device, Interrupt, Option<VirtioLayout>);
 
-/// Prend en main la fonction à `address`. Une carte d'affichage peut être
-/// allumée : elle n'est jamais mise en service ([`bring_up`]), qui
-/// l'éteindrait, mais adoptée telle quelle, et seulement par qui nomme sa
-/// puce.
+/// Prend en main la fonction à `address`, que l'inventaire a vue comme
+/// `listed`. Une carte d'affichage peut être allumée : elle n'est jamais
+/// mise en service ([`bring_up`]), qui l'éteindrait ; `quartz_pci::charge`
+/// en décide, d'après l'inventaire et la relecture.
 fn charge(
     roots: &Roots,
     functions: &mut Functions,
     address: u16,
+    listed: Option<registry::Function>,
     previous: Option<Device>,
     named: bool,
 ) -> Option<Charged> {
@@ -403,62 +441,59 @@ fn charge(
     }
     let [bus, low] = address.to_be_bytes();
     let at = Address::new(bus, low >> 3, low & 7)?;
-    let Ok(header) = look(functions, at) else {
-        refuse(address, b"configuration space");
-        return None;
-    };
-    match header.charge(named) {
-        Charge::BringUp => bring_up(roots, functions, address, at),
-        Charge::Adopt => take_lit(roots, functions, address, at),
-        Charge::Refuse => {
-            refuse(address, b"display card, given by chip only");
+    let listed = listed.map(|function| Identity {
+        vendor: function.vendor,
+        device: function.device,
+        class: function.class,
+    });
+    let decided = listed.map_or(Charge::Refuse(Refusal::Changed), |listed| {
+        decide(functions, at, listed, named)
+    });
+    match decided {
+        Charge::BringUp(permit) => bring_up(roots, functions, address, permit),
+        Charge::Adopt(base) => take_lit(functions, address, at, base),
+        Charge::Refuse(why) => {
+            refuse(address, why.why());
             None
         }
     }
 }
 
-/// Adopte une carte d'affichage peut-être allumée : aucune écriture, ni
-/// dans son espace de configuration ni dans ses registres. Ni interruption,
-/// ni mémoire DMA, ni épingle : l'attacher à l'IOMMU couperait ce que le
-/// balayage lit.
-fn take_lit(
-    roots: &Roots,
-    functions: &mut Functions,
-    address: u16,
-    at: Address,
-) -> Option<Charged> {
-    let Some(base) = adopt(functions, at) else {
-        refuse(address, b"display card not set up by the firmware");
-        return None;
-    };
+#[cfg(not(feature = "essai-adoption"))]
+use quartz_pci::charge as decide;
+#[cfg(feature = "essai-adoption")]
+use trial::adopting as decide;
+
+/// Adopte une carte d'affichage allumée, ses registres à `base` : aucune
+/// écriture, ni dans son espace de configuration ni dans ses registres. Ni
+/// interruption, ni mémoire DMA, ni épingle : l'attacher à l'IOMMU couperait
+/// ce que le balayage lit.
+fn take_lit(functions: &Functions, address: u16, at: Address, base: u64) -> Option<Charged> {
     let device = Device {
-        // Lue de toute carte adoptée : son droit nomme la puce. Le registre
-        // ne la prête que d'une carte Intel (`Registry::stolen`).
-        stolen: stolen_memory(roots, address, base),
         registers: (base / PAGE, ADOPTED_BYTES / PAGE),
         config: functions.config_base(at)?,
         address,
         interrupt: None,
         pins: [None; PIN_SLOTS],
         window: None,
-        lit: true,
+        permit: None,
     };
     Some((device, Interrupt::Polled, None))
 }
 
-/// Met en service la fonction à `address` pour un pilote : décodage,
-/// maîtrise du bus, interruption. `None`, avec la raison au journal, si
-/// elle ne peut pas être confiée.
+/// Met en service la fonction que `permit` ouvre, pour un pilote :
+/// décodage, maîtrise du bus, interruption. `None`, avec la raison au
+/// journal, si elle ne peut pas être confiée.
 fn bring_up(
     roots: &Roots,
     functions: &mut Functions,
     address: u16,
-    place: Address,
+    permit: Permit,
 ) -> Option<Charged> {
     // (la fenêtre de l'hôte, s'il y en a une, est dans `Device::window`)
     let refuse = |why| refuse(address, why);
-    let config_base = functions.config_base(place)?;
-    let mut config = Config(functions.page(place)?);
+    let config_base = functions.config_base(permit.address())?;
+    let mut config = functions.open(&permit)?;
     let Ok(function) = inspect(&mut config) else {
         refuse(b"configuration space");
         return None;
@@ -498,8 +533,7 @@ fn bring_up(
     config.write(0x04, command | 0x406);
     let interrupt = interrupt(roots, &mut config, &function);
     let device = Device {
-        stolen: None,
-        lit: false,
+        permit: Some(permit),
         registers: (bar.address / PAGE, pages),
         config: config_base,
         address,
@@ -514,61 +548,14 @@ fn bring_up(
     ))
 }
 
-/// Les registres d'une carte graphique intégrée, par la page dérivée le
-/// temps d'une lecture.
-struct DisplayRegisters<'a> {
-    roots: &'a Roots,
-    base: u64,
-}
-
-impl quartz_igd::Registers for DisplayRegisters<'_> {
-    fn read(&mut self, offset: u32) -> u32 {
-        let offset = u64::from(offset);
-        let Some(at) = self
-            .base
-            .checked_add(offset)
-            .filter(|_| offset.saturating_add(4) <= ADOPTED_BYTES)
-        else {
-            return u32::MAX;
-        };
-        let Ok((page, within, handle)) = device(self.roots.device, at, 4, DISPLAY_VA) else {
-            return u32::MAX;
-        };
-        let value = page.read32(within);
-        page.unmap();
-        let _ = handle_close(handle);
-        value
-    }
-}
-
-/// Où est la mémoire volée de la carte graphique intégrée à `address`,
-/// d'après ses registres ; `None`, avec la raison au journal, si elle n'est
-/// pas où elle doit être. Rien n'est écrit dans la carte. Ce que ses
-/// registres désignent n'est confié que si le noyau accepte de le dériver.
-fn stolen_memory(roots: &Roots, address: u16, base: u64) -> Option<Stolen> {
-    let found = quartz_igd::stolen(&mut DisplayRegisters { roots, base });
-    if let Err(why) = found {
-        place(Line::new().text(b"devmgr: "), address)
-            .text(b" no stolen memory to lend (")
-            .text(why.why())
-            .text(b")")
-            .say();
-    }
-    found.ok()
-}
-
-/// Coupe la maîtrise du bus de la fonction à `address` et la relit :
+/// Coupe la maîtrise du bus de la fonction que `permit` ouvre et la relit :
 /// `Some(())` si elle est coupée, d'après la carte : une carte défaillante
 /// mais honnête s'arrête, une carte hostile peut ignorer le bit et mentir à
 /// la relecture (la barrière est alors l'IOMMU, relecture de b054d21, p2).
-fn quiesce(functions: &mut Functions, address: u16) -> Option<()> {
-    let [bus, low] = address.to_be_bytes();
-    let place = Address::new(bus, low >> 3, low & 7)?;
-    // Le balayage d'une carte allumée lit la mémoire : on ne la coupe pas.
-    if look(functions, place).ok()?.may_be_lit() {
-        return None;
-    }
-    let mut config = Config(functions.page(place)?);
+/// Une carte adoptée n'a pas de `permit` : son balayage lit la mémoire, on
+/// ne le coupe pas.
+fn quiesce(functions: &mut Functions, permit: &Permit) -> Option<()> {
+    let mut config = functions.open(permit)?;
     let command = config.read(0x04) & 0xFFFF;
     config.write(0x04, command & !BUS_MASTER);
     (config.read(0x04) & BUS_MASTER == 0).then_some(())
@@ -755,22 +742,6 @@ fn threads(view: &mut CopyView<'_>) -> Option<u32> {
     Some(count)
 }
 
-/// Dérive `bytes` octets de mémoire réservée à `base` ; rend la poignée,
-/// les droits que le pilote en garde et la taille.
-fn reserved(
-    roots: &Roots,
-    (base, bytes): (u64, u64),
-    kept: Rights,
-    cache: u64,
-) -> Option<(u64, Rights, u64)> {
-    let wanted = rights(kept.union(Rights::TRANSFER));
-    let derived = memory_derive(roots.device, base / PAGE, bytes / PAGE, wanted, cache);
-    if derived.is_err() {
-        say(b"devmgr: stolen memory refused by the kernel\n");
-    }
-    derived.ok().map(|handle| (handle, kept, bytes))
-}
-
 fn answer(handles: u64, words: Words) -> bool {
     // Un appelant mort entre-temps n'attend plus de réponse.
     reply(message_info(0, handles, LABEL, false), words).is_ok()
@@ -944,7 +915,8 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 let previous = devices.get_mut(slot).and_then(Option::take);
                 let brought = functions.as_mut().and_then(|functions| {
                     let named = u32::try_from(call.caller).is_ok_and(is_chip_right);
-                    charge(&roots, functions, address, previous, named)
+                    let listed = registry.inventoried(slot);
+                    charge(&roots, functions, address, listed, previous, named)
                 });
                 if let Some(functions) = functions.as_mut() {
                     functions.release();
@@ -1003,9 +975,6 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                             {
                                 window_line(address, pages);
                             }
-                            kept.stolen = kept
-                                .stolen
-                                .filter(|stolen| registry.stolen(slot, stolen.bytes));
                         }
                         words
                     }
@@ -1013,14 +982,19 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 };
                 let _ = answer(0, words);
             }
-            Action::Quiesce { address, .. } => {
+            Action::Quiesce { slot, address } => {
                 // La maîtrise du bus coupée (bit 2 du registre de
                 // commande), relue coupée : la carte d'un pilote qui n'a pas
                 // pu l'arrêter n'écrit plus dans sa part DMA quand il la
                 // rend. Rouverte à la prochaine réclamation (`bring_up`).
+                let permit = devices
+                    .get(slot)
+                    .and_then(Option::as_ref)
+                    .and_then(|device| device.permit);
                 let cut = functions
                     .as_mut()
-                    .and_then(|functions| quiesce(functions, address));
+                    .zip(permit)
+                    .and_then(|(functions, permit)| quiesce(functions, &permit));
                 if let Some(functions) = functions.as_mut() {
                     functions.release();
                 }
@@ -1053,7 +1027,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                     .fold(TRIAL_RESERVE, u64::saturating_add);
                 let device = devices.get_mut(slot).and_then(Option::as_mut);
                 let given = match (device, lent.take()) {
-                    (Some(device), Some(lent)) if !device.lit => {
+                    (Some(device), Some(lent)) if device.permit.is_some() => {
                         lend(&roots, device, rank, lent, held)
                     }
                     (_, Some(lent)) => {
@@ -1076,15 +1050,20 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 let derived = match (what, device) {
                     (What::Registers, Some(device)) => {
                         let (first, pages) = device.registers;
-                        let wanted = rights(memory.union(Rights::TRANSFER));
+                        // Une carte allumée ne se prête qu'en lecture.
+                        let kept = match device.permit {
+                            Some(_) => memory,
+                            None => Rights::READ.union(Rights::MAP),
+                        };
+                        let wanted = rights(kept.union(Rights::TRANSFER));
                         memory_derive(roots.device, first, pages, wanted, CACHE_UNCACHED)
                             .ok()
-                            .map(|handle| (handle, memory, pages.saturating_mul(PAGE)))
+                            .map(|handle| (handle, kept, pages.saturating_mul(PAGE)))
                     }
                     // La mémoire DMA n'est ouverte qu'à la fonction du
                     // pilote (son domaine de l'IOMMU) ; si le noyau
                     // refuse, rien n'est donné.
-                    (What::Dma, Some(device)) if !device.lit => {
+                    (What::Dma, Some(device)) if device.permit.is_some() => {
                         let kept = memory.union(Rights::DMA);
                         let wanted = rights(kept.union(Rights::TRANSFER));
                         let (first, pages) = (u64::from(first), u64::from(pages));
@@ -1115,26 +1094,6 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                         memory_derive(roots.device, first, pages, rights(kept), CACHE_UNCACHED)
                             .ok()
                             .map(|handle| (handle, kept, pages.saturating_mul(PAGE)))
-                    }),
-                    // La table d'adresses et la mémoire volée d'une carte
-                    // intégrée : de la mémoire vive que le micrologiciel a
-                    // réservée. Le noyau juge la plage ; il refuse tout ce
-                    // qu'il n'a pas lui-même reconnu comme tel.
-                    (What::StolenTable, Some(device)) => device.stolen.and_then(|stolen| {
-                        reserved(
-                            &roots,
-                            (stolen.table, STOLEN_TABLE_BYTES),
-                            memory,
-                            CACHE_UNCACHED,
-                        )
-                    }),
-                    (What::StolenMemory, Some(device)) => device.stolen.and_then(|stolen| {
-                        reserved(
-                            &roots,
-                            (stolen.data, stolen.bytes),
-                            memory,
-                            CACHE_WRITE_COMBINING,
-                        )
                     }),
                     // Lier et acquitter, rien d'autre : le message MSI
                     // reste au gestionnaire.

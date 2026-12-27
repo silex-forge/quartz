@@ -16,7 +16,7 @@ pub enum Pipe {
 }
 
 impl Pipe {
-    const ALL: [Self; 4] = [Self::A, Self::B, Self::C, Self::D];
+    pub(crate) const ALL: [Self; 4] = [Self::A, Self::B, Self::C, Self::D];
 
     /// Le registre de ce tuyau, d'après celui du tuyau A.
     #[must_use]
@@ -25,18 +25,17 @@ impl Pipe {
     }
 
     /// Bit d'état de son puits d'alimentation.
-    const fn well(self) -> u32 {
+    pub(crate) const fn well(self) -> u32 {
         let index = regs::PWR_WELL_PIPE_A.wrapping_add(self as u32);
         1_u32.wrapping_shl(index.wrapping_mul(2))
     }
 
-    const fn joined(self) -> u32 {
+    pub(crate) const fn joined(self) -> u32 {
         regs::DSS_CTL1.wrapping_add((self as u32).wrapping_mul(0x200))
     }
 }
 
-/// Les réglages que le pilote ne change pas et qui ne doivent pas changer
-/// sous lui.
+/// Les réglages qui ne doivent pas changer pendant l'examen.
 const KEPT: [u32; 6] = [
     regs::PLANE_CTL,
     regs::PLANE_STRIDE,
@@ -46,7 +45,7 @@ const KEPT: [u32; 6] = [
     regs::TRANSCONF,
 ];
 
-/// L'écran repris : une image linéaire qui le couvre exactement, octets
+/// L'écran du micrologiciel : une image linéaire qui le couvre exactement, octets
 /// bleu, vert, rouge, ignoré.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Firmware {
@@ -82,13 +81,18 @@ pub fn examine(card: &mut impl Registers) -> Result<Firmware, Abstain> {
     plane(card, pipe, step)
 }
 
+/// Vrai pour l'affichage 14.00.
+pub(crate) const fn is_known(version: u32) -> bool {
+    version >> 22 == 14 && version >> 14 & 0xFF == 0
+}
+
 /// Le seul tuyau allumé, d'un affichage que l'on connaît et qui répond.
-pub(crate) fn lit(card: &mut impl Registers) -> Result<Pipe, Abstain> {
+fn lit(card: &mut impl Registers) -> Result<Pipe, Abstain> {
     let version = card.read(regs::GMD_ID_DISPLAY);
     if version == u32::MAX {
         return Err(Abstain::Unreachable);
     }
-    if (version >> 22, version >> 14 & 0xFF) != (14, 0) {
+    if !is_known(version) {
         return Err(Abstain::Version);
     }
     if card.read(regs::DC_STATE_EN) & regs::DC_STATE_ANY != 0 {
@@ -186,10 +190,10 @@ fn plane(card: &mut impl Registers, pipe: Pipe, step: u32) -> Result<Firmware, A
     })
 }
 
-/// Un coup d'œil à la carte, avant et après une bascule.
+/// Un coup d'œil à la carte, pendant l'examen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Seen {
-    /// L'adresse écrite, que la carte prendra ou a prise.
+    /// L'adresse posée par le micrologiciel.
     pub armed: u32,
     /// L'adresse que le balayage lit.
     pub live: u32,

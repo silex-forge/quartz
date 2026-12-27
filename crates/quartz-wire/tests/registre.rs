@@ -66,6 +66,14 @@ fn refused(refusal: u64) -> Action {
 }
 
 #[test]
+fn the_function_of_a_slot_is_told_as_it_was_listed() {
+    let registry = machine();
+    assert_eq!(registry.inventoried(1), Some(function(0x0020, NVME)));
+    assert_eq!(registry.inventoried(3), None);
+    assert_eq!(registry.inventoried(usize::MAX), None);
+}
+
+#[test]
 fn a_driver_claims_the_functions_of_its_class_in_order() {
     let mut registry = machine();
     assert_eq!(
@@ -180,7 +188,7 @@ fn a_request_that_is_not_exactly_one_of_the_protocol_is_refused() {
         [OP_CLAIM, u64::from(XHCI), 0, DMA_PAGES_MAX + 1],
         [OP_CLAIM, u64::from(XHCI), 0, u64::MAX],
         [OP_TAKE, 0x0018, 0, 0],
-        [OP_TAKE, 0x0018, 7, 0],
+        [OP_TAKE, 0x0018, 5, 0],
         [OP_TAKE, 0x0018, 1, 1],
     ] {
         assert_eq!(registry.decide(&call(SERIAL, words)), bad, "{words:?}");
@@ -644,7 +652,6 @@ impl Manager {
                 let bytes = match what {
                     What::Registers => 0x4000,
                     What::Dma => u64::from(pages) * 4096,
-                    What::StolenTable | What::StolenMemory => 0,
                     What::Interrupt | What::HostWindow => 0,
                 };
                 self.next_handle += 1;

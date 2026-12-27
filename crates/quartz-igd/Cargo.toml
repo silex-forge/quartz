@@ -1,17 +1,14 @@
 [package]
 name = "quartz-igd"
-description = "Logique pure du pilote d'affichage Intel intégré (affichage version 14.00) : reprise de l'écran du micrologiciel, bascule au rafraîchissement, repli"
+description = "Logique pure de l'examen, en lecture seule, des cartes Intel intégrées (affichage version 14.00) : écran laissé par le micrologiciel, mémoire volée, raisons de s'abstenir"
 version.workspace = true
 edition.workspace = true
 # Les constantes de `regs.rs` viennent de fichiers d'i915 sous MIT (voir
 # NOTICE et LICENSE-i915) ; le reste est de Quartz.
-license.workspace = true
+license = "(MIT OR Apache-2.0) AND MIT"
 repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-
-[dependencies]
-quartz-fb.workspace = true
 
 [dev-dependencies]
 quartz-essai.workspace = true

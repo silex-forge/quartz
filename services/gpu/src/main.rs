@@ -72,7 +72,7 @@ use basalte_sys::{
     memory_pin, memory_pin_page, message_info, process_exit, receive, reply, spin_delay,
 };
 use quartz_rt::block::peer_gone;
-use quartz_rt::device::{PAGE, Region};
+use quartz_rt::device::{Lasting, PAGE, Region};
 use quartz_rt::virtio::{Dma, Mmio, Slot, enable, located, reset};
 use quartz_rt::{
     Buffer, HardwareText, Line, REGISTRY_TIMEOUT_NS, Say, ScreenLink, place, rights, say,
@@ -1198,13 +1198,7 @@ fn host_window(link: &mut ScreenLink<'_>, claim: &Claim) -> Option<Granted> {
 fn bring_up(link: &mut ScreenLink<'_>, endpoint: u64) -> Option<(Card, u16, bool)> {
     let (claim, layout) = claim_virtio(link)?;
     let address = claim.address;
-    let refuse = |why: &'static [u8]| {
-        place(Line::new().text(b"gpu: card at "), address)
-            .text(b" refused (")
-            .text(why)
-            .text(b")")
-            .say();
-    };
+    let refuse = |why| card_refused(address, why);
     let Ok(registers) = registry::take(link, &claim, What::Registers) else {
         refuse(b"registers not given");
         return None;
@@ -1219,20 +1213,88 @@ fn bring_up(link: &mut ScreenLink<'_>, endpoint: u64) -> Option<(Card, u16, bool
     let vector = (claim.interrupt == Interrupt::MsiX)
         .then(|| registry::take(link, &claim, What::Interrupt).ok())
         .flatten();
+    let mut held = Held {
+        dma,
+        vector,
+        window: None,
+    };
     let access = ACCESS_READ | ACCESS_WRITE;
     let pages = (claim.registers / PAGE).min(REGISTER_PAGES);
-    let Ok(registers) = Region::map(registers, REGISTERS_VA, pages, access) else {
+    let Ok(mapped) = Region::map(registers, REGISTERS_VA, pages, access) else {
         refuse(b"registers not mapped");
+        let _ = handle_close(registers);
+        let _ = handle_close(dma);
+        held.close();
         return None;
     };
     let memory = memory_physical(dma)
         .and_then(|physical| Ok((Region::map(dma, DMA_VA, PAGES, access)?, physical)));
     let Ok((memory, physical)) = memory else {
         refuse(b"DMA pages not mapped");
+        mapped.unmap();
+        let _ = handle_close(registers);
+        let _ = handle_close(dma);
+        held.close();
         return None;
     };
-    // Les deux projections restent pour la vie du pilote.
-    let (registers, memory) = (registers.lasting(), memory.lasting());
+    let ((views, registers_kept), (memory, memory_kept)) = (mapped.lasting(), memory.lasting());
+    let card = start_card(
+        link,
+        (claim, layout),
+        (views, memory, physical),
+        &mut held,
+        endpoint,
+    );
+    // Une carte en service garde tout pour la vie du pilote ; sinon, plus
+    // aucune vue n'existe et tout est rendu.
+    if card.is_none() {
+        registers_kept.give_up(registers);
+        memory_kept.give_up(dma);
+        held.close();
+    }
+    card
+}
+
+/// Dit pourquoi la carte ne sert pas.
+fn card_refused(address: u16, why: &'static [u8]) {
+    place(Line::new().text(b"gpu: card at "), address)
+        .text(b" refused (")
+        .text(why)
+        .text(b")")
+        .say();
+}
+
+/// Ce qu'une carte tient en plus de ses projections.
+struct Held {
+    /// La part de l'arène, rendue avec sa projection.
+    dma: u64,
+    vector: Option<u64>,
+    window: Option<Granted>,
+}
+
+impl Held {
+    /// Rend l'interruption et la fenêtre de l'hôte.
+    fn close(self) {
+        for handle in [self.vector, self.window.map(|window| window.handle)] {
+            handle.into_iter().for_each(|handle| {
+                let _ = handle_close(handle);
+            });
+        }
+    }
+}
+
+/// Remet la carte à zéro et la met en service, ses registres et ses pages
+/// DMA projetés. `None`, avec la raison au journal : elle ne sert pas.
+fn start_card(
+    link: &mut ScreenLink<'_>,
+    (claim, layout): (Claim, VirtioLayout),
+    (registers, memory, physical): (Lasting, Lasting, u64),
+    held: &mut Held,
+    endpoint: u64,
+) -> Option<(Card, u16, bool)> {
+    let address = claim.address;
+    let refuse = |why| card_refused(address, why);
+    let (dma, vector) = (held.dma, held.vector);
     let mut common = Mmio::new(registers, layout.common);
     let Some(device) = layout.device.map(|region| Mmio::new(registers, region)) else {
         refuse(b"no device configuration");
@@ -1254,6 +1316,7 @@ fn bring_up(link: &mut ScreenLink<'_>, endpoint: u64) -> Option<(Card, u16, bool
     let window = accel::offered(features)
         .then(|| host_window(link, &claim))
         .flatten();
+    held.window = window;
     let event_index = features.bits() & EVENT_IDX != 0;
     // Le vecteur annonce les retours de la file de contrôle et les
     // changements de la configuration ; celle du curseur n'en a pas (le

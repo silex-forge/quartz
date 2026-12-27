@@ -1,4 +1,4 @@
-//! Ce que le pilote accepte de reprendre : l'écran allumé tel que décrit,
+//! Ce que l'examen accepte : l'écran allumé tel que décrit,
 //! et rien d'autre. Un essai par raison de s'abstenir.
 // Code de test : il peut paniquer, indexer et calculer sans garde.
 #![allow(

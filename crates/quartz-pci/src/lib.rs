@@ -776,65 +776,146 @@ impl<S: Segment> ConfigAccess for ReadOnly<'_, S> {
 
 // --- Carte d'affichage allumée ---------------------------------------------
 
-/// Octets de registres confiés d'une carte adoptée, au début de son BAR 0.
-/// La taille du BAR n'est pas mesurée (la mesure éteint l'écran) : c'est le
-/// droit par puce qui répond de ce que ces octets sont bien des registres.
+/// Octets de registres prêtés d'une carte adoptée, au début de son BAR 0.
+/// La taille du BAR n'est pas mesurée (la mesure éteint l'écran) : c'est
+/// la liste des cartes adoptables qui répond de ce que ces octets sont bien des registres.
 pub const ADOPTED_BYTES: u64 = 2 << 20;
 
-/// Fabricant des cartes virtio, que leur pilote remet à zéro lui-même.
-const VENDOR_VIRTIO: u16 = 0x1AF4;
+/// Les seules cartes qui s'adoptent (fabricant, puce) : les cartes Intel
+/// intégrées dont `quartz-igd` sait lire les registres.
+const ADOPTABLE: [(u16, u16); 2] = [(0x8086, 0x7D51), (0x8086, 0x7D55)];
+/// Leur classe : compatible VGA.
+const CLASS_VGA: u32 = 0x03_00_00;
+/// La seule carte d'affichage qui se met en service : virtio-gpu, que son
+/// pilote remet à zéro lui-même (virtio 1.3, 5.7 : 0x1040 + 16).
+const VIRTIO_GPU: (u16, u16) = (0x1AF4, 0x1050);
 /// Classe de base des cartes d'affichage.
-const CLASS_DISPLAY: u8 = 3;
+const CLASS_DISPLAY: u32 = 3;
+
+/// Ce qui dit de quelle fonction il s'agit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Identity {
+    /// Fabricant.
+    pub vendor: u16,
+    /// Puce.
+    pub device: u16,
+    /// Classe, sous-classe et interface, sur 24 bits.
+    pub class: u32,
+}
+
+impl Identity {
+    /// Vrai si la fonction peut être en train d'afficher l'image du
+    /// micrologiciel : une carte d'affichage, hors virtio-gpu.
+    const fn may_be_lit(self) -> bool {
+        self.class >> 16 == CLASS_DISPLAY
+            && !(self.vendor == VIRTIO_GPU.0 && self.device == VIRTIO_GPU.1)
+    }
+}
+
+impl Header {
+    const fn identity(&self) -> Identity {
+        let Class {
+            base,
+            sub,
+            interface,
+        } = self.class;
+        Identity {
+            vendor: self.vendor,
+            device: self.device,
+            class: u32::from_be_bytes([0, base, sub, interface]),
+        }
+    }
+}
+
+/// Le droit d'écrire dans l'espace de configuration d'une fonction. Seul
+/// [`charge`] en fait un, et jamais pour une carte d'affichage peut-être
+/// allumée.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Permit(Address);
+
+impl Permit {
+    /// La seule fonction qu'il ouvre.
+    #[must_use]
+    pub const fn address(&self) -> Address {
+        self.0
+    }
+}
 
 /// Comment prendre une fonction en main.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Charge {
     /// La mettre en service : mesurer ses BAR, ouvrir le décodage et la
     /// maîtrise du bus, programmer une interruption.
-    BringUp,
-    /// L'[`adopt`]er telle quelle, sans rien écrire.
-    Adopt,
-    /// Ne pas y toucher : une carte d'affichage peut être allumée, et qui
-    /// la demande ne nomme pas cette puce.
-    Refuse,
+    BringUp(Permit),
+    /// L'adopter telle quelle, sans rien écrire : ses registres sont à
+    /// cette adresse, sur [`ADOPTED_BYTES`] octets.
+    Adopt(u64),
+    /// Ne pas y toucher.
+    Refuse(Refusal),
 }
 
-impl Header {
-    /// Vrai si la fonction peut être en train d'afficher l'image du
-    /// micrologiciel : une carte d'affichage, hors virtio. L'espace de
-    /// configuration d'une telle carte ne s'écrit jamais.
-    #[must_use]
-    pub const fn may_be_lit(&self) -> bool {
-        self.class.base == CLASS_DISPLAY && self.vendor != VENDOR_VIRTIO
-    }
+/// Pourquoi une fonction n'est pas prise en main.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// Son en-tête ne se lit pas.
+    Unreadable,
+    /// Elle ne se relit pas telle que l'inventaire l'a vue.
+    Changed,
+    /// Une carte d'affichage peut-être allumée, qui n'est pas de celles
+    /// qui s'adoptent, ou que le droit de qui la demande ne nomme pas.
+    Display,
+    /// Le micrologiciel n'a pas ouvert ses registres.
+    NotSetUp,
+}
 
-    /// Comment prendre cette fonction en main ; `named` : le droit de qui
-    /// la demande nomme la puce, et non sa seule classe.
+impl Refusal {
+    /// La raison, pour le journal.
     #[must_use]
-    pub const fn charge(&self, named: bool) -> Charge {
-        match (self.may_be_lit(), named) {
-            (false, _) => Charge::BringUp,
-            (true, true) => Charge::Adopt,
-            (true, false) => Charge::Refuse,
+    pub const fn why(self) -> &'static [u8] {
+        match self {
+            Self::Unreadable => b"configuration space",
+            Self::Changed => b"not the function seen at start",
+            Self::Display => b"display card not supported, left as it is",
+            Self::NotSetUp => b"display card not set up by the firmware",
         }
     }
 }
 
-/// L'en-tête de la fonction `address`, lu sans rien écrire.
+/// Décide comment prendre en main la fonction à `address`, que l'inventaire
+/// a vue comme `listed` ; `named` : le droit de qui la demande nomme la
+/// puce, et non sa seule classe. Rien n'est écrit : un [`Segment`] ne sait
+/// que lire.
 ///
-/// # Errors
-///
-/// Celles de [`header`].
-pub fn look(segment: &mut impl Segment, address: Address) -> Result<Header, Error> {
-    header(&mut ReadOnly { segment, address })
+/// La relecture ne peut que restreindre : une fonction qui ne se relit pas
+/// telle qu'inventoriée est refusée.
+pub fn charge(
+    segment: &mut impl Segment,
+    address: Address,
+    listed: Identity,
+    named: bool,
+) -> Charge {
+    let Ok(header) = header(&mut ReadOnly { segment, address }) else {
+        return Charge::Refuse(Refusal::Unreadable);
+    };
+    if header.identity() != listed {
+        return Charge::Refuse(Refusal::Changed);
+    }
+    if !listed.may_be_lit() {
+        return Charge::BringUp(Permit(address));
+    }
+    let known = listed.class == CLASS_VGA && ADOPTABLE.contains(&(listed.vendor, listed.device));
+    if !known || !named {
+        return Charge::Refuse(Refusal::Display);
+    }
+    adopt(segment, address).map_or(Charge::Refuse(Refusal::NotSetUp), Charge::Adopt)
 }
 
-/// L'adresse des registres d'une carte allumée, au BAR 0, sans rien
-/// écrire : un [`Segment`] ne sait que lire. `None` : le micrologiciel n'a
-/// pas ouvert le décodage de la mémoire, ou le BAR n'est pas un BAR de
-/// mémoire posé et aligné sur [`ADOPTED_BYTES`].
-pub fn adopt(segment: &mut impl Segment, address: Address) -> Option<u64> {
-    if segment.read(address, COMMAND) & COMMAND_MEMORY == 0 {
+/// L'adresse des registres d'une carte allumée, au BAR 0. `None` : le
+/// micrologiciel n'a pas ouvert le décodage de la mémoire, ou le BAR n'est
+/// pas un BAR de mémoire posé et aligné sur [`ADOPTED_BYTES`].
+fn adopt(segment: &mut impl Segment, address: Address) -> Option<u64> {
+    let command = segment.read(address, COMMAND);
+    if command == u32::MAX || command & COMMAND_MEMORY == 0 {
         return None;
     }
     let low = segment.read(address, BAR0);

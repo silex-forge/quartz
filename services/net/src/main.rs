@@ -39,7 +39,7 @@ use basalte_sys::{
     ACCESS_READ, ACCESS_WRITE, Error as SysError, INFO_NOTIFICATION, ObjectType, clock_now,
     handle_close, handle_info, memory_physical, message_info, process_exit, receive, reply,
 };
-use quartz_rt::device::{PAGE, Region};
+use quartz_rt::device::{Lasting, PAGE, Region};
 use quartz_rt::virtio::{Dma, Mmio, Slot, enable, located, reset};
 use quartz_rt::{Buffer, REGISTRY_TIMEOUT_NS, ScreenLink, unanswered};
 use quartz_virtio::features::EVENT_IDX;
@@ -202,26 +202,50 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Card, u16)> {
     };
     let access = ACCESS_READ | ACCESS_WRITE;
     let pages = (claim.registers / PAGE).min(REGISTER_PAGES);
-    let Ok(registers) = Region::map(registers, REGISTERS_VA, pages, access) else {
+    let Ok(mapped) = Region::map(registers, REGISTERS_VA, pages, access) else {
         refuse(b"registers not mapped");
+        let _ = handle_close(registers);
+        let _ = handle_close(dma);
         return None;
     };
     let memory = memory_physical(dma)
         .and_then(|physical| Ok((Region::map(dma, DMA_VA, PAGES, access)?, physical)));
     let Ok((memory, physical)) = memory else {
         refuse(b"DMA pages not mapped");
+        mapped.unmap();
+        let _ = handle_close(registers);
+        let _ = handle_close(dma);
         return None;
     };
+    let ((views, registers_kept), (memory, memory_kept)) = (mapped.lasting(), memory.lasting());
+    let card = start_card(address, &layout, views, memory, physical);
+    // Une carte en service garde tout pour la vie du pilote ; sinon, plus
+    // aucune vue n'existe et tout est rendu.
+    if card.is_none() {
+        registers_kept.give_up(registers);
+        memory_kept.give_up(dma);
+    }
+    card.map(|card| (card, address))
+}
+
+/// Remet la carte à zéro et la met en service, ses registres et ses pages
+/// DMA projetés. `None`, avec la raison au journal : elle ne sert pas.
+fn start_card(
+    address: u16,
+    layout: &VirtioLayout,
+    registers: Lasting,
+    memory: Lasting,
+    physical: u64,
+) -> Option<Card> {
+    let refuse = |why| journal::refused(address, why);
     // Les plages viennent du gestionnaire, vérifiées contre les registres
     // annoncés ; la projection en garde au plus `REGISTER_PAGES`.
-    // Les deux projections restent pour la vie du pilote.
-    let (registers, memory) = (registers.lasting(), memory.lasting());
     let mut common = Mmio::new(registers, layout.common);
     let Some(mut device) = layout.device.map(|region| Mmio::new(registers, region)) else {
         refuse(b"no device configuration");
         return None;
     };
-    let mut transport = Transport::new(&located(&layout));
+    let mut transport = Transport::new(&located(layout));
     if !reset(&mut transport, &mut common) {
         refuse(b"does not reset");
         return None;
@@ -311,7 +335,7 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Card, u16)> {
         return None;
     }
     Card::notify(&mut card.notify, card.rx_notify, 0);
-    Some((card, address))
+    Some(card)
 }
 
 /// La fenêtre du client : sa poignée et sa projection.

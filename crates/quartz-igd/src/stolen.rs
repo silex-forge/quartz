@@ -11,9 +11,10 @@ use crate::{Abstain, Registers, regs};
 
 const MIB: u64 = 1 << 20;
 /// Taille de la table globale.
-pub(crate) const TABLE_BYTES: u64 = 8 * MIB;
-/// Ce qu'on laisse sous la partie réservée que dit [`regs::STOLEN_RESERVED`] : la carte peut y ranger d'autres
-/// données que ses registres ne disent qu'une fois réveillée.
+const TABLE_BYTES: u64 = 8 * MIB;
+/// Ce qu'on laisse sous la partie réservée que dit
+/// [`regs::STOLEN_RESERVED`] : la carte peut y ranger d'autres données que
+/// ses registres ne disent qu'une fois réveillée.
 const MARGIN: u64 = 16 * MIB;
 
 /// Où est la mémoire volée, en adresses physiques.
@@ -70,36 +71,4 @@ pub fn stolen(card: &mut impl Registers) -> Result<Stolen, Abstain> {
     sound
         .then_some(Stolen { table, data, bytes })
         .ok_or(Abstain::StolenUnknown)
-}
-
-impl Stolen {
-    /// Le décalage dans la mémoire volée utilisable que désigne une entrée
-    /// de table ; `None` : absente, ou ailleurs.
-    #[must_use]
-    pub fn locate(&self, entry: u64) -> Option<u64> {
-        if entry & regs::PTE_PRESENT == 0 {
-            return None;
-        }
-        (entry & regs::PTE_ADDRESS)
-            .checked_sub(self.origin(entry))
-            .filter(|&offset| offset < self.bytes)
-    }
-
-    /// L'entrée de table de la page à `offset`, de la même sorte que
-    /// `like` : on parle à la carte comme le micrologiciel l'a fait.
-    #[must_use]
-    pub fn entry(&self, like: u64, offset: u64) -> Option<u64> {
-        let address = self.origin(like).checked_add(offset)?;
-        (offset < self.bytes && address & !regs::PTE_ADDRESS == 0)
-            .then_some(like & !regs::PTE_ADDRESS | address)
-    }
-
-    /// L'adresse de `data` telle qu'une entrée de cette sorte l'écrit.
-    const fn origin(&self, entry: u64) -> u64 {
-        if entry & regs::PTE_LOCAL != 0 {
-            TABLE_BYTES
-        } else {
-            self.data
-        }
-    }
 }

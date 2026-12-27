@@ -75,7 +75,6 @@ dependencies = [
  "basalte-acpi",
  "basalte-manifest",
  "basalte-sys",
- "quartz-igd",
  "quartz-pci",
  "quartz-rt",
  "quartz-virtio",
@@ -126,9 +125,6 @@ version = "0.43.0"
 [[package]]
 name = "quartz-igd"
 version = "0.43.0"
-dependencies = [
- "quartz-fb",
-]
 
 [[package]]
 name = "quartz-igdd"
@@ -136,7 +132,6 @@ version = "0.43.0"
 dependencies = [
  "basalte-manifest",
  "basalte-sys",
- "quartz-fb",
  "quartz-igd",
  "quartz-rt",
  "quartz-wire",

@@ -316,8 +316,8 @@ mod tests {
 
     #[test]
     fn only_the_display_driver_holds_the_intel_display_right() {
-        // Ce droit ouvre la mémoire volée : au service `igd`, seul, et sans
-        // aucune racine du matériel ni autre droit.
+        // Ce droit ouvre les registres d'une carte allumée : au service
+        // `igd`, seul, avec le journal et rien d'autre.
         let mut found = 0;
         for (file, manifest) in manifests() {
             for service in manifest.services() {
@@ -327,11 +327,33 @@ mod tests {
                 assert_eq!(holds, service.name() == "igd", "{file} {}", service.name());
                 if holds {
                     found += 1;
-                    assert_eq!(service.caps().len(), 3, "{file}");
+                    assert_eq!(service.caps().len(), 2, "{file}");
                 }
             }
         }
         assert_eq!(found, 1);
+    }
+
+    /// Le passage à blanc : le service `igd` livré n'a pas de quoi écrire
+    /// dans la carte, ni n'en nomme le moyen.
+    #[test]
+    fn the_display_survey_holds_no_way_to_write() {
+        let source = include_str!("../../igd/src/main.rs");
+        let trial = source
+            .find("#[cfg(feature = \"essai-ecriture\")]\nmod trial {")
+            .unwrap();
+        let end = trial + source[trial..].find("\n}\n").unwrap();
+        let shipped = format!("{}{}", &source[..trial], &source[end..]);
+        for word in [
+            "ACCESS_WRITE",
+            ".write",
+            ".store(",
+            "memory_derive",
+            "What::Dma",
+        ] {
+            assert!(!shipped.contains(word), "{word}");
+        }
+        assert_eq!(shipped.matches("Region::map(").count(), 1);
     }
 
     #[test]

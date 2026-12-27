@@ -121,10 +121,10 @@ if [[ "${QUARTZ_IWL_LEURRE:-}" == 1 ]]; then
     }
     chips="$work/chip_rights.txt"
 fi
-# QUARTZ_IGD_LEURRE=1 (scénario `igd-leurre` seulement) : le droit de la
-# carte Intel intégrée est donné à la carte VGA de QEMU (1234:1111), pour
-# que le pilote réclame une carte dont les registres ne disent rien de
-# connu. Jamais dans une image livrée.
+# QUARTZ_IGD_LEURRE=1 (scénarios `igd-leurre` et `igd-adoption` seulement) :
+# le droit de la carte Intel intégrée est donné à la carte VGA de QEMU
+# (1234:1111). Le gestionnaire livré la refuse quand même. Jamais dans une
+# image livrée.
 if [[ "${QUARTZ_IGD_LEURRE:-}" == 1 ]]; then
     sed 's/^0x02030000 = .*$/0x02030000 = 1234:1111/' "$chips" >"$work/chip_rights.igd.txt"
     grep -qx '0x02030000 = 1234:1111' "$work/chip_rights.igd.txt" || {

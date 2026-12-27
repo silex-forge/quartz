@@ -1,9 +1,9 @@
-# Le pilote d'affichage des cartes Intel integrees, a cote du pilote du
-# tampon du micrologiciel, pour les scenarios `igd-absente` et
-# `igd-leurre` : aucune machine d'essai n'a cette carte, le pilote doit
-# s'abstenir et laisser l'ecran tel qu'il est.
+# L'examen des cartes d'affichage Intel integrees, a cote du pilote du
+# tampon du micrologiciel, pour les scenarios `igd-absente`, `igd-leurre` et
+# `igd-adoption` : aucune machine d'essai n'a cette carte ; rien ne doit etre
+# ecrit dans celle qui est la, ni l'ecran changer.
 [system]
-reserve = 44M
+reserve = 6M
 
 [fb]
 source = boot:quartz-fbd
@@ -19,16 +19,14 @@ quota = 1M
 priority = service
 restart = 5/30s
 
-# Son point de reception et le droit de sa puce (0x02030000 : 8086:7d51 et
-# 8086:7d55, classe 03.00.00). Ni racine, ni part DMA, ni interruption :
-# registres, table d'adresses et memoire volee lui viennent du
-# gestionnaire. Le quota porte l'image du compositeur (26 Mio en 3200 x
-# 2000) et les tables de pages. Une relance au moins : c'est elle qui rend
-# l'ecran au micrologiciel apres une mort.
+# Le droit de sa puce (0x02030000 : 8086:7d51 et 8086:7d55, classe
+# 03.00.00) et le journal, rien d'autre : le gestionnaire ne prete d'une
+# carte allumee que ses registres, en lecture seule. Il lit, dit, et se
+# termine ; aucune relance.
 [igd]
 source = boot:quartz-igdd
 after = [devmgr]
-caps = [receive, registry:0x02030000, log]
-quota = 40M
+caps = [registry:0x02030000, log]
+quota = 1M
 priority = service
-restart = 2/30s
+restart = never

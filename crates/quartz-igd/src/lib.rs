@@ -1,57 +1,33 @@
-//! Logique pure du pilote d'affichage des cartes Intel intégrées dont
-//! l'affichage est en version 14.00 (8086:7d55 et 8086:7d51).
+//! Logique pure de l'examen des cartes Intel intégrées dont l'affichage est
+//! en version 14.00 (8086:7d55 et 8086:7d51).
 //!
-//! Le micrologiciel UEFI a allumé l'écran. Le pilote le **reprend sans le
-//! reprogrammer** : même mode, même format, même taille, même pas. Il ne
-//! change qu'une chose, l'adresse de l'image, que la carte prend au
-//! rafraîchissement suivant : une image entière succède à une image
-//! entière, sans déchirure. Horloges, lien de la dalle, alimentation et
-//! réserves de mémoire d'affichage restent ceux du micrologiciel.
+//! Le micrologiciel UEFI a allumé l'écran. Cette crate **lit** l'état qu'il
+//! a laissé et dit si un pilote saurait le reprendre, sans rien y changer :
 //!
-//! - [`examine`] lit l'état laissé par le micrologiciel et ne l'accepte que
-//!   s'il est exactement celui que le pilote comprend ; tout le reste est
-//!   une raison de s'abstenir ([`Abstain`]), et l'écran reste sur le tampon
-//!   du micrologiciel ;
-//! - [`stolen`] situe la mémoire volée, [`home`] y retrouve l'image du
-//!   micrologiciel par la table d'adresses, [`Plan`] y place deux images à
-//!   nous sans toucher à la sienne ;
-//! - [`Flip`] arme une bascule, la confirme, et ramène l'image du
-//!   micrologiciel si la carte ne confirme pas ;
-//! - [`Record`] est la fiche qu'un pilote relancé relit pour défaire ce que
-//!   le précédent a laissé ;
-//! - [`Pair`] tient les deux images à jour par les seules zones changées ;
-//! - [`judge`], [`Judged::take`], [`Screen::present`] et [`recover`]
-//!   enchaînent le tout.
+//! - [`survey`] enchaîne l'examen entier et rend un [`Outcome`] ;
+//! - [`dump`] énumère les registres lus, sous les noms du relevé fait sous
+//!   Linux, pour comparer les deux ;
+//! - [`examine`] n'accepte l'état que s'il est exactement celui que l'on
+//!   comprend ; tout le reste est une raison de s'abstenir ([`Abstain`]) ;
+//! - [`stolen`] situe la mémoire volée d'après les registres ;
+//! - [`Plan`] calcule les entrées de table qu'une reprise viserait.
 //!
-//! [`install`] et [`give_back`] posent et rendent les entrées de table.
-//! Des registres, la logique ne peut écrire, même fautive, que l'adresse
-//! de l'image ([`Surface::show`]). Tout ce que la
-//! carte dit est tenu pour hostile. Ni allocation, ni entrée-sortie, ni
-//! `unsafe`.
+//! **Aucune écriture n'est exprimable** : la carte n'est vue qu'à travers
+//! [`Registers`], qui ne sait que lire. Tout ce que la carte dit est tenu
+//! pour hostile. Ni allocation, ni entrée-sortie, ni `unsafe`.
 #![no_std]
 #![forbid(unsafe_code)]
 
-mod drive;
-mod flip;
-mod ledger;
-mod pair;
 mod plan;
-mod record;
 pub mod regs;
 mod screen;
 mod stolen;
+mod survey;
 
-pub use drive::{
-    ALIVE_NS, Canvas, Clock, Judged, LOOK_NS, Next, RETRY_NS, Retired, Screen, Stuck, TRIES,
-    Unposed, after_failure, judge, recover,
-};
-pub use flip::{CONFIRM_FRAMES, CONFIRM_NS, Flip, Step};
-pub use ledger::{Entries, Memory, give_back, install, left};
-pub use pair::Pair;
-pub use plan::{GUARD_PAGES, Home, Image, Plan, SAVED_PAGES, home};
-pub use record::{Record, Recovery};
+pub use plan::{GUARD_PAGES, Plan, SAVED_PAGES};
 pub use screen::{Firmware, Pipe, Seen, examine, look};
 pub use stolen::{Stolen, stolen};
+pub use survey::{Clock, Outcome, Reading, Refreshed, WATCH_NS, dump, survey};
 
 /// Taille d'une page, de la mémoire comme de la table d'adresses.
 pub const PAGE: u64 = 4096;
@@ -62,15 +38,7 @@ pub trait Registers {
     fn read(&mut self, offset: u32) -> u32;
 }
 
-/// La seule écriture que le pilote sache faire dans les registres.
-pub trait Surface {
-    /// Écrit `address` au registre d'adresse d'image `offset`
-    /// ([`regs::PLANE_SURF`] du tuyau) : la carte la prend au
-    /// rafraîchissement suivant.
-    fn show(&mut self, offset: u32, address: u32);
-}
-
-/// Pourquoi le pilote laisse l'écran au tampon du micrologiciel.
+/// Pourquoi l'écran ne serait pas repris.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Abstain {
     /// Les registres ne répondent pas.
@@ -108,12 +76,12 @@ pub enum Abstain {
     StolenClosed,
     /// La mémoire volée n'est pas où elle doit être.
     StolenUnknown,
-    /// L'image du micrologiciel ne se suit pas dans la table d'adresses.
-    HomeUnknown,
     /// Pas la place de deux images.
     Room,
-    /// Le balayage n'avance pas.
+    /// Le balayage n'avance pas, ou l'horloge ne le dit pas.
     Still,
+    /// L'état a changé pendant l'examen.
+    Changed,
 }
 
 impl Abstain {
@@ -138,9 +106,9 @@ impl Abstain {
             Self::Joined => b"joined pipes",
             Self::StolenClosed => b"stolen memory closed to the processor",
             Self::StolenUnknown => b"stolen memory not where expected",
-            Self::HomeUnknown => b"firmware image not found in the table",
             Self::Room => b"no room for two images",
             Self::Still => b"screen does not refresh",
+            Self::Changed => b"screen changed while examined",
         }
     }
 }

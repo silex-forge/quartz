@@ -64,7 +64,7 @@ pub const PLANE_STRIDE: u32 = 0x7_0188;
 pub const PLANE_POS: u32 = 0x7_018C;
 /// Taille, moins un : hauteur aux bits hauts.
 pub const PLANE_SIZE: u32 = 0x7_0190;
-/// Adresse graphique de l'image ; l'écrire arme la bascule.
+/// Adresse graphique de l'image.
 pub const PLANE_SURF: u32 = 0x7_019C;
 /// Décalage dans l'image.
 pub const PLANE_OFFSET: u32 = 0x7_01A4;
@@ -111,9 +111,57 @@ pub const STOLEN_RESERVED_BASE: u64 = 0xFFF_FFFF_FFFF << 20;
 /// Vaut 1 quand le micrologiciel a ouvert la mémoire volée au processeur.
 pub const STOLEN_ACCESS: u32 = 0x13_8914;
 
-/// Entrée de table : présente. `intel_gtt.h`, comme les suivants.
-pub const PTE_PRESENT: u64 = 1;
-/// Entrée de table : adresse relative à la base de la table globale.
-pub const PTE_LOCAL: u64 = 2;
-/// Entrée de table : adresse, bits 45 à 12.
+/// Adresse qu'une entrée de table peut porter, bits 45 à 12. `intel_gtt.h`.
 pub const PTE_ADDRESS: u64 = 0x3FFF_FFFF_F000;
+
+/// Un registre et son nom, celui du relevé fait sous Linux.
+pub type Named = (&'static [u8], u32);
+
+/// Registres communs du compte rendu.
+pub const COMMON: [Named; 13] = [
+    (b"GMD_ID_DISPLAY", GMD_ID_DISPLAY),
+    (b"DC_STATE_EN", DC_STATE_EN),
+    (b"PWR_WELL_CTL1", PWR_WELL_CTL1),
+    (b"FBC_CTL_A", FBC_CTL_A),
+    (b"FBC_CTL_B", FBC_CTL_B),
+    (b"GGC", GGC),
+    (b"GSMBASE", GSMBASE),
+    (b"GSMBASE_HI", GSMBASE + 4),
+    (b"DSMBASE", DSMBASE),
+    (b"DSMBASE_HI", DSMBASE + 4),
+    (b"STOLEN_RESERVED", STOLEN_RESERVED),
+    (b"STOLEN_RESERVED_HI", STOLEN_RESERVED + 4),
+    (b"STOLEN_ACCESS", STOLEN_ACCESS),
+];
+
+/// Registres d'un tuyau alimenté, tuyau A. Les durées de ligne et d'image
+/// (`intel_display_regs.h`) et les états d'auto-rafraîchissement
+/// (`intel_psr_regs.h`) ne décident de rien : ils se comparent.
+pub const PIPE: [Named; 15] = [
+    (b"TRANSCONF", TRANSCONF),
+    (b"TRANS_DDI_FUNC_CTL", TRANS_DDI_FUNC_CTL),
+    (b"PIPESRC", PIPESRC),
+    (b"TRANS_HTOTAL", 0x6_0000),
+    (b"TRANS_VTOTAL", 0x6_000C),
+    (b"TRANS_VBLANK", 0x6_0010),
+    (b"TRANS_VSYNC", 0x6_0014),
+    (b"TRANS_DP2_CTL", TRANS_DP2_CTL),
+    (b"VRR_CTL", VRR_CTL),
+    (b"PSR_CTL", PSR_CTL),
+    (b"PSR_STATUS", 0x6_0840),
+    (b"PSR2_CTL", PSR2_CTL),
+    (b"PSR2_STATUS", 0x6_0940),
+    (b"CURSOR_CTL", CURSOR_CTL),
+    (b"UNDERRUN_DBG1", 0x7_0064),
+];
+
+/// Registres d'un plan, plan 1 du tuyau A.
+pub const PLANE: [Named; 7] = [
+    (b"CTL", PLANE_CTL),
+    (b"STRIDE", PLANE_STRIDE),
+    (b"POS", PLANE_POS),
+    (b"SIZE", PLANE_SIZE),
+    (b"SURF", PLANE_SURF),
+    (b"OFFSET", PLANE_OFFSET),
+    (b"SURFLIVE", PLANE_SURFLIVE),
+];

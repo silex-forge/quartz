@@ -26,12 +26,14 @@ essai-mort = []
 # n'ont plus que 4 pages de tables (au lieu de PIN_TABLES_MAX), l'image de
 # balayage est refusée. Un service livré a toute sa borne.
 essai-tables = []
+# Adopte la carte VGA de QEMU comme si elle était la carte Intel (scénario
+# `igd-adoption`).
+essai-adoption = []
 
 [dependencies]
 basalte-acpi = { path = "../../target/basalte/lib/acpi" }
 basalte-manifest = { path = "../../target/basalte/lib/manifest" }
 basalte-sys = { path = "../../target/basalte/user/sys" }
-quartz-igd = { path = "../../crates/quartz-igd" }
 quartz-pci = { path = "../../crates/quartz-pci" }
 quartz-rt = { path = "../rt" }
 quartz-virtio = { path = "../../crates/quartz-virtio" }

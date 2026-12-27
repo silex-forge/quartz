@@ -145,6 +145,7 @@ services() {
         "quartz-witness/reseau quartz-netd/essai-mort" \
         "quartz-nvmed/ecriture quartz-nvmed/essai-lent" quartz-nvmed/essai-muet \
         "quartz-devmgr/essai-muet quartz-witness/sans-gestionnaire" \
+        "quartz-devmgr/essai-adoption quartz-igdd/essai-ecriture" \
         "quartz-devmgr/essai-mort quartz-witness/sans-gestionnaire" \
         "quartz-devmgr/essai-tables quartz-witness/gpu" \
         "quartz-witness/gpu quartz-render/essai-mort" \
