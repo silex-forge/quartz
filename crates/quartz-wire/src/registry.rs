@@ -48,12 +48,13 @@
 //! service, et ses registres ne se prêtent pas en bloc : seules les pages
 //! utiles ([`DISPLAY_RUNS`]), en lecture ([`What::DisplayRegisters`]).
 //! L'écrire demande que le gestionnaire l'ait ouverte ([`Registry::open`]),
-//! ce qu'aucun gestionnaire livré ne fait : alors seulement se prennent la
-//! page de l'adresse du plan d'**un** tuyau ([`What::DisplayPlane`]), la
-//! table d'adresses et la mémoire que le micrologiciel a prise à la mémoire
-//! vive, la **mémoire volée**, au seul droit par puce.
+//! ce qu'aucun gestionnaire livré ne fait : alors seulement se prennent, au
+//! seul droit par puce, la table d'adresses et la mémoire que le
+//! micrologiciel a prise à la mémoire vive, la **mémoire volée** ; et le
+//! gestionnaire écrit pour lui l'adresse de l'image du tuyau allumé
+//! ([`OP_SHOW`]). Aucune page de registres ne se prend en écriture.
 //!
-//! Cinq demandes, étiquette de protocole [`LABEL`], aucun octet joint, une
+//! Six demandes, étiquette de protocole [`LABEL`], aucun octet joint, une
 //! poignée jointe à la seule demande « épingler » :
 //!
 //! | Demande | Mots | Réponse |
@@ -138,6 +139,11 @@ pub const OP_PIN: u64 = 5;
 /// sortie du pilote (relecture de b054d21, p2). Le gestionnaire la rouvre
 /// à la prochaine réclamation.
 pub const OP_QUIESCE: u64 = 6;
+/// Demande : montrer, sur le tuyau `mots[2]` d'une carte allumée et ouverte
+/// en écriture, l'image à l'adresse graphique `mots[3]`. Le gestionnaire
+/// écrit ce seul registre : sa page en porte d'autres, dont des moteurs qui
+/// exécutent une liste d'écritures lue en mémoire.
+pub const OP_SHOW: u64 = 7;
 /// Mémoires qu'un pilote fait épingler pour une fonction, au plus : une
 /// par rang, de 0 à `PINS - 1` (l'image de balayage, celle du curseur).
 pub const PINS: u64 = 2;
@@ -321,16 +327,12 @@ pub enum What {
     /// `rang` dans [`DISPLAY_RUNS`] (lecture, projection) : voir
     /// [`take_display`].
     DisplayRegisters = 5,
-    /// La page de l'adresse du plan principal du tuyau de rang `rang`
-    /// (lecture, écriture, projection), d'un seul tuyau par réclamation :
-    /// voir [`take_plane`].
-    DisplayPlane = 6,
     /// La table d'adresses d'une carte graphique intégrée (lecture,
     /// écriture, projection ; [`STOLEN_TABLE_BYTES`]).
-    StolenTable = 7,
+    StolenTable = 6,
     /// Sa mémoire volée, sans la partie réservée à la carte (lecture,
     /// écriture, projection, écriture combinée) : voir [`take_stolen`].
-    StolenMemory = 8,
+    StolenMemory = 7,
 }
 
 impl What {
@@ -341,9 +343,8 @@ impl What {
             3 => Self::Interrupt,
             4 => Self::HostWindow,
             5 => Self::DisplayRegisters,
-            6 => Self::DisplayPlane,
-            7 => Self::StolenTable,
-            8 => Self::StolenMemory,
+            6 => Self::StolenTable,
+            7 => Self::StolenMemory,
             _ => return None,
         })
     }
@@ -573,19 +574,16 @@ struct Entry {
     lit: bool,
     /// Octets de mémoire volée ; 0 : la carte n'est pas ouverte en écriture.
     stolen: u64,
-    /// Le tuyau dont la page du plan a été confiée.
-    plane: Option<u8>,
 }
 
 impl Entry {
     /// `what` se prend-il d'une carte dans cet état ? Une carte allumée ne
     /// prête pas ses registres en bloc, et les siens ne se prennent
     /// d'aucune autre.
-    fn lends(&self, what: What, rank: u8) -> bool {
+    const fn lends(&self, what: What) -> bool {
         match what {
             What::Registers => !self.lit,
             What::DisplayRegisters => self.lit,
-            What::DisplayPlane => self.stolen != 0 && self.plane.is_none_or(|kept| kept == rank),
             What::StolenTable | What::StolenMemory => self.stolen != 0,
             What::Dma | What::Interrupt | What::HostWindow => true,
         }
@@ -596,7 +594,6 @@ impl Entry {
 fn rank_of(what: u64, rank: u64) -> Option<u8> {
     let most = match What::from_word(what)? {
         What::DisplayRegisters => DISPLAY_RUNS.len(),
-        What::DisplayPlane => usize::from(DISPLAY_PIPES),
         _ => 1,
     };
     u8::try_from(rank)
@@ -629,7 +626,7 @@ pub enum Action {
         address: u16,
         /// Ce qu'il faut confier.
         what: What,
-        /// La suite de pages, ou le tuyau, d'une carte allumée ; 0 sinon.
+        /// La suite de pages d'une carte allumée ; 0 sinon.
         rank: u8,
         /// Première page de sa part de l'arène DMA.
         first: u32,
@@ -645,6 +642,18 @@ pub enum Action {
         slot: usize,
         /// Adresse PCI de la fonction.
         address: u16,
+    },
+    /// Écrire l'adresse `surface` dans le plan principal du tuyau `pipe` de
+    /// la carte de la place `slot`, si c'est celui que le gestionnaire a vu
+    /// allumé, la relire, puis répondre `[STATUS_OK, 0, 0, 0]`, ou
+    /// [`status`] ([`STATUS_DEVICE`]).
+    Show {
+        /// La place.
+        slot: usize,
+        /// Le tuyau, inférieur à [`DISPLAY_PIPES`].
+        pipe: u8,
+        /// L'adresse graphique, alignée sur une page.
+        surface: u32,
     },
     /// Épingler la mémoire jointe pour la fonction de la place `slot`,
     /// l'ouvrir à elle seule (IOMMU) et la garder au rang `rank` (celle
@@ -727,7 +736,6 @@ impl Registry {
                     window: 0,
                     lit: false,
                     stolen: 0,
-                    plane: None,
                 });
                 true
             }
@@ -794,7 +802,7 @@ impl Registry {
                         if what == What::Interrupt && entry.interrupt == Interrupt::Polled
                             || what == What::HostWindow && entry.window == 0
                             || what == What::Dma && entry.pages == 0
-                            || !entry.lends(what, rank) =>
+                            || !entry.lends(what) =>
                     {
                         refuse(STATUS_NONE)
                     }
@@ -806,11 +814,6 @@ impl Registry {
                             && let Some(Some(kept)) = self.entries.get_mut(slot)
                         {
                             kept.window = 0;
-                        }
-                        if what == What::DisplayPlane
-                            && let Some(Some(kept)) = self.entries.get_mut(slot)
-                        {
-                            kept.plane = Some(rank);
                         }
                         Action::Take {
                             slot,
@@ -842,6 +845,22 @@ impl Registry {
                     address: entry.function.address,
                 },
             },
+            [OP_SHOW, address, pipe, surface] => {
+                let pipe = u8::try_from(pipe).ok().filter(|&pipe| pipe < DISPLAY_PIPES);
+                let surface = u32::try_from(surface).ok();
+                let Some((pipe, surface)) = pipe.zip(surface.filter(|at| at & 0xFFF == 0)) else {
+                    return refuse(STATUS_BAD_REQUEST);
+                };
+                match self.held(right, address) {
+                    None => refuse(STATUS_DENIED),
+                    Some((_, entry)) if entry.stolen == 0 => refuse(STATUS_NONE),
+                    Some((slot, _)) => Action::Show {
+                        slot,
+                        pipe,
+                        surface,
+                    },
+                }
+            }
             [OP_PIN, address, rank, 0] => {
                 let Some(rank) = usize::try_from(rank).ok().filter(|_| rank < PINS) else {
                     return refuse(STATUS_BAD_REQUEST);
@@ -967,7 +986,6 @@ impl Registry {
         entry.window = 0;
         entry.lit = false;
         entry.stolen = 0;
-        entry.plane = None;
         Action::Claim {
             slot,
             address: entry.function.address,
@@ -1058,8 +1076,8 @@ impl Registry {
     }
 
     /// Ouvre en écriture la carte adoptée de la case `slot`, dont la mémoire
-    /// volée fait `bytes` octets : la page d'un plan, la table d'adresses et
-    /// cette mémoire pourront être prises. `false`, rien n'est ouvert :
+    /// volée fait `bytes` octets : la table d'adresses et cette mémoire pourront
+    /// être prises, et l'image du tuyau allumé demandée ([`OP_SHOW`]). `false`, rien n'est ouvert :
     /// fonction qui n'est pas adoptée, pas une carte intégrée d'Intel, tenue
     /// par un autre droit qu'un droit par puce ; mémoire vide, qui n'est pas
     /// faite de pages entières ou de plus de [`STOLEN_MAX`]. Une nouvelle
@@ -1186,9 +1204,8 @@ pub fn take<L: Link>(link: &mut L, claim: &Claim, what: What) -> Result<u64, Err
         What::Registers => claim.registers,
         What::Dma => claim.dma_pages.saturating_mul(PAGE),
         What::StolenTable => STOLEN_TABLE_BYTES,
-        // La première suite, le premier tuyau.
+        // La première suite.
         What::DisplayRegisters => return take_display(link, claim, 0),
-        What::DisplayPlane => PAGE,
         What::Interrupt => 0,
         // Leur taille n'est pas connue d'avance : jugée à part.
         What::HostWindow => return take_window(link, claim).map(|granted| granted.handle),
@@ -1211,16 +1228,41 @@ pub fn take_display<L: Link>(link: &mut L, claim: &Claim, run: u8) -> Result<u64
     take_exact(link, claim, (What::DisplayRegisters, run), bytes)
 }
 
-/// Prend, en écriture, la page de l'adresse du plan principal du tuyau de
-/// rang `pipe` : le seul registre qu'un pilote de l'écran écrit est dedans,
-/// d'autres aussi.
+/// Demande l'image à l'adresse graphique `surface` sur le tuyau `pipe` d'une
+/// carte ouverte en écriture. Une erreur ne dit pas que rien n'a été écrit :
+/// la demande a pu passer et la réponse se perdre.
 ///
 /// # Errors
 ///
 /// [`Error`] ([`STATUS_NONE`] : le gestionnaire n'ouvre pas cette carte en
-/// écriture, ou la page d'un autre tuyau a déjà été prise).
-pub fn take_plane<L: Link>(link: &mut L, claim: &Claim, pipe: u8) -> Result<u64, Error<L::Error>> {
-    take_exact(link, claim, (What::DisplayPlane, pipe), PAGE)
+/// écriture ; [`STATUS_DEVICE`] : ce tuyau n'est pas celui qu'il a vu
+/// allumé, ou le noyau refuse).
+pub fn show<L: Link>(
+    link: &mut L,
+    claim: &Claim,
+    pipe: u8,
+    surface: u32,
+) -> Result<(), Error<L::Error>> {
+    let words = [
+        OP_SHOW,
+        u64::from(claim.address),
+        u64::from(pipe),
+        u64::from(surface),
+    ];
+    order(link, words)
+}
+
+/// Une demande dont la réponse n'est qu'un accord, sans poignée.
+fn order<L: Link>(link: &mut L, words: Words) -> Result<(), Error<L::Error>> {
+    let (reply, handle) = link.call_for_handle(LABEL, words).map_err(Error::Link)?;
+    if let Some(granted) = handle {
+        link.discard(granted.handle);
+        return Err(Error::Malformed);
+    }
+    match reply {
+        [STATUS_OK, 0, 0, 0] => Ok(()),
+        _ => Err(refusal(reply)),
+    }
 }
 
 /// Prend ce dont la taille est connue d'avance.
@@ -1313,17 +1355,7 @@ fn take_sized<L: Link>(
 ///
 /// [`Error`] ; une poignée jointe à la réponse est fermée.
 pub fn quiesce<L: Link>(link: &mut L, claim: &Claim) -> Result<(), Error<L::Error>> {
-    let (reply, handle) = link
-        .call_for_handle(LABEL, [OP_QUIESCE, u64::from(claim.address), 0, 0])
-        .map_err(Error::Link)?;
-    if let Some(granted) = handle {
-        link.discard(granted.handle);
-        return Err(Error::Malformed);
-    }
-    match reply {
-        [STATUS_OK, 0, 0, 0] => Ok(()),
-        _ => Err(refusal(reply)),
-    }
+    order(link, [OP_QUIESCE, u64::from(claim.address), 0, 0])
 }
 
 /// Ce que le pilote sait faire de plus de son lien vers le gestionnaire :

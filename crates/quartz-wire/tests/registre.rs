@@ -188,7 +188,7 @@ fn a_request_that_is_not_exactly_one_of_the_protocol_is_refused() {
         [OP_CLAIM, u64::from(XHCI), 0, DMA_PAGES_MAX + 1],
         [OP_CLAIM, u64::from(XHCI), 0, u64::MAX],
         [OP_TAKE, 0x0018, 0, 0],
-        [OP_TAKE, 0x0018, 9, 0],
+        [OP_TAKE, 0x0018, 8, 0],
         [OP_TAKE, 0x0018, 1, 1],
     ] {
         assert_eq!(registry.decide(&call(SERIAL, words)), bad, "{words:?}");
@@ -667,7 +667,7 @@ impl Manager {
             // L'épingle rend la taille de la mémoire prêtée, 3 pages, sans
             // poignée ; un gestionnaire hostile (`kernel_bytes`) en joint une.
             // La maîtrise du bus coupée : rien d'autre que l'accord.
-            Action::Quiesce { .. } => ([STATUS_OK, 0, 0, 0], None),
+            Action::Quiesce { .. } | Action::Show { .. } => ([STATUS_OK, 0, 0, 0], None),
             Action::Pin { .. } => match self.kernel_bytes {
                 None => (granted(3 * 4096), None),
                 Some(bytes) => {
@@ -952,6 +952,7 @@ fn no_call_gives_a_function_outside_the_class_of_the_caller() {
                 }
                 // Aucune poignée jointe : jamais d'épingle.
                 Action::Pin { .. } => panic!("épingle sans poignée jointe"),
+                Action::Show { .. } => panic!("image d'une carte jamais ouverte"),
                 // Seul le droit de lister lit la liste.
                 Action::Reply([STATUS_OK, ..]) if words[0] == OP_LIST => assert_eq!(mask, LIST),
                 Action::Reply(_) => {}
@@ -1102,7 +1103,10 @@ fn a_driver_reads_the_layout_through_its_link() {
                     };
                     (words, None)
                 }
-                Action::Take { .. } | Action::Pin { .. } | Action::Quiesce { .. } => panic!(),
+                Action::Take { .. }
+                | Action::Pin { .. }
+                | Action::Quiesce { .. }
+                | Action::Show { .. } => panic!(),
             })
         }
         fn discard(&mut self, handle: u64) {

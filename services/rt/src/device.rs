@@ -11,8 +11,8 @@ use basalte_acpi::PhysicalMemory;
 use basalte_acpi::enumerate::CopyView;
 use basalte_manifest::start::Grant;
 use basalte_sys::{
-    ACCESS_READ, ACCESS_WRITE, CACHE_UNCACHED, Error, INIT_SELF, Rights, handle_close, handle_info,
-    memory_attach, memory_derive, memory_map, memory_unmap,
+    ACCESS_READ, ACCESS_WRITE, CACHE_UNCACHED, Error, INIT_SELF, Rights, dma_confined,
+    handle_close, handle_info, memory_attach, memory_derive, memory_map, memory_unmap,
 };
 use quartz_pci::{Address, Ecam, Permit, Segment};
 
@@ -587,6 +587,25 @@ impl Functions {
         let attached = memory_attach(dma, page);
         let _ = handle_close(page);
         attached
+    }
+}
+
+impl Functions {
+    /// Vrai si le noyau dit que toutes les requêtes DMA de la fonction à
+    /// `address` sont traduites par une IOMMU en marche (Basalte 0.43.0,
+    /// `dma_confined`). Faux aussi hors du bus 0 : « pas prouvé ».
+    #[must_use]
+    pub fn confined(&self, address: Address) -> bool {
+        let Some(config) = self.config_base(address) else {
+            return false;
+        };
+        let rights = device_rights(ACCESS_READ);
+        let Ok(page) = memory_derive(self.root, config / PAGE, 1, rights, CACHE_UNCACHED) else {
+            return false;
+        };
+        let confined = dma_confined(page);
+        let _ = handle_close(page);
+        confined == Ok(true)
     }
 }
 

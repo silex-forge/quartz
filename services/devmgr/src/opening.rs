@@ -1,18 +1,21 @@
 //! Ouvrir en écriture une carte Intel intégrée allumée, pour l'essai de
 //! reprise de l'écran seulement : une construction livrée n'a pas ce module.
 //!
-//! Le gestionnaire ne fait que lire la carte. La table d'adresses confiée
-//! peut viser toute la mémoire physique : la seule barrière est alors
-//! l'IOMMU. Sans unité qui couvre cette carte dans la DMAR, rien n'est
-//! ouvert. **Ce n'est pas la preuve que le noyau l'a mise en marche** : il ne
-//! le dit à aucun service (demande à Basalte) ; son journal, si.
+//! Le gestionnaire lit la carte et n'y écrit, sur demande, que l'adresse de
+//! l'image du tuyau allumé ([`show`]) : prêter la page donnerait aussi le
+//! transcodeur et des moteurs qui écrivent d'autres registres. La table
+//! d'adresses confiée peut viser toute la mémoire physique : la seule
+//! barrière est alors l'IOMMU. Si le noyau ne dit pas, à cet instant, que toutes les requêtes de
+//! la carte sont traduites, rien n'est ouvert.
 
-use basalte_acpi::dmar;
 use basalte_sys::{
-    ACCESS_READ, CACHE_UNCACHED, CACHE_WRITE_COMBINING, Rights, handle_close, memory_derive,
+    ACCESS_READ, ACCESS_WRITE, CACHE_UNCACHED, CACHE_WRITE_COMBINING, Rights, handle_close,
+    memory_derive,
 };
-use quartz_igd::{Registers, Stolen, stolen};
-use quartz_rt::device::{PAGE, Region, Tables};
+use quartz_igd::takeover::lit_pipe;
+use quartz_igd::{Pipe, Registers, Stolen, regs, stolen};
+use quartz_pci::Address;
+use quartz_rt::device::{Functions, PAGE, Region};
 use quartz_rt::{Line, Say, place, rights, say};
 use quartz_wire::registry::{DISPLAY_PLANE, STOLEN_TABLE_BYTES, What};
 
@@ -50,21 +53,24 @@ impl Registers for Card {
     }
 }
 
-/// Une unité de l'IOMMU couvre-t-elle la fonction à `address` ?
-fn confined(tables: Option<&Tables>, address: u16) -> bool {
-    let covered = || {
-        let mut view = tables?.view()?;
-        let table = view.find(b"DMAR")?;
-        dmar::read(&mut view, table.addr, table.len)
-            .ok()?
-            .unit_for(0, address)
-    };
-    covered().is_some()
+/// Ce que le gestionnaire sait d'une carte ouverte en écriture.
+#[derive(Clone, Copy)]
+pub struct Opened {
+    stolen: Stolen,
+    /// Le tuyau allumé, seul dont l'image se demande.
+    pipe: Pipe,
+}
+
+impl Opened {
+    /// Octets de mémoire volée confiés.
+    pub const fn bytes(&self) -> u64 {
+        self.stolen.bytes
+    }
 }
 
 /// Où est la mémoire volée de `device`, si la carte peut être ouverte ;
 /// sinon la raison au journal.
-pub fn find(root: u64, device: &Device, tables: Option<&Tables>) -> Option<Stolen> {
+pub fn find(root: u64, device: &Device, functions: Option<&Functions>) -> Option<Opened> {
     let closed = |why| {
         place(Line::new().text(b"devmgr: "), device.address)
             .text(b" not opened for writing (")
@@ -73,35 +79,67 @@ pub fn find(root: u64, device: &Device, tables: Option<&Tables>) -> Option<Stole
             .say();
         None
     };
-    if !confined(tables, device.address) {
-        return closed(b"no IOMMU covers it, its address table would reach all memory");
+    // Sans IOMMU, la table d'adresses vise toute la mémoire physique.
+    let [bus, low] = device.address.to_be_bytes();
+    let at = Address::new(bus, low >> 3, low & 7);
+    let confined = functions
+        .zip(at)
+        .is_some_and(|(functions, at)| functions.confined(at));
+    if !confined {
+        return closed(b"its DMA is not confined");
     }
     let mut card = Card {
         root,
         first: device.registers.0,
     };
-    match stolen(&mut card) {
-        Ok(stolen) => {
+    let opened = stolen(&mut card).and_then(|stolen| {
+        let pipe = lit_pipe(&mut card)?;
+        Ok(Opened { stolen, pipe })
+    });
+    match opened {
+        Ok(opened) => {
             place(Line::new().text(b"devmgr: "), device.address)
-                .text(b" OPENED FOR WRITING, trial build: plane page, address table, stolen memory")
+                .text(b" OPENED FOR WRITING, trial build: address table, stolen memory, image address")
                 .say();
-            Some(stolen)
+            Some(opened)
         }
         Err(why) => closed(why.why()),
     }
 }
 
+/// Écrit l'adresse `surface` dans le plan principal du tuyau `pipe`, par une
+/// page projetée le temps de cette écriture, et la relit. Faux, rien n'est
+/// écrit : ce n'est pas le tuyau vu allumé, ou le noyau refuse la page.
+pub fn show(root: u64, device: &Device, pipe: u8, surface: u32) -> bool {
+    let write = || {
+        let lit = device.opened?.pipe as u8;
+        let page = u64::from(DISPLAY_PLANE).checked_add(u64::from(lit))?;
+        let first = device.registers.0.checked_add(page)?;
+        let kept = rights(Rights::READ.union(Rights::WRITE).union(Rights::MAP));
+        if pipe != lit {
+            return None;
+        }
+        let handle = memory_derive(root, first, 1, kept, CACHE_UNCACHED).ok()?;
+        let Ok(region) = Region::map(handle, DISPLAY_VA, 1, ACCESS_READ | ACCESS_WRITE) else {
+            let _ = handle_close(handle);
+            return None;
+        };
+        let within = u64::from(regs::PLANE_SURF & 0xFFF);
+        region.write32(within, surface);
+        // Relue : l'écriture est arrivée.
+        let armed = region.read32(within);
+        region.release(handle);
+        (armed == surface).then_some(())
+    };
+    write().is_some()
+}
+
 /// Dérive ce que `what` désigne d'une carte ouverte : la poignée, les droits
 /// que le pilote en garde et la taille. Le noyau juge la plage de la mémoire
 /// volée ; il refuse tout ce qu'il n'a pas lui-même reconnu comme tel.
-pub fn lend(root: u64, device: &Device, what: What, rank: u8) -> Option<(u64, Rights, u64)> {
-    let stolen = device.stolen?;
+pub fn lend(root: u64, device: &Device, what: What) -> Option<(u64, Rights, u64)> {
+    let stolen = device.opened?.stolen;
     let (first, bytes, cache) = match what {
-        What::DisplayPlane => {
-            let page = u64::from(DISPLAY_PLANE).checked_add(u64::from(rank))?;
-            let first = device.registers.0.checked_add(page)?;
-            (first, PAGE, CACHE_UNCACHED)
-        }
         What::StolenTable => (stolen.table / PAGE, STOLEN_TABLE_BYTES, CACHE_UNCACHED),
         What::StolenMemory => (stolen.data / PAGE, stolen.bytes, CACHE_WRITE_COMBINING),
         _ => return None,

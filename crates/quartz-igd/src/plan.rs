@@ -10,8 +10,8 @@ use crate::{Abstain, Firmware, PAGE, Stolen};
 /// Pages de garde de part et d'autre d'une image (`vtd_guard` d'i915 pour
 /// cette génération).
 pub const GUARD_PAGES: u64 = 168;
-/// Pages de mémoire volée où se garderait la table d'avant : 32 768
-/// entrées.
+/// Pages réservées à la table d'avant, 32 768 entrées. La reprise la garde
+/// dans la mémoire du pilote ; la place reste comptée en mémoire volée.
 pub const SAVED_PAGES: u64 = 64;
 /// Alignement d'une image dans la table, en pages : 256 Kio.
 const ALIGN: u64 = 64;

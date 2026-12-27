@@ -1,11 +1,12 @@
 //! La place de tout ce qu'une reprise écrit.
 //!
 //! En mémoire volée : nos images juste après celle du micrologiciel, qui
-//! reste intacte ; en haut, à une place qui ne dépend que de la mémoire
-//! volée, la table telle qu'elle était et la fiche. Dans la table globale :
-//! les entrées de [`Plan`].
+//! reste intacte. Dans la table globale : les entrées de [`Plan`].
 
-use crate::{Abstain, Firmware, PAGE, Plan, SAVED_PAGES, Stolen};
+use crate::{Abstain, Firmware, PAGE, Plan, Stolen};
+
+/// Entrées de la table globale : 8 Mio, soit 4 Gio d'adresses.
+const ENTRIES: u64 = 1 << 20;
 
 /// L'image du micrologiciel, retrouvée par la table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +32,9 @@ pub fn home(
         .saturating_mul(u64::from(firmware.height))
         .div_ceil(PAGE);
     let first = firmware.surface >> 12;
+    if u64::from(first).saturating_add(pages) > ENTRIES {
+        return Err(Abstain::HomeUnknown);
+    }
     let like = read(first);
     let offset = stolen.locate(like).ok_or(Abstain::HomeUnknown)?;
     for (page, index) in (0..pages).zip(first..) {
@@ -44,25 +48,14 @@ pub fn home(
     Ok(Home { offset, like })
 }
 
-/// La place de tout. Elle se recalcule des seuls registres, de la table et
-/// de l'adresse de l'image du micrologiciel : la fiche n'en dit rien, elle
-/// ne peut donc pas mentir dessus.
+/// La place de tout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
     /// Les entrées de table et l'adresse graphique de nos images.
     pub plan: Plan,
     /// L'image du micrologiciel.
     pub home: Home,
-    /// Décalage de la table d'avant, gardée.
-    pub saved: u64,
-    /// Décalage de la fiche.
-    pub record: u64,
     stolen: Stolen,
-}
-
-/// Décalage de la fiche dans la mémoire volée : sa dernière page utilisable.
-pub(super) fn record_at(stolen: &Stolen) -> Option<u64> {
-    stolen.bytes.checked_sub(PAGE)
 }
 
 impl Layout {
@@ -73,18 +66,14 @@ impl Layout {
     /// [`Abstain::Room`].
     pub fn new(firmware: &Firmware, stolen: &Stolen, home: &Home) -> Result<Self, Abstain> {
         let plan = Plan::new(firmware, stolen)?;
-        let place = || {
-            let record = record_at(stolen)?;
-            let saved = record.checked_sub(SAVED_PAGES.checked_mul(PAGE)?)?;
-            let held = u64::from(plan.pages).checked_mul(PAGE)?.checked_mul(3)?;
-            (home.offset.checked_add(held)? <= saved).then_some((saved, record))
-        };
-        let (saved, record) = place().ok_or(Abstain::Room)?;
+        u64::from(plan.pages)
+            .checked_mul(PAGE)
+            .and_then(|image| image.checked_mul(3)?.checked_add(home.offset))
+            .filter(|&end| end <= stolen.bytes)
+            .ok_or(Abstain::Room)?;
         Ok(Self {
             plan,
             home: *home,
-            saved,
-            record,
             stolen: *stolen,
         })
     }
@@ -106,12 +95,6 @@ impl Layout {
         self.home
             .offset
             .saturating_add(self.bytes().saturating_mul((rank as u64).saturating_add(1)))
-    }
-
-    /// Décalage de l'entrée gardée de rang `rank`.
-    #[must_use]
-    pub const fn kept(&self, rank: u32) -> u64 {
-        self.saved.saturating_add((rank as u64).saturating_mul(8))
     }
 
     /// Indice, dans la table, de l'entrée de rang `rank`.

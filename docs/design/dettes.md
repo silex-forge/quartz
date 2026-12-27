@@ -52,21 +52,24 @@ disent rien d'un écran qui changerait puis reviendrait pendant l'examen.
 Ses limites sont écrites sur le type (`quartz_pci::Permit`). À revoir le jour où
 Quartz connaîtra le branchement à chaud.
 
-## D7 — Le confinement de la carte Intel n'est pas vérifiable
+## D7 — Le confinement s'arrête à ce que l'IOMMU voit
 
-`services/devmgr/src/opening.rs` (essai seulement) n'ouvre la carte que si une
-unité de l'IOMMU la couvre dans la table ACPI. Le noyau ne dit à aucun service s'il
-a mis cette unité en marche, ni si le domaine de la carte est en place. Sans elle,
-qui écrit la table d'adresses peut faire lire et écrire toute la mémoire physique à
-la carte. À demander à Basalte ; d'ici là, lire son journal avant tout essai.
+Le gestionnaire (essai seulement) n'ouvre la carte que si le noyau dit ses requêtes DMA
+traduites (`dma_confined`, relu à chaque réclamation). Deux limites : la traduction peut
+s'arrêter après la réponse, et rien ne vérifie qu'une vraie carte passe par l'IOMMU pour
+atteindre sa mémoire volée ; Basalte soupçonne le contraire.
 
-## D8 — La réservation du GSC dans la mémoire volée n'est pas lue
+## D8 — Que les pages visées soient libres n'est pas démontré
 
-`MTL_GSCPSMI_BASEADDR` (contournement 14019821291 d'i915, média 13.0) réserve une
-part de la mémoire volée. Le registre n'est sûr à lire que moteur média réveillé :
-le pilote ne le lit pas, et se tient à l'écart de la fin de la mémoire. Que cette
-marge couvre la réservation **n'est pas démontré**. À relever sous Linux avant tout
-essai qui écrit.
+L'image se dessine juste après celle du micrologiciel, dans de la mémoire volée. Rien
+ne prouve que personne d'autre ne s'en sert. Cas connu : `MTL_GSCPSMI_BASEADDR`
+(contournement 14019821291 d'i915, média 13.0) y réserve une part, dans un registre
+qui n'est sûr à lire que moteur média réveillé ; le pilote ne le lit pas. Ce que ces
+pages contenaient n'est ni gardé ni rendu.
+
+**Bloquant** : `PAGES_PROVEN_FREE`, dans `services/igd/src/takeover.rs`, est faux, et
+l'essai s'arrête avant sa première écriture. À relever sous Linux, puis à comparer à la
+place de l'image, avant de le changer.
 
 ## D9 — Une faute brève de la carte peut passer
 
@@ -76,7 +79,22 @@ regards ne s'y voit pas ; la sous-alimentation, elle, reste marquée.
 
 ## D10 — Le service qui reprend l'écran n'est essayé qu'en s'abstenant
 
-La reprise, la mort et le retour sont joués sur la carte simulée de `quartz-igd`.
-Le module `services/igd/src/takeover.rs` (projections, relance, code de sortie)
-n'est exécuté sous QEMU que jusqu'à son abstention : aucune carte de QEMU n'a de
-mémoire volée.
+La reprise et le retour sont joués sur la carte simulée de `quartz-igd`. Les modules
+`services/igd/src/takeover.rs` et `services/devmgr/src/opening.rs` (projections,
+écriture de l'adresse) ne sont exécutés sous QEMU que jusqu'à leur abstention : aucune
+carte de QEMU n'a de mémoire volée.
+
+## D11 — Un pilote mort laisse son image à l'écran
+
+Un pilote relancé ne rend rien. Une fiche en mémoire volée le permettrait, mais elle
+peut survivre à un redémarrage : si le premier pilote meurt avant de l'effacer, le
+suivant suivrait celle d'un démarrage précédent. Il faudrait que le noyau donne à ses
+services une identité de démarrage. À décider avant la bascule des images du bureau,
+où un pilote mort figerait l'écran.
+
+## D12 — Qui tient la table d'adresses tient l'écran
+
+Un pilote compromis à qui la table et la mémoire volée sont confiées (essai seulement)
+peut faire montrer à la carte toute la mémoire qu'elle a le droit de lire, et changer
+l'image du micrologiciel. Il ne peut écrire aucun registre, sauf l'adresse de l'image
+du tuyau allumé, par le gestionnaire.

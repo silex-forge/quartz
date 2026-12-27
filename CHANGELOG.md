@@ -13,44 +13,50 @@ l'abstention, jouée aussi sous QEMU. La bascule des images du bureau n'y est pa
 une image fixe, montrée dix secondes, puis l'écran rendu.
 
 - **`quartz_igd::takeover` reprend l'écran allumé par le micrologiciel, montre
-  une image et rend tout.** Il n'écrit qu'un registre, l'adresse du plan ; le
-  reste va dans la fin de la mémoire volée (image, table gardée, fiche) et dans des
-  entrées de table inutilisées. Avant la première entrée : l'écran jugé de nouveau,
-  image, table gardée et fiche **relues depuis la mémoire de la carte**. Chaque
-  entrée est confirmée avant la suivante. Après la bascule, la carte doit balayer
-  la nouvelle adresse, avancer, et ne signaler ni lecture refusée ni
-  sous-alimentation nouvelle.
-- **Un seul chemin rend l'écran**, à la fin, au doute et après une mort. Un pilote
-  **relancé** ne fait que rendre, d'après une fiche datée de ce démarrage dont tout
-  concorde (tuyau, réglages, alignement, chaque page de l'image, somme de la table
-  gardée) ; au premier lancement, une fiche trouvée n'est jamais suivie. Une carte
-  introuvable après une relance est un échec à réessayer, pas « rien à rendre ».
-  Dix essais par processus, trois relances, puis l'état laissé est dit et plus rien
-  n'est écrit.
-- **La carte simulée refuse tout ce qui n'est pas prévu** : adresse, valeur, ordre
-  ou nombre d'écritures, barrière manquante, appel après la mort du pilote. L'écran
-  y est jugé sur ses pixels. La mort est jouée à chaque écriture, à l'aller et au
-  retour. Ces essais ont été écrits **après** le code qu'ils jugent : une liste de
-  mutants les éprouve à leur tour (11 sur 92 y ont d'abord survécu, chacun a reçu
-  son essai). Miri n'en joue que sept, trop longs sinon ; la crate interdit
-  `unsafe`.
+  une image et rend tout.** Un seul registre change, l'adresse du plan ; le reste
+  est notre image, dans de la mémoire volée, et des entrées de table inutilisées. La
+  table d'avant est gardée **dans la mémoire du pilote**. L'image est relue avant la
+  première entrée ; chaque entrée est comparée à la copie, écrite, relue. Un verdict
+  négatif du passage à blanc interdit la reprise.
+- **Une image n'est tenue pour montrée que si la carte la balaie sans s'arrêter** :
+  l'adresse ne la quitte pas, le compteur de rafraîchissements ne s'arrête, ne recule
+  ni ne bondit, aucune faute nouvelle n'est dite. Les pixels, eux, ne se jugent qu'à
+  l'œil : une traduction ancienne gardée par la carte ne se verrait dans aucun
+  registre lu.
+- **La table n'est rendue qu'une fois l'image du micrologiciel vue balayée**, à cet
+  essai comme aux suivants (dix au plus), et d'après la seule copie. Une entrée
+  qu'un autre a changée n'est pas écrasée, et rien n'est alors dit rendu.
+- **Une reprise par démarrage, et pas de restitution après la mort du pilote.** Rien
+  n'identifie un démarrage : un pilote relancé ne peut pas savoir si ce qu'il trouve
+  est de lui. Il n'écrit rien. Mort image montrée, elle reste à l'écran, entière,
+  jusqu'au redémarrage de la machine (`docs/design/dettes.md`, D11).
+- **L'essai n'écrit encore rien, par une constante** (`PAGES_PROVEN_FREE`) : que les
+  pages de mémoire volée visées soient libres n'est pas démontré (D8).
+- **La carte simulée refuse tout ce qui n'est pas prévu** : registre inconnu,
+  adresse, valeur, ordre, barrière ou relecture manquante, table rendue sans
+  balayage vu. Elle traduit elle-même les adresses et garde ses traductions. L'écran
+  y est jugé sur ses pixels à chaque rafraîchissement, et la mort jouée à tout accès,
+  lectures et attentes comprises. Miri ne joue que quatre des vingt-cinq essais de
+  reprise, trop longs sinon ; la crate interdit `unsafe`.
 - **Une carte allumée ne prête plus que quinze pages de registres**, celles que
   l'examen lit, au lieu de 2 Mio, toujours sans droit d'écriture
   (`What::DisplayRegisters`, par suites, `DISPLAY_RUNS`). Prendre ses registres en
   bloc est refusé. **Rupture pour un pilote tiers** de carte adoptée ; aucun
   n'existe.
-- **`quartz-devmgr/essai-reprise`** ouvre la carte en écriture : la page du plan
-  d'**un** tuyau, la table d'adresses, la mémoire volée, au seul droit par puce. La
-  page du plan contient d'autres registres que l'adresse : c'est le pilote, non le
-  noyau, qui n'en écrit qu'un. Sans unité de l'IOMMU qui couvre la carte dans la
-  table ACPI, rien n'est ouvert ; que le noyau l'ait mise en marche, aucun service
-  ne peut le vérifier (`docs/design/dettes.md`, D7).
+- **`quartz-devmgr/essai-reprise`** ouvre la carte en écriture, au seul droit par
+  puce : la table d'adresses et la mémoire volée se confient ; l'adresse de l'image,
+  c'est **le gestionnaire qui l'écrit** (`OP_SHOW`), sur le seul tuyau qu'il a vu
+  allumé. Aucune page de registres ne se prête en écriture : celle du plan porte
+  aussi le transcodeur et des moteurs qui écrivent d'autres registres. Rien n'est
+  ouvert si le noyau ne dit pas que toutes les requêtes DMA de la carte sont traduites
+  (`dma_confined`).
+- **Basalte 0.44.1** (`0426086`) : dit si le DMA d'une carte est confiné, confie la
+  mémoire volée et la table d'adresses des 8086:7d51 et 8086:7d55, et garde lisible
+  l'image du micrologiciel sous l'IOMMU.
 - **`quartz-igdd/essai-reprise`** et le manifeste `igd-reprise` montrent l'image
   fixe. `scripts/marques-essai.py livree` refuse ces deux fonctionnalités dans la
   construction livrée. Nouveau scénario `igd-reprise` : sur la carte de QEMU, qui
   n'a pas de mémoire volée, le gestionnaire n'ouvre rien et le pilote s'abstient.
-- Le noyau doit encore apprendre à confier la mémoire volée : d'ici là, sur une
-  vraie carte, il la refuse et le pilote s'abstient.
 
 ## 0.43.0 — 2026-12-27 · « Lire l'écran »
 

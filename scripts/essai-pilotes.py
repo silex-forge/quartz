@@ -1221,10 +1221,13 @@ def check_intel_display(esp: pathlib.Path, work: pathlib.Path, name: str) -> int
         "igd-reprise": [
             r"^devmgr: 00:01\.0 given to class 03\.00\.00, no interrupt$",
             r"^devmgr: 00:01\.0 not opened for writing \("
-            + ("stolen memory closed to the processor" if IOMMU else "no IOMMU covers it, .+")
+            + ("stolen memory closed to the processor" if IOMMU else "its DMA is not confined")
             + r"\)$",
+            r"^igd: verdict: would abstain \((?:display version not supported|registers do not answer)\)$",
             r"^igd: dry run finished, card not written by this driver$",
-            r"^igd: takeover: not tried, nothing written \(stolen memory closed to the processor\)$",
+            # Le verdict du passage à blanc est celui de la reprise.
+            r"^igd: takeover: not tried, nothing written "
+            r"\((?:display version not supported|registers do not answer)\)$",
         ],
     }[name]
     traced = work / "qemu.trace"
@@ -1238,7 +1241,10 @@ def check_intel_display(esp: pathlib.Path, work: pathlib.Path, name: str) -> int
         for line in said:
             last = machine.expect(line)
         # Après l'écriture tentée, seule une faute de page termine le service.
-        machine.expect(r"^init: igd ended$", last.end())
+        ended = machine.expect(r"^init: igd ended$", last.end())
+        # Dernière ligne du noyau, elle aussi à l'écran : entre les deux
+        # captures, elle passerait pour un écran changé.
+        machine.expect(r"^kernel: idle, every thread waiting without deadline$", ended.end())
         before = machine.screen(work / "avant.ppm")
         time.sleep(2)
         after = machine.screen(work / "apres.ppm")

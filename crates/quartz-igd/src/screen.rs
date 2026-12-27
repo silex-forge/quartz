@@ -241,11 +241,13 @@ pub(crate) fn look(card: &mut impl Registers, firmware: &Firmware) -> Seen {
     let frame = card.read(pipe.at(regs::PIPE_FRMCOUNT));
     let faults = card.read(pipe.faults()) & regs::PIPE_FAULTS;
     let underrun = card.read(pipe.at(regs::UNDERRUN_DBG1)) & regs::UNDERRUN_ANY;
+    let intact = kept(card, pipe) == firmware.kept;
+    // Les adresses en dernier, au plus près de ce qui s'en déduit.
     Seen {
         armed: card.read(pipe.at(regs::PLANE_SURF)),
         live: card.read(pipe.at(regs::PLANE_SURFLIVE)),
         frame,
-        intact: kept(card, pipe) == firmware.kept,
+        intact,
         trouble: u64::from(faults) << 32 | u64::from(underrun),
     }
 }

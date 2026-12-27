@@ -355,12 +355,6 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         buffer: &mut buffer,
         timeout: Some(REGISTRY_TIMEOUT_NS),
     };
-    // Un pilote relancé ne fait que rendre ce que le précédent a pris.
-    #[cfg(feature = "essai-reprise")]
-    takeover::after_death(
-        &mut link,
-        basalte_manifest::StartWord::decode(word).restarts,
-    );
     if let Some((claim, mut card)) = claim(&mut link) {
         place(Line::new().text(b"igd: card at "), claim.address)
             .text(b", dry run, registers lent read-only")
@@ -377,7 +371,10 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             trial::write_register()
         }
         #[cfg(all(feature = "essai-reprise", not(feature = "essai-ecriture")))]
-        takeover::run(&mut link, &claim, card);
+        {
+            let restarts = basalte_manifest::StartWord::decode(word).restarts;
+            takeover::run(&mut link, claim, card, &outcome, restarts)
+        }
         #[cfg(not(any(feature = "essai-ecriture", feature = "essai-reprise")))]
         card.release();
     }

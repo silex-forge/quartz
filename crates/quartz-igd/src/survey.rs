@@ -6,9 +6,9 @@ use crate::{Abstain, Firmware, Pipe, Plan, Registers, Stolen, examine, regs, scr
 /// relevé fait sous Linux.
 pub const WATCH_NS: u64 = 500_000_000;
 /// Au plus un rafraîchissement par milliseconde.
-const FASTEST_NS: u64 = 1_000_000;
+pub(crate) const FASTEST_NS: u64 = 1_000_000;
 /// Au moins un par dixième de seconde.
-const SLOWEST_NS: u64 = 100_000_000;
+pub(crate) const SLOWEST_NS: u64 = 100_000_000;
 
 /// L'horloge.
 pub trait Clock {
