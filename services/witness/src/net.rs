@@ -6,9 +6,7 @@
 //! requête ARP, jusqu'à recevoir la réponse : une trame est partie, une
 //! autre est revenue, à travers le pilote et la carte.
 
-use basalte_sys::{
-    ACCESS_READ, ACCESS_WRITE, clock_now, handle_close, memory_create, notification_create, wait,
-};
+use basalte_sys::{ACCESS_READ, ACCESS_WRITE, clock_now, memory_create, notification_create, wait};
 use quartz_rt::block::BlockLink;
 use quartz_rt::device::{PAGE, Region};
 use quartz_rt::{Buffer, Line, REGISTRY_TIMEOUT_NS, Say, ScreenLink, say};

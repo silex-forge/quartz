@@ -33,8 +33,8 @@ pub struct Refreshed {
 pub struct Outcome {
     /// Les registres, lus d'un trait au début ([`dump`]).
     pub tape: Tape,
-    /// Vrai si la carte est la même au début et à la fin : alimentation,
-    /// écran, mémoire volée. Sinon, le relevé ne vaut rien.
+    /// Vrai si le relevé, repris à la fin, est le même, états volatils
+    /// exceptés ([`regs::is_volatile`]). Sinon, il ne vaut rien.
     pub steady: bool,
     /// L'écran du micrologiciel.
     pub firmware: Result<Firmware, Abstain>,
@@ -48,18 +48,21 @@ pub struct Outcome {
 }
 
 /// Examine la carte. Rien n'y est écrit : `card` ne sait que lire. Les
-/// registres sont lus d'un trait, et l'état est relu à la fin : un examen
-/// pris sur une carte qui change est une abstention.
+/// registres sont lus d'un trait, et c'est **ce relevé** qui est jugé, celui
+/// que le journal montre ; relu à la fin, il doit être le même, sinon c'est
+/// une abstention.
 pub fn survey(card: &mut (impl Registers + Clock)) -> Outcome {
-    let before = state(card);
     let tape = Tape::record(card);
-    let watched = before
-        .firmware
+    let mut told = Through(|offset| tape.value(offset));
+    let firmware = examine(&mut told);
+    // Une carte d'une autre version range autre chose à ces adresses.
+    let stolen = match firmware {
+        Err(why @ (Abstain::Unreachable | Abstain::Version)) => Err(why),
+        _ => stolen(&mut told),
+    };
+    let watched = firmware
         .and_then(|firmware| watch(card, &firmware).map_or_else(|| Err(Abstain::Clock), Ok));
-    let steady = state(card) == before;
-    let State {
-        firmware, stolen, ..
-    } = before;
+    let steady = tape.is_coherent() && tape.agrees(&Tape::record(card));
     let verdict = match (firmware, watched, stolen) {
         _ if !steady => Err(Abstain::Changed),
         (Err(why), ..) | (_, Err(why) | Ok((_, Err(why))), _) | (.., Err(why)) => Err(why),
@@ -75,28 +78,6 @@ pub fn survey(card: &mut (impl Registers + Clock)) -> Outcome {
     }
 }
 
-/// Ce qui ne doit pas changer pendant l'examen.
-#[derive(PartialEq, Eq)]
-struct State {
-    wells: Result<u32, Abstain>,
-    firmware: Result<Firmware, Abstain>,
-    stolen: Result<Stolen, Abstain>,
-}
-
-fn state(card: &mut impl Registers) -> State {
-    let firmware = examine(card);
-    // Une carte d'une autre version range autre chose à ces adresses.
-    let (wells, stolen) = match firmware {
-        Err(why @ (Abstain::Unreachable | Abstain::Version)) => (Err(why), Err(why)),
-        _ => (screen::wells(card), stolen(card)),
-    };
-    State {
-        wells,
-        firmware,
-        stolen,
-    }
-}
-
 /// Regarde l'écran [`WATCH_NS`] : il doit avancer, à un rythme d'écran.
 /// `None` sans horloge. Qu'il reste ce qu'il est, [`survey`] le voit.
 fn watch(
@@ -108,14 +89,15 @@ fn watch(
     card.pause(WATCH_NS);
     let (last, ended) = (card.read(counter), card.now()?);
     let ns = ended.checked_sub(started)?;
-    // Un compteur qui recule fait ici un nombre immense, refusé plus bas.
+    // Un compteur qui recule fait ici un nombre immense, refusé plus bas ;
+    // un saut qui tombe dans les bornes ne se distingue pas d'un balayage.
     let frames = last.wrapping_sub(first);
     let told = u64::from(frames);
     let state = if ns < WATCH_NS {
         Err(Abstain::Clock)
     } else if frames == 0 {
         Err(Abstain::Still)
-    } else if told > ns / FASTEST_NS || told < ns / SLOWEST_NS {
+    } else if told.saturating_mul(FASTEST_NS) > ns || told.saturating_mul(SLOWEST_NS) < ns {
         Err(Abstain::Rate)
     } else {
         Ok(())
@@ -165,20 +147,21 @@ const TAPE: usize = 16 + 4 * (16 + 1 + 5 * 7 + 4);
 /// redire sans relire la carte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tape {
-    values: [u32; TAPE],
+    /// Chaque lecture : le registre, sa valeur.
+    reads: [Option<(u32, u32)>; TAPE],
 }
 
 impl Tape {
     fn record(card: &mut impl Registers) -> Self {
         let mut tape = Self {
-            values: [u32::MAX; TAPE],
+            reads: [None; TAPE],
         };
-        let mut slots = tape.values.iter_mut();
+        let mut slots = tape.reads.iter_mut();
         dump(
             &mut Through(|offset| {
                 let value = card.read(offset);
                 if let Some(slot) = slots.next() {
-                    *slot = value;
+                    *slot = Some((offset, value));
                 }
                 value
             }),
@@ -189,11 +172,35 @@ impl Tape {
 
     /// Redit le relevé à `out`, comme [`dump`].
     pub fn tell(&self, out: &mut impl FnMut(Reading)) {
-        let mut values = self.values.iter();
+        let mut reads = self.reads.iter().flatten();
         dump(
-            &mut Through(|_| values.next().copied().unwrap_or(u32::MAX)),
+            &mut Through(|_| reads.next().map_or(u32::MAX, |&(_, value)| value)),
             out,
         );
+    }
+
+    /// Ce que le relevé dit du registre `offset` ; tout à un s'il n'a pas été
+    /// lu.
+    fn value(&self, offset: u32) -> u32 {
+        let mut reads = self.reads.iter().flatten();
+        reads
+            .find(|&&(at, _)| at == offset)
+            .map_or(u32::MAX, |&(_, value)| value)
+    }
+
+    /// Un registre lu deux fois l'a-t-il été pareil ?
+    fn is_coherent(&self) -> bool {
+        let mut reads = self.reads.iter().flatten();
+        reads.all(|&(offset, value)| self.value(offset) == value)
+    }
+
+    /// Les deux relevés sont-ils les mêmes, états volatils exceptés ?
+    fn agrees(&self, other: &Self) -> bool {
+        let mut pairs = self.reads.iter().zip(&other.reads);
+        pairs.all(|(one, two)| match (one, two) {
+            (Some((one, _)), Some((two, _))) if one == two && regs::is_volatile(*one) => true,
+            _ => one == two,
+        })
     }
 }
 

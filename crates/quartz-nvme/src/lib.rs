@@ -304,20 +304,6 @@ impl Controller {
         Ok(controller)
     }
 
-    /// Arrête le contrôleur et attend qu'il le dise : faux s'il ne le dit
-    /// pas à l'échéance qu'il annonce ; il peut alors encore viser ses
-    /// pages.
-    #[must_use]
-    pub fn stop<H: Host>(host: &mut H) -> bool {
-        let timeout = host.read(REG_CAP) >> 24;
-        let control = host.read(REG_CC);
-        if control == u32::MAX {
-            return false;
-        }
-        host.write(REG_CC, control & !CC_ENABLE);
-        await_ready(host, false, timeout) == Ok(true)
-    }
-
     fn identify<H: Host>(&mut self, host: &mut H) -> Result<(), Error> {
         let page = host.physical(PAGE_IDENTIFY);
         zero(host, PAGE_IDENTIFY);

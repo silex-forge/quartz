@@ -90,6 +90,13 @@ fn un_compteur_ou_une_duree_invraisemblables_sont_une_abstention() {
         card.later = Some((regs::PIPE_FRMCOUNT, count));
         assert_eq!(survey(&mut card).verdict.map(|_| ()), verdict, "{count}");
     }
+    // Cinq images en 599 ms : moins de dix par seconde, sans arrondi.
+    for (late, verdict) in [(0, Ok(())), (99_000_000, Err(Abstain::Rate))] {
+        let mut card = Card::new();
+        card.later = Some((regs::PIPE_FRMCOUNT, 100 + 5));
+        card.late = late;
+        assert_eq!(survey(&mut card).verdict.map(|_| ()), verdict, "{late}");
+    }
     let mut card = Card::new();
     card.hasty = true;
     let outcome = survey(&mut card);
@@ -137,6 +144,89 @@ fn un_etat_qui_change_ailleurs_que_sur_le_plan_est_vu() {
         );
     }
     assert!(survey(&mut Card::new()).steady);
+}
+
+/// Le verdict vaut pour le relevé écrit au journal : une lecture qui ment
+/// une seule fois, à n'importe quel moment de l'examen, ne laisse jamais un
+/// verdict favorable.
+#[test]
+fn une_seule_lecture_incoherente_n_importe_quand_est_une_abstention() {
+    let mut card = Card::new();
+    assert!(survey(&mut card).verdict.is_ok());
+    let mut told = 0;
+    // Sous Miri, une lecture sur vingt-trois : les mêmes chemins, vingt fois
+    // plus lents.
+    let step = if cfg!(miri) { 23 } else { 1 };
+    for (rank, &register) in card.reads.iter().enumerate().step_by(step) {
+        // Le compteur d'images a son essai ; un état volatil a le droit de
+        // bouger.
+        if register == regs::PIPE_FRMCOUNT || regs::is_volatile(register) {
+            continue;
+        }
+        let truth = Card::new().registers.get(&register).copied().unwrap_or(0);
+        for lie in [u32::MAX, !truth, truth ^ 1 << 19] {
+            let mut card = Card::new();
+            card.glitches = vec![(rank, lie)];
+            let outcome = survey(&mut card);
+            assert!(!outcome.steady, "lecture {rank}, {register:#x}");
+            assert_eq!(outcome.verdict, Err(Abstain::Changed), "lecture {rank}");
+            told += 1;
+        }
+    }
+    // Deux relevés d'un tuyau et d'un plan.
+    assert!(cfg!(miri) || told > 2 * 3 * 30, "{told}");
+}
+
+/// Un registre lu deux fois dans le relevé, et jamais pareil : le même
+/// mensonge aux deux relevés les laisse égaux, mais incohérents.
+#[test]
+fn deux_releves_egaux_mais_incoherents_sont_une_abstention() {
+    let mut card = Card::new();
+    let _ = survey(&mut card);
+    let ranks = card.reads.iter().enumerate();
+    let ranks: Vec<usize> = ranks
+        .filter_map(|(rank, at)| (*at == regs::TRANSCONF).then_some(rank))
+        .collect();
+    assert_eq!(ranks.len(), 4);
+    let mut card = Card::new();
+    card.glitches = vec![(ranks[1], 0xC008_0000), (ranks[3], 0xC008_0000)];
+    assert_eq!(survey(&mut card).verdict, Err(Abstain::Changed));
+}
+
+/// Seuls les états d'auto-rafraîchissement et de sous-alimentation peuvent
+/// bouger, sur tous les tuyaux.
+#[test]
+fn un_etat_volatil_peut_bouger() {
+    let volatile = |name: &[u8]| name.ends_with(b"_STATUS") || name == b"UNDERRUN_DBG1";
+    for (name, register) in regs::PIPE {
+        for pipe in [Pipe::A, Pipe::B, Pipe::C, Pipe::D] {
+            assert_eq!(regs::is_volatile(pipe.at(register)), volatile(name));
+        }
+        if volatile(name) {
+            let mut card = Card::new();
+            card.later = Some((register, 7));
+            assert!(survey(&mut card).verdict.is_ok(), "{register:#x}");
+        }
+    }
+}
+
+/// Le cas de la relecture : les deux états concordent, mais le relevé du
+/// milieu n'a vu aucun tuyau.
+#[test]
+fn un_releve_sans_tuyau_entre_deux_etats_egaux_est_une_abstention() {
+    let mut card = Card::new();
+    let _ = survey(&mut card);
+    let wells = |(rank, at): (usize, &u32)| (*at == regs::PWR_WELL_CTL1).then_some(rank);
+    let ranks: Vec<usize> = card.reads.iter().enumerate().filter_map(wells).collect();
+    for rank in ranks {
+        let mut card = Card::new();
+        card.glitches = vec![(rank, 0)];
+        assert_eq!(
+            survey(&mut card).verdict,
+            Err(Abstain::Changed),
+            "lecture {rank}"
+        );
+    }
 }
 
 /// Les puits d'alimentation : un registre muet n'allume pas tous les
@@ -291,6 +381,8 @@ fn fuzz_l_examen_reste_dans_les_registres_pretes() {
         }
         assert!(readings(&mut card).len() <= 13 + 4 * (16 + 5 * 7));
         let outcome = survey(&mut card);
+        // Une carte qui ne change pas, si étrange soit-elle, est stable.
+        assert!(outcome.steady);
         let direct = readings(&mut card);
         let mut kept = Vec::new();
         outcome.tape.tell(&mut |reading| kept.push(reading));

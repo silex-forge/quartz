@@ -274,19 +274,14 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Nvme, u16)> {
     };
     let access = ACCESS_READ | ACCESS_WRITE;
     let pages = (claim.registers / PAGE).min(REGISTER_PAGES);
-    let registers_handle = registers;
     let Ok(registers) = Region::map(registers, REGISTERS_VA, pages, access) else {
         refuse(b"registers not mapped");
-        let _ = handle_close(registers_handle);
-        let _ = handle_close(dma);
         return None;
     };
     let memory = memory_physical(dma)
         .and_then(|physical| Ok((Region::map(dma, DMA_VA, PAGES as u64, access)?, physical)));
     let Ok((memory, physical)) = memory else {
         refuse(b"DMA pages not mapped");
-        registers.release(registers_handle);
-        let _ = handle_close(dma);
         return None;
     };
     let mut hardware = Hardware {
@@ -310,14 +305,6 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Nvme, u16)> {
         }
         Err(error) => {
             refuse(reason(error));
-            // Arrêté pour de bon, il ne vise plus ses pages : elles se
-            // rendent. Sinon, tout reste au pilote.
-            if Controller::stop(&mut hardware) {
-                hardware.memory.release(dma);
-                hardware.registers.release(registers_handle);
-            } else {
-                say(b"nvme: refused controller not stopped, its memory kept\n");
-            }
             None
         }
     }

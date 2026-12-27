@@ -295,7 +295,10 @@ impl Windows {
 
     fn release(&mut self, slot: usize) {
         if let Some(window) = self.slots.get_mut(slot).and_then(Option::take) {
-            window.region.release(window.handle);
+            // Un refus du noyau n'est pas traité ici : dette D2
+            // (docs/design/dettes.md).
+            let _ = window.region.unmap();
+            let _ = handle_close(window.handle);
         }
     }
 
@@ -357,11 +360,10 @@ impl Windows {
                 *place = Some(Window { handle, region });
                 bytes
             }
-            (Some(region), None) => {
-                region.release(handle);
-                0
-            }
-            (None, _) => {
+            (region, _) => {
+                if let Some(region) = region {
+                    let _ = region.unmap();
+                }
                 let _ = handle_close(handle);
                 0
             }

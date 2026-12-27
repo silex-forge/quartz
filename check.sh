@@ -159,6 +159,13 @@ services() {
             -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-netd -p quartz-gpud -p quartz-igdd -p quartz-diskd -p quartz-partd -p quartz-witness -p quartz-victim -p quartz-render -p quartz-wifid -p quartz-iwld \
             --target x86_64-unknown-none --features "$features" -- -D warnings
     done
+    # La construction livrée : ni fonctionnalité d'essai (dont celle qui écrit
+    # les bases physiques au journal, `essai-adresses`), ni marque.
+    CARGO_TARGET_DIR="$PWD/target/services" cargo build --manifest-path services/Cargo.toml \
+        --locked --release --target x86_64-unknown-none --workspace --exclude quartz-image \
+        --exclude quartz-witness --exclude quartz-victim --exclude quartz-render \
+        --message-format=json >target/services/livree.json
+    python3 -I scripts/marques-essai.py livree <target/services/livree.json
 }
 
 # Les scénarios de la carte graphique, sous QEMU.

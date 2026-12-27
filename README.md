@@ -462,6 +462,7 @@ d'entrée.
 - [Audit du gestionnaire de périphériques](docs/audit/2026-12-22-gestionnaire.md)
   (0.33.0) : les deux constats corrigés (droit par classe exacte,
   inventaire sans capacité matérielle) et la relecture de `quartz-wire`.
+- [Dettes](docs/design/dettes.md) : ce qui est connu et pas encore fait.
 - [Protocoles](docs/design/protocoles.md) : les messages entre un pilote
   et son client (entrées, écran, inventaire), et ce que le client doit
   réaliser.

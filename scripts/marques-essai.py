@@ -7,16 +7,25 @@ la porter sans que rien ne le voie.
     marques-essai.py binaire <dossier> <crate/essai-x>...
                                         les binaires construits, plus ceux
                                         des programmes d'essai
+    marques-essai.py livree             la construction livrée : l'entrée est
+                                        ce que dit `cargo build
+                                        --message-format=json` des services
     marques-essai.py essai              l'essai de ce script
 
 Dans les sources : chaque fonctionnalité `essai-*` d'un service a, dans ses
 fichiers, un `static` gardé (`#[used]`) dont le texte est
 `QUARTZ-TEST-BUILD: <service> <fonctionnalité>` ; les programmes qui ne
 servent qu'aux essais portent `QUARTZ-TEST-BUILD: <service>` sans
-condition."""
+condition.
+
+La construction livrée (sans fonctionnalité demandée) : cargo lui-même dit
+celles qu'il a activées, aucune n'est `essai-*`, dans aucune crate ; et aucun
+binaire ne porte de marque. Chaque service doit y être."""
+import json
 import pathlib
 import re
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 # Programmes qui ne servent qu'aux essais : marqués toujours.
@@ -75,6 +84,37 @@ def binaries(folder: str, asked: list[str]) -> int:
     return 1 if bad else 0
 
 
+def faults(messages: str, services: set[str]) -> list[str]:
+    """Ce qui interdit de livrer la construction que cargo décrit."""
+    bad, seen = [], set()
+    for line in messages.splitlines():
+        message = json.loads(line)
+        if message.get("reason") != "compiler-artifact":
+            continue
+        name = message["target"]["name"]
+        bad += [f"{name} construit avec « {feature} »" for feature in message["features"]
+                if feature.startswith("essai-")]
+        if message.get("executable") and name in services:
+            seen.add(name)
+            if b"QUARTZ-TEST-BUILD" in pathlib.Path(message["executable"]).read_bytes():
+                bad.append(f"{name} porte une marque d'essai")
+    return bad + [f"{name} n'est pas dans la construction" for name in sorted(services - seen)]
+
+
+def delivered(messages: str) -> int:
+    services = set()
+    for manifest in (ROOT / "services").glob("*/Cargo.toml"):
+        if manifest.parent.name not in (*TRIALS, "image"):
+            services |= set(re.findall(r'^\[\[bin\]\]\nname = "([\w-]+)"', manifest.read_text(), re.M))
+    bad = faults(messages, services)
+    for text in bad:
+        print(f"construction livrée : {text}", file=sys.stderr)
+    if not bad:
+        print(f"construction livrée : {len(services)} services, aucune fonctionnalité "
+              "ni marque d'essai")
+    return 1 if bad else 0
+
+
 def trial() -> int:
     good = '#[used]\n    static T: [u8; 34] = *b"QUARTZ-TEST-BUILD: gpu essai-lent\\n";'
     manifest = "[features]\n# essai-faux = commentaire\nessai-lent = []\n\n[lints]\nessai-autre = 1\n"
@@ -85,6 +125,22 @@ def trial() -> int:
     assert missing("gpu", manifest, "") == ["gpu essai-lent"]
     assert missing("render", manifest, good) == ["render"]
     assert missing("render", "", good.replace("gpu essai-lent", "render")) == []
+    with tempfile.TemporaryDirectory() as folder:
+        program = pathlib.Path(folder) / "igdd"
+
+        def built(content: bytes, *active: str, name: str = "quartz-igdd") -> list[str]:
+            program.write_bytes(content)
+            return faults(json.dumps({"reason": "compiler-artifact", "target": {"name": name},
+                                      "features": active, "executable": str(program)}),
+                          {"quartz-igdd"})
+        assert built(b"service") == []
+        assert built(b"service", "ecriture") == []
+        assert len(built(b"service", "essai-adresses")) == 1
+        assert len(built(b"..QUARTZ-TEST-BUILD: igd essai-adresses\n")) == 1
+        # Absent de la construction, ou une bibliothèque en mode d'essai.
+        assert len(built(b"service", name="autre")) == 1
+        assert len(built(b"service", "essai-x", name="quartz_rt")) == 2
+    assert faults("", {"quartz-igdd"}) == ["quartz-igdd n'est pas dans la construction"]
     return 0
 
 
@@ -94,6 +150,8 @@ if __name__ == "__main__":
             raise SystemExit(sources())
         case ["essai"]:
             raise SystemExit(trial())
+        case ["livree"]:
+            raise SystemExit(delivered(sys.stdin.read()))
         case ["binaire", folder, *asked]:
             raise SystemExit(binaries(folder, asked))
         case _:

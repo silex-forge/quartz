@@ -2295,7 +2295,9 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let started = claimed
         .as_ref()
         .and_then(|claimed| start_card(&mut link, claimed, &mut window, endpoint));
-    // Une carte refusée ne garde rien : plus aucune vue ne l'emprunte.
+    // Une carte dont le transport ne démarre pas ne garde rien : plus aucune
+    // vue ne l'emprunte. Un refus plus tard, dans `start`, la laisse en
+    // marche (dette D3, docs/design/dettes.md).
     let started = if let Some(started) = started {
         Some(started)
     } else {

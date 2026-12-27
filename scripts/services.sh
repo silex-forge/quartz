@@ -14,6 +14,10 @@
 # Une fonctionnalité se nomme avec son paquet. Résultat :
 # target/essai/<manifeste>/esp (chargeur, noyau d'essai, image) et
 # target/essai/<manifeste>/esp-livre (chargeur et noyau livrés, image).
+# « Livré » ne dit que le noyau : les services sont ceux demandés,
+# fonctionnalités d'essai comprises, et le témoin en est toujours un. Rien de
+# target/essai ne se distribue ; la construction livrée des services est
+# celle que contrôle check.sh (`marques-essai.py livree`).
 #
 # QUARTZ_WIFI_FW=<fichier> pose le micrologiciel du Wi-Fi (rtw8851b_fw-1.bin,
 # décompressé, ou .zst décompressé ici par zstd) comme entrée de données

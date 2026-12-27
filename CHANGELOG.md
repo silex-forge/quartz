@@ -25,9 +25,11 @@ livré, et son droit n'ouvre rien à qui ne tient pas `registry:0x02030000`.
   DMA, ni interruption ne sont confiées. La promesse s'arrête à ce pilote : la
   console du noyau, elle, peint les lignes du journal dans l'image du micrologiciel
   tant que personne ne l'a prise.
-- **L'état est relu à la fin.** Les registres sont lus d'un trait, avant d'être
-  écrits au journal ; si l'alimentation, l'écran ou la mémoire volée ont changé
-  entre le début et la fin, le journal le dit et le verdict est une abstention. Des
+- **Le verdict juge le relevé que le journal montre.** Les registres sont lus d'un
+  trait, avant d'être écrits ; repris à la fin, ils doivent être les mêmes (états
+  d'auto-rafraîchissement et de sous-alimentation exceptés), sinon le journal le dit
+  et le verdict est une abstention. Ce qui changerait puis reviendrait entre les
+  deux relevés ne se voit pas. Des
   puits d'alimentation muets (tout à un), une carte qui peut s'endormir, un
   compteur d'images qui recule ou bondit, une attente écourtée : abstention aussi.
 - **Le journal de l'examen est privé, à ne pas publier brut** : il dit la définition
@@ -43,15 +45,21 @@ livré, et son droit n'ouvre rien à qui ne tient pas `registry:0x02030000`.
 - **Écrire dans une configuration PCI demande un `Permit`**, que `charge` ne
   fait que pour la fonction à mettre en service ; le reste du temps, le
   gestionnaire projette ces pages en lecture seule.
-- **Cartes virtio (réseau, graphique) et NVMe** : une mise en service qui échoue
-  arrête d'abord la carte et attend qu'elle le confirme, puis rend projections,
+- **Cartes virtio (réseau, graphique)** : une mise en service du transport qui échoue
+  remet d'abord la carte à zéro et attend qu'elle le confirme, puis rend projections,
   poignées, interruption et fenêtre de l'hôte. Une carte qui ne confirme pas peut
   encore viser sa mémoire : tout reste alors au pilote, et le journal le dit.
   Scénario `reseau-refus`, avec et sans IOMMU.
 - **Une réclamation qui échoue rend sa part de l'arène DMA**, si elle n'avait
   encore été confiée à personne.
-- **Une attente finit toujours** : `quartz_wire::delay::pause` rend `Error::Frozen`
-  quand l'horloge répond sans avancer (16 réveils de suite).
+- **Une attente ne tourne plus sans fin sur une horloge figée** :
+  `quartz_wire::delay::pause` rend `Error::Frozen` quand elle répond sans avancer
+  (16 réveils de suite). Un sommeil dont le noyau ne reviendrait pas n'est pas couvert.
+- **La porte contrôle la construction livrée** (`marques-essai.py livree`) : d'après
+  cargo, aucune fonctionnalité d'essai n'y est active, `essai-adresses` comprise, et
+  aucun binaire ne porte de marque d'essai.
+- **Dettes écrites** dans `docs/design/dettes.md`, dont un contrôleur NVMe refusé, qui
+  garde ses ressources comme avant : le pilote NVMe ne change pas.
 - `rt::device::Region` n'est plus `Copy` (**rupture** pour qui la copie) : une
   projection retirée ne peut plus servir. `Region::unmap` rend l'erreur du noyau ;
   `Region::release` retire la projection puis ferme la poignée, et la garde si le
@@ -68,8 +76,7 @@ livré, et son droit n'ouvre rien à qui ne tient pas `registry:0x02030000`.
   s'arrête à la version de l'affichage ; le reste n'est joué que sur une carte
   simulée. Que l'image du micrologiciel se suive dans la table d'adresses n'est pas
   vérifié : la table n'est pas lue. Ni une carte virtio qui ne confirme pas sa remise
-  à zéro, ni les échecs du pilote graphique et du pilote NVMe n'ont été provoqués
-  dans une machine.
+  à zéro, ni les échecs du pilote graphique n'ont été provoqués dans une machine.
 
 ## 0.42.0 — 2026-12-27 · « La place d'un grand écran »
 

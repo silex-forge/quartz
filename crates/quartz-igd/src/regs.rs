@@ -161,12 +161,24 @@ pub const PIPE: [Named; 15] = [
     (b"TRANS_DP2_CTL", TRANS_DP2_CTL),
     (b"VRR_CTL", VRR_CTL),
     (b"PSR_CTL", PSR_CTL),
-    (b"PSR_STATUS", 0x6_0840),
+    (b"PSR_STATUS", PSR_STATUS),
     (b"PSR2_CTL", PSR2_CTL),
-    (b"PSR2_STATUS", 0x6_0940),
+    (b"PSR2_STATUS", PSR2_STATUS),
     (b"CURSOR_CTL", CURSOR_CTL),
-    (b"UNDERRUN_DBG1", 0x7_0064),
+    (b"UNDERRUN_DBG1", UNDERRUN_DBG1),
 ];
+
+const PSR_STATUS: u32 = 0x6_0840;
+const PSR2_STATUS: u32 = 0x6_0940;
+const UNDERRUN_DBG1: u32 = 0x7_0064;
+
+/// Le registre `offset`, de l'un des tuyaux, dit-il un état qui bouge de
+/// lui-même sur une carte dont personne ne touche les réglages ? Lui seul
+/// peut changer entre deux relevés.
+#[must_use]
+pub const fn is_volatile(offset: u32) -> bool {
+    matches!(offset & !0x3000, PSR_STATUS | PSR2_STATUS | UNDERRUN_DBG1)
+}
 
 /// Registres d'un plan, plan 1 du tuyau A.
 pub const PLANE: [Named; 7] = [

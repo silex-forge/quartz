@@ -36,6 +36,10 @@ pub struct Card {
     pub hasty: bool,
     /// Ce qui change pendant l'attente.
     pub later: Option<(u32, u32)>,
+    /// Des lectures qui mentent : leur rang, et ce qu'elles rendent.
+    pub glitches: Vec<(usize, u32)>,
+    /// Ce que l'attente dure en plus, en nanosecondes.
+    pub late: u64,
     now: u64,
     /// Les registres lus, dans l'ordre.
     pub reads: Vec<u32>,
@@ -69,6 +73,8 @@ impl Card {
             timeless: false,
             hasty: false,
             later: None,
+            glitches: Vec::new(),
+            late: 0,
             now: 1_000,
             reads: Vec::new(),
         }
@@ -81,7 +87,11 @@ impl Card {
 
 impl Registers for Card {
     fn read(&mut self, offset: u32) -> u32 {
+        let rank = self.reads.len();
         self.reads.push(offset);
+        if let Some(&(_, value)) = self.glitches.iter().find(|(at, _)| *at == rank) {
+            return value;
+        }
         self.registers.get(&offset).copied().unwrap_or(0)
     }
 }
@@ -93,7 +103,7 @@ impl Clock for Card {
 
     fn pause(&mut self, ns: u64) {
         let ns = if self.hasty { ns / 10 } else { ns };
-        self.now += ns;
+        self.now += ns + self.late;
         if !self.frozen {
             let frame = self.registers[&regs::PIPE_FRMCOUNT];
             let passed = (ns / FRAME) as u32;
