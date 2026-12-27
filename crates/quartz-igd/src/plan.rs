@@ -10,9 +10,9 @@ use crate::{Abstain, Firmware, PAGE, Stolen};
 /// Pages de garde de part et d'autre d'une image (`vtd_guard` d'i915 pour
 /// cette génération).
 pub const GUARD_PAGES: u64 = 168;
-/// Pages réservées à la table d'avant, 32 768 entrées. La reprise la garde
-/// dans la mémoire du pilote ; la place reste comptée en mémoire volée.
-pub const SAVED_PAGES: u64 = 64;
+/// Entrées de table visées, au plus : ce que le pilote garde de la table
+/// d'avant, dans sa propre mémoire.
+pub const ENTRIES_MAX: u64 = 32_768;
 /// Alignement d'une image dans la table, en pages : 256 Kio.
 const ALIGN: u64 = 64;
 /// Première page de table où l'on se placerait, si l'image du
@@ -36,7 +36,7 @@ impl Plan {
     /// Place deux images de la taille de celle du micrologiciel.
     ///
     /// La place en mémoire volée est comptée au plus juste (l'image du
-    /// micrologiciel, les deux autres, la table gardée et une page) : où
+    /// micrologiciel et les deux autres) : où
     /// l'image du micrologiciel s'y trouve, seule la table d'adresses le
     /// dirait.
     ///
@@ -51,10 +51,7 @@ impl Plan {
         let pages = u64::from(firmware.stride)
             .checked_mul(u64::from(firmware.height))?
             .div_ceil(PAGE);
-        let held = pages
-            .checked_mul(3)?
-            .checked_add(SAVED_PAGES)?
-            .checked_add(1)?;
+        let held = pages.checked_mul(3)?;
         if pages == 0 || held.checked_mul(PAGE)? > stolen.bytes {
             return None;
         }
@@ -66,7 +63,7 @@ impl Plan {
             .checked_add(GUARD_PAGES)?
             .checked_next_multiple_of(ALIGN)?;
         let count = next.checked_add(pages)?.checked_add(GUARD_PAGES)?;
-        if count.checked_mul(8)? > SAVED_PAGES.checked_mul(PAGE)? {
+        if count > ENTRIES_MAX {
             return None;
         }
         // Sous l'image du micrologiciel, sinon au-dessus : elle est alors

@@ -1,0 +1,109 @@
+//! La porte du gestionnaire : ce qu'elle refuse, quoi que le pilote demande.
+// Code de test : il peut paniquer, indexer et calculer sans garde.
+#![allow(clippy::unwrap_used)]
+
+mod commun;
+
+use commun::Card;
+use quartz_igd::{Abstain, Gate, Part, Plan, examine, regs, stolen};
+
+const YES: fn() -> bool = || true;
+const NO: fn() -> bool = || false;
+const WRITTEN: [Part; 2] = [Part::Table, Part::Memory];
+
+fn plan(card: &mut Card) -> (u32, Plan) {
+    let firmware = examine(card).unwrap();
+    let stolen = stolen(card).unwrap();
+    (firmware.surface, Plan::new(&firmware, &stolen).unwrap())
+}
+
+/// Une carte entièrement admissible, un DMA confiné, un écran sans défaut :
+/// la porte livrée n'ouvre aucune écriture, pas même le retour.
+#[test]
+fn tant_que_les_pages_ne_sont_pas_prouvees_libres_rien_ne_s_ecrit() {
+    let mut card = Card::new();
+    let gate = Gate::find(&mut card).unwrap();
+    assert!(!gate.writes());
+    for part in WRITTEN {
+        assert_eq!(gate.lend(part, YES), None, "{part:?}");
+    }
+    let (home, plan) = plan(&mut card);
+    for surface in [home, plan.images[0], plan.images[1], 0] {
+        assert!(!gate.shows(gate.pipe() as u8, surface, YES), "{surface:x}");
+    }
+    // Juger demande de lire la table : cela seul.
+    let table = gate.lend(Part::TableToRead, NO).unwrap();
+    assert!(!table.writable);
+    assert_eq!(table.base, stolen(&mut card).unwrap().table);
+    assert_eq!(table.bytes, 8 << 20);
+}
+
+#[test]
+fn seules_deux_images_se_montrent() {
+    let mut card = Card::new();
+    let gate = Gate::supposing_free(&mut card).unwrap();
+    let (home, plan) = plan(&mut card);
+    let pipe = gate.pipe() as u8;
+    let [ours, second] = plan.images;
+    assert!(gate.shows(pipe, home, YES));
+    assert!(gate.shows(pipe, ours, YES));
+    let strangers = [
+        second,
+        0,
+        ours + 1,
+        ours + 0x1000,
+        ours - 0x1000,
+        home + 0x1000,
+        0xFFFF_F000,
+    ];
+    for surface in strangers {
+        assert!(!gate.shows(pipe, surface, YES), "{surface:x}");
+    }
+    for other in (0..=u8::MAX).filter(|&other| other != pipe) {
+        assert!(!gate.shows(other, home, YES));
+        assert!(!gate.shows(other, ours, YES));
+    }
+}
+
+/// Le confinement est relu à chaque prêt et à chaque image nouvelle ; il
+/// n'empêche jamais de revenir à l'image du micrologiciel.
+#[test]
+fn sans_confinement_seul_le_retour_passe() {
+    let mut card = Card::new();
+    let gate = Gate::supposing_free(&mut card).unwrap();
+    let (home, plan) = plan(&mut card);
+    let known = stolen(&mut card).unwrap();
+    for (part, base, bytes) in [
+        (Part::Table, known.table, 8 << 20),
+        (Part::Memory, known.data, known.bytes),
+    ] {
+        assert_eq!(gate.lend(part, NO), None);
+        let lent = gate.lend(part, YES).unwrap();
+        assert_eq!((lent.base, lent.bytes, lent.writable), (base, bytes, true));
+    }
+    let pipe = gate.pipe() as u8;
+    assert!(!gate.shows(pipe, plan.images[0], NO));
+    assert!(gate.shows(pipe, home, || panic!("le retour n'attend rien")));
+}
+
+/// Une image du micrologiciel qui sort de la table d'adresses : la carte
+/// n'est pas ouverte. La dernière page, elle, y est encore.
+#[test]
+fn une_image_qui_sort_de_la_table_ferme_la_porte() {
+    let mut card = Card::new();
+    let firmware = examine(&mut card).unwrap();
+    let pages = (firmware.stride * firmware.height).div_ceil(4096);
+    let last = (1_u64 << 32) - u64::from(pages) * 4096;
+    let last = u32::try_from(last).unwrap();
+    for (surface, opens) in [(last, true), (last + 0x1000, false), (0xFFFF_F000, false)] {
+        for register in [regs::PLANE_SURF, regs::PLANE_SURFLIVE] {
+            card.set(register, surface);
+        }
+        let found = Gate::supposing_free(&mut card);
+        if opens {
+            assert!(found.is_ok(), "{surface:x}");
+        } else {
+            assert_eq!(found.err(), Some(Abstain::HomeUnknown), "{surface:x}");
+        }
+    }
+}

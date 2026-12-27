@@ -327,8 +327,9 @@ pub enum What {
     /// `rang` dans [`DISPLAY_RUNS`] (lecture, projection) : voir
     /// [`take_display`].
     DisplayRegisters = 5,
-    /// La table d'adresses d'une carte graphique intégrée (lecture,
-    /// écriture, projection ; [`STOLEN_TABLE_BYTES`]).
+    /// La table d'adresses d'une carte graphique intégrée
+    /// ([`STOLEN_TABLE_BYTES`]) : rang 0, lecture et projection ; rang 1,
+    /// écriture aussi, voir [`take_table_to_write`].
     StolenTable = 6,
     /// Sa mémoire volée, sans la partie réservée à la carte (lecture,
     /// écriture, projection, écriture combinée) : voir [`take_stolen`].
@@ -594,6 +595,7 @@ impl Entry {
 fn rank_of(what: u64, rank: u64) -> Option<u8> {
     let most = match What::from_word(what)? {
         What::DisplayRegisters => DISPLAY_RUNS.len(),
+        What::StolenTable => 2,
         _ => 1,
     };
     u8::try_from(rank)
@@ -644,8 +646,8 @@ pub enum Action {
         address: u16,
     },
     /// Écrire l'adresse `surface` dans le plan principal du tuyau `pipe` de
-    /// la carte de la place `slot`, si c'est celui que le gestionnaire a vu
-    /// allumé, la relire, puis répondre `[STATUS_OK, 0, 0, 0]`, ou
+    /// la carte de la place `slot`, si la porte du gestionnaire l'admet, la
+    /// relire, puis répondre `[STATUS_OK, 0, 0, 0]`, ou
     /// [`status`] ([`STATUS_DEVICE`]).
     Show {
         /// La place.
@@ -1228,6 +1230,15 @@ pub fn take_display<L: Link>(link: &mut L, claim: &Claim, run: u8) -> Result<u64
     take_exact(link, claim, (What::DisplayRegisters, run), bytes)
 }
 
+/// Prend la table d'adresses en écriture. [`take`] la prend en lecture.
+///
+/// # Errors
+///
+/// [`Error`] ([`STATUS_DEVICE`] : le gestionnaire ne la confie pas).
+pub fn take_table_to_write<L: Link>(link: &mut L, claim: &Claim) -> Result<u64, Error<L::Error>> {
+    take_exact(link, claim, (What::StolenTable, 1), STOLEN_TABLE_BYTES)
+}
+
 /// Demande l'image à l'adresse graphique `surface` sur le tuyau `pipe` d'une
 /// carte ouverte en écriture. Une erreur ne dit pas que rien n'a été écrit :
 /// la demande a pu passer et la réponse se perdre.
@@ -1235,8 +1246,8 @@ pub fn take_display<L: Link>(link: &mut L, claim: &Claim, run: u8) -> Result<u64
 /// # Errors
 ///
 /// [`Error`] ([`STATUS_NONE`] : le gestionnaire n'ouvre pas cette carte en
-/// écriture ; [`STATUS_DEVICE`] : ce tuyau n'est pas celui qu'il a vu
-/// allumé, ou le noyau refuse).
+/// écriture ; [`STATUS_DEVICE`] : sa porte refuse cette image, ou
+/// l'écriture n'est pas confirmée).
 pub fn show<L: Link>(
     link: &mut L,
     claim: &Claim,

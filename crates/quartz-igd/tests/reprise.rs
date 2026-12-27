@@ -25,17 +25,17 @@ use quartz_essai::campaign;
 use quartz_igd::takeover::{
     Doubt, First, Judged, Kept, Layout, Outcome, Stuck, Undone, home, judge, pixel,
 };
-use quartz_igd::{Abstain, Clock, SAVED_PAGES, Stolen, regs, survey};
+use quartz_igd::{Abstain, Clock, ENTRIES_MAX, Stolen, regs, survey};
 
 /// L'image reste quatre cents millisecondes.
 const HOLD: u64 = 400_000_000;
-/// Une mort sur tant d'accès.
-const STEP: usize = 7;
+/// Rafraîchissements regardés après une mort.
+const AFTER: usize = 60;
 /// Les entrées écrites à l'aller, avec l'image.
 const IMAGE_WORDS: u32 = PAGES * 512;
 
 fn kept() -> Box<Kept> {
-    let table: Vec<_> = (0..SAVED_PAGES * 512).map(|_| AtomicU64::new(0)).collect();
+    let table: Vec<_> = (0..ENTRIES_MAX).map(|_| AtomicU64::new(0)).collect();
     table.try_into().unwrap()
 }
 
@@ -101,29 +101,38 @@ fn l_image_fixe_est_celle_annoncee() {
 }
 
 /// Une mort avant n'importe quel accès, lectures et attentes comprises :
-/// personne ne rendra rien, et l'écran montre pour toujours une image
-/// entière, celle du micrologiciel ou la nôtre.
+/// personne ne rendra rien, et l'écran montre une image entière, celle du
+/// micrologiciel ou la nôtre, tant que rien d'autre ne change la carte.
 #[test]
 #[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
 fn mort_n_importe_ou_l_ecran_reste_entier() {
     let mut whole = Machine::new();
     assert_eq!(said(&mut whole).1, GIVEN);
-    let mut pictures = [0, 0];
-    for death in (0..whole.accesses).step_by(STEP) {
-        let mut machine = Machine::new();
-        machine.death = Some(death);
-        assert!(machine.play(said).is_none(), "encore en vie à {death}");
-        for _ in 0..4 {
-            machine.pause(16_000_000);
+    let (every, lanes) = (whole.accesses, 4);
+    // Chaque accès, partagé entre quatre fils : le temps seul y gagne.
+    let lane = |lane: usize| {
+        let mut pictures = [0, 0];
+        for death in (lane..every).step_by(lanes) {
+            let mut machine = Machine::new();
+            machine.death = Some(death);
+            assert!(machine.play(said).is_none(), "encore en vie à {death}");
+            for _ in 0..AFTER {
+                machine.pause(16_000_000);
+            }
+            assert!(!machine.seen.contains(&Picture::Other), "mort à {death}");
+            pictures[usize::from(machine.picture() == Picture::Bars)] += 1;
+            assert_eq!(machine.home, Machine::new().home);
         }
-        assert!(!machine.seen.contains(&Picture::Other), "mort à {death}");
-        pictures[usize::from(machine.picture() == Picture::Bars)] += 1;
-        assert_eq!(
-            machine.home,
-            Machine::new().home,
-            "l'image du micrologiciel"
-        );
-    }
+        pictures
+    };
+    let pictures = std::thread::scope(|scope| {
+        let lanes: Vec<_> = (0..lanes).map(|at| scope.spawn(move || lane(at))).collect();
+        lanes.into_iter().fold([0, 0], |sum, lane| {
+            let own = lane.join().unwrap();
+            [sum[0] + own[0], sum[1] + own[1]]
+        })
+    });
+    assert_eq!(pictures[0] + pictures[1], every);
     assert!(pictures.iter().all(|&seen| seen > 100));
 }
 
@@ -198,24 +207,95 @@ fn un_passage_a_blanc_negatif_interdit_la_reprise() {
     assert_eq!(judged, Err(Abstain::Changed));
 }
 
-/// Une entrée refusée, ou écrite de travers, arrête la pose et reprend sa
-/// valeur d'avant.
+/// Une entrée refusée arrête la pose. Un autre qui en change une entre notre
+/// écriture et sa relecture l'arrête aussi, et **garde la sienne** : rien ne
+/// dit alors que la table est rendue.
 #[test]
 #[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
-fn une_entree_refusee_ou_faussee_arrete_la_pose() {
+fn une_entree_refusee_ou_disputee_arrete_la_pose() {
     for rank in [0, 1, 100, COUNT - 1] {
-        for skewed in [false, true] {
-            let mut machine = Machine::with(Faults {
-                stuck: Some(rank).filter(|_| !skewed),
-                skewed: Some(rank).filter(|_| skewed),
-                ..Faults::default()
-            });
-            assert_eq!(said(&mut machine), (Err(Doubt::Table), GIVEN));
-            assert_eq!(machine.tried, rank + 1);
-            assert_eq!(machine.before_show, None);
-            machine.assert_given_back("refus");
+        let mut machine = Machine::with(Faults {
+            stuck: Some(rank),
+            ..Faults::default()
+        });
+        assert_eq!(said(&mut machine), (Err(Doubt::Table), GIVEN));
+        assert_eq!((machine.tried, machine.before_show), (rank + 1, None));
+        machine.assert_given_back("refus");
+
+        let mut machine = Machine::with(Faults {
+            rival: Some(rank),
+            ..Faults::default()
+        });
+        let kept = Err(Stuck::TableKept);
+        assert_eq!(said(&mut machine), (Err(Doubt::Table), kept));
+        assert_eq!((machine.tried, machine.before_show), (rank + 1, None));
+        assert_eq!(machine.table[(FIRST + rank) as usize], machine::RIVAL);
+        assert_eq!(machine.posed(), 0, "les nôtres sont rendues");
+    }
+}
+
+/// Pendant le retour, l'image du micrologiciel se défait : tout n'est pas
+/// rendu, et chaque essai suivant le redit.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn une_image_du_micrologiciel_defaite_au_retour_se_dit() {
+    for change in [
+        (|machine| machine.home[1] = 0) as fn(&mut Machine),
+        |machine| machine.home[0] ^= 1 << 50,
+    ] {
+        let mut machine = Machine::with(Faults {
+            returning: Some(change),
+            ..Faults::default()
+        });
+        show(&mut machine, |machine, mut outcome| {
+            assert!(outcome.shown.is_ok());
+            assert_eq!(outcome.undone, Err(Stuck::Home));
+            assert_eq!(outcome.attempt.undo(machine), Err(Stuck::Home));
+        });
+    }
+}
+
+/// Le compteur recule d'un coup à un regard, n'importe lequel : ou bien le
+/// doute, ou bien (avant que notre image soit vue) un compte juste.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn un_recul_a_n_importe_quel_regard_ne_fausse_pas_le_compte() {
+    let mut clean = Machine::new();
+    assert!(said(&mut clean).0.is_ok());
+    let first = clean.before_show.unwrap();
+    let looks: Vec<usize> = (first..clean.reads.len())
+        .filter(|&at| clean.reads[at] == regs::PIPE_FRMCOUNT)
+        .collect();
+    let mut doubts = 0;
+    for &at in looks.iter().take(100) {
+        let mut machine = Machine::with(Faults {
+            at_read: Some((at, regs::PIPE_FRMCOUNT, 5)),
+            ..Faults::default()
+        });
+        match said(&mut machine).0 {
+            // Une fois l'image vue balayée, plus un regard n'est aveugle.
+            Ok(frames) => assert!(frames <= 28 && doubts == 0, "{frames}, regard {at}"),
+            Err(doubt) => {
+                assert_eq!(doubt, Doubt::Scan);
+                doubts += 1;
+            }
         }
     }
+    assert!(doubts > 50, "{doubts}");
+}
+
+/// Le gestionnaire refuse notre image si le DMA n'est plus confiné, jamais
+/// le retour.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn sans_confinement_l_image_est_refusee_et_l_ecran_rendu() {
+    let mut machine = Machine::with(Faults {
+        unconfined: true,
+        ..Faults::default()
+    });
+    assert_eq!(said(&mut machine), (Err(Doubt::Refused), GIVEN));
+    assert_eq!(machine.seen, [Picture::Firmware]);
+    machine.assert_given_back("refus du gestionnaire");
 }
 
 /// Une écriture qui en dérange une autre se voit avant que rien ne soit
@@ -524,11 +604,36 @@ fn un_etat_inconnu_au_retour_n_ecrit_rien() {
         clean
             .reads
             .iter()
-            .rposition(|&register| register == regs::PLANE_SURF)
+            .enumerate()
+            .rev()
+            // Le dernier regard finit le retour ; celui d'avant l'ouvre.
+            .filter(|(_, register)| **register == regs::PLANE_SURF)
+            .nth(1)
             .unwrap()
+            .0
     };
     machine.faults.at_read = Some((count, regs::PLANE_SURF, IMAGES[0]));
     assert_eq!(said(&mut machine).1, Err(Stuck::Foreign));
+}
+
+/// L'écran change au tout dernier regard du retour : pas tout rendu.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn un_ecran_change_a_la_fin_du_retour_se_dit() {
+    let mut clean = Machine::new();
+    assert_eq!(said(&mut clean).1, GIVEN);
+    for (register, value) in [
+        (regs::TRANSCONF, 1),
+        (regs::PLANE_SURF, 0x50_0000),
+        (regs::PLANE_SURFLIVE, 0x50_0000),
+    ] {
+        let last = clean.reads.iter().rposition(|&read| read == register);
+        let mut machine = Machine::with(Faults {
+            at_read: Some((last.unwrap(), register, value)),
+            ..Faults::default()
+        });
+        assert_eq!(said(&mut machine).1, Err(Stuck::Foreign), "{register:x}");
+    }
 }
 
 /// L'écran passe au tuyau B, mêmes réglages.

@@ -12,8 +12,9 @@
 //! **Une reprise par démarrage, et pas de restitution après une mort.** Rien
 //! ne prouve à un pilote relancé que ce qu'il trouve vient de son
 //! prédécesseur et non du démarrage d'avant : il n'écrit donc rien
-//! ([`First`]). Si le pilote meurt image montrée, elle reste à l'écran,
-//! entière, jusqu'au redémarrage de la machine.
+//! ([`First`]). Si le pilote meurt image montrée, elle reste à l'écran
+//! jusqu'au redémarrage de la machine ou jusqu'à ce qu'un autre change la
+//! carte.
 //!
 //! Un seul registre s'écrit, l'adresse du plan, et le trait qui l'écrit
 //! ([`Surface`]) ne sait pas en nommer un autre.
@@ -33,9 +34,7 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::screen::{Seen, look, observe};
 use crate::survey::{FASTEST_NS, SLOWEST_NS};
-use crate::{
-    Abstain, Clock, Firmware, Outcome as Survey, PAGE, Pipe, Registers, SAVED_PAGES, examine,
-};
+use crate::{Abstain, Clock, ENTRIES_MAX, Firmware, Outcome as Survey, Pipe, Registers, examine};
 
 /// Lire la table d'adresses.
 pub trait Entries {
@@ -72,11 +71,10 @@ const CONFIRM_FRAMES: u32 = 2;
 /// La table d'avant, dans la mémoire du pilote : personne d'autre ne peut la
 /// changer. [`crate::Plan`] ne vise jamais plus d'entrées. Atomique pour
 /// tenir dans une variable statique sans `unsafe` ; un seul fil y touche.
-pub type Kept = [AtomicU64; 32_768];
-const _: () = assert!(size_of::<Kept>() as u64 == SAVED_PAGES * PAGE);
+#[allow(clippy::cast_possible_truncation)] // 32 768
+pub type Kept = [AtomicU64; ENTRIES_MAX as usize];
 
-/// Une attente. Le nombre de regards est borné aussi, même si l'horloge ne
-/// répond pas, s'arrête ou rampe.
+/// Une attente, finie même si l'horloge ne répond pas, s'arrête ou rampe.
 struct Watch {
     now: u64,
     end: u64,
@@ -109,12 +107,27 @@ impl Watch {
 
 /// Le balayage, suivi d'un regard à l'autre par le compteur de la carte.
 struct Beat {
+    /// Le compteur au premier regard où l'image était balayée.
+    since: u32,
     frame: u32,
     /// Temps passé depuis le dernier rafraîchissement compté.
     still: u64,
 }
 
 impl Beat {
+    const fn new(frame: u32) -> Self {
+        Self {
+            since: frame,
+            frame,
+            still: 0,
+        }
+    }
+
+    /// Rafraîchissements comptés depuis le premier regard.
+    const fn count(&self) -> u32 {
+        self.frame.wrapping_sub(self.since)
+    }
+
     /// Le compteur vaut `frame`, `passed` nanosecondes après le regard
     /// d'avant. Faux : il a reculé, bondi, ou n'avance plus.
     fn goes_on(&mut self, frame: u32, passed: u64) -> bool {
@@ -143,15 +156,6 @@ impl First {
     pub const fn new(restarts: u64) -> Option<Self> {
         if restarts == 0 { Some(Self(())) } else { None }
     }
-}
-
-/// Le tuyau allumé, une bascule en cours admise.
-///
-/// # Errors
-///
-/// L'écran n'est pas dans un état que l'on comprend.
-pub fn lit_pipe(board: &mut impl Registers) -> Result<Pipe, Abstain> {
-    observe(board).map(|(firmware, _)| firmware.pipe)
 }
 
 /// L'écran compris et la place de tout, avant la première écriture.
@@ -267,8 +271,8 @@ impl Stuck {
         match self {
             Self::Screen(why) => why.why(),
             Self::Settings => b"screen settings changed since the takeover, nothing written",
-            Self::Home => b"firmware image no longer in the address table, nothing written",
-            Self::Foreign => b"screen address changed by another, nothing written",
+            Self::Home => b"firmware image no longer whole in the address table",
+            Self::Foreign => b"screen changed by another",
             Self::Unconfirmed => b"firmware image asked for, NOT confirmed",
             Self::TableKept => b"firmware image shown, address table NOT restored",
         }
@@ -326,7 +330,7 @@ impl Judged {
         let shown = ready
             .and_then(|()| attempt.pose(board))
             .and_then(|()| attempt.flip(board))
-            .and_then(|start| self.hold(board, start, hold_ns));
+            .and_then(|beat| self.hold(board, beat, hold_ns));
         Outcome {
             shown,
             undone: attempt.undo(board),
@@ -371,14 +375,14 @@ impl Judged {
 
     /// Attend de voir `address` balayée deux fois en entier, sans que
     /// l'adresse la quitte ni que le compteur s'arrête ou bondisse. Rend le
-    /// compteur. À l'aller (`strict`), une faute de la carte suffit à douter.
+    /// balayage suivi, à poursuivre. À l'aller (`strict`), une faute de la carte suffit à douter.
     fn confirm(
         &self,
         board: &mut (impl Registers + Clock),
         address: u32,
         strict: bool,
-    ) -> Result<u32, Doubt> {
-        let mut taken: Option<(u32, Beat)> = None;
+    ) -> Result<Beat, Doubt> {
+        let mut taken: Option<Beat> = None;
         let mut passed = 0;
         let mut watch = Watch::new(board, CONFIRM_NS);
         loop {
@@ -389,41 +393,32 @@ impl Judged {
             if seen.armed != address {
                 return Err(Doubt::NotTaken);
             }
-            match taken.as_mut() {
-                None if seen.live == address => {
-                    let beat = Beat {
-                        frame: seen.frame,
-                        still: 0,
-                    };
-                    taken = Some((seen.frame, beat));
-                }
-                None => {}
+            taken = match taken {
+                None => (seen.live == address).then(|| Beat::new(seen.frame)),
                 Some(_) if seen.live != address => return Err(Doubt::Changed),
-                Some((since, beat)) => {
+                Some(mut beat) => {
                     if !beat.goes_on(seen.frame, passed) {
                         return Err(Doubt::Scan);
                     }
-                    if seen.frame.wrapping_sub(*since) >= CONFIRM_FRAMES {
-                        return Ok(*since);
+                    if beat.count() >= CONFIRM_FRAMES {
+                        return Ok(beat);
                     }
+                    Some(beat)
                 }
-            }
+            };
             passed = watch.tick(board).ok_or(Doubt::NotTaken)?;
         }
     }
 
-    /// Garde l'image pendant `ns`, sans cesser de regarder la carte.
+    /// Garde l'image pendant `ns`, sans cesser de regarder la carte : `beat`
+    /// est le balayage de la confirmation, suivi sans coupure.
     fn hold(
         &self,
         board: &mut (impl Registers + Clock),
-        start: u32,
+        mut beat: Beat,
         ns: u64,
     ) -> Result<u32, Doubt> {
         let [image, _] = self.layout.plan.images;
-        let mut beat = Beat {
-            frame: look(board, &self.firmware).frame,
-            still: 0,
-        };
         let mut watch = Watch::new(board, ns);
         while let Some(passed) = watch.tick(board) {
             let seen = look(board, &self.firmware);
@@ -435,7 +430,7 @@ impl Judged {
                 return Err(Doubt::Scan);
             }
         }
-        Ok(beat.frame.wrapping_sub(start))
+        Ok(beat.count())
     }
 }
 
@@ -467,9 +462,8 @@ impl<'k> Attempt<'k> {
             self.posed = rank.saturating_add(1);
             board.set_entry(index, value);
             if board.entry(index) != value {
-                // Ce qui est là vient de nous : cette écriture seule l'a
-                // changé.
-                board.set_entry(index, kept);
+                // Ce qui est là peut être d'un autre : laissé, et le retour
+                // dira que la table n'est pas celle d'avant.
                 return Err(Doubt::Table);
             }
         }
@@ -485,7 +479,7 @@ impl<'k> Attempt<'k> {
     }
 
     /// Demande notre image et attend de la voir balayée.
-    fn flip(&mut self, board: &mut (impl Registers + Surface + Clock)) -> Result<u32, Doubt> {
+    fn flip(&mut self, board: &mut (impl Registers + Surface + Clock)) -> Result<Beat, Doubt> {
         let Firmware { pipe, surface, .. } = self.judged.firmware;
         let [image, _] = self.judged.layout.plan.images;
         let seen = look(board, &self.judged.firmware);
@@ -539,7 +533,9 @@ impl<'k> Attempt<'k> {
             }
         }
         for (index, kept, ours) in self.touched() {
-            // Ce qui n'est pas de nous ne s'écrase pas.
+            // Ce qui n'est pas de nous ne s'écrase pas. Entre cette lecture
+            // et l'écriture, un autre peut encore passer : la table n'a pas
+            // d'échange indivisible (dette D13).
             if Some(board.entry(index)) == ours {
                 board.set_entry(index, kept);
             }
@@ -550,6 +546,14 @@ impl<'k> Attempt<'k> {
             .all(|(index, kept, _)| board.entry(index) == kept)
         {
             return Err(Stuck::TableKept);
+        }
+        // L'image du micrologiciel a pu se défaire pendant l'attente.
+        if home(&firmware, &layout.stolen(), |index| board.entry(index)) != Ok(layout.home) {
+            return Err(Stuck::Home);
+        }
+        let seen = look(board, &firmware);
+        if !seen.intact || (seen.armed, seen.live) != (firmware.surface, firmware.surface) {
+            return Err(Stuck::Foreign);
         }
         self.posed = 0;
         Ok(Undone::Everything)

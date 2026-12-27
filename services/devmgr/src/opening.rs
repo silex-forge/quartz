@@ -1,23 +1,27 @@
-//! Ouvrir en écriture une carte Intel intégrée allumée, pour l'essai de
-//! reprise de l'écran seulement : une construction livrée n'a pas ce module.
+//! Ouvrir une carte Intel intégrée allumée, pour l'essai de reprise de
+//! l'écran seulement : une construction livrée n'a pas ce module.
 //!
-//! Le gestionnaire lit la carte et n'y écrit, sur demande, que l'adresse de
-//! l'image du tuyau allumé ([`show`]) : prêter la page donnerait aussi le
-//! transcodeur et des moteurs qui écrivent d'autres registres. La table
-//! d'adresses confiée peut viser toute la mémoire physique : la seule
-//! barrière est alors l'IOMMU. Si le noyau ne dit pas, à cet instant, que toutes les requêtes de
-//! la carte sont traduites, rien n'est ouvert.
+//! Ce que la carte laisse demander est décidé par [`Gate`], essayée sur
+//! l'hôte ; ce module n'exécute que ce qu'elle rend. Tant que
+//! `quartz_igd::PAGES_PROVEN_FREE` est faux, elle ne rend que la table
+//! d'adresses en lecture.
+//!
+//! Aucune page de registres ne se prête en écriture : celle de l'adresse
+//! d'une image porte aussi le transcodeur et des moteurs qui écrivent
+//! d'autres registres. Le gestionnaire écrit donc cette adresse lui-même
+//! ([`show`]). La table d'adresses peut viser toute la mémoire physique : la
+//! seule barrière est alors l'IOMMU, dont l'état est relu avant chaque prêt
+//! en écriture et avant chaque image nouvelle.
 
 use basalte_sys::{
     ACCESS_READ, ACCESS_WRITE, CACHE_UNCACHED, CACHE_WRITE_COMBINING, Rights, handle_close,
     memory_derive,
 };
-use quartz_igd::takeover::lit_pipe;
-use quartz_igd::{Pipe, Registers, Stolen, regs, stolen};
+use quartz_igd::{Gate, Part, Registers, regs};
 use quartz_pci::Address;
 use quartz_rt::device::{Functions, PAGE, Region};
 use quartz_rt::{Line, Say, place, rights, say};
-use quartz_wire::registry::{DISPLAY_PLANE, STOLEN_TABLE_BYTES, What};
+use quartz_wire::registry::{DISPLAY_PLANE, What};
 
 use crate::Device;
 
@@ -53,72 +57,67 @@ impl Registers for Card {
     }
 }
 
-/// Ce que le gestionnaire sait d'une carte ouverte en écriture.
-#[derive(Clone, Copy)]
-pub struct Opened {
-    stolen: Stolen,
-    /// Le tuyau allumé, seul dont l'image se demande.
-    pipe: Pipe,
+/// Le noyau dit-il, à cet instant, que toutes les requêtes DMA de `device`
+/// sont traduites ?
+fn confined(device: &Device, functions: Option<&Functions>) -> bool {
+    let [bus, low] = device.address.to_be_bytes();
+    functions
+        .zip(Address::new(bus, low >> 3, low & 7))
+        .is_some_and(|(functions, at)| functions.confined(at))
 }
 
-impl Opened {
-    /// Octets de mémoire volée confiés.
-    pub const fn bytes(&self) -> u64 {
-        self.stolen.bytes
-    }
-}
-
-/// Où est la mémoire volée de `device`, si la carte peut être ouverte ;
-/// sinon la raison au journal.
-pub fn find(root: u64, device: &Device, functions: Option<&Functions>) -> Option<Opened> {
+/// La porte de `device`, si la carte peut être ouverte ; sinon la raison au
+/// journal.
+pub fn find(root: u64, device: &Device, functions: Option<&Functions>) -> Option<Gate> {
+    let line = || place(Line::new().text(b"devmgr: "), device.address);
     let closed = |why| {
-        place(Line::new().text(b"devmgr: "), device.address)
+        line()
             .text(b" not opened for writing (")
             .text(why)
             .text(b")")
             .say();
         None
     };
-    // Sans IOMMU, la table d'adresses vise toute la mémoire physique.
-    let [bus, low] = device.address.to_be_bytes();
-    let at = Address::new(bus, low >> 3, low & 7);
-    let confined = functions
-        .zip(at)
-        .is_some_and(|(functions, at)| functions.confined(at));
-    if !confined {
+    if !confined(device, functions) {
         return closed(b"its DMA is not confined");
     }
     let mut card = Card {
         root,
         first: device.registers.0,
     };
-    let opened = stolen(&mut card).and_then(|stolen| {
-        let pipe = lit_pipe(&mut card)?;
-        Ok(Opened { stolen, pipe })
-    });
-    match opened {
-        Ok(opened) => {
-            place(Line::new().text(b"devmgr: "), device.address)
-                .text(b" OPENED FOR WRITING, trial build: address table, stolen memory, image address")
-                .say();
-            Some(opened)
+    match Gate::find(&mut card) {
+        Ok(gate) => {
+            let how: &[u8] = if gate.writes() {
+                b" OPENED FOR WRITING, trial build: address table, stolen memory, image address"
+            } else {
+                b" opened, trial build: address table to read, every write refused (stolen memory pages not proven free)"
+            };
+            line().text(how).say();
+            Some(gate)
         }
         Err(why) => closed(why.why()),
     }
 }
 
-/// Écrit l'adresse `surface` dans le plan principal du tuyau `pipe`, par une
-/// page projetée le temps de cette écriture, et la relit. Faux, rien n'est
-/// écrit : ce n'est pas le tuyau vu allumé, ou le noyau refuse la page.
-pub fn show(root: u64, device: &Device, pipe: u8, surface: u32) -> bool {
+/// Écrit l'adresse `surface` dans le plan principal du tuyau `pipe`, si la
+/// porte l'admet, par une page projetée le temps de cette écriture, et la
+/// relit. Faux : refusé ou non confirmé. **Après une relecture différente,
+/// l'adresse a pu être écrite.**
+pub fn show(
+    root: u64,
+    device: &Device,
+    functions: Option<&Functions>,
+    pipe: u8,
+    surface: u32,
+) -> bool {
     let write = || {
-        let lit = device.opened?.pipe as u8;
-        let page = u64::from(DISPLAY_PLANE).checked_add(u64::from(lit))?;
-        let first = device.registers.0.checked_add(page)?;
-        let kept = rights(Rights::READ.union(Rights::WRITE).union(Rights::MAP));
-        if pipe != lit {
+        let gate = device.opened?;
+        if !gate.shows(pipe, surface, || confined(device, functions)) {
             return None;
         }
+        let page = u64::from(DISPLAY_PLANE).checked_add(u64::from(pipe))?;
+        let first = device.registers.0.checked_add(page)?;
+        let kept = rights(Rights::READ.union(Rights::WRITE).union(Rights::MAP));
         let handle = memory_derive(root, first, 1, kept, CACHE_UNCACHED).ok()?;
         let Ok(region) = Region::map(handle, DISPLAY_VA, 1, ACCESS_READ | ACCESS_WRITE) else {
             let _ = handle_close(handle);
@@ -126,7 +125,6 @@ pub fn show(root: u64, device: &Device, pipe: u8, surface: u32) -> bool {
         };
         let within = u64::from(regs::PLANE_SURF & 0xFFF);
         region.write32(within, surface);
-        // Relue : l'écriture est arrivée.
         let armed = region.read32(within);
         region.release(handle);
         (armed == surface).then_some(())
@@ -134,21 +132,37 @@ pub fn show(root: u64, device: &Device, pipe: u8, surface: u32) -> bool {
     write().is_some()
 }
 
-/// Dérive ce que `what` désigne d'une carte ouverte : la poignée, les droits
-/// que le pilote en garde et la taille. Le noyau juge la plage de la mémoire
-/// volée ; il refuse tout ce qu'il n'a pas lui-même reconnu comme tel.
-pub fn lend(root: u64, device: &Device, what: What) -> Option<(u64, Rights, u64)> {
-    let stolen = device.opened?.stolen;
-    let (first, bytes, cache) = match what {
-        What::StolenTable => (stolen.table / PAGE, STOLEN_TABLE_BYTES, CACHE_UNCACHED),
-        What::StolenMemory => (stolen.data / PAGE, stolen.bytes, CACHE_WRITE_COMBINING),
+/// Dérive ce que `what`, au rang `rank`, désigne d'une carte ouverte, si la
+/// porte l'admet : la poignée, les droits que le pilote en garde et la
+/// taille. Le noyau juge encore la plage : il refuse tout ce qu'il n'a pas
+/// lui-même reconnu.
+pub fn lend(
+    root: u64,
+    device: &Device,
+    functions: Option<&Functions>,
+    what: What,
+    rank: u8,
+) -> Option<(u64, Rights, u64)> {
+    let (part, cache) = match (what, rank) {
+        (What::StolenTable, 0) => (Part::TableToRead, CACHE_UNCACHED),
+        (What::StolenTable, 1) => (Part::Table, CACHE_UNCACHED),
+        (What::StolenMemory, 0) => (Part::Memory, CACHE_WRITE_COMBINING),
         _ => return None,
     };
-    let kept = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
+    let Some(lent) = device.opened?.lend(part, || confined(device, functions)) else {
+        say(b"devmgr: display memory not lent for writing\n");
+        return None;
+    };
+    let read = Rights::READ.union(Rights::MAP);
+    let kept = if lent.writable {
+        read.union(Rights::WRITE)
+    } else {
+        read
+    };
     let wanted = rights(kept.union(Rights::TRANSFER));
-    let derived = memory_derive(root, first, bytes / PAGE, wanted, cache);
+    let derived = memory_derive(root, lent.base / PAGE, lent.bytes / PAGE, wanted, cache);
     if derived.is_err() {
         say(b"devmgr: display memory refused by the kernel\n");
     }
-    derived.ok().map(|handle| (handle, kept, bytes))
+    derived.ok().map(|handle| (handle, kept, lent.bytes))
 }

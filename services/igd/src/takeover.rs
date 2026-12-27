@@ -30,6 +30,7 @@ static TEST_BUILD: [u8; 37] = *b"QUARTZ-TEST-BUILD: igd essai-reprise\n";
 
 const TABLE_VA: u64 = 377 << 30;
 const STOLEN_VA: u64 = 378 << 30;
+const ARMED_VA: u64 = 379 << 30;
 
 /// Ce que l'image fixe reste à l'écran : le temps de la regarder.
 const HOLD_NS: u64 = 10_000_000_000;
@@ -38,20 +39,16 @@ const HOLD_NS: u64 = 10_000_000_000;
 /// service puisse écrire.
 static KEPT: Kept = [const { AtomicU64::new(0) }; size_of::<Kept>() / 8];
 
-/// Que les pages de mémoire volée où l'image se dessine ne servent à
-/// personne n'est pas démontré : une réservation d'un microcontrôleur de la
-/// carte n'est pas relevée (dette D8). Tant que c'est faux, l'essai juge tout
-/// et n'écrit rien.
-const PAGES_PROVEN_FREE: bool = false;
-
-/// Une mémoire tenue jusqu'à la fin du processus, projetée en lecture et en
-/// écriture.
-struct Held(Region);
+/// Une mémoire tenue, projetée.
+struct Held {
+    region: Region,
+    handle: u64,
+}
 
 impl Held {
-    fn map(handle: u64, va: u64, bytes: u64) -> Result<Self, &'static [u8]> {
-        match Region::map(handle, va, bytes / PAGE, ACCESS_READ | ACCESS_WRITE) {
-            Ok(region) => Ok(Self(region)),
+    fn map(handle: u64, va: u64, bytes: u64, access: u64) -> Result<Self, &'static [u8]> {
+        match Region::map(handle, va, bytes / PAGE, access) {
+            Ok(region) => Ok(Self { region, handle }),
             Err(_) => {
                 let _ = handle_close(handle);
                 Err(b"memory not mapped (quota?)")
@@ -88,25 +85,25 @@ impl Clock for Board<'_, '_> {
 
 impl Entries for Board<'_, '_> {
     fn entry(&mut self, index: u32) -> u64 {
-        self.table.0.read64(u64::from(index).saturating_mul(8))
+        self.table.region.read64(u64::from(index).saturating_mul(8))
     }
 }
 
 impl Memory for Board<'_, '_> {
     fn set_entry(&mut self, index: u32, value: u64) {
         let at = u64::from(index).saturating_mul(8);
-        self.table.0.write64(at, value);
+        self.table.region.write64(at, value);
     }
 
     fn load(&mut self, offset: u64) -> u64 {
         self.data
             .as_ref()
-            .map_or(u64::MAX, |data| data.0.read64(offset))
+            .map_or(u64::MAX, |data| data.region.read64(offset))
     }
 
     fn store(&mut self, offset: u64, value: u64) {
         if let Some(data) = &self.data {
-            data.0.write64(offset, value);
+            data.region.write64(offset, value);
         }
     }
 
@@ -124,12 +121,23 @@ impl Surface for Board<'_, '_> {
     }
 }
 
-const REFUSED: &[u8] = b"stolen memory not lent";
+const REFUSED: &[u8] = b"display memory not lent by the device manager";
+const LOCKED: &[u8] = b"writing refused by the device manager";
+const WRITTEN: u64 = ACCESS_READ | ACCESS_WRITE;
 
-/// Prend la table d'adresses.
+/// Prend la table d'adresses, en lecture : juger ne demande rien de plus.
 fn borrow_table(link: &mut ScreenLink<'_>, claim: &Claim) -> Result<Held, &'static [u8]> {
     let table = registry::take(link, claim, What::StolenTable).map_err(|_| REFUSED)?;
-    Held::map(table, TABLE_VA, STOLEN_TABLE_BYTES)
+    Held::map(table, TABLE_VA, STOLEN_TABLE_BYTES, ACCESS_READ)
+}
+
+/// Échange la table tenue en lecture contre la même, en écriture.
+fn arm_table(board: &mut Board<'_, '_>) -> Result<(), &'static [u8]> {
+    let table = registry::take_table_to_write(board.link, &board.claim).map_err(|_| LOCKED)?;
+    let armed = Held::map(table, ARMED_VA, STOLEN_TABLE_BYTES, WRITTEN)?;
+    let read = core::mem::replace(&mut board.table, armed);
+    read.region.release(read.handle);
+    Ok(())
 }
 
 /// Prend la mémoire volée, là où l'examen l'a vue. **La projeter prend
@@ -139,12 +147,12 @@ fn borrow_data(
     claim: &Claim,
     place: &Stolen,
 ) -> Result<Held, &'static [u8]> {
-    let data = registry::take_stolen(link, claim).map_err(|_| REFUSED)?;
+    let data = registry::take_stolen(link, claim).map_err(|_| LOCKED)?;
     if data.bytes != place.bytes {
         let _ = handle_close(data.handle);
         return Err(b"stolen memory not where expected");
     }
-    Held::map(data.handle, STOLEN_VA, data.bytes)
+    Held::map(data.handle, STOLEN_VA, data.bytes, WRITTEN)
 }
 
 fn line(what: &'static [u8], why: &'static [u8]) {
@@ -198,8 +206,10 @@ pub fn run(
     if judged.trouble != 0 {
         say(b"igd: takeover: the card already reported faults before us, these are ignored\n");
     }
-    if !PAGES_PROVEN_FREE {
-        abstain(b"stolen memory pages not proven free of other use");
+    // Le jugement est favorable : le reste se demande maintenant, et le
+    // gestionnaire le refuse tant que les pages ne sont pas prouvées libres.
+    if let Err(why) = arm_table(&mut board) {
+        abstain(why);
     }
     match borrow_data(board.link, &board.claim, &place) {
         Ok(data) => board.data = Some(data),
@@ -225,10 +235,6 @@ pub fn run(
             break;
         }
         let _ = pause(RETRY_NS);
-        // Un gestionnaire relancé a oublié la carte : réclamée de nouveau.
-        if let Ok(Some(claim)) = registry::claim(board.link, crate::CLASS_VGA, 0, 0) {
-            board.claim = claim;
-        }
         given = attempt.undo(&mut board);
     }
     match given {

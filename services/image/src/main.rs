@@ -357,9 +357,8 @@ mod tests {
         assert_eq!(shipped.matches("Region::map(").count(), 1);
         // Ce qui écrit est à part, et absent d'une construction livrée.
         assert!(shipped.contains("#[cfg(feature = \"essai-reprise\")]\nmod takeover;"));
-        // Et n'écrit rien tant que la dette D8 est ouverte ; jamais relancé.
-        let trial = include_str!("../../igd/src/takeover.rs");
-        assert!(trial.contains("const PAGES_PROVEN_FREE: bool = false;"));
+        // Jamais relancé. Que rien ne s'écrive tant que la dette D8 est
+        // ouverte s'essaie en l'exécutant (`quartz-igd`, `tests/porte.rs`).
         let manifest = include_str!("../../manifests/igd-reprise.silex");
         assert!(manifest.trim_end().ends_with("restart = never"));
         let gestionnaire = include_str!("../../devmgr/src/main.rs");

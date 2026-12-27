@@ -199,9 +199,10 @@ struct Device {
     /// d'affichage adoptée telle quelle, dont rien ne s'écrit et dont les
     /// registres ne se prêtent qu'en lecture.
     permit: Option<Permit>,
-    /// Une carte adoptée que cette construction d'essai ouvre en écriture.
+    /// Ce qu'une carte adoptée, ouverte par cette construction d'essai,
+    /// laisse demander.
     #[cfg(feature = "essai-reprise")]
-    opened: Option<opening::Opened>,
+    opened: Option<quartz_igd::Gate>,
 }
 
 impl Device {
@@ -808,6 +809,8 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let acpi = handle(Cap::Acpi, b"no acpi capability");
     let arena_pages = handle_info(roots.arena, 0).map_or(0, |info| info.bytes / PAGE);
 
+    #[cfg(feature = "essai-reprise")]
+    let mut opened_once = false;
     let mut registry = Registry::new(u32::try_from(arena_pages).unwrap_or(u32::MAX));
     // La table des droits par puce, par la seule entrée de l'image que le
     // manifeste donne (`boot-entry:chip_rights`), lue une fois. Absente,
@@ -982,9 +985,14 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                         if device.permit.is_none() {
                             registry.adopted(slot);
                             #[cfg(feature = "essai-reprise")]
-                            if let Some(kept) = kept.as_mut() {
+                            if let Some(kept) = kept.as_mut()
+                                // Une fois : à une seconde réclamation,
+                                // l'écran n'est peut-être plus celui du
+                                // micrologiciel.
+                                && !core::mem::replace(&mut opened_once, true)
+                            {
                                 kept.opened = opening::find(roots.device, kept, functions.as_ref())
-                                    .filter(|opened| registry.open(slot, opened.bytes()));
+                                    .filter(|gate| registry.open(slot, gate.stolen_bytes()));
                             }
                         }
                         // La fenêtre de l'hôte : gardée seulement si le
@@ -1022,7 +1030,9 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 let written = devices
                     .get(slot)
                     .and_then(Option::as_ref)
-                    .is_some_and(|device| opening::show(roots.device, device, pipe, surface));
+                    .is_some_and(|device| {
+                        opening::show(roots.device, device, functions.as_ref(), pipe, surface)
+                    });
                 // Jamais demandé : ce gestionnaire n'ouvre aucune carte.
                 #[cfg(not(feature = "essai-reprise"))]
                 let written = {
@@ -1122,7 +1132,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                     }
                     #[cfg(feature = "essai-reprise")]
                     (What::StolenTable | What::StolenMemory, Some(device)) => {
-                        opening::lend(roots.device, device, what)
+                        opening::lend(roots.device, device, functions.as_ref(), what, rank)
                     }
                     // La mémoire DMA n'est ouverte qu'à la fonction du
                     // pilote (son domaine de l'IOMMU) ; si le noyau

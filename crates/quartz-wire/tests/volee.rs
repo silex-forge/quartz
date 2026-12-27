@@ -15,7 +15,7 @@ use quartz_wire::registry::{
     Action, Claim, DISPLAY_PIPES, DISPLAY_PLANE, DISPLAY_RUNS, Error, Function, Granted, Interrupt,
     LABEL, Link, OP_CLAIM, OP_SHOW, OP_TAKE, Registry, STATUS_BAD_REQUEST, STATUS_DENIED,
     STATUS_NONE, STATUS_OK, STOLEN_MAX, STOLEN_TABLE_BYTES, What, granted, show, status, take,
-    take_display, take_stolen,
+    take_display, take_stolen, take_table_to_write,
 };
 use quartz_wire::{Call, Words};
 
@@ -159,8 +159,14 @@ fn une_carte_ouverte_prete_la_table_et_la_memoire_et_montre_une_image() {
     assert!(registry.open(0, 104 * MIB));
     for what in WRITTEN {
         assert_eq!(take_of(&mut registry, CHIP, what, 0), given(what, 0));
-        assert_eq!(take_of(&mut registry, CHIP, what, 1), BAD);
     }
+    // La table seule se prend aussi en écriture, au rang 1.
+    let table = What::StolenTable;
+    assert_eq!(take_of(&mut registry, CHIP, table, 1), given(table, 1));
+    assert_eq!(take_of(&mut registry, CHIP, table, 2), BAD);
+    assert_eq!(take_of(&mut registry, CHIP, What::StolenMemory, 1), BAD);
+    // Où une image se montre, c'est la porte du gestionnaire qui le juge
+    // (`quartz_igd::Gate`) ; ici, la forme de la demande.
     for (pipe, surface) in [(0_u8, 0_u32), (3, 0xFFFF_F000)] {
         let shown = Action::Show {
             slot: 0,
@@ -280,9 +286,14 @@ impl Link for Manager {
 #[test]
 fn le_client_ne_croit_que_la_taille_attendue() {
     type Take = fn(&mut Manager) -> Result<u64, Error<()>>;
-    let cases: [(Take, u64, [u64; 2]); 4] = [
+    let cases: [(Take, u64, [u64; 2]); 5] = [
         (|m| take_display(m, &CLAIM, 0), 3 * 4096, [5, 0]),
         (|m| take_display(m, &CLAIM, 3), 4 * 4096, [5, 3]),
+        (
+            |m| take_table_to_write(m, &CLAIM),
+            STOLEN_TABLE_BYTES,
+            [6, 1],
+        ),
         (
             |m| take(m, &CLAIM, What::StolenTable),
             STOLEN_TABLE_BYTES,

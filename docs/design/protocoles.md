@@ -377,7 +377,7 @@ qu'ils n'ont pas de contrôleur.
 | Appel | Mots | Réponse |
 |---|---|---|
 | réclamer (1) | `[1, classe sur 24 bits, rang, pages DMA]` | `[0, adresse \| interruption << 16, octets des registres, pages DMA]` ; `[2, 0, 0, 0]` : aucune fonction de cette classe à ce rang |
-| prendre (2) | `[2, adresse, quoi, rang]` ; rang 0 sauf pour `quoi` 5 | `[0, octets, 0, 0]` et **une** poignée |
+| prendre (2) | `[2, adresse, quoi, rang]` ; rang 0 sauf pour `quoi` 5 et 6 | `[0, octets, 0, 0]` et **une** poignée |
 | lister (4) | `[4, quoi, rang, 0]` | `[0, mot, mot, 0]` ; `[2, 0, 0, 0]` au-delà de la dernière ligne |
 | épingler (5) | `[5, adresse, rang, 0]` et **une** poignée | `[0, octets, 0, 0]` |
 | montrer (7) | `[7, adresse, tuyau, adresse graphique]` ; carte allumée ouverte en écriture seulement | `[0, 0, 0, 0]` |
@@ -450,11 +450,16 @@ droits lire et projeter seulement. Un gestionnaire **d'essai** peut l'ouvrir en
 
 | `quoi` | Rang | Ce qui est confié (lire, écrire, projeter) |
 |---|---|---|
-| 6 | 0 | la table d'adresses, 8 Mio ; elle peut viser toute la mémoire physique, l'IOMMU est la seule barrière |
+| 6 | 0 | la table d'adresses, 8 Mio, **en lecture** |
+| 6 | 1 | la même, en écriture ; elle peut viser toute la mémoire physique, l'IOMMU est la seule barrière |
 | 7 | 0 | la mémoire volée, sans la part réservée ; 512 Mio au plus, écriture combinée |
 
-« Montrer » fait écrire par le gestionnaire l'adresse du plan principal, sur le seul
-tuyau qu'il a vu allumé. La page de ce registre ne se prête pas : elle porte aussi le
+Les prêts en écriture et « montrer » passent par la porte du gestionnaire
+(`quartz_igd::Gate`) : refusés (état 5) tant que `PAGES_PROVEN_FREE` est faux, ou si le
+noyau ne dit plus le DMA de la carte traduit. « Montrer » fait écrire par le
+gestionnaire l'adresse du plan principal, sur le seul tuyau qu'il a vu allumé, et pour
+deux images seulement : celle du micrologiciel, toujours permise porte ouverte, et celle
+qu'il calcule (`Plan`). Une carte ne s'ouvre qu'une fois par vie du gestionnaire. La page de ce registre ne se prête pas : elle porte aussi le
 transcodeur et des moteurs qui exécutent une liste d'écritures lue en mémoire. Un
 refus ou une réponse perdue ne prouve pas que rien n'a été écrit.
 

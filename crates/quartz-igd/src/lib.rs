@@ -21,6 +21,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod gate;
 mod plan;
 pub mod regs;
 mod screen;
@@ -28,7 +29,8 @@ mod stolen;
 mod survey;
 pub mod takeover;
 
-pub use plan::{GUARD_PAGES, Plan, SAVED_PAGES};
+pub use gate::{Gate, Lent, PAGES_PROVEN_FREE, Part};
+pub use plan::{ENTRIES_MAX, GUARD_PAGES, Plan};
 pub use screen::{Firmware, Pipe, examine};
 pub use stolen::{Stolen, stolen};
 pub use survey::{Clock, Outcome, Reading, Refreshed, Tape, WATCH_NS, dump, survey};

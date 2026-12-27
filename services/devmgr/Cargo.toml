@@ -29,10 +29,11 @@ essai-tables = []
 # Adopte la carte VGA de QEMU comme si elle était la carte Intel (scénario
 # `igd-adoption`).
 essai-adoption = []
-# Ouvre en écriture une carte Intel intégrée adoptée : la page d'un plan, la
-# table d'adresses et la mémoire volée se confient au pilote qui nomme la
-# puce (`quartz-igdd/essai-reprise`). Jamais livré tant qu'aucune vraie carte
-# n'a été reprise.
+# Ouvre une carte Intel intégrée adoptée au pilote qui nomme la puce
+# (`quartz-igdd/essai-reprise`) : la table d'adresses en lecture ; puis, une
+# fois `quartz_igd::PAGES_PROVEN_FREE` vrai seulement, cette table et la
+# mémoire volée en écriture, et l'adresse de l'image, que le gestionnaire
+# écrit lui-même. Jamais livré.
 essai-reprise = ["dep:quartz-igd"]
 
 [dependencies]

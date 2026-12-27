@@ -14,7 +14,7 @@ mod commun;
 use commun::{Card, HEIGHT, HOME, WIDTH};
 use quartz_essai::campaign;
 use quartz_igd::{
-    Abstain, Firmware, GUARD_PAGES, PAGE, Plan, SAVED_PAGES, Stolen, examine, stolen,
+    Abstain, ENTRIES_MAX, Firmware, GUARD_PAGES, PAGE, Plan, Stolen, examine, stolen,
 };
 
 fn read() -> (Firmware, Stolen) {
@@ -25,7 +25,7 @@ fn read() -> (Firmware, Stolen) {
 fn check(plan: &Plan, firmware: &Firmware, stolen: &Stolen) {
     let pages = (u64::from(firmware.stride) * u64::from(firmware.height)).div_ceil(PAGE);
     assert_eq!(u64::from(plan.pages), pages);
-    assert!((3 * pages + SAVED_PAGES + 1) * PAGE <= stolen.bytes);
+    assert!((3 * pages) * PAGE <= stolen.bytes);
     // Hors de l'image du micrologiciel et de sa garde, dans la table, et
     // sous le haut que le microcontrôleur de la carte se réserve.
     let theirs = u64::from(firmware.surface) / PAGE;
@@ -35,7 +35,7 @@ fn check(plan: &Plan, firmware: &Firmware, stolen: &Stolen) {
     );
     assert!(end + GUARD_PAGES <= theirs || theirs + pages + GUARD_PAGES <= start);
     assert!(end <= 0xFEE0_0000 / PAGE);
-    assert!(u64::from(plan.count) * 8 <= SAVED_PAGES * PAGE);
+    assert!(u64::from(plan.count) <= ENTRIES_MAX);
     let [one, two] = plan.images.map(u64::from);
     for image in [one, two] {
         assert_eq!(image % (256 << 10), 0);
@@ -64,7 +64,7 @@ fn les_entrees_visees_sont_loin_de_celles_de_l_ecran() {
 fn sans_place_pas_de_plan() {
     let (mut firmware, mut stolen) = read();
     let pages = u64::from(Plan::new(&firmware, &stolen).unwrap().pages);
-    stolen.bytes = (3 * pages + SAVED_PAGES + 1) * PAGE;
+    stolen.bytes = (3 * pages) * PAGE;
     assert!(Plan::new(&firmware, &stolen).is_ok());
     stolen.bytes -= PAGE;
     assert_eq!(Plan::new(&firmware, &stolen), Err(Abstain::Room));

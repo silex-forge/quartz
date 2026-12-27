@@ -10,7 +10,13 @@ repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# `Gate::supposing_free`, pour la carte simulée des essais. Aucun service ne
+# la demande.
+simulation = []
+
 [dev-dependencies]
+quartz-igd = { path = ".", features = ["simulation"] }
 quartz-essai.workspace = true
 quartz-wire.workspace = true
 

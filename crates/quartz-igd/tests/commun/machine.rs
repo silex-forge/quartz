@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use super::Card;
+use quartz_igd::Gate;
 use quartz_igd::takeover::{Entries, Memory, Surface};
 use quartz_igd::{Clock, Pipe, Registers, Stolen, regs, stolen};
 use quartz_wire::registry::DISPLAY_RUNS;
@@ -86,8 +87,10 @@ pub struct Faults {
     pub later: Vec<(u32, u32, u32)>,
     /// Ce qu'un autre change au premier rafraîchissement du retour.
     pub returning: Option<fn(&mut Machine)>,
-    /// Une entrée où notre valeur s'écrit de travers.
-    pub skewed: Option<u32>,
+    /// Une entrée qu'un autre change aussitôt notre valeur écrite.
+    pub rival: Option<u32>,
+    /// Le noyau ne dit plus le DMA de la carte confiné.
+    pub unconfined: bool,
     /// Registre qui change juste avant cette lecture.
     pub at_read: Option<(usize, u32, u32)>,
     /// Les demandes d'image, dans l'ordre : passent-elles, et le
@@ -99,12 +102,17 @@ pub struct Faults {
     pub stale: bool,
 }
 
+/// Ce qu'un autre écrit dans une entrée.
+pub const RIVAL: u64 = 0xBAD_0001;
+
 /// La mort du pilote : plus rien de lui ne s'exécute ensuite.
 struct Dead;
 
 #[derive(Clone)]
 pub struct Machine {
     pub card: Card,
+    /// La porte du vrai gestionnaire, pages supposées libres.
+    gate: Gate,
     pub stolen: Stolen,
     pub table: Vec<u64>,
     /// L'image du micrologiciel dans la table.
@@ -131,6 +139,8 @@ pub struct Machine {
     /// Rafraîchissements où l'image du micrologiciel est montrée depuis que
     /// le pilote l'a redemandée ; `None` : jamais redemandée.
     back: Option<u32>,
+    /// Notre image a été demandée.
+    asked: bool,
     /// Ce dont dépendait le dernier balayage jugé.
     scanned: Option<(u32, u32, Vec<u64>, [u64; PAGES as usize])>,
     poked: bool,
@@ -173,9 +183,11 @@ impl Machine {
         card.set(regs::PLANE_STRIDE, STRIDE / 64);
         let stolen = stolen(&mut card).unwrap();
         assert_eq!(stolen.bytes, BYTES);
+        let gate = Gate::supposing_free(&mut card).unwrap();
         let table: Vec<u64> = (0..2048).map(|at| 0xABC0_0000_0000 + at).collect();
         let mut machine = Self {
             card,
+            gate,
             stolen,
             before: table.clone(),
             table,
@@ -190,6 +202,7 @@ impl Machine {
             unsettled: [false; 2],
             unread: BTreeSet::new(),
             back: None,
+            asked: false,
             scanned: None,
             poked: false,
             known: BTreeSet::new(),
@@ -438,20 +451,12 @@ impl Entries for Machine {
 
 impl Surface for Machine {
     fn show(&mut self, pipe: Pipe, address: u32) -> bool {
-        assert_eq!(pipe, Pipe::A, "interdit : un autre tuyau");
         self.access();
-        assert_eq!(
-            self.unsettled, [false; 2],
-            "interdit : bascule sans barrière"
-        );
-        if address == IMAGES[0] {
-            assert_eq!(self.posed(), COUNT, "interdit : table incomplète");
-            assert_eq!((self.armed(), self.live()), (HOME, HOME), "interdit");
-            assert_eq!(self.before_show, None, "interdit : montrée deux fois");
-        } else {
-            assert_eq!(address, HOME, "interdit : une adresse inconnue");
-            assert!(self.before_show.is_some(), "interdit : retour de trop");
-            self.back = Some(0);
+        self.judge_conduct(address);
+        // Le gestionnaire : ses refus, et rien de plus.
+        let confined = !self.faults.unconfined;
+        if !self.gate.shows(pipe as u8, address, || confined) {
+            return false;
         }
         self.writes += 1;
         self.before_show.get_or_insert(self.reads.len());
@@ -464,6 +469,24 @@ impl Surface for Machine {
             self.card.set(regs::PLANE_SURF, address);
         }
         told
+    }
+}
+
+impl Machine {
+    /// Ce que ce pilote ne doit jamais demander, que le gestionnaire le
+    /// refuse ou non : lui ne voit ni les barrières ni la table.
+    fn judge_conduct(&mut self, address: u32) {
+        assert_eq!(self.unsettled, [false; 2], "bascule sans barrière");
+        if address == IMAGES[0] {
+            assert_eq!(self.posed(), COUNT, "table incomplète");
+            assert_eq!((self.armed(), self.live()), (HOME, HOME));
+            assert!(!self.asked, "demandée deux fois");
+            self.asked = true;
+        } else {
+            assert_eq!(address, HOME, "une adresse inconnue");
+            assert!(self.asked, "retour de trop");
+            self.back = Some(0);
+        }
     }
 }
 
@@ -486,9 +509,10 @@ impl Memory for Machine {
             assert!(rank < self.tried, "interdit : ordre de la pose");
             let original = self.before[index as usize];
             assert_eq!(value, original, "interdit : valeur de l'entrée {rank}");
-            assert!(
-                there == ours(rank) || rank + 1 == self.tried,
-                "interdit : écrase une entrée qui n'est pas de nous"
+            assert_eq!(
+                there,
+                ours(rank),
+                "interdit : écrase ce qui n'est pas de nous"
             );
             assert!(
                 self.before_show.is_none() || self.back.is_some_and(|frames| frames >= 2),
@@ -500,8 +524,10 @@ impl Memory for Machine {
         if self.faults.stuck == Some(rank) || !posing && self.faults.stuck_back == Some(rank) {
             return;
         }
-        let skewed = posing && self.faults.skewed == Some(rank);
-        self.table[index as usize] = if skewed { value ^ 1 << 13 } else { value };
+        self.table[index as usize] = value;
+        if posing && self.faults.rival == Some(rank) {
+            self.table[index as usize] = RIVAL;
+        }
         if let Some((by, shaken)) = self.faults.shaken
             && by == rank
             && posing

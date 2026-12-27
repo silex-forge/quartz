@@ -55,7 +55,8 @@ Quartz connaîtra le branchement à chaud.
 ## D7 — Le confinement s'arrête à ce que l'IOMMU voit
 
 Le gestionnaire (essai seulement) n'ouvre la carte que si le noyau dit ses requêtes DMA
-traduites (`dma_confined`, relu à chaque réclamation). Deux limites : la traduction peut
+traduites (`dma_confined`, relu avant chaque prêt en écriture et chaque image
+nouvelle). Deux limites : la traduction peut
 s'arrêter après la réponse, et rien ne vérifie qu'une vraie carte passe par l'IOMMU pour
 atteindre sa mémoire volée ; Basalte soupçonne le contraire.
 
@@ -67,9 +68,10 @@ ne prouve que personne d'autre ne s'en sert. Cas connu : `MTL_GSCPSMI_BASEADDR`
 qui n'est sûr à lire que moteur média réveillé ; le pilote ne le lit pas. Ce que ces
 pages contenaient n'est ni gardé ni rendu.
 
-**Bloquant** : `PAGES_PROVEN_FREE`, dans `services/igd/src/takeover.rs`, est faux, et
-l'essai s'arrête avant sa première écriture. À relever sous Linux, puis à comparer à la
-place de l'image, avant de le changer.
+**Bloquant** : `PAGES_PROVEN_FREE`, dans `crates/quartz-igd/src/gate.rs`, est faux, et
+le gestionnaire refuse toute écriture. **Ne le passer à vrai que dans un commit à part,
+relu pour lui seul**, après le relevé de `MTL_GSCPSMI_BASEADDR` sous Linux et sa
+comparaison avec la place des images.
 
 ## D9 — Une faute brève de la carte peut passer
 
@@ -88,13 +90,33 @@ carte de QEMU n'a de mémoire volée.
 
 Un pilote relancé ne rend rien. Une fiche en mémoire volée le permettrait, mais elle
 peut survivre à un redémarrage : si le premier pilote meurt avant de l'effacer, le
-suivant suivrait celle d'un démarrage précédent. Il faudrait que le noyau donne à ses
-services une identité de démarrage. À décider avant la bascule des images du bureau,
-où un pilote mort figerait l'écran.
+suivant suivrait celle d'un démarrage précédent. Un gestionnaire relancé pendant que
+notre image est montrée n'aide pas non plus : il a oublié celle du micrologiciel, et
+refuse d'y revenir.
+
+**Bloquant avant tout branchement au bureau** : un pilote mort y figerait l'écran, et
+l'image restée peut tromper (D12). Piste, plus simple qu'une identité de démarrage : **le
+gestionnaire, qui survit au pilote et connaît l'adresse de l'image du micrologiciel, la
+remet quand il apprend la mort du pilote**. Cela suffit pour une panne, pas pour un
+pilote compromis, qui a pu changer la table ou les pixels.
 
 ## D12 — Qui tient la table d'adresses tient l'écran
 
-Un pilote compromis à qui la table et la mémoire volée sont confiées (essai seulement)
-peut faire montrer à la carte toute la mémoire qu'elle a le droit de lire, et changer
-l'image du micrologiciel. Il ne peut écrire aucun registre, sauf l'adresse de l'image
-du tuyau allumé, par le gestionnaire.
+Un pilote compromis à qui la table et la mémoire volée seraient confiées (essai
+seulement, porte ouverte) peut faire montrer à la carte toute la mémoire qu'elle a le
+droit de lire, et redessiner jusqu'à l'image du micrologiciel. Il ne peut écrire aucun
+registre, et le gestionnaire ne montre que deux adresses ; mais elles désignent ce que
+dit la table. **Une image ainsi montrée peut imiter une invite ou l'écran de
+verrouillage**, même après la mort du pilote. Il ne reçoit pas les touches : le danger
+est un complice qui les a, ou une saisie à l'aveugle.
+
+L'essai isolé (ni bureau, ni clavier, ni phrase secrète) l'accepte. **Bloquant avant tout
+branchement au bureau** : la table devra être tenue par le gestionnaire ou par un
+service de confiance, jamais par le pilote.
+
+## D13 — Entre lire une entrée et l'écrire
+
+Chaque entrée de table est comparée avant d'être écrite, mais la table n'offre pas
+d'échange indivisible : un autre qui écrirait entre les deux serait écrasé sans que cela
+se voie. Aucun autre service n'a cette table ; restent la carte et ses
+microcontrôleurs.
