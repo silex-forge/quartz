@@ -6,13 +6,27 @@
 //! première, puis la fiche effacée. La première entrée est donc la nôtre
 //! tant qu'il reste une chose à défaire, et c'est elle que
 //! [`Record::recovery`] regarde.
+//!
+//! **Pas d'invalidation.** Aucun registre ne demande à la carte d'oublier
+//! d'anciennes entrées. Pour ces puces, i915 (`gen8_ggtt_invalidate`) n'écrit
+//! pas non plus `GFX_FLSH_CNTL` quand la table est projetée sans cache,
+//! comme ici : la seule invalidation qu'il fasse s'adresse au
+//! microcontrôleur, que nous ne chargeons pas. Écrire de plus dans une carte
+//! allumée, là où son propre pilote ne le fait pas, serait un risque et non
+//! une prudence. Nos entrées sont loin de ce que l'affichage lit
+//! ([`crate::GUARD_PAGES`]), et ne sont posées qu'une fois par démarrage du
+//! pilote.
 
-use crate::{Plan, Record, SAVED_PAGES, Stolen, plan::top};
+use crate::{Plan, Record, Stolen, plan::top, record::table_sum};
 
-/// La table d'adresses et la mémoire volée, par mots de 64 bits.
-pub trait Memory {
+/// Lire la table d'adresses.
+pub trait Entries {
     /// L'entrée `index` de la table.
     fn entry(&mut self, index: u32) -> u64;
+}
+
+/// La table d'adresses et la mémoire volée, par mots de 64 bits.
+pub trait Memory: Entries {
     /// Écrit l'entrée `index` de la table.
     fn set_entry(&mut self, index: u32, value: u64);
     /// Le mot à `offset` de la mémoire volée.
@@ -22,9 +36,6 @@ pub trait Memory {
     /// Ce qui est écrit avant est visible avant ce qui l'est après.
     fn settle(&mut self);
 }
-
-/// Entrées que la table gardée peut tenir.
-const SAVED: u64 = SAVED_PAGES.wrapping_mul(crate::PAGE / 8);
 
 /// La fiche laissée par un pilote d'avant, si elle est entière.
 pub fn left(memory: &mut impl Memory, stolen: &Stolen) -> Option<Record> {
@@ -58,10 +69,15 @@ pub fn install(memory: &mut impl Memory, stolen: &Stolen, plan: &Plan, home: u32
     // Une fiche d'avant ne vaut plus rien dès que la table gardée change.
     write(memory, plan.record, [0; Record::WORDS]);
     let entries = || (0..plan.count).zip(plan.first..);
-    for ((_, index), at) in entries().zip((plan.saved..).step_by(8)) {
-        let kept = memory.entry(index);
-        memory.store(at, kept);
-    }
+    let kept = table_sum(
+        entries()
+            .zip((plan.saved..).step_by(8))
+            .map(|((_, index), at)| {
+                let kept = memory.entry(index);
+                memory.store(at, kept);
+                kept
+            }),
+    );
     memory.settle();
     let record = Record {
         home,
@@ -69,12 +85,14 @@ pub fn install(memory: &mut impl Memory, stolen: &Stolen, plan: &Plan, home: u32
         first: plan.first,
         count: plan.count,
         entry,
+        kept,
     };
     write(memory, plan.record, record.encode());
     let mut sound = true;
     for (rank, index) in entries() {
         let Some(value) = plan.entry(stolen, rank) else {
-            return false;
+            sound = false;
+            break;
         };
         memory.set_entry(index, value);
         sound &= memory.entry(index) == value;
@@ -85,21 +103,29 @@ pub fn install(memory: &mut impl Memory, stolen: &Stolen, plan: &Plan, home: u32
 
 /// Rend les entrées que dit `record` telles qu'elles étaient, puis efface
 /// la fiche. L'écran ne doit plus lire nos images. Faux : la table n'est
-/// pas celle d'avant, et la fiche reste.
+/// pas celle d'avant, et la fiche reste ; si la fiche est impossible ou la
+/// table gardée abîmée, rien n'est écrit.
 pub fn give_back(memory: &mut impl Memory, stolen: &Stolen, record: &Record) -> bool {
     let Some((saved, at)) = top(stolen) else {
         return false;
     };
-    if u64::from(record.count) > SAVED {
+    if !record.is_possible() {
         return false;
     }
-    let mut sound = true;
-    for rank in (0..record.count).rev() {
-        let kept = memory.load(saved.saturating_add(u64::from(rank).saturating_mul(8)));
+    let at_rank = |rank: u32| saved.saturating_add(u64::from(rank).saturating_mul(8));
+    let ranks = 0..record.count;
+    if table_sum(ranks.clone().map(|rank| memory.load(at_rank(rank)))) != record.kept {
+        return false;
+    }
+    let sound = ranks.rev().all(|rank| {
+        let kept = memory.load(at_rank(rank));
+        // Sans débordement : `is_possible`.
         let index = record.first.saturating_add(rank);
         memory.set_entry(index, kept);
-        sound &= memory.entry(index) == kept;
-    }
+        // Une entrée qui résiste arrête tout : la première reste la nôtre,
+        // et le pilote suivant sait qu'il reste à défaire.
+        memory.entry(index) == kept
+    });
     memory.settle();
     if sound {
         write(memory, at, [0; Record::WORDS]);

@@ -83,8 +83,9 @@ pub const FORMAT_XRGB_8888: u32 = 4 << 24;
 pub const ORDER_RGBX: u32 = 1 << 20;
 /// Tout ce qui ferait d'une image autre chose que des lignes droites à la
 /// suite : clé de couleur (bits 22 et 21), compression (15 et 4), tuiles
-/// (12 à 10), bascule immédiate (9), miroir (8), rotation (1 et 0).
-pub const LAYOUT_MASK: u32 = 3 << 21 | 1 << 15 | 7 << 10 | 1 << 9 | 1 << 8 | 1 << 4 | 3;
+/// (12 à 10), bascule immédiate (9), miroir (8), rotation (1 et 0). Le bit
+/// 3, qu'i915 ne nomme pas pour ce plan, est refusé aussi.
+pub const LAYOUT_MASK: u32 = 3 << 21 | 1 << 15 | 7 << 10 | 1 << 9 | 1 << 8 | 1 << 4 | 1 << 3 | 3;
 /// Pas : champ, bits 11 à 0.
 pub const STRIDE_MASK: u32 = 0xFFF;
 /// Octets d'une unité de pas d'une image linéaire.
@@ -102,8 +103,11 @@ pub const GGC: u32 = 0x10_8040;
 pub const GSMBASE: u32 = 0x10_8100;
 /// Base de la mémoire volée, 64 bits.
 pub const DSMBASE: u32 = 0x10_80C0;
-/// Haut de la mémoire volée réservé à la carte ; taille aux bits 8 et 7.
+/// Partie de la mémoire volée réservée à la carte, 64 bits : posée (bit 0),
+/// taille (bits 8 et 7), base ([`STOLEN_RESERVED_BASE`]).
 pub const STOLEN_RESERVED: u32 = 0x10_82C0;
+/// Base de la partie réservée : bits 63 à 20.
+pub const STOLEN_RESERVED_BASE: u64 = 0xFFF_FFFF_FFFF << 20;
 /// Vaut 1 quand le micrologiciel a ouvert la mémoire volée au processeur.
 pub const STOLEN_ACCESS: u32 = 0x13_8914;
 

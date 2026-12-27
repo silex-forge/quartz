@@ -157,7 +157,6 @@ impl Disk for Nvme {
     fn read(&mut self, span: Span, window: &Region) -> bool {
         #[cfg(feature = "essai-mort")]
         death::check(self, span);
-        let memory = self.hardware.memory;
         for piece in self.pieces(span) {
             let read = self
                 .controller
@@ -165,7 +164,13 @@ impl Disk for Nvme {
             if read.is_err() {
                 return false;
             }
-            copy(&memory, DATA_AT, window, piece.at, piece.bytes);
+            copy(
+                &self.hardware.memory,
+                DATA_AT,
+                window,
+                piece.at,
+                piece.bytes,
+            );
         }
         true
     }
@@ -174,9 +179,14 @@ impl Disk for Nvme {
     fn write(&mut self, span: Span, window: &Region) -> bool {
         #[cfg(feature = "essai-lent")]
         slow::pause();
-        let memory = self.hardware.memory;
         for piece in self.pieces(span) {
-            copy(window, piece.at, &memory, DATA_AT, piece.bytes);
+            copy(
+                window,
+                piece.at,
+                &self.hardware.memory,
+                DATA_AT,
+                piece.bytes,
+            );
             let written = self
                 .controller
                 .write(&mut self.hardware, piece.lba, piece.blocks);

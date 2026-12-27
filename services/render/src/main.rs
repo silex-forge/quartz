@@ -1030,7 +1030,7 @@ fn sessions(buffer: &mut Buffer, lifeline: u64, opened: (u64, u64)) {
             taken_back(va.saturating_add(pages.saturating_sub(1).saturating_mul(PAGE)));
             region.unmap();
         }
-        for (rank, ((_, region), pages)) in (0..).zip(given.iter().zip(sizes)) {
+        for (rank, ((_, region), pages)) in (0..).zip(kept.iter().flatten().zip(sizes)) {
             for page in 0..pages {
                 if region.read32(page.saturating_mul(PAGE)) != mark(rank, page) {
                     fail(b"blob contents after a kept mapping was touched");

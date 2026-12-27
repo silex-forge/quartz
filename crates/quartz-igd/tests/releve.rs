@@ -72,6 +72,7 @@ fn au_moindre_doute_le_pilote_s_abstient() {
         (regs::PLANE_CTL, linear | 1 << 15, Abstain::Layout),
         (regs::PLANE_CTL, linear | 1 << 4, Abstain::Layout),
         (regs::PLANE_CTL, linear | 2, Abstain::Layout),
+        (regs::PLANE_CTL, linear | 1 << 3, Abstain::Layout),
         (regs::PLANE_CTL, linear | 1 << 8, Abstain::Layout),
         (regs::PLANE_CTL, linear | 1 << 9, Abstain::Layout),
         (regs::PLANE_CTL, linear | 1 << 21, Abstain::Layout),
@@ -185,6 +186,25 @@ fn la_memoire_volee_se_lit_dans_les_registres_de_la_carte() {
         (regs::GSMBASE, 0, Abstain::StolenUnknown),
         (regs::DSMBASE, 0x6090_0000, Abstain::StolenUnknown),
         (regs::GSMBASE + 4, u32::MAX, Abstain::StolenUnknown),
+        // La partie réservée : pas posée, ailleurs qu'en haut, plus bas que
+        // sa taille ne le dit, ou hors de la mémoire volée.
+        (
+            regs::STOLEN_RESERVED,
+            0x6800_0000 | 3 << 7,
+            Abstain::StolenUnknown,
+        ),
+        (
+            regs::STOLEN_RESERVED,
+            0x6400_0000 | 3 << 7 | 1,
+            Abstain::StolenUnknown,
+        ),
+        (
+            regs::STOLEN_RESERVED,
+            0x6800_0000 | 2 << 7 | 1,
+            Abstain::StolenUnknown,
+        ),
+        (regs::STOLEN_RESERVED, 3 << 7 | 1, Abstain::StolenUnknown),
+        (regs::STOLEN_RESERVED + 4, 1, Abstain::StolenUnknown),
     ];
     for &(register, value, why) in refused {
         let mut card = Card::new();
@@ -194,6 +214,7 @@ fn la_memoire_volee_se_lit_dans_les_registres_de_la_carte() {
     // Les petites tailles se comptent par 4 Mio.
     let mut card = Card::new();
     card.set(regs::GGC, 0xFE << 8 | 0xC0);
+    card.set(regs::STOLEN_RESERVED, 0x63C0_0000 | 3 << 7 | 1);
     assert_eq!(stolen(&mut card).unwrap().bytes, (60 - 24) << 20);
 }
 
@@ -203,10 +224,30 @@ fn la_memoire_volee_se_lit_dans_les_registres_de_la_carte() {
 fn fuzz_des_registres_hostiles_ne_paniquent_pas() {
     campaign("igd-registres", |source| {
         let mut card = Card::new();
-        let known: Vec<u32> = card.registers.keys().copied().collect();
+        // Ceux que la carte porte, ceux qu'elle rend nuls au repos, et ceux
+        // des autres tuyaux.
+        let mut known: Vec<u32> = card.registers.keys().copied().collect();
+        known.extend([
+            regs::DC_STATE_EN,
+            regs::PSR_CTL,
+            regs::PSR2_CTL,
+            regs::TRANS_DP2_CTL,
+            regs::VRR_CTL,
+            regs::FBC_CTL_A,
+            regs::FBC_CTL_B,
+            regs::DSS_CTL1,
+            regs::CURSOR_CTL,
+            regs::PLANE_CTL + regs::PLANE_STEP,
+        ]);
         for _ in 0..3 {
             let rank = source.below(known.len() as u64) as usize;
-            card.set(known[rank], source.next_u32());
+            let register = known[rank];
+            let pipe = if (0x6_0000..0x7_1000).contains(&register) {
+                source.below(4) as u32 * 0x1000
+            } else {
+                0
+            };
+            card.set(register + pipe, source.next_u32());
         }
         if let Ok(firmware) = examine(&mut card) {
             assert!(firmware.width >= 1 && firmware.stride >= firmware.width * 4);

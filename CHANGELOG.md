@@ -18,21 +18,44 @@ tient `registry:0x02030000`.
 - **Au moindre doute, il s'abstient**, dit pourquoi, et l'écran reste celui du
   micrologiciel : autre version, plusieurs écrans, format, tuiles, compression,
   auto-rafraîchissement, fréquence variable, second plan, curseur, mémoire volée
-  fermée ou ailleurs, image introuvable dans la table d'adresses.
+  fermée ou ailleurs, image introuvable dans la table d'adresses. **S'abstenir,
+  c'est n'avoir rien écrit** : ni dans les registres, ni dans la table, ni dans
+  l'espace de configuration. La partie qui juge ne reçoit que de quoi lire.
+- **Une carte d'affichage ne se met plus en service, elle s'adopte**
+  (`quartz_pci::adopt`). Mesurer ses BAR ou programmer une interruption éteindrait
+  l'écran : le gestionnaire lit l'adresse de ses registres telle que le
+  micrologiciel l'a posée, en prête les deux premiers mébioctets, et n'écrit rien.
+  Il ne lui ouvre ni mémoire DMA ni épingle, et refuse de couper sa maîtrise du
+  bus. Cela vaut pour toute carte de classe 03 hors virtio, confiée aux seuls
+  droits par puce ; une demande par classe est refusée.
 - **Toujours un retour.** L'image du micrologiciel n'est jamais touchée. Une
   bascule non confirmée en huit rafraîchissements ou 250 ms la ramène, sans
   nouvel essai. La table d'adresses est gardée avant d'être changée, avec une
-  fiche : un pilote relancé rend l'écran et la table, où que le précédent soit
-  mort (essayé pour chaque écriture, sur l'hôte), puis s'abstient.
+  fiche : un pilote relancé rend l'écran et la table, puis s'abstient. Essayé sur
+  une carte simulée, pour une mort à chaque écriture du parcours entier (pose,
+  images, bascules, retour), et du retour lui-même. S'il n'atteint pas la carte,
+  il recommence dix fois, dit que l'écran n'est peut-être pas rendu, et sort pour
+  être relancé. Aucune attente ne dépend d'une horloge qui répond.
+- **La mémoire que la carte se réserve** est lue en entier (posée, base, taille) :
+  si elle n'est pas tout le haut de la mémoire volée, le pilote s'abstient.
+- **Pas d'invalidation de la table d'adresses** : i915 n'en fait pas non plus pour
+  l'affichage de ces puces quand la table est projetée sans cache. Non vérifié sur
+  une vraie carte.
 - **Registre** : `What::StolenTable` et `What::StolenMemory` (`take_stolen`), sans
   droit `DMA`, pour une carte Intel de classe 03.00.00 tenue par un droit par
   puce seulement. Le gestionnaire en lit la place dans les registres de la carte ;
   le noyau reste juge de ce qui se dérive.
-- `rt::device::Region` : `read64`, `write64`, `copy`.
+- `rt::device::Region` : `read64`, `write64`, `copy`. **Rupture pour qui l'emploie** :
+  elle n'est plus `Copy` (une projection retirée ne peut plus servir ;
+  `Region::lasting` donne une vue partagée que rien ne retire), une région en
+  lecture seule ignore les écritures, une projection refusée à mi-chemin est
+  défaite.
 - Scénarios `igd-absente` et `igd-leurre` (manifeste `igd`) : le pilote s'abstient
-  et l'écran ne change pas d'un pixel.
+  et l'écran ne change pas d'un pixel ; QEMU compte zéro écriture dans l'espace de
+  configuration de la carte après le départ de Silex.
 - **Ce qui n'est pas prouvé** : aucune vraie carte n'a été pilotée. Le chemin de
-  reprise n'est joué que sur une carte simulée, sur l'hôte. Basalte 0.39.0 ne sait
+  reprise n'est joué que sur une carte simulée, sur l'hôte ; le prêt de la mémoire
+  volée par le gestionnaire n'a jamais été exécuté. Basalte 0.39.0 ne sait
   pas encore dériver la mémoire volée de ces cartes : le pilote s'y abstient.
 
 ## 0.42.0 — 2026-12-27 · « La place d'un grand écran »

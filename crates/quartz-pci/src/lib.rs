@@ -49,6 +49,8 @@ const CAPABILITIES_POINTER: u16 = 0x34;
 const STATUS_CAPABILITIES: u16 = 0x0010;
 /// Bits de décodage des ports et de la mémoire du registre de commande.
 const COMMAND_DECODE: u16 = 0x0003;
+/// Le décodage de la mémoire seule, dans le mot de commande et de statut.
+const COMMAND_MEMORY: u32 = 1 << 1;
 const CAPABILITY_MSI: u8 = 0x05;
 const CAPABILITY_MSIX: u8 = 0x11;
 /// Taille de l'espace de configuration lu ici.
@@ -770,6 +772,82 @@ impl<S: Segment> ConfigAccess for ReadOnly<'_, S> {
     }
 
     fn write(&mut self, _: u16, _: u32) {}
+}
+
+// --- Carte d'affichage allumée ---------------------------------------------
+
+/// Octets de registres confiés d'une carte adoptée, au début de son BAR 0.
+/// La taille du BAR n'est pas mesurée (la mesure éteint l'écran) : c'est le
+/// droit par puce qui répond de ce que ces octets sont bien des registres.
+pub const ADOPTED_BYTES: u64 = 2 << 20;
+
+/// Fabricant des cartes virtio, que leur pilote remet à zéro lui-même.
+const VENDOR_VIRTIO: u16 = 0x1AF4;
+/// Classe de base des cartes d'affichage.
+const CLASS_DISPLAY: u8 = 3;
+
+/// Comment prendre une fonction en main.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Charge {
+    /// La mettre en service : mesurer ses BAR, ouvrir le décodage et la
+    /// maîtrise du bus, programmer une interruption.
+    BringUp,
+    /// L'[`adopt`]er telle quelle, sans rien écrire.
+    Adopt,
+    /// Ne pas y toucher : une carte d'affichage peut être allumée, et qui
+    /// la demande ne nomme pas cette puce.
+    Refuse,
+}
+
+impl Header {
+    /// Vrai si la fonction peut être en train d'afficher l'image du
+    /// micrologiciel : une carte d'affichage, hors virtio. L'espace de
+    /// configuration d'une telle carte ne s'écrit jamais.
+    #[must_use]
+    pub const fn may_be_lit(&self) -> bool {
+        self.class.base == CLASS_DISPLAY && self.vendor != VENDOR_VIRTIO
+    }
+
+    /// Comment prendre cette fonction en main ; `named` : le droit de qui
+    /// la demande nomme la puce, et non sa seule classe.
+    #[must_use]
+    pub const fn charge(&self, named: bool) -> Charge {
+        match (self.may_be_lit(), named) {
+            (false, _) => Charge::BringUp,
+            (true, true) => Charge::Adopt,
+            (true, false) => Charge::Refuse,
+        }
+    }
+}
+
+/// L'en-tête de la fonction `address`, lu sans rien écrire.
+///
+/// # Errors
+///
+/// Celles de [`header`].
+pub fn look(segment: &mut impl Segment, address: Address) -> Result<Header, Error> {
+    header(&mut ReadOnly { segment, address })
+}
+
+/// L'adresse des registres d'une carte allumée, au BAR 0, sans rien
+/// écrire : un [`Segment`] ne sait que lire. `None` : le micrologiciel n'a
+/// pas ouvert le décodage de la mémoire, ou le BAR n'est pas un BAR de
+/// mémoire posé et aligné sur [`ADOPTED_BYTES`].
+pub fn adopt(segment: &mut impl Segment, address: Address) -> Option<u64> {
+    if segment.read(address, COMMAND) & COMMAND_MEMORY == 0 {
+        return None;
+    }
+    let low = segment.read(address, BAR0);
+    let high = match low & 0b111 {
+        0b000 => 0,
+        0b100 => segment.read(address, BAR0.wrapping_add(4)),
+        _ => return None,
+    };
+    let base = u64::from(high) << 32 | u64::from(low & !0xF);
+    let sound = base != 0
+        && base.is_multiple_of(ADOPTED_BYTES)
+        && base.checked_add(ADOPTED_BYTES).is_some();
+    sound.then_some(base)
 }
 
 /// Ensemble de bus : un bit par numéro.

@@ -16,7 +16,7 @@ mod commun;
 use commun::{Card, DATA, HOME, TABLE};
 use quartz_essai::campaign;
 use quartz_igd::{
-    Abstain, Firmware, GUARD_PAGES, PAGE, Plan, SAVED_PAGES, Stolen, examine, home, stolen,
+    Abstain, Firmware, GUARD_PAGES, PAGE, Plan, SAVED_PAGES, Stolen, examine, home, regs, stolen,
 };
 
 fn read(card: &mut Card) -> (Firmware, Stolen) {
@@ -137,9 +137,16 @@ fn fuzz_un_plan_accepte_est_toujours_sain() {
         firmware.surface = (source.next_u32() / 4096) * 4096;
         stolen.bytes = source.below(256) << 20;
         let offset = source.below(4096) * PAGE;
+        // Une entrée absolue ou locale, avec des drapeaux quelconques.
+        let flags = source.next_u64() & !regs::PTE_ADDRESS | regs::PTE_PRESENT;
+        let origin = if flags & regs::PTE_LOCAL != 0 {
+            8 << 20
+        } else {
+            DATA
+        };
         let found = quartz_igd::Home {
             offset,
-            like: (DATA + offset) | 1,
+            like: (origin + offset) | flags,
         };
         if let Ok(plan) = Plan::new(&firmware, &stolen, &found) {
             check(&plan, &firmware, &stolen, offset);

@@ -214,6 +214,8 @@ fn bring_up(link: &mut ScreenLink<'_>) -> Option<(Card, u16)> {
     };
     // Les plages viennent du gestionnaire, vérifiées contre les registres
     // annoncés ; la projection en garde au plus `REGISTER_PAGES`.
+    // Les deux projections restent pour la vie du pilote.
+    let (registers, memory) = (registers.lasting(), memory.lasting());
     let mut common = Mmio::new(registers, layout.common);
     let Some(mut device) = layout.device.map(|region| Mmio::new(registers, region)) else {
         refuse(b"no device configuration");

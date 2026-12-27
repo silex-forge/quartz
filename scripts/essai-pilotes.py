@@ -1136,6 +1136,25 @@ def check_network_death(esp: pathlib.Path, work: pathlib.Path) -> int:
         machine.close()
 
 
+def config_writes(trace: str, card: str, start: str) -> tuple[int, int]:
+    """Écritures dans l'espace de configuration de la fonction `card`
+    (`00:01.0`), avant et après que le port série a émis `start`. La trace
+    de QEMU porte les deux dans l'ordre où elles ont eu lieu."""
+    before = after = 0
+    said, started = "", False
+    for line in trace.splitlines():
+        if "serial_write " in line and not started:
+            port = re.search(r"\[(0x[0-9a-f]+)\] <- (0x[0-9a-f]+)", line)
+            if port and int(port[1], 16) == 0:
+                said = (said + chr(int(port[2], 16)))[-len(start):]
+                started = said == start
+        elif "pci_cfg_write " in line and f" {card} " in line:
+            before, after = before + (not started), after + started
+    if not started:
+        raise SystemExit(f"trace de QEMU : « {start} » n'y est pas")
+    return before, after
+
+
 def check_intel_display(esp: pathlib.Path, work: pathlib.Path, decoy: bool) -> int:
     """`igd-absente` et `igd-leurre` (manifeste `igd`) : aucune machine
     d'essai n'a la carte Intel ; le pilote d'affichage s'abstient, le dit,
@@ -1145,15 +1164,23 @@ def check_intel_display(esp: pathlib.Path, work: pathlib.Path, decoy: bool) -> i
     donnée à son droit par puce. `igd-leurre` (image construite avec
     QUARTZ_IGD_LEURRE=1) : elle l'est ; ses registres ne disent rien de
     connu, le pilote la laisse au micrologiciel sans demander de mémoire
-    volée."""
+    volée.
+
+    Dans les deux cas, rien n'est écrit dans l'espace de configuration de la
+    carte VGA, d'après QEMU lui-même : un écran allumé s'y éteindrait."""
     name = "igd-leurre" if decoy else "igd-absente"
-    machine = Machine(esp, work)
+    traced = work / "qemu.trace"
+    machine = Machine(esp, work, extra=("-trace", "pci_cfg_write", "-trace", "serial_write",
+                                        "-D", str(traced)))
     try:
-        machine.refused = ["igd: FAILED", "devmgr: FAILED", "panic", "screen taken over",
-                           "no stolen memory to lend", "stolen memory refused"]
+        machine.refused = ["FAILED", "panic", "screen taken over"]
         machine.expect(r"^devmgr: chip table read, 4 chip rights$")
         machine.expect(r"^fb: screen \d+x\d+ ready$")
         if decoy:
+            # Le gestionnaire a lu les registres de la carte adoptée.
+            machine.expect(r"^devmgr: 00:01\.0 no stolen memory to lend "
+                           r"\(stolen memory closed to the processor\)$")
+            machine.expect(r"^devmgr: 00:01\.0 given to class 03\.00\.00, no interrupt$")
             said = machine.expect(r"^igd: card at \S+ left to the firmware image "
                                   r"\((stolen memory closed to the processor)\)$").group(1)
         else:
@@ -1166,8 +1193,14 @@ def check_intel_display(esp: pathlib.Path, work: pathlib.Path, decoy: bool) -> i
         log = machine.log()
         if log.count("igd: ") != 1:
             raise SystemExit(f"{name} : le pilote a parlé plus d'une fois\n{log[-3000:]}")
+        early, late = config_writes(traced.read_text(errors="replace"), "00:01.0",
+                                    "devmgr: chip table read")
+        if not early or late:
+            raise SystemExit(f"{name} : {late} écritures dans la configuration de la carte "
+                             f"allumée (et {early} du micrologiciel)")
         print(f"{name} : le pilote s'abstient (« {said} »), l'écran {after[0]}x{after[1]} du "
-              "micrologiciel est inchangé")
+              "micrologiciel est inchangé, aucune écriture dans la configuration de la carte "
+              f"({early} par le micrologiciel, avant)")
         return 0
     finally:
         machine.close()

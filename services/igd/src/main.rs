@@ -18,28 +18,27 @@
 //! micrologiciel. Si le doute vient après une bascule, l'image du
 //! micrologiciel, restée intacte, est remontrée, puis la table d'adresses
 //! rendue telle qu'elle était. Le pilote ne réessaie pas : relancé après
-//! une mort, il défait ce que le précédent a laissé et s'abstient.
+//! une mort, il défait ce que le précédent a laissé et s'abstient. S'il n'y
+//! arrive pas, il recommence dix fois, le dit et sort, pour qu'`init` le
+//! relance.
 //!
 //! Il ne tient ni la racine des périphériques, ni part DMA, ni
 //! interruption : le gestionnaire lui confie les registres, la table
-//! d'adresses et la mémoire volée. Il ne projette que les deux premiers
-//! mébioctets des registres, et n'en écrit qu'un, l'adresse de l'image. Il
-//! ne demande jamais que sa maîtrise du bus soit coupée : l'écran
-//! s'éteindrait.
+//! d'adresses et la mémoire volée, sans rien écrire dans la carte
+//! (`quartz_pci::adopt`). De ses registres il n'en écrit qu'un, l'adresse de
+//! l'image. L'enchaînement entier est dans `quartz_igd`, où il s'essaie ; ce
+//! service n'y met que les appels au noyau.
 #![no_std]
 #![no_main]
-
-use core::sync::atomic::{Ordering, fence};
 
 use basalte_manifest::{Cap, StartWord};
 use basalte_sys::{
     ACCESS_READ, ACCESS_WRITE, Rights, clock_now, handle_close, handle_duplicate, memory_create,
     message_info, process_exit, receive, reply,
 };
-use quartz_fb::{Damage, Geometry, RawFormat, RawMode};
 use quartz_igd::{
-    Abstain, Firmware, Flip, Memory as _, Pair, Plan, Recovery, Registers, Seen, Step, Stolen,
-    Surface, examine, give_back, home, install, left, look, regs, stolen,
+    Abstain, Canvas, Clock, Entries, Judged, Memory, Next, RETRY_NS, Registers, Retired, Screen,
+    Stolen, Surface, after_failure, judge, recover, stolen,
 };
 use quartz_rt::device::{PAGE, Region};
 use quartz_rt::{
@@ -57,17 +56,14 @@ const REGISTERS_VA: u64 = 376 << 30;
 const TABLE_VA: u64 = 377 << 30;
 const STOLEN_VA: u64 = 378 << 30;
 const CLIENT_VA: u64 = 380 << 30;
-/// Ce qui est projeté des registres : tous ceux de `quartz_igd::regs`, et
-/// pas la seconde moitié du BAR, qui est la table d'adresses.
+/// Ce qui est projeté des registres : tous ceux de `quartz_igd::regs`. Le
+/// gestionnaire ne prête pas plus d'une carte allumée.
 const REGISTERS_BYTES: u64 = 2 << 20;
-
-/// Entre deux regards à la carte pendant une bascule.
-const LOOK_NS: u64 = 1_000_000;
-/// Un écran allumé rafraîchit au moins une fois dans ce temps.
-const ALIVE_NS: u64 = 100_000_000;
 
 /// Codes de sortie, comme les autres pilotes.
 const EXIT_KERNEL: u64 = 4;
+/// L'écran d'un pilote mort n'a pas pu être rendu : `init` relance.
+const EXIT_SCREEN: u64 = 5;
 
 fn fail(why: &'static [u8]) -> ! {
     say(b"igd: FAILED ");
@@ -76,393 +72,354 @@ fn fail(why: &'static [u8]) -> ! {
     process_exit(EXIT_KERNEL)
 }
 
-fn now() -> u64 {
-    clock_now(0).unwrap_or(0)
+/// Une mémoire tenue, et sa projection.
+struct Held {
+    handle: u64,
+    region: Region,
 }
 
-/// Les registres de la carte.
-#[derive(Clone, Copy)]
-struct Card(Region);
+impl Held {
+    /// Projette `bytes` octets de `handle` ; la poignée est rendue si le
+    /// noyau refuse.
+    fn map(handle: u64, va: u64, bytes: u64, access: u64) -> Option<Self> {
+        match Region::map(handle, va, bytes / PAGE, access) {
+            Ok(region) => Some(Self { handle, region }),
+            Err(_) => {
+                let _ = handle_close(handle);
+                None
+            }
+        }
+    }
 
-impl Registers for Card {
-    fn read(&mut self, offset: u32) -> u32 {
-        self.0.read32(u64::from(offset))
+    /// Rend la projection puis la poignée.
+    fn close(self) {
+        self.region.unmap();
+        let _ = handle_close(self.handle);
     }
 }
 
-impl Surface for Card {
+/// Tout ce que `quartz_igd` demande : les registres, la table d'adresses,
+/// la mémoire volée, celle du compositeur et l'horloge.
+struct Board {
+    card: Held,
+    table: Held,
+    data: Held,
+    place: Stolen,
+    client: Option<Held>,
+}
+
+impl Registers for Held {
+    fn read(&mut self, offset: u32) -> u32 {
+        self.region.read32(u64::from(offset))
+    }
+}
+
+impl Registers for Board {
+    fn read(&mut self, offset: u32) -> u32 {
+        self.card.read(offset)
+    }
+}
+
+impl Surface for Board {
     fn show(&mut self, offset: u32, address: u32) {
         // Les pixels et la table d'abord : l'écriture combinée est vidée
         // avant que la carte n'apprenne la nouvelle adresse.
-        fence(Ordering::SeqCst);
-        self.0.write32(u64::from(offset), address);
+        self.settle();
+        self.card.region.write32(u64::from(offset), address);
         // Relue : l'écriture est arrivée.
-        let _ = self.0.read32(u64::from(offset));
+        let _ = self.card.region.read32(u64::from(offset));
     }
 }
 
-/// Pourquoi le pilote n'offre pas d'écran.
-enum Reason {
-    /// Ce que dit la logique.
-    Doubt(Abstain),
-    /// Le reste.
-    Other(&'static [u8]),
-}
-
-impl From<Abstain> for Reason {
-    fn from(why: Abstain) -> Self {
-        Self::Doubt(why)
-    }
-}
-
-impl Reason {
-    const fn why(&self) -> &'static [u8] {
-        match self {
-            Self::Doubt(why) => why.why(),
-            Self::Other(why) => why,
-        }
-    }
-}
-
-/// La table d'adresses et la mémoire volée, projetées.
-struct Memory {
-    table: Region,
-    data: Region,
-    place: Stolen,
-}
-
-impl quartz_igd::Memory for Memory {
+impl Entries for Board {
     fn entry(&mut self, index: u32) -> u64 {
-        self.table.read64(u64::from(index).saturating_mul(8))
+        self.table.region.read64(u64::from(index).saturating_mul(8))
     }
+}
 
+impl Memory for Board {
     fn set_entry(&mut self, index: u32, value: u64) {
         self.table
+            .region
             .write64(u64::from(index).saturating_mul(8), value);
     }
 
     fn load(&mut self, offset: u64) -> u64 {
-        self.data.read64(offset)
+        self.data.region.read64(offset)
     }
 
     fn store(&mut self, offset: u64, value: u64) {
-        self.data.write64(offset, value);
+        self.data.region.write64(offset, value);
     }
 
     fn settle(&mut self) {
-        // L'écriture combinée est vidée.
-        fence(Ordering::SeqCst);
+        quartz_rt::device::drain();
     }
 }
 
-impl Memory {
-    /// Rend la table d'adresses comme la fiche le dit. Faux : elle n'est
-    /// pas rendue, ou il n'y a pas de fiche.
-    fn restore(&mut self) -> bool {
-        let place = self.place;
-        left(self, &place).is_some_and(|record| give_back(self, &place, &record))
+impl Canvas for Board {
+    fn copy(&mut self, to: u64, from: u64, bytes: usize) -> bool {
+        self.client
+            .as_ref()
+            .is_some_and(|client| self.data.region.copy(to, &client.region, from, bytes))
     }
 }
 
-/// L'écran repris.
+impl Clock for Board {
+    fn now(&mut self) -> Option<u64> {
+        clock_now(0).ok()
+    }
+
+    fn pause(&mut self, ns: u64) {
+        // Une attente refusée ne fige rien : `quartz_igd` compte ses
+        // regards.
+        let _ = pause(ns);
+    }
+}
+
+impl Board {
+    fn close(self) {
+        for held in [
+            Some(self.card),
+            Some(self.table),
+            Some(self.data),
+            self.client,
+        ] {
+            held.into_iter().for_each(Held::close);
+        }
+    }
+}
+
+/// L'écran repris, et de quoi le tenir.
 struct Driver {
-    card: Card,
-    memory: Memory,
-    firmware: Firmware,
-    plan: Plan,
-    flip: Flip,
-    pair: Pair,
-    /// La mémoire où le compositeur compose, et sa projection.
-    client: (u64, Region),
+    board: Board,
+    screen: Screen,
+    /// La mémoire où le compositeur compose.
+    client: u64,
 }
 
-/// Réclame la carte. `None` : il n'y en a pas, ou pas pour ce pilote.
-fn claim(link: &mut ScreenLink<'_>) -> Option<(Claim, Card)> {
+/// Pourquoi il n'y a pas d'écran à offrir.
+enum Reason {
+    /// Aucune carte pour ce pilote : rien à reprendre, rien à défaire.
+    NoCard,
+    /// La carte n'est pas prise en main ; rien n'a été écrit.
+    Unheld(&'static [u8]),
+    /// La carte est laissée au micrologiciel : rien n'a été écrit, ou tout
+    /// a été défait.
+    Left(&'static [u8]),
+    /// Ce qu'un pilote mort a laissé n'est pas défait.
+    Stuck(&'static [u8]),
+}
+
+/// Réclame la carte. L'adresse de la carte est rendue pour le journal.
+fn claim(link: &mut ScreenLink<'_>) -> Result<(Claim, Held), Reason> {
     let claim = match registry::claim(link, CLASS_VGA, 0, 0) {
         Ok(Some(claim)) => claim,
-        Ok(None) => {
-            say(b"igd: no supported card\n");
-            return None;
-        }
+        Ok(None) => return Err(Reason::NoCard),
         Err(registry::Error::Link(error)) => {
             Line::new()
                 .text(b"igd: device manager does not answer (")
                 .text(kernel_why(error))
                 .text(b")")
                 .say();
-            return None;
+            return Err(Reason::Unheld(b"device manager does not answer"));
         }
-        Err(_) => {
-            say(b"igd: card refused by the device manager\n");
-            return None;
-        }
+        Err(_) => return Err(Reason::Unheld(b"refused by the device manager")),
     };
     if claim.registers < REGISTERS_BYTES {
-        say(b"igd: registers too short\n");
-        return None;
+        return Err(Reason::Unheld(b"registers too short"));
     }
     let Ok(handle) = registry::take(link, &claim, What::Registers) else {
-        say(b"igd: registers refused by the device manager\n");
-        return None;
+        return Err(Reason::Unheld(b"registers refused by the device manager"));
     };
-    let region = Region::map(
-        handle,
-        REGISTERS_VA,
-        REGISTERS_BYTES / PAGE,
-        ACCESS_READ | ACCESS_WRITE,
-    );
-    let Ok(region) = region else {
-        fail(b"registers not mapped")
-    };
-    Some((claim, Card(region)))
-}
-
-/// Prend la table d'adresses et la mémoire volée.
-fn memory(link: &mut ScreenLink<'_>, claim: &Claim, card: &mut Card) -> Result<Memory, Reason> {
-    let place = stolen(card)?;
-    let refused = Reason::Other(b"stolen memory not lent");
-    let Ok(table) = registry::take(link, claim, What::StolenTable) else {
-        return Err(refused);
-    };
-    let Ok(data) = registry::take_stolen(link, claim) else {
-        return Err(refused);
-    };
-    if data.bytes != place.bytes {
-        return Err(Abstain::StolenUnknown.into());
-    }
     let access = ACCESS_READ | ACCESS_WRITE;
-    let table = Region::map(table, TABLE_VA, STOLEN_TABLE_BYTES / PAGE, access);
-    let data = Region::map(data.handle, STOLEN_VA, data.bytes / PAGE, access);
-    match (table, data) {
-        (Ok(table), Ok(data)) => Ok(Memory { table, data, place }),
-        _ => Err(Reason::Other(b"stolen memory not mapped (quota?)")),
+    Held::map(handle, REGISTERS_VA, REGISTERS_BYTES, access)
+        .map(|card| (claim, card))
+        .ok_or(Reason::Unheld(b"registers not mapped"))
+}
+
+/// Prend la table d'adresses et la mémoire volée ; `card` est rendue en cas
+/// de refus.
+fn memory(link: &mut ScreenLink<'_>, claim: &Claim, mut card: Held) -> Result<Board, Reason> {
+    let held = lent(link, claim, &mut card);
+    match held {
+        Ok((place, table, data)) => Ok(Board {
+            card,
+            table,
+            data,
+            place,
+            client: None,
+        }),
+        Err(why) => {
+            card.close();
+            Err(Reason::Unheld(why))
+        }
     }
 }
 
-/// Défait ce qu'un pilote mort a laissé : rend l'écran au micrologiciel,
-/// puis la table d'adresses.
-fn undo(card: &mut Card, memory: &mut Memory) -> Result<(), Reason> {
-    let place = memory.place;
-    let Some(record) = left(memory, &place) else {
-        return Ok(());
+fn lent(
+    link: &mut ScreenLink<'_>,
+    claim: &Claim,
+    card: &mut Held,
+) -> Result<(Stolen, Held, Held), &'static [u8]> {
+    let place = stolen(card).map_err(Abstain::why)?;
+    let access = ACCESS_READ | ACCESS_WRITE;
+    let refused: &[u8] = b"stolen memory not lent";
+    let unmapped: &[u8] = b"stolen memory not mapped (quota?)";
+    let table = registry::take(link, claim, What::StolenTable).map_err(|_| refused)?;
+    let table = Held::map(table, TABLE_VA, STOLEN_TABLE_BYTES, access).ok_or(unmapped)?;
+    let data = match registry::take_stolen(link, claim) {
+        Ok(data) if data.bytes == place.bytes => {
+            Held::map(data.handle, STOLEN_VA, data.bytes, access).ok_or(unmapped)
+        }
+        Ok(data) => {
+            let _ = handle_close(data.handle);
+            Err(Abstain::StolenUnknown.why())
+        }
+        Err(_) => Err(refused),
     };
-    // Une bascule peut être en route : le temps qu'elle finisse.
-    let started = now();
-    let firmware = loop {
-        match examine(card) {
-            Err(Abstain::Moving) if now().saturating_sub(started) < ALIVE_NS => {
-                let _ = pause(LOOK_NS);
-            }
-            other => break other?,
-        }
-    };
-    let recovery = record.recovery(firmware.surface, memory.entry(record.first));
-    if recovery == Recovery::Nothing {
-        return Ok(());
-    }
-    if recovery == Recovery::Surface {
-        let surface = firmware.pipe.at(regs::PLANE_SURF);
-        card.show(surface, record.home);
-        let started = now();
-        loop {
-            let Seen { armed, live, .. } = look(card, &firmware);
-            if armed == record.home && live == record.home {
-                break;
-            }
-            if now().saturating_sub(started) >= quartz_igd::CONFIRM_NS {
-                // La table reste : la carte la lit peut-être encore.
-                return Err(Reason::Other(
-                    b"firmware image not confirmed after a restart",
-                ));
-            }
-            let _ = pause(LOOK_NS);
+    match data {
+        Ok(data) => Ok((place, table, data)),
+        Err(why) => {
+            table.close();
+            Err(why)
         }
     }
-    if !give_back(memory, &place, &record) {
-        return Err(Reason::Other(
-            b"firmware image shown, address table NOT restored",
-        ));
-    }
-    say(b"igd: screen given back to the firmware image after a restart\n");
-    Ok(())
 }
 
-/// Vrai si le compteur de rafraîchissements avance.
-fn alive(card: &mut Card, firmware: &Firmware) -> bool {
-    let first = look(card, firmware).frame;
-    let started = now();
-    while now().saturating_sub(started) < ALIVE_NS {
-        let _ = pause(LOOK_NS);
-        if look(card, firmware).frame != first {
-            return true;
+/// Défait ce qu'un pilote mort a laissé, puis reprend l'écran si ce pilote
+/// n'est pas lui-même relancé.
+fn take_over(mut board: Board, restarted: bool) -> Result<Driver, Reason> {
+    match screen(&mut board, restarted) {
+        Ok((screen, client)) => Ok(Driver {
+            board,
+            screen,
+            client,
+        }),
+        Err(why) => {
+            board.close();
+            Err(why)
         }
     }
-    false
 }
 
-/// Reprend l'écran : tout est lu et jugé avant la première écriture, et
-/// rien n'est encore montré au retour.
-fn take_over(mut card: Card, mut memory: Memory) -> Result<Driver, Reason> {
-    let place = memory.place;
-    let firmware = examine(&mut card)?;
-    let found = home(&firmware, &place, |index| memory.entry(index))?;
-    let plan = Plan::new(&firmware, &place, &found)?;
-    let [one, two] = plan.images;
-    let flip = Flip::new(firmware.surface, [one.surface, two.surface])
-        .ok_or(Reason::Other(b"image addresses overlap"))?;
-    if !alive(&mut card, &firmware) {
-        return Err(Reason::Other(b"screen does not refresh"));
+fn screen(board: &mut Board, restarted: bool) -> Result<(Screen, u64), Reason> {
+    let place = board.place;
+    if recover(board, &place).map_err(|stuck| Reason::Stuck(stuck.why()))? {
+        say(b"igd: screen and address table given back after a restart\n");
     }
-    // Le compositeur compose à pas serré, dans une mémoire ordinaire.
-    let stride = firmware.width.saturating_mul(4);
-    let bytes = u64::from(stride)
-        .saturating_mul(u64::from(firmware.height))
-        .next_multiple_of(PAGE);
-    let geometry = Geometry::new(&RawMode {
-        width: firmware.width,
-        height: firmware.height,
-        stride,
-        bytes,
-        format: RawFormat::Bgrx,
-    })
-    .map_err(|_| Reason::Other(b"screen size"))?;
-    let pages = bytes / PAGE;
-    let client = memory_create(pages)
-        .and_then(|handle| Region::map(handle, CLIENT_VA, pages, ACCESS_READ).map(|r| (handle, r)))
-        .map_err(|_| Reason::Other(b"no memory for the image (quota?)"))?;
-
-    let posed = install(&mut memory, &place, &plan, firmware.surface);
-    // L'image du micrologiciel n'a pas bougé sous nos écritures.
-    let kept = home(&firmware, &place, |index| memory.entry(index));
-    if !posed || kept != Ok(found) {
-        return Err(Reason::Other(if memory.restore() {
-            b"address table does not hold what is written"
-        } else {
-            b"address table does not hold what is written, NOT restored"
-        }));
+    if restarted {
+        return Err(Reason::Left(b"started again after a death"));
     }
-    Ok(Driver {
-        card,
-        memory,
-        firmware,
-        plan,
-        flip,
-        pair: Pair::new(&geometry),
-        client,
-    })
+    let judged = judge(board, &place).map_err(|why| Reason::Left(why.why()))?;
+    let client = composing(&judged).ok_or(Reason::Left(b"no memory for the image (quota?)"))?;
+    let handle = client.handle;
+    board.client = Some(client);
+    // Les premières écritures.
+    match judged.take(board) {
+        Ok(screen) => Ok((screen, handle)),
+        Err(unposed) if unposed.restored => Err(Reason::Left(
+            b"address table does not hold what is written, restored",
+        )),
+        Err(_) => Err(Reason::Left(
+            b"address table does not hold what is written, NOT restored",
+        )),
+    }
 }
 
-impl Driver {
-    /// Copie `damage` de la mémoire du compositeur dans l'image de rang
-    /// `rank`, que l'écran ne lit pas.
-    fn draw(&self, rank: usize, damage: &Damage) -> bool {
-        let Some(image) = self.plan.images.get(rank) else {
-            return false;
-        };
-        let (from, to) = (
-            u64::from(self.firmware.width).saturating_mul(4),
-            u64::from(self.firmware.stride),
-        );
-        damage.rects().iter().all(|rect| {
-            let left = u64::from(rect.x0()).saturating_mul(4);
-            let bytes = rect.x1().saturating_sub(rect.x0()).saturating_mul(4) as usize;
-            (rect.y0()..rect.y1()).all(|line| {
-                let at = |pitch: u64| u64::from(line).saturating_mul(pitch).saturating_add(left);
-                self.memory.data.copy(
-                    image.offset.saturating_add(at(to)),
-                    &self.client.1,
-                    at(from),
-                    bytes,
-                )
-            })
-        })
-    }
+/// La mémoire où le compositeur compose, à lignes serrées ; le pilote ne la
+/// projette qu'en lecture.
+fn composing(judged: &Judged) -> Option<Held> {
+    let handle = memory_create(judged.bytes() / PAGE).ok()?;
+    Held::map(handle, CLIENT_VA, judged.bytes(), ACCESS_READ)
+}
 
-    /// Montre ce que le compositeur a composé ; rend les rectangles et les
-    /// pixels copiés une fois l'image à l'écran. `None` : l'écran est
-    /// rendu au micrologiciel, ou la carte n'écoute plus.
-    fn present(&mut self) -> Option<(u64, u64)> {
-        let rank = self.flip.hidden()?;
-        let damage = self.pair.missing(rank);
-        let mut step = if self.draw(rank, &damage) {
-            self.flip.arm(&look(&mut self.card, &self.firmware), now())
-        } else {
-            self.flip.leave(now())
-        };
-        let surface = self.firmware.pipe.at(regs::PLANE_SURF);
-        loop {
-            match step {
-                Step::Shown => {
-                    self.pair.shown(rank);
-                    return Some((damage.rects().len() as u64, damage.pixels()));
-                }
-                Step::Show(address) => self.card.show(surface, address),
-                Step::Home => {
-                    self.retire(true);
-                    return None;
-                }
-                Step::Lost => {
-                    self.retire(false);
-                    return None;
-                }
-                Step::Wait => {}
-            }
-            let _ = pause(LOOK_NS);
-            let seen = look(&mut self.card, &self.firmware);
-            step = self.flip.watch(&seen, now());
+/// L'écran est quitté pour de bon : le dire. Tout est rendu au noyau.
+fn retire(driver: Driver, how: Retired) {
+    driver.board.close();
+    say(match how {
+        Retired::Restored => b"igd: flip not confirmed, back to the firmware image\n" as &[u8],
+        Retired::TableKept => {
+            b"igd: flip not confirmed, back to the firmware image, address table NOT restored\n"
         }
-    }
-
-    /// L'écran est quitté pour de bon. La table n'est rendue que si la
-    /// carte ne lit plus nos images.
-    fn retire(&mut self, home: bool) {
-        let restored = home && self.memory.restore();
-        say(match (home, restored) {
-            (true, true) => b"igd: flip not confirmed, back to the firmware image\n" as &[u8],
-            (true, false) => {
-                b"igd: flip not confirmed, back to the firmware image, address table NOT restored\n"
-            }
-            _ => b"igd: card does not answer, firmware image asked for but NOT confirmed\n",
-        });
-    }
+        Retired::Lost => b"igd: card does not answer, firmware image asked for but NOT confirmed\n",
+    });
 }
 
 /// Réclame la carte et reprend son écran ; `None`, la raison au journal :
-/// l'écran reste au tampon du micrologiciel.
+/// l'écran reste au tampon du micrologiciel. Un pilote relancé qui
+/// n'atteint pas la carte recommence, puis sort en le disant : l'image de
+/// son prédécesseur est peut-être encore à l'écran.
 fn start(buffer: &mut Buffer, manager: u64, restarted: bool) -> Option<Driver> {
-    let link = &mut ScreenLink {
-        endpoint: manager,
-        buffer,
-        timeout: Some(REGISTRY_TIMEOUT_NS),
-    };
-    let (claim, mut card) = claim(link)?;
-    let taken = memory(link, &claim, &mut card).and_then(|mut memory| {
-        undo(&mut card, &mut memory)?;
-        if restarted {
-            return Err(Reason::Other(b"started again after a death"));
-        }
-        take_over(card, memory)
-    });
-    let line = place(Line::new().text(b"igd: card at "), claim.address);
-    match taken {
-        Ok(driver) => {
-            let step = driver.firmware.step;
-            line.text(b", display 14.00 step ")
-                .decimal(u64::from(step))
-                .text(b", ")
-                .decimal(u64::from(driver.firmware.width))
-                .text(b"x")
-                .decimal(u64::from(driver.firmware.height))
-                .text(b", firmware screen taken over, two images")
-                .say();
-            Some(driver)
-        }
-        Err(why) => {
-            line.text(b" left to the firmware image (")
-                .text(why.why())
-                .text(b")")
-                .say();
-            None
+    let mut tries: u32 = 1;
+    loop {
+        let link = &mut ScreenLink {
+            endpoint: manager,
+            buffer: &mut *buffer,
+            timeout: Some(REGISTRY_TIMEOUT_NS),
+        };
+        let mut address = None;
+        let taken = claim(link)
+            .and_then(|(claim, card)| {
+                address = Some(claim.address);
+                memory(link, &claim, card)
+            })
+            .and_then(|board| take_over(board, restarted));
+        let line = || match address {
+            Some(address) => place(Line::new().text(b"igd: card at "), address),
+            None => Line::new().text(b"igd: card"),
+        };
+        let (Reason::Unheld(why) | Reason::Stuck(why)) = (match taken {
+            Ok(driver) => {
+                let firmware = driver.screen.firmware();
+                line()
+                    .text(b", display 14.00 step ")
+                    .decimal(u64::from(firmware.step))
+                    .text(b", ")
+                    .decimal(u64::from(firmware.width))
+                    .text(b"x")
+                    .decimal(u64::from(firmware.height))
+                    .text(b", firmware screen taken over, two images")
+                    .say();
+                return Some(driver);
+            }
+            Err(Reason::NoCard) => {
+                say(b"igd: no supported card\n");
+                return None;
+            }
+            Err(Reason::Left(why)) => {
+                line()
+                    .text(b" left to the firmware image (")
+                    .text(why)
+                    .text(b")")
+                    .say();
+                return None;
+            }
+            Err(why) => why,
+        }) else {
+            return None;
+        };
+        match after_failure(restarted, tries) {
+            Next::Abstain => {
+                line()
+                    .text(b" left to the firmware image (")
+                    .text(why)
+                    .text(b")")
+                    .say();
+                return None;
+            }
+            Next::Retry => {
+                let _ = pause(RETRY_NS);
+                tries = tries.saturating_add(1);
+            }
+            Next::Exit => {
+                line()
+                    .text(b": FAILED, screen of a dead driver maybe NOT given back (")
+                    .text(why)
+                    .text(b")")
+                    .say();
+                process_exit(EXIT_SCREEN)
+            }
         }
     }
 }
@@ -512,10 +469,11 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let mut driver = start(&mut buffer, manager, restarted);
     let mode = driver
         .as_ref()
-        .map(|driver| (driver.firmware.width, driver.firmware.height));
+        .map(|driver| driver.screen.firmware())
+        .map(|firmware| (firmware.width, firmware.height));
     // Une génération tirée de l'horloge : le compositeur voit un pilote
     // relancé.
-    let mut server = Server::new(mode, CAP_SCANOUT).starting_at(now().max(1));
+    let mut server = Server::new(mode, CAP_SCANOUT).starting_at(clock_now(0).unwrap_or(1).max(1));
     loop {
         // Aucune poignée n'est attendue d'un appelant.
         buffer.accept(0);
@@ -526,20 +484,20 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         let words = match (server.decide(&call), driver.as_mut()) {
             (Action::Reply(words), _) => Some(words),
             (Action::GrantScanout(words), Some(driver)) => {
-                driver.pair.add_all();
-                grant(&mut buffer, driver.client.0, words)
+                driver.screen.add_all();
+                grant(&mut buffer, driver.client, words)
             }
             (Action::Damage(rects), Some(driver)) => {
-                rects.iter().flatten().for_each(|r| driver.pair.add(*r));
+                rects.iter().flatten().for_each(|r| driver.screen.add(*r));
                 Some(Server::ok())
             }
-            (Action::Present(rects), Some(running)) => {
-                rects.iter().flatten().for_each(|r| running.pair.add(*r));
-                Some(match running.present() {
-                    Some((count, pixels)) => Server::presented(count, pixels),
-                    None => {
+            (Action::Present(rects), Some(Driver { board, screen, .. })) => {
+                rects.iter().flatten().for_each(|r| screen.add(*r));
+                Some(match screen.present(board) {
+                    Ok((count, pixels)) => Server::presented(count, pixels),
+                    Err(how) => {
                         // Plus d'écran à offrir, jusqu'à la fin.
-                        driver = None;
+                        driver.take().into_iter().for_each(|d| retire(d, how));
                         server.set_mode(None);
                         gpu::status(gpu::STATUS_DEVICE)
                     }

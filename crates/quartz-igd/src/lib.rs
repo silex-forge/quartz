@@ -19,7 +19,9 @@
 //!   micrologiciel si la carte ne confirme pas ;
 //! - [`Record`] est la fiche qu'un pilote relancé relit pour défaire ce que
 //!   le précédent a laissé ;
-//! - [`Pair`] tient les deux images à jour par les seules zones changées.
+//! - [`Pair`] tient les deux images à jour par les seules zones changées ;
+//! - [`judge`], [`Judged::take`], [`Screen::present`] et [`recover`]
+//!   enchaînent le tout.
 //!
 //! [`install`] et [`give_back`] posent et rendent les entrées de table.
 //! Des registres, la logique ne peut écrire, même fautive, que l'adresse
@@ -29,6 +31,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod drive;
 mod flip;
 mod ledger;
 mod pair;
@@ -38,8 +41,12 @@ pub mod regs;
 mod screen;
 mod stolen;
 
+pub use drive::{
+    ALIVE_NS, Canvas, Clock, Judged, LOOK_NS, Next, RETRY_NS, Retired, Screen, Stuck, TRIES,
+    Unposed, after_failure, judge, recover,
+};
 pub use flip::{CONFIRM_FRAMES, CONFIRM_NS, Flip, Step};
-pub use ledger::{Memory, give_back, install, left};
+pub use ledger::{Entries, Memory, give_back, install, left};
 pub use pair::Pair;
 pub use plan::{GUARD_PAGES, Home, Image, Plan, SAVED_PAGES, home};
 pub use record::{Record, Recovery};
@@ -105,6 +112,8 @@ pub enum Abstain {
     HomeUnknown,
     /// Pas la place de deux images.
     Room,
+    /// Le balayage n'avance pas.
+    Still,
 }
 
 impl Abstain {
@@ -131,6 +140,7 @@ impl Abstain {
             Self::StolenUnknown => b"stolen memory not where expected",
             Self::HomeUnknown => b"firmware image not found in the table",
             Self::Room => b"no room for two images",
+            Self::Still => b"screen does not refresh",
         }
     }
 }

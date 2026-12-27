@@ -52,7 +52,7 @@ tranche 5 1680 1800
 tranche 6 1680 1800
 tranche 7 1680 1800
 
-# 0.43.0 : quartz-igd rejoint la tranche 3 (31 mutants, 410 s mesurés sur la
+# 0.43.0 : quartz-igd rejoint la tranche 3 (52 mutants, 290 s mesurés sur la
 # machine de travail), et huit mutants de registry.rs la tranche 1 (72 s) :
 # estimations ajoutées aux mesures de la CI, à relire au prochain run.
 mesure 1 1250

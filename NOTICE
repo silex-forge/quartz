@@ -3,7 +3,7 @@ Copyright (c) les auteurs de Quartz — MIT OR Apache-2.0
 (voir LICENSE-MIT et LICENSE-APACHE)
 
 Quartz est le projet des pilotes en espace utilisateur du système Silex. Hors
-des crates quartz-rtw89, quartz-80211 et quartz-iwlwifi et des services
+des crates quartz-rtw89, quartz-80211, quartz-iwlwifi et quartz-igd et des services
 quartz-wifid et quartz-iwld (ci-dessous), il ne copie aucun code tiers et n'a aucune dépendance tierce. Le contrôle
 « aucun code C » (scripts/aucun-c.py) est repris d'Onyx (même organisation,
 même licence). Le générateur xorshift64* du banc d'essai suit la publication
@@ -50,13 +50,15 @@ Copyright 2003 Tungsten Graphics, Inc., Cedar Park, Texas
 Copyright © 2006-2026 Intel Corporation — MIT
 (voir crates/quartz-igd/LICENSE-i915)
 
-Décalages et masques de registres de src/regs.rs, repris de Linux v7.4
+Décalages et masques de registres de src/regs.rs, et la garde de 168 pages de
+src/plan.rs (vtd_guard), repris de Linux v7.4
 (commit 87b69755cfd30f028f8f8822a7f1ea88036f7d88, déclaré dans
 dependances.toml), drivers/gpu/drm/i915, fichiers sous licence MIT :
 display/skl_universal_plane_regs.h, display/intel_display_regs.h,
 display/intel_psr_regs.h, display/intel_cursor_regs.h,
 display/intel_fbc_regs.h, display/intel_vrr_regs.h,
-display/intel_vdsc_regs.h, i915_reg.h et gt/intel_gtt.h. Lus pour comprendre la carte, sans reprise de code :
-display/skl_universal_plane.c, gt/intel_ggtt.c, gem/i915_gem_stolen.c,
-i915_utils.c et i915_initial_plane.c, sous MIT aussi. Aucun fichier sous
-GPL n'est repris.
+display/intel_vdsc_regs.h, i915_reg.h, gt/intel_gtt.h et, pour la
+garde, display/skl_universal_plane.c. Le décodage de GGC et de STOLEN_RESERVED
+dans src/stolen.rs suit gem/i915_gem_stolen.c. Lus pour comprendre la carte,
+sans reprise de code : gt/intel_ggtt.c, i915_utils.c et i915_initial_plane.c,
+sous MIT aussi. Aucun fichier sous GPL n'est repris.

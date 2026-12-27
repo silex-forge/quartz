@@ -76,6 +76,14 @@ fn kept(card: &mut impl Registers, pipe: Pipe) -> [u32; KEPT.len()] {
 ///
 /// La première raison de ne pas reprendre l'écran.
 pub fn examine(card: &mut impl Registers) -> Result<Firmware, Abstain> {
+    let pipe = lit(card)?;
+    modes(card, pipe)?;
+    let step = card.read(regs::GMD_ID_DISPLAY) & 0x3F;
+    plane(card, pipe, step)
+}
+
+/// Le seul tuyau allumé, d'un affichage que l'on connaît et qui répond.
+pub(crate) fn lit(card: &mut impl Registers) -> Result<Pipe, Abstain> {
     let version = card.read(regs::GMD_ID_DISPLAY);
     if version == u32::MAX {
         return Err(Abstain::Unreachable);
@@ -100,9 +108,7 @@ pub fn examine(card: &mut impl Registers) -> Result<Firmware, Abstain> {
             return Err(Abstain::SeveralPipes);
         }
     }
-    let pipe = lit.ok_or(Abstain::NoPipe)?;
-    modes(card, pipe)?;
-    plane(card, pipe, version & 0x3F)
+    lit.ok_or(Abstain::NoPipe)
 }
 
 /// Aucun mode où l'image partirait autrement qu'une fois par

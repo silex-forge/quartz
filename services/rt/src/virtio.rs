@@ -11,7 +11,7 @@ use quartz_virtio::transport::{self, Locations, QueueAddresses, Registers, Trans
 use quartz_virtio::{Fault, Layout, Queue, RingMemory};
 use quartz_wire::registry::{self, VirtioLayout};
 
-use crate::device::{PAGE, Region};
+use crate::device::{Lasting, PAGE};
 
 /// Attente entre deux lectures pendant la remise à zéro.
 const PAUSE_NS: u64 = 100_000;
@@ -19,7 +19,7 @@ const PAUSE_NS: u64 = 100_000;
 /// Une structure virtio dans les registres projetés.
 #[derive(Debug, Clone, Copy)]
 pub struct Mmio {
-    region: Region,
+    region: Lasting,
     base: u64,
     length: u32,
 }
@@ -27,7 +27,7 @@ pub struct Mmio {
 impl Mmio {
     /// La plage `region` des registres projetés `registers`.
     #[must_use]
-    pub const fn new(registers: Region, region: registry::Region) -> Self {
+    pub const fn new(registers: Lasting, region: registry::Region) -> Self {
         Self {
             region: registers,
             base: region.offset as u64,
@@ -44,34 +44,34 @@ impl Mmio {
 impl Registers for Mmio {
     fn read8(&mut self, offset: u32) -> u8 {
         self.at(offset, 1)
-            .map_or(u8::MAX, |at| self.region.read8_exact(at))
+            .map_or(u8::MAX, |at| self.region.region().read8_exact(at))
     }
 
     fn read16(&mut self, offset: u32) -> u16 {
         self.at(offset, 2)
-            .map_or(u16::MAX, |at| self.region.read16(at))
+            .map_or(u16::MAX, |at| self.region.region().read16(at))
     }
 
     fn read32(&mut self, offset: u32) -> u32 {
         self.at(offset, 4)
-            .map_or(u32::MAX, |at| self.region.read32(at))
+            .map_or(u32::MAX, |at| self.region.region().read32(at))
     }
 
     fn write8(&mut self, offset: u32, value: u8) {
         if let Some(at) = self.at(offset, 1) {
-            self.region.write8(at, value);
+            self.region.region().write8(at, value);
         }
     }
 
     fn write16(&mut self, offset: u32, value: u16) {
         if let Some(at) = self.at(offset, 2) {
-            self.region.write16(at, value);
+            self.region.region().write16(at, value);
         }
     }
 
     fn write32(&mut self, offset: u32, value: u32) {
         if let Some(at) = self.at(offset, 4) {
-            self.region.write32(at, value);
+            self.region.region().write32(at, value);
         }
     }
 }
@@ -79,7 +79,7 @@ impl Registers for Mmio {
 /// Des pages DMA vues comme une zone partagée avec le périphérique.
 #[derive(Debug, Clone, Copy)]
 pub struct Dma {
-    region: Region,
+    region: Lasting,
     base: u64,
     bytes: u64,
 }
@@ -87,7 +87,7 @@ pub struct Dma {
 impl Dma {
     /// Les `pages` pages de `region` à partir de `first_page`.
     #[must_use]
-    pub const fn new(region: Region, first_page: u64, pages: u64) -> Self {
+    pub const fn new(region: Lasting, first_page: u64, pages: u64) -> Self {
         Self {
             region,
             base: first_page.saturating_mul(PAGE),
@@ -107,7 +107,7 @@ impl Dma {
 impl RingMemory for Dma {
     fn load(&self, offset: u32, bytes: &mut [u8]) -> Result<(), Fault> {
         let at = self.at(offset, bytes.len())?;
-        if self.region.load(at, bytes) {
+        if self.region.region().load(at, bytes) {
             Ok(())
         } else {
             Err(Fault)
@@ -116,7 +116,7 @@ impl RingMemory for Dma {
 
     fn store(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Fault> {
         let at = self.at(offset, bytes.len())?;
-        if self.region.store(at, bytes) {
+        if self.region.region().store(at, bytes) {
             Ok(())
         } else {
             Err(Fault)

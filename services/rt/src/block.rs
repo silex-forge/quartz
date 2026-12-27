@@ -385,12 +385,9 @@ impl Windows {
             self.sweep(server, who);
         }
         let action = server.decide(call);
-        let region = |slots: &[Option<Window>; CLIENTS], slot: usize| {
-            slots
-                .get(slot)
-                .and_then(Option::as_ref)
-                .map(|window| window.region)
-        };
+        fn region(slots: &[Option<Window>; CLIENTS], slot: usize) -> Option<&Region> {
+            slots.get(slot)?.as_ref().map(|window| &window.region)
+        }
         match action {
             Action::Attach { slot, caller } => {
                 self.release(slot);
@@ -407,11 +404,11 @@ impl Windows {
                 }
                 words
             }
-            Action::Read { slot, span } => block::done(
-                region(&self.slots, slot).is_some_and(|window| disk.read(span, &window)),
-            ),
+            Action::Read { slot, span } => {
+                block::done(region(&self.slots, slot).is_some_and(|window| disk.read(span, window)))
+            }
             Action::Write { slot, span } => block::done(
-                region(&self.slots, slot).is_some_and(|window| disk.write(span, &window)),
+                region(&self.slots, slot).is_some_and(|window| disk.write(span, window)),
             ),
             Action::Flush => block::done(disk.flush()),
             Action::Detach { slot } => {

@@ -20,11 +20,25 @@ pub const PAGE: u64 = 4096;
 /// Pages projetées par appel au noyau, au plus.
 const MAP_PAGES: u64 = 512;
 
-/// Des pages projetées en lecture et en écriture, sans cache.
-#[derive(Debug, Clone, Copy)]
+/// Vide les tampons d'écriture combinée : ce qui a été écrit avant est
+/// parti avant toute écriture d'après (SDM d'Intel, volume 3, 13.3.1).
+#[allow(unsafe_code)]
+pub fn drain() {
+    // SAFETY: `sfence` ne touche ni mémoire ni registre ; SSE est de base
+    // sur x86-64.
+    unsafe { core::arch::x86_64::_mm_sfence() }
+}
+
+/// Des pages projetées, dont l'accès est vérifié à chaque décalage.
+///
+/// Ni `Copy` ni `Clone` : [`Region::unmap`] consomme la seule valeur qui
+/// donne accès à ces pages, et rien ne peut plus les lire ensuite.
+#[derive(Debug)]
 pub struct Region {
     va: u64,
     bytes: u64,
+    /// Projetée en écriture ; sinon, une écriture ne fait rien.
+    writable: bool,
 }
 
 impl Region {
@@ -35,17 +49,26 @@ impl Region {
     ///
     /// # Errors
     ///
-    /// Le noyau refuse la projection.
+    /// Le noyau refuse la projection ; rien ne reste alors projeté.
     pub fn map(handle: u64, va: u64, pages: u64, access: u64) -> Result<Self, Error> {
         let bytes = pages.checked_mul(PAGE).ok_or(Error::InvalidArgument)?;
-        let mut done = 0;
-        while done < pages {
+        va.checked_add(bytes).ok_or(Error::InvalidArgument)?;
+        let mut region = Self {
+            va,
+            bytes: 0,
+            writable: access & ACCESS_WRITE != 0,
+        };
+        while region.bytes < bytes {
+            let done = region.bytes / PAGE;
             let count = pages.saturating_sub(done).min(MAP_PAGES);
-            let at = va.saturating_add(done.saturating_mul(PAGE));
-            memory_map(u64::from(INIT_SELF), handle, at, done, count, access)?;
-            done = done.saturating_add(count);
+            let at = va.saturating_add(region.bytes);
+            if let Err(error) = memory_map(u64::from(INIT_SELF), handle, at, done, count, access) {
+                region.unmap();
+                return Err(error);
+            }
+            region.bytes = region.bytes.saturating_add(count.saturating_mul(PAGE));
         }
-        Ok(Self { va, bytes })
+        Ok(region)
     }
 
     /// Octets projetés.
@@ -64,6 +87,12 @@ impl Region {
         usize::try_from(self.va.checked_add(offset)?).ok()
     }
 
+    /// Comme `address`, pour écrire ; `None` aussi si la région n'est
+    /// projetée qu'en lecture.
+    fn writing(&self, offset: u64, len: u64) -> Option<usize> {
+        self.address(offset, len).filter(|_| self.writable)
+    }
+
     /// Lit 32 bits à `offset` ; tout à un hors de la région.
     #[allow(unsafe_code)]
     #[must_use]
@@ -80,12 +109,13 @@ impl Region {
         }
     }
 
-    /// Écrit 32 bits à `offset` ; rien hors de la région.
+    /// Écrit 32 bits à `offset` ; rien hors de la région, ni dans une
+    /// région en lecture seule.
     #[allow(unsafe_code)]
     pub fn write32(&self, offset: u64, value: u32) {
-        if let Some(address) = self.address(offset, 4) {
-            // SAFETY: comme `read32` ; la région est projetée en écriture
-            // par ceux qui écrivent, et aucune référence Rust ne vise ces
+        if let Some(address) = self.writing(offset, 4) {
+            // SAFETY: comme `read32` ; `writing` a vérifié que la région est
+            // projetée en écriture, et aucune référence Rust ne vise ces
             // pages.
             unsafe { core::ptr::with_exposed_provenance_mut::<u32>(address).write_volatile(value) }
         }
@@ -119,7 +149,7 @@ impl Region {
     /// Écrit 16 bits à `offset` ; rien hors de la région.
     #[allow(unsafe_code)]
     pub fn write16(&self, offset: u64, value: u16) {
-        if let Some(address) = self.address(offset, 2) {
+        if let Some(address) = self.writing(offset, 2) {
             // SAFETY: comme `write32`, pour deux octets alignés.
             unsafe { core::ptr::with_exposed_provenance_mut::<u16>(address).write_volatile(value) }
         }
@@ -142,7 +172,7 @@ impl Region {
     /// Écrit un octet à `offset` ; rien hors de la région.
     #[allow(unsafe_code)]
     pub fn write8(&self, offset: u64, value: u8) {
-        if let Some(address) = self.address(offset, 1) {
+        if let Some(address) = self.writing(offset, 1) {
             // SAFETY: comme `write32`, pour un octet.
             unsafe { core::ptr::with_exposed_provenance_mut::<u8>(address).write_volatile(value) }
         }
@@ -165,7 +195,7 @@ impl Region {
     /// Écrit 64 bits à `offset`, d'un seul accès ; rien hors de la région.
     #[allow(unsafe_code)]
     pub fn write64(&self, offset: u64, value: u64) {
-        if let Some(address) = self.address(offset, 8) {
+        if let Some(address) = self.writing(offset, 8) {
             // SAFETY: comme `write32`, pour huit octets alignés.
             unsafe { core::ptr::with_exposed_provenance_mut::<u64>(address).write_volatile(value) }
         }
@@ -179,7 +209,7 @@ impl Region {
     pub fn copy(&self, offset: u64, source: &Self, from: u64, len: usize) -> bool {
         let bytes = len as u64;
         let aligned = (offset | from | bytes).is_multiple_of(4);
-        if !aligned || !self.holds(offset, len) || !source.holds(from, len) {
+        if !aligned || !self.writable || !self.holds(offset, len) || !source.holds(from, len) {
             return false;
         }
         // Par huit octets quand les deux côtés s'y prêtent ensemble.
@@ -228,7 +258,7 @@ impl Region {
     /// région.
     #[must_use]
     pub fn store(&self, offset: u64, bytes: &[u8]) -> bool {
-        if !self.holds(offset, bytes.len()) {
+        if !self.writable || !self.holds(offset, bytes.len()) {
             return false;
         }
         let mut at = offset;
@@ -266,6 +296,17 @@ impl Region {
         }
     }
 
+    /// La même projection, pour toute la vie du processus : plusieurs vues
+    /// peuvent la partager, et plus personne ne peut la retirer.
+    #[must_use]
+    pub const fn lasting(self) -> Lasting {
+        Lasting {
+            va: self.va,
+            bytes: self.bytes,
+            writable: self.writable,
+        }
+    }
+
     /// Retire la projection.
     pub fn unmap(self) {
         let pages = self.bytes / PAGE;
@@ -276,6 +317,27 @@ impl Region {
                 Ok(count) if count >= 1 => done = done.saturating_add(count),
                 _ => return,
             }
+        }
+    }
+}
+
+/// Une projection que rien ne retire plus ([`Region::lasting`]) ; elle se
+/// copie donc sans risque.
+#[derive(Debug, Clone, Copy)]
+pub struct Lasting {
+    va: u64,
+    bytes: u64,
+    writable: bool,
+}
+
+impl Lasting {
+    /// De quoi lire et écrire, le temps d'un accès ; jamais rendu hors de
+    /// cette crate, où il pourrait être retiré.
+    pub(crate) const fn region(self) -> Region {
+        Region {
+            va: self.va,
+            bytes: self.bytes,
+            writable: self.writable,
         }
     }
 }
@@ -504,17 +566,14 @@ impl Functions {
 
     /// La page de configuration de `address`, projetée ; `None` si elle
     /// n'est pas dérivable.
-    pub fn page(&mut self, address: Address) -> Option<Region> {
-        if let Some((current, region, _)) = self.current
-            && current == address
-        {
-            return Some(region);
+    pub fn page(&mut self, address: Address) -> Option<&Region> {
+        if self.current.as_ref().is_none_or(|(at, ..)| *at != address) {
+            self.release();
+            let base = self.ecam.function_base(address)?;
+            let (region, _, handle) = device(self.root, base, PAGE, self.va).ok()?;
+            self.current = Some((address, region, handle));
         }
-        self.release();
-        let base = self.ecam.function_base(address)?;
-        let (region, _, handle) = device(self.root, base, PAGE, self.va).ok()?;
-        self.current = Some((address, region, handle));
-        Some(region)
+        self.current.as_ref().map(|(_, region, _)| region)
     }
 }
 
@@ -527,9 +586,9 @@ impl Segment for Functions {
 
 /// L'espace de configuration d'une fonction, en lecture et en écriture.
 #[derive(Debug, Clone, Copy)]
-pub struct Config(pub Region);
+pub struct Config<'a>(pub &'a Region);
 
-impl quartz_pci::ConfigAccess for Config {
+impl quartz_pci::ConfigAccess for Config<'_> {
     fn read(&mut self, offset: u16) -> u32 {
         self.0.read32(u64::from(offset))
     }

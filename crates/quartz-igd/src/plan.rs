@@ -125,9 +125,10 @@ impl Plan {
         if count.checked_mul(8)? > SAVED_PAGES.checked_mul(PAGE)? {
             return None;
         }
-        // Sous l'image du micrologiciel, sinon au-dessus : avec 32 768
-        // entrées au plus, toujours très en dessous du haut de la table, que
-        // le microcontrôleur de la carte se réserve.
+        // Sous l'image du micrologiciel, sinon au-dessus : elle est alors
+        // elle-même en bas, et avec 32 768 entrées au plus on finit toujours
+        // très en dessous de 4 Gio et du haut de la table, que le
+        // microcontrôleur de la carte se réserve (essai de `tests/plan.rs`).
         let theirs = u64::from(firmware.surface) / PAGE;
         let below = LOW.checked_add(count)?.checked_add(GUARD_PAGES)? <= theirs;
         let first = if below {

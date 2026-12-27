@@ -11,8 +11,8 @@ use crate::{Abstain, Registers, regs};
 
 const MIB: u64 = 1 << 20;
 /// Taille de la table globale.
-const TABLE_BYTES: u64 = 8 * MIB;
-/// Ce qu'on laisse sous la partie réservée : la carte peut y ranger d'autres
+pub(crate) const TABLE_BYTES: u64 = 8 * MIB;
+/// Ce qu'on laisse sous la partie réservée que dit [`regs::STOLEN_RESERVED`] : la carte peut y ranger d'autres
 /// données que ses registres ne disent qu'une fois réveillée.
 const MARGIN: u64 = 16 * MIB;
 
@@ -46,16 +46,23 @@ pub fn stolen(card: &mut impl Registers) -> Result<Stolen, Abstain> {
         0xF0..=0xFE => field.wrapping_sub(0xEF).wrapping_mul(4 * MIB),
         _ => return Err(Abstain::StolenUnknown),
     };
-    let reserved = MIB << (card.read(regs::STOLEN_RESERVED) >> 7 & 3);
-    let mut base = |register: u32| {
+    let mut wide = |register: u32| {
         let low = u64::from(card.read(register));
         let high = u64::from(card.read(register.wrapping_add(4)));
-        (high << 32 | low) & !(MIB.wrapping_sub(1))
+        high << 32 | low
     };
-    let (table, data) = (base(regs::GSMBASE), base(regs::DSMBASE));
-    let bytes = size.saturating_sub(reserved).saturating_sub(MARGIN);
+    let below = !(MIB.wrapping_sub(1));
+    let (table, data) = (wide(regs::GSMBASE) & below, wide(regs::DSMBASE) & below);
+    // La carte dit où commence ce qu'elle se réserve, et combien : on ne la
+    // croit que si c'est tout le haut de la mémoire volée, et rien d'autre.
+    let reserved = wide(regs::STOLEN_RESERVED);
+    let start = reserved & regs::STOLEN_RESERVED_BASE;
+    let length = MIB << (reserved >> 7 & 3);
+    let bytes = start.saturating_sub(data).saturating_sub(MARGIN);
     let sound = table != 0
         && bytes != 0
+        && reserved & 1 != 0
+        && start.checked_add(length) == data.checked_add(size)
         && table.checked_add(TABLE_BYTES) == Some(data)
         && data
             .checked_add(size)

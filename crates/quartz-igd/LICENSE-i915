@@ -1,4 +1,5 @@
-Les numéros de registres, masques et formats de src/regs.rs sont repris de
+Les numéros de registres, masques et formats de src/regs.rs, et la
+garde de src/plan.rs (GUARD_PAGES), sont repris de
 fichiers du pilote i915 de Linux v7.4 dont l'en-tête porte la licence MIT
 (« SPDX-License-Identifier: MIT », ou le texte ci-dessous). Liste des
 fichiers et révision : NOTICE, à la racine du dépôt.

@@ -169,6 +169,7 @@ fn la_fiche_se_relit_et_une_fiche_abimee_est_ignoree() {
         first: 0x58,
         count: 13_004,
         entry: 0x6300_0001,
+        kept: 0,
     };
     let words = record.encode();
     assert_eq!(Record::decode(&words), Some(record));
@@ -189,16 +190,23 @@ fn un_pilote_relance_sait_quoi_defaire() {
         first: 0x58,
         count: 10,
         entry: 0x6300_0001,
+        kept: 0,
     };
+    let defaire = |armed, live| record.recovery((armed, live), record.entry);
     // Mort pendant qu'une de nos images est à l'écran.
-    assert_eq!(record.recovery(A, record.entry), Recovery::Surface);
-    assert_eq!(record.recovery(B, record.entry), Recovery::Surface);
+    assert_eq!(defaire(A, A), Recovery::Surface);
+    assert_eq!(defaire(B, B), Recovery::Surface);
+    // Mort au milieu d'une bascule, à l'aller ou au retour.
+    assert_eq!(defaire(A, HOME), Recovery::Surface);
+    assert_eq!(defaire(HOME, B), Recovery::Surface);
     // Mort après le retour, avant d'avoir rendu la table.
-    assert_eq!(record.recovery(HOME, record.entry), Recovery::Table);
+    assert_eq!(defaire(HOME, HOME), Recovery::Table);
     // Fiche d'un démarrage d'avant : la table n'est plus la nôtre.
-    assert_eq!(record.recovery(HOME, 0), Recovery::Nothing);
-    assert_eq!(record.recovery(A, 0), Recovery::Nothing);
-    assert_eq!(record.recovery(0x5000, record.entry), Recovery::Nothing);
+    assert_eq!(record.recovery((HOME, HOME), 0), Recovery::Nothing);
+    assert_eq!(record.recovery((A, A), 0), Recovery::Nothing);
+    // Un écran que quelqu'un d'autre a repris.
+    assert_eq!(defaire(0x5000, 0x5000), Recovery::Nothing);
+    assert_eq!(defaire(HOME, 0x5000), Recovery::Nothing);
 }
 
 /// La carte simulée, sourde, figée ou dérangée au hasard : le pilote ne
