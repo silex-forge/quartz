@@ -3,6 +3,38 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.43.0 — 2026-12-27 · « Reprendre l'écran »
+
+Sujet sensible (droits nouveaux sur la mémoire de la carte, écriture dans une
+carte allumée). Rien ne change pour les machines et les assemblages existants :
+le pilote n'est dans aucun manifeste livré, et ses droits n'existent que pour qui
+tient `registry:0x02030000`.
+
+- **`quartz-igd` et `quartz-igdd`, le pilote d'affichage des cartes Intel
+  intégrées** (affichage 14.00 : 8086:7d55 et 8086:7d51). Il reprend l'écran que
+  le micrologiciel a allumé sans le reprogrammer, dessine dans l'image que
+  l'écran ne lit pas, et la montre au rafraîchissement : plus de déchirure. Il
+  n'écrit qu'un registre, l'adresse de l'image.
+- **Au moindre doute, il s'abstient**, dit pourquoi, et l'écran reste celui du
+  micrologiciel : autre version, plusieurs écrans, format, tuiles, compression,
+  auto-rafraîchissement, fréquence variable, second plan, curseur, mémoire volée
+  fermée ou ailleurs, image introuvable dans la table d'adresses.
+- **Toujours un retour.** L'image du micrologiciel n'est jamais touchée. Une
+  bascule non confirmée en huit rafraîchissements ou 250 ms la ramène, sans
+  nouvel essai. La table d'adresses est gardée avant d'être changée, avec une
+  fiche : un pilote relancé rend l'écran et la table, où que le précédent soit
+  mort (essayé pour chaque écriture, sur l'hôte), puis s'abstient.
+- **Registre** : `What::StolenTable` et `What::StolenMemory` (`take_stolen`), sans
+  droit `DMA`, pour une carte Intel de classe 03.00.00 tenue par un droit par
+  puce seulement. Le gestionnaire en lit la place dans les registres de la carte ;
+  le noyau reste juge de ce qui se dérive.
+- `rt::device::Region` : `read64`, `write64`, `copy`.
+- Scénarios `igd-absente` et `igd-leurre` (manifeste `igd`) : le pilote s'abstient
+  et l'écran ne change pas d'un pixel.
+- **Ce qui n'est pas prouvé** : aucune vraie carte n'a été pilotée. Le chemin de
+  reprise n'est joué que sur une carte simulée, sur l'hôte. Basalte 0.39.0 ne sait
+  pas encore dériver la mémoire volée de ces cartes : le pilote s'y abstient.
+
 ## 0.42.0 — 2026-12-27 · « La place d'un grand écran »
 
 Sujet sensible (mémoire de la carte confiée plus loin, quota de la fenêtre).

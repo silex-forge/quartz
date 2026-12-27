@@ -44,3 +44,19 @@ chacun porte « SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause » ; ces
 parties sont prises sous BSD-3-Clause. Aucun fichier GPL-2.0 seul n'est lu.
 Les micrologiciels d'Intel (licence binaire d'Intel, linux-firmware) ne sont
 pas distribués par Quartz.
+
+quartz-igd (affichage des cartes Intel intégrées)
+Copyright 2003 Tungsten Graphics, Inc., Cedar Park, Texas
+Copyright © 2006-2026 Intel Corporation — MIT
+(voir crates/quartz-igd/LICENSE-i915)
+
+Décalages et masques de registres de src/regs.rs, repris de Linux v7.4
+(commit 87b69755cfd30f028f8f8822a7f1ea88036f7d88, déclaré dans
+dependances.toml), drivers/gpu/drm/i915, fichiers sous licence MIT :
+display/skl_universal_plane_regs.h, display/intel_display_regs.h,
+display/intel_psr_regs.h, display/intel_cursor_regs.h,
+display/intel_fbc_regs.h, display/intel_vrr_regs.h,
+display/intel_vdsc_regs.h, i915_reg.h et gt/intel_gtt.h. Lus pour comprendre la carte, sans reprise de code :
+display/skl_universal_plane.c, gt/intel_ggtt.c, gem/i915_gem_stolen.c,
+i915_utils.c et i915_initial_plane.c, sous MIT aussi. Aucun fichier sous
+GPL n'est repris.

@@ -272,10 +272,24 @@ mod tests {
         device: 0xB851,
     };
 
+    /// Le droit du pilote d'affichage Intel et ses deux cartes.
+    const INTEL_DISPLAY_RIGHT: u32 = 0x0203_0000;
+    const INTEL_DISPLAYS: [Chip; 2] = [
+        Chip {
+            vendor: 0x8086,
+            device: 0x7D51,
+        },
+        Chip {
+            vendor: 0x8086,
+            device: 0x7D55,
+        },
+    ];
+
     #[test]
     fn the_chip_table_is_exactly_the_policy() {
         // Toute la table, droit par droit et couple par couple : la puce du
-        // pilote Wi-Fi, celle du pilote Wi-Fi d'Intel, et la carte Ethernet que le témoin du scénario
+        // pilote Wi-Fi, celle du pilote Wi-Fi d'Intel, les deux cartes
+        // graphiques intégrées du pilote d'affichage, et la carte Ethernet que le témoin du scénario
         // reseau réclame sous un droit par puce pour s'en voir refuser une
         // autre.
         let table = chip_table();
@@ -295,8 +309,29 @@ mod tests {
                     }]
                 ),
                 (INTEL_WIFI_RIGHT, vec![AX211]),
+                (INTEL_DISPLAY_RIGHT, INTEL_DISPLAYS.to_vec()),
             ]
         );
+    }
+
+    #[test]
+    fn only_the_display_driver_holds_the_intel_display_right() {
+        // Ce droit ouvre la mémoire volée : au service `igd`, seul, et sans
+        // aucune racine du matériel ni autre droit.
+        let mut found = 0;
+        for (file, manifest) in manifests() {
+            for service in manifest.services() {
+                let holds = service.caps().iter().any(
+                    |cap| matches!(*cap, Cap::Registry(_, right) if right == INTEL_DISPLAY_RIGHT),
+                );
+                assert_eq!(holds, service.name() == "igd", "{file} {}", service.name());
+                if holds {
+                    found += 1;
+                    assert_eq!(service.caps().len(), 3, "{file}");
+                }
+            }
+        }
+        assert_eq!(found, 1);
     }
 
     #[test]

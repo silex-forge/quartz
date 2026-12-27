@@ -56,7 +56,7 @@ export CARGO_TARGET_DIR="$PWD/target/services"
 sep=$'\x1f'
 CARGO_ENCODED_RUSTFLAGS="-C${sep}relocation-model=pie${sep}-C${sep}link-arg=-zseparate-loadable-segments" \
     cargo build --manifest-path services/Cargo.toml --locked --release \
-    --target x86_64-unknown-none -p quartz-ps2d -p quartz-fbd -p quartz-inventory -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-netd -p quartz-gpud -p quartz-wifid -p quartz-iwld -p quartz-diskd -p quartz-partd -p quartz-witness -p quartz-victim -p quartz-render \
+    --target x86_64-unknown-none -p quartz-ps2d -p quartz-fbd -p quartz-inventory -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-netd -p quartz-gpud -p quartz-igdd -p quartz-wifid -p quartz-iwld -p quartz-diskd -p quartz-partd -p quartz-witness -p quartz-victim -p quartz-render \
     ${features:+--features "$features"}
 
 # Les constructions d'essai portent leur marque jusque dans le binaire.
@@ -121,6 +121,18 @@ if [[ "${QUARTZ_IWL_LEURRE:-}" == 1 ]]; then
     }
     chips="$work/chip_rights.txt"
 fi
+# QUARTZ_IGD_LEURRE=1 (scénario `igd-leurre` seulement) : le droit de la
+# carte Intel intégrée est donné à la carte VGA de QEMU (1234:1111), pour
+# que le pilote réclame une carte dont les registres ne disent rien de
+# connu. Jamais dans une image livrée.
+if [[ "${QUARTZ_IGD_LEURRE:-}" == 1 ]]; then
+    sed 's/^0x02030000 = .*$/0x02030000 = 1234:1111/' "$chips" >"$work/chip_rights.igd.txt"
+    grep -qx '0x02030000 = 1234:1111' "$work/chip_rights.igd.txt" || {
+        echo "QUARTZ_IGD_LEURRE : ligne de la carte Intel introuvable dans $chips" >&2
+        exit 1
+    }
+    chips="$work/chip_rights.igd.txt"
+fi
 drop=()
 [[ -n "${QUARTZ_WIFI_FW:-}" ]] || drop+=(-e 's/, boot-entry:rtw8851b_fw\]/]/')
 [[ -n "${QUARTZ_IWL_PNVM:-}" ]] || drop+=(-e 's/, boot-entry:iwl_pnvm\]/]/')
@@ -156,6 +168,7 @@ assemble() {
         "quartz-nvmed=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-nvmed" \
         "quartz-netd=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-netd" \
         "quartz-gpud=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-gpud" \
+        "quartz-igdd=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-igdd" \
         "quartz-wifid=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-wifid" \
         "quartz-iwld=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-iwld" \
         "quartz-diskd=$CARGO_TARGET_DIR/x86_64-unknown-none/release/quartz-diskd" \

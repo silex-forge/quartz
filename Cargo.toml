@@ -24,10 +24,11 @@ members = [
     "crates/quartz-80211",
     "crates/quartz-rtw89",
     "crates/quartz-iwlwifi",
+    "crates/quartz-igd",
 ]
 
 [workspace.package]
-version = "0.42.0"
+version = "0.43.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/silex-forge/quartz"
@@ -52,6 +53,7 @@ quartz-nvme = { path = "crates/quartz-nvme" }
 quartz-80211 = { path = "crates/quartz-80211" }
 quartz-rtw89 = { path = "crates/quartz-rtw89" }
 quartz-iwlwifi = { path = "crates/quartz-iwlwifi" }
+quartz-igd = { path = "crates/quartz-igd" }
 
 # `unsafe_code` est refusé partout ; chaque bibliothèque le verrouille en
 # plus par `#![forbid(unsafe_code)]`.

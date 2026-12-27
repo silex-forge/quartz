@@ -28,12 +28,14 @@ chemins = ["basalte.rev"]
 
 # Le pilote iwlwifi de Linux (Intel AX211), porté dans crates/quartz-iwlwifi
 # et services/iwl, à partir de Linux v7.4 : seuls les fichiers sous
-# « GPL-2.0 OR BSD-3-Clause » sont lus, pris sous BSD-3-Clause.
+# « GPL-2.0 OR BSD-3-Clause » sont lus, pris sous BSD-3-Clause. De la même
+# révision, des fichiers d'i915 sous MIT seulement donnent les constantes
+# de registres de crates/quartz-igd (liste dans NOTICE).
 [[dependance]]
 nom = "linux"
 url = "https://github.com/torvalds/linux"
 sha = "87b69755cfd30f028f8f8822a7f1ea88036f7d88"
 version = "v7.4"
-licence = "GPL-2.0 OR BSD-3-Clause"
+licence = "(GPL-2.0 OR BSD-3-Clause) AND MIT"
 nature = "porte"
-chemins = ["crates/quartz-iwlwifi", "services/iwl"]
+chemins = ["crates/quartz-igd", "crates/quartz-iwlwifi", "services/iwl"]

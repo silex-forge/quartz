@@ -52,9 +52,12 @@ tranche 5 1680 1800
 tranche 6 1680 1800
 tranche 7 1680 1800
 
-mesure 1 1178
+# 0.43.0 : quartz-igd rejoint la tranche 3 (31 mutants, 410 s mesurés sur la
+# machine de travail), et huit mutants de registry.rs la tranche 1 (72 s) :
+# estimations ajoutées aux mesures de la CI, à relire au prochain run.
+mesure 1 1250
 mesure 2 960
-mesure 3 850
+mesure 3 1260
 mesure 4 1324
 mesure 5 1198
 mesure 6 1137
@@ -63,6 +66,7 @@ mesure 7 1138
 1 quartz-wire src/registry.rs src/input.rs
 2 quartz-iwlwifi src/init.rs src/pnvm.rs src/nvm.rs src/hcmd.rs
 3 quartz-iwlwifi src/boot.rs src/ucode.rs src/ident.rs
+3 quartz-igd
 4 quartz-rtw89
 5 quartz-ps2
 5 quartz-pci

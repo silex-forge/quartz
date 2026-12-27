@@ -1,0 +1,208 @@
+//! L'écran tel que le micrologiciel l'a laissé.
+
+use crate::{Abstain, Registers, regs};
+
+/// Un tuyau d'affichage, avec le transcodeur de même lettre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pipe {
+    /// Tuyau A.
+    A = 0,
+    /// Tuyau B.
+    B = 1,
+    /// Tuyau C.
+    C = 2,
+    /// Tuyau D.
+    D = 3,
+}
+
+impl Pipe {
+    const ALL: [Self; 4] = [Self::A, Self::B, Self::C, Self::D];
+
+    /// Le registre de ce tuyau, d'après celui du tuyau A.
+    #[must_use]
+    pub const fn at(self, register: u32) -> u32 {
+        register.wrapping_add((self as u32).wrapping_mul(0x1000))
+    }
+
+    /// Bit d'état de son puits d'alimentation.
+    const fn well(self) -> u32 {
+        let index = regs::PWR_WELL_PIPE_A.wrapping_add(self as u32);
+        1_u32.wrapping_shl(index.wrapping_mul(2))
+    }
+
+    const fn joined(self) -> u32 {
+        regs::DSS_CTL1.wrapping_add((self as u32).wrapping_mul(0x200))
+    }
+}
+
+/// Les réglages que le pilote ne change pas et qui ne doivent pas changer
+/// sous lui.
+const KEPT: [u32; 6] = [
+    regs::PLANE_CTL,
+    regs::PLANE_STRIDE,
+    regs::PLANE_SIZE,
+    regs::PLANE_POS,
+    regs::PLANE_OFFSET,
+    regs::TRANSCONF,
+];
+
+/// L'écran repris : une image linéaire qui le couvre exactement, octets
+/// bleu, vert, rouge, ignoré.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Firmware {
+    /// Le tuyau qui l'affiche.
+    pub pipe: Pipe,
+    /// Largeur, en pixels.
+    pub width: u32,
+    /// Hauteur, en lignes.
+    pub height: u32,
+    /// Octets d'une ligne à la suivante.
+    pub stride: u32,
+    /// Adresse graphique de l'image du micrologiciel.
+    pub surface: u32,
+    /// Pas de fabrication de l'affichage (8 : C0, 12 : D0).
+    pub step: u32,
+    kept: [u32; KEPT.len()],
+}
+
+fn kept(card: &mut impl Registers, pipe: Pipe) -> [u32; KEPT.len()] {
+    KEPT.map(|register| card.read(pipe.at(register)))
+}
+
+/// Lit l'état laissé par le micrologiciel. Rien n'est écrit. Un tuyau dont
+/// l'alimentation est coupée n'est pas lu.
+///
+/// # Errors
+///
+/// La première raison de ne pas reprendre l'écran.
+pub fn examine(card: &mut impl Registers) -> Result<Firmware, Abstain> {
+    let version = card.read(regs::GMD_ID_DISPLAY);
+    if version == u32::MAX {
+        return Err(Abstain::Unreachable);
+    }
+    if (version >> 22, version >> 14 & 0xFF) != (14, 0) {
+        return Err(Abstain::Version);
+    }
+    if card.read(regs::DC_STATE_EN) & regs::DC_STATE_ANY != 0 {
+        return Err(Abstain::PowerSaving);
+    }
+    let wells = card.read(regs::PWR_WELL_CTL1);
+    if wells & regs::PWR_WELL_COMMON == 0 {
+        return Err(Abstain::NoPipe);
+    }
+    let mut lit = None;
+    for pipe in Pipe::ALL {
+        if wells & pipe.well() != 0
+            && card.read(pipe.at(regs::TRANSCONF)) & regs::TRANSCONF_ON == regs::TRANSCONF_ON
+            && card.read(pipe.at(regs::TRANS_DDI_FUNC_CTL)) & regs::ENABLE != 0
+            && lit.replace(pipe).is_some()
+        {
+            return Err(Abstain::SeveralPipes);
+        }
+    }
+    let pipe = lit.ok_or(Abstain::NoPipe)?;
+    modes(card, pipe)?;
+    plane(card, pipe, version & 0x3F)
+}
+
+/// Aucun mode où l'image partirait autrement qu'une fois par
+/// rafraîchissement, telle quelle.
+fn modes(card: &mut impl Registers, pipe: Pipe) -> Result<(), Abstain> {
+    let on = |value: u32| value & regs::ENABLE != 0;
+    if card.read(pipe.joined()) & regs::DSS_JOINED != 0 {
+        return Err(Abstain::Joined);
+    }
+    if on(card.read(pipe.at(regs::PSR_CTL)))
+        || on(card.read(pipe.at(regs::PSR2_CTL)))
+        || card.read(pipe.at(regs::TRANS_DP2_CTL)) & regs::TRANS_DP2_PANEL_REPLAY != 0
+    {
+        return Err(Abstain::SelfRefresh);
+    }
+    if on(card.read(pipe.at(regs::VRR_CTL))) {
+        return Err(Abstain::VariableRate);
+    }
+    if on(card.read(regs::FBC_CTL_A)) || on(card.read(regs::FBC_CTL_B)) {
+        return Err(Abstain::Compression);
+    }
+    Ok(())
+}
+
+fn plane(card: &mut impl Registers, pipe: Pipe, step: u32) -> Result<Firmware, Abstain> {
+    let kept = kept(card, pipe);
+    let [control, stride, size, place, offset, _] = kept;
+    if control & regs::ENABLE == 0 {
+        return Err(Abstain::NoPlane);
+    }
+    if control & regs::FORMAT_MASK != regs::FORMAT_XRGB_8888 || control & regs::ORDER_RGBX != 0 {
+        return Err(Abstain::Format);
+    }
+    if control & regs::LAYOUT_MASK != 0 {
+        return Err(Abstain::Layout);
+    }
+    for rank in 1..regs::PLANES {
+        let other = regs::PLANE_CTL.wrapping_add(rank.wrapping_mul(regs::PLANE_STEP));
+        if card.read(pipe.at(other)) & regs::ENABLE != 0 {
+            return Err(Abstain::OtherPlane);
+        }
+    }
+    if card.read(pipe.at(regs::CURSOR_CTL)) & regs::CURSOR_MODE != 0 {
+        return Err(Abstain::OtherPlane);
+    }
+    let source = card.read(pipe.at(regs::PIPESRC));
+    let (width, height) = (
+        (source >> 16).wrapping_add(1),
+        (source & 0xFFFF).wrapping_add(1),
+    );
+    let stride = (stride & regs::STRIDE_MASK).wrapping_mul(regs::STRIDE_UNIT);
+    let (rows, columns) = (
+        (size >> 16).wrapping_add(1),
+        (size & 0xFFFF).wrapping_add(1),
+    );
+    if (columns, rows) != (width, height)
+        || place != 0
+        || offset != 0
+        || stride < width.saturating_mul(4)
+    {
+        return Err(Abstain::Place);
+    }
+    let surface = card.read(pipe.at(regs::PLANE_SURF));
+    if surface & 0xFFF != 0 || card.read(pipe.at(regs::PLANE_SURFLIVE)) != surface {
+        return Err(Abstain::Moving);
+    }
+    Ok(Firmware {
+        pipe,
+        width,
+        height,
+        stride,
+        surface,
+        step,
+        kept,
+    })
+}
+
+/// Un coup d'œil à la carte, avant et après une bascule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    /// L'adresse écrite, que la carte prendra ou a prise.
+    pub armed: u32,
+    /// L'adresse que le balayage lit.
+    pub live: u32,
+    /// Le compteur de rafraîchissements.
+    pub frame: u32,
+    /// Les réglages du micrologiciel sont tels que relevés.
+    pub intact: bool,
+}
+
+/// Regarde la carte.
+pub fn look(card: &mut impl Registers, firmware: &Firmware) -> Seen {
+    let pipe = firmware.pipe;
+    // Le compteur d'abord : une adresse lue ensuite ne peut pas dater
+    // d'avant lui.
+    let frame = card.read(pipe.at(regs::PIPE_FRMCOUNT));
+    Seen {
+        armed: card.read(pipe.at(regs::PLANE_SURF)),
+        live: card.read(pipe.at(regs::PLANE_SURFLIVE)),
+        frame,
+        intact: kept(card, pipe) == firmware.kept,
+    }
+}

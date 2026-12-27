@@ -31,6 +31,7 @@ essai-tables = []
 basalte-acpi = { path = "../../target/basalte/lib/acpi" }
 basalte-manifest = { path = "../../target/basalte/lib/manifest" }
 basalte-sys = { path = "../../target/basalte/user/sys" }
+quartz-igd = { path = "../../crates/quartz-igd" }
 quartz-pci = { path = "../../crates/quartz-pci" }
 quartz-rt = { path = "../rt" }
 quartz-virtio = { path = "../../crates/quartz-virtio" }

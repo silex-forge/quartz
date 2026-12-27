@@ -17,3 +17,7 @@
 
 # Le pilote Wi-Fi d'Intel : l'AX211 CNVi, classe 02.80.00.
 0x03028000 = 8086:7e40
+
+# Le pilote d'affichage des cartes Intel integrees : Arrow Lake et Meteor
+# Lake, classe 03.00.00.
+0x02030000 = 8086:7d51, 8086:7d55

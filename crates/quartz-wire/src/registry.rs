@@ -44,6 +44,13 @@
 //! de [`REGISTERS_MAX`], aux seules fonctions d'affichage, et sa taille
 //! (au plus [`WINDOW_MAX`]) est dite dans la réponse.
 //!
+//! Une carte graphique intégrée d'Intel range l'image affichée dans de la
+//! mémoire que le micrologiciel a prise à la mémoire vive, la **mémoire
+//! volée** ([`What::StolenMemory`]), et la trouve par une table d'adresses
+//! ([`What::StolenTable`]). Toutes deux sont confiées sans droit `DMA`, au
+//! seul droit par puce qui la nomme ([`Registry::stolen`]) : la classe
+//! entière ne suffit pas.
+//!
 //! Cinq demandes, étiquette de protocole [`LABEL`], aucun octet joint, une
 //! poignée jointe à la seule demande « épingler » :
 //!
@@ -240,6 +247,18 @@ pub const WINDOW_MAX: u64 = 16 << 30;
 /// Octets des registres d'une fonction, au plus : 16 Mio.
 pub const REGISTERS_MAX: u64 = 1 << 24;
 
+/// Octets de la table d'adresses d'une carte graphique intégrée : 8 Mio,
+/// toujours.
+pub const STOLEN_TABLE_BYTES: u64 = 8 << 20;
+/// Octets de mémoire volée confiés, au plus : 512 Mio.
+pub const STOLEN_MAX: u64 = 512 << 20;
+/// Classe d'une carte graphique compatible VGA, celle des cartes
+/// intégrées.
+const CLASS_VGA: u32 = 0x03_00_00;
+/// Le seul fabricant dont la carte intégrée a une mémoire volée décrite
+/// par les registres que lit le gestionnaire.
+const STOLEN_VENDOR: u16 = 0x8086;
+
 const PAGE: u64 = 4096;
 
 /// Comment le contrôleur prévient son pilote.
@@ -277,6 +296,12 @@ pub enum What {
     /// La fenêtre de l'hôte d'une carte graphique (lecture, écriture,
     /// projection ; jamais d'adresse physique) : voir [`take_window`].
     HostWindow = 4,
+    /// La table d'adresses d'une carte graphique intégrée (lecture,
+    /// écriture, projection ; [`STOLEN_TABLE_BYTES`]).
+    StolenTable = 5,
+    /// Sa mémoire volée, sans la partie réservée à la carte (lecture,
+    /// écriture, projection, écriture combinée) : voir [`take_stolen`].
+    StolenMemory = 6,
 }
 
 impl What {
@@ -286,6 +311,8 @@ impl What {
             2 => Self::Dma,
             3 => Self::Interrupt,
             4 => Self::HostWindow,
+            5 => Self::StolenTable,
+            6 => Self::StolenMemory,
             _ => return None,
         })
     }
@@ -509,6 +536,8 @@ struct Entry {
     layout: Option<VirtioLayout>,
     /// Octets de la fenêtre de l'hôte ; 0 : aucune.
     window: u64,
+    /// Octets de mémoire volée ; 0 : aucune.
+    stolen: u64,
 }
 
 /// Ce que le service doit faire d'un appel.
@@ -623,6 +652,7 @@ impl Registry {
                     ready: false,
                     layout: None,
                     window: 0,
+                    stolen: 0,
                 });
                 true
             }
@@ -688,6 +718,8 @@ impl Registry {
                     Some((_, entry))
                         if what == What::Interrupt && entry.interrupt == Interrupt::Polled
                             || what == What::HostWindow && entry.window == 0
+                            || matches!(what, What::StolenTable | What::StolenMemory)
+                                && entry.stolen == 0
                             || what == What::Dma && entry.pages == 0 =>
                     {
                         refuse(STATUS_NONE)
@@ -852,6 +884,7 @@ impl Registry {
         entry.owner = right.label();
         entry.ready = false;
         entry.window = 0;
+        entry.stolen = 0;
         Action::Claim {
             slot,
             address: entry.function.address,
@@ -925,6 +958,30 @@ impl Registry {
                     && PIN_CLASSES.contains(&entry.function.class) =>
             {
                 entry.window = bytes;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Annonce la mémoire volée, de `bytes` octets, de la fonction en
+    /// service de la case `slot` : elle pourra être prise avec sa table.
+    /// `false`, rien n'est gardé : fonction qui n'est pas en service, pas
+    /// une carte graphique intégrée d'Intel, tenue par un autre droit qu'un
+    /// droit par puce ; mémoire vide, qui n'est pas faite de pages entières
+    /// ou de plus de [`STOLEN_MAX`]. Une nouvelle réclamation de la
+    /// fonction l'oublie.
+    pub fn stolen(&mut self, slot: usize, bytes: u64) -> bool {
+        let sound = bytes != 0 && bytes.is_multiple_of(PAGE) && bytes <= STOLEN_MAX;
+        match self.entries.get_mut(slot) {
+            Some(Some(entry))
+                if sound
+                    && entry.ready
+                    && is_chip_right(entry.owner)
+                    && entry.function.class == CLASS_VGA
+                    && entry.function.vendor == STOLEN_VENDOR =>
+            {
+                entry.stolen = bytes;
                 true
             }
             _ => false,
@@ -1027,13 +1084,17 @@ pub fn take<L: Link>(link: &mut L, claim: &Claim, what: What) -> Result<u64, Err
         // Sa taille n'est pas connue d'avance : jugée à part.
         return take_window(link, claim).map(|granted| granted.handle);
     }
+    if what == What::StolenMemory {
+        return take_stolen(link, claim).map(|granted| granted.handle);
+    }
     let (reply, handle) = link
         .call_for_handle(LABEL, [OP_TAKE, u64::from(claim.address), what as u64, 0])
         .map_err(Error::Link)?;
     let expected = match what {
         What::Registers => claim.registers,
         What::Dma => claim.dma_pages.saturating_mul(PAGE),
-        What::Interrupt | What::HostWindow => 0,
+        What::StolenTable => STOLEN_TABLE_BYTES,
+        What::Interrupt | What::HostWindow | What::StolenMemory => 0,
     };
     match (reply, handle) {
         ([STATUS_OK, bytes, 0, 0], Some(granted))
@@ -1061,19 +1122,36 @@ pub fn take<L: Link>(link: &mut L, claim: &Claim, what: What) -> Result<u64, Err
 /// [`Error`] ([`STATUS_NONE`] : la carte n'a pas de fenêtre) ; une poignée
 /// qui n'est pas celle attendue est fermée.
 pub fn take_window<L: Link>(link: &mut L, claim: &Claim) -> Result<Granted, Error<L::Error>> {
-    let words = [
-        OP_TAKE,
-        u64::from(claim.address),
-        What::HostWindow as u64,
-        0,
-    ];
+    take_sized(link, claim, What::HostWindow, WINDOW_MAX)
+}
+
+/// Prend la mémoire volée d'une carte graphique intégrée : la poignée et
+/// sa taille, jugée comme celle de la fenêtre ([`take_window`]), de
+/// [`STOLEN_MAX`] au plus.
+///
+/// # Errors
+///
+/// [`Error`] ([`STATUS_NONE`] : pas de mémoire volée à confier) ; une
+/// poignée qui n'est pas celle attendue est fermée.
+pub fn take_stolen<L: Link>(link: &mut L, claim: &Claim) -> Result<Granted, Error<L::Error>> {
+    take_sized(link, claim, What::StolenMemory, STOLEN_MAX)
+}
+
+/// Prend une mémoire dont la taille n'est pas connue d'avance.
+fn take_sized<L: Link>(
+    link: &mut L,
+    claim: &Claim,
+    what: What,
+    most: u64,
+) -> Result<Granted, Error<L::Error>> {
+    let words = [OP_TAKE, u64::from(claim.address), what as u64, 0];
     let (reply, handle) = link.call_for_handle(LABEL, words).map_err(Error::Link)?;
     match (reply, handle) {
         ([STATUS_OK, bytes, 0, 0], Some(granted))
             if granted.bytes == bytes
                 && bytes != 0
                 && bytes.is_multiple_of(PAGE)
-                && bytes <= WINDOW_MAX =>
+                && bytes <= most =>
         {
             Ok(granted)
         }

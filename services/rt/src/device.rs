@@ -148,6 +148,56 @@ impl Region {
         }
     }
 
+    /// Lit 64 bits à `offset`, d'un seul accès ; tout à un hors de la
+    /// région.
+    #[allow(unsafe_code)]
+    #[must_use]
+    pub fn read64(&self, offset: u64) -> u64 {
+        match self.address(offset, 8) {
+            // SAFETY: comme `read32`, pour huit octets alignés.
+            Some(address) => unsafe {
+                core::ptr::with_exposed_provenance::<u64>(address).read_volatile()
+            },
+            None => u64::MAX,
+        }
+    }
+
+    /// Écrit 64 bits à `offset`, d'un seul accès ; rien hors de la région.
+    #[allow(unsafe_code)]
+    pub fn write64(&self, offset: u64, value: u64) {
+        if let Some(address) = self.address(offset, 8) {
+            // SAFETY: comme `write32`, pour huit octets alignés.
+            unsafe { core::ptr::with_exposed_provenance_mut::<u64>(address).write_volatile(value) }
+        }
+    }
+
+    /// Copie à `offset` les `len` octets de `source` à `from`, sans passer
+    /// par un tampon : de quoi porter une image d'une mémoire partagée à la
+    /// carte. Les trois sont des multiples de quatre ; faux, sans rien
+    /// écrire, sinon ou si une plage sort de sa région.
+    #[must_use]
+    pub fn copy(&self, offset: u64, source: &Self, from: u64, len: usize) -> bool {
+        let bytes = len as u64;
+        let aligned = (offset | from | bytes).is_multiple_of(4);
+        if !aligned || !self.holds(offset, len) || !source.holds(from, len) {
+            return false;
+        }
+        // Par huit octets quand les deux côtés s'y prêtent ensemble.
+        let wide = (offset ^ from).is_multiple_of(8);
+        let mut at: u64 = 0;
+        while at < bytes {
+            let (to, read) = (offset.saturating_add(at), from.saturating_add(at));
+            if wide && to.is_multiple_of(8) && bytes.saturating_sub(at) >= 8 {
+                self.write64(to, source.read64(read));
+                at = at.saturating_add(8);
+            } else {
+                self.write32(to, source.read32(read));
+                at = at.saturating_add(4);
+            }
+        }
+        true
+    }
+
     /// Copie dans `bytes` ce qui est à `offset`. Chaque champ aligné de 2
     /// ou 4 octets est lu d'un seul accès, jamais déchiré. Faux, sans rien
     /// lire, si la plage sort de la région.

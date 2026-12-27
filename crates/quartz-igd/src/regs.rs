@@ -1,0 +1,115 @@
+//! Registres et champs de l'affichage, version 14.00.
+//!
+//! Décalages et masques repris de fichiers d'i915 (Linux v7.4) sous licence
+//! MIT, Copyright © Intel Corporation : voir `LICENSE-i915` et `NOTICE`.
+//! Les registres d'un tuyau sont ceux du tuyau A ; [`crate::Pipe::at`]
+//! donne ceux des autres.
+
+/// Version de l'affichage : architecture (bits 31 à 22), révision (21 à
+/// 14), pas (5 à 0). `intel_display_regs.h`.
+pub const GMD_ID_DISPLAY: u32 = 0x5_10A0;
+/// États d'économie d'énergie permis. `intel_display_regs.h`.
+pub const DC_STATE_EN: u32 = 0x4_5504;
+/// États profonds (DC3CO, DC5, DC6 : bits 0 et 1 ; DC9 : bit 3).
+pub const DC_STATE_ANY: u32 = 0b1011;
+/// Puits d'alimentation, demandes du micrologiciel et états.
+/// `intel_display_regs.h`.
+pub const PWR_WELL_CTL1: u32 = 0x4_5400;
+/// Bit d'état du puits commun (indice 0) ; l'état de l'indice n est au bit
+/// 2 n.
+pub const PWR_WELL_COMMON: u32 = 1;
+/// Indice du puits du tuyau A ; les suivants suivent.
+pub const PWR_WELL_PIPE_A: u32 = 5;
+
+/// Transcodeur : validation et état. `intel_display_regs.h`.
+pub const TRANSCONF: u32 = 0x7_0008;
+/// Transcodeur demandé et en marche (bits 31 et 30).
+pub const TRANSCONF_ON: u32 = 0xC000_0000;
+/// Sortie du transcodeur. `intel_display_regs.h`.
+pub const TRANS_DDI_FUNC_CTL: u32 = 0x6_0400;
+/// Taille de l'image du tuyau, moins un : largeur aux bits hauts.
+/// `intel_display_regs.h`.
+pub const PIPESRC: u32 = 0x6_001C;
+/// Compteur de rafraîchissements, 32 bits. `intel_display_regs.h`.
+pub const PIPE_FRMCOUNT: u32 = 0x7_0040;
+/// Fréquence variable. `intel_vrr_regs.h`.
+pub const VRR_CTL: u32 = 0x6_0420;
+/// Auto-rafraîchissement de la dalle. `intel_psr_regs.h`.
+pub const PSR_CTL: u32 = 0x6_0800;
+/// Auto-rafraîchissement, deuxième version. `intel_psr_regs.h`.
+pub const PSR2_CTL: u32 = 0x6_0900;
+/// Rejeu par la dalle. `intel_display_regs.h`.
+pub const TRANS_DP2_CTL: u32 = 0x6_00A0;
+/// Rejeu par la dalle permis.
+pub const TRANS_DP2_PANEL_REPLAY: u32 = 1 << 30;
+/// Compression de l'image en mémoire, premier bloc. `intel_fbc_regs.h`.
+pub const FBC_CTL_A: u32 = 0x4_3208;
+/// Second bloc.
+pub const FBC_CTL_B: u32 = 0x4_3248;
+/// Réunion de tuyaux, tuyau A (pas de 0x200). `intel_vdsc_regs.h`.
+pub const DSS_CTL1: u32 = 0x7_8000;
+/// Un seul écran dessiné par deux tuyaux : avec compression (bit 29), sans
+/// (bits 21 et 20).
+pub const DSS_JOINED: u32 = 1 << 29 | 1 << 21 | 1 << 20;
+
+/// Bit de validation, commun à la plupart des registres de contrôle.
+pub const ENABLE: u32 = 1 << 31;
+
+/// Plan 1 : contrôle ; les plans suivants suivent à [`PLANE_STEP`].
+/// `skl_universal_plane_regs.h`, comme les suivants.
+pub const PLANE_CTL: u32 = 0x7_0180;
+/// Pas : multiples de 64 octets pour une image linéaire.
+pub const PLANE_STRIDE: u32 = 0x7_0188;
+/// Place dans l'écran.
+pub const PLANE_POS: u32 = 0x7_018C;
+/// Taille, moins un : hauteur aux bits hauts.
+pub const PLANE_SIZE: u32 = 0x7_0190;
+/// Adresse graphique de l'image ; l'écrire arme la bascule.
+pub const PLANE_SURF: u32 = 0x7_019C;
+/// Décalage dans l'image.
+pub const PLANE_OFFSET: u32 = 0x7_01A4;
+/// Adresse que le balayage lit.
+pub const PLANE_SURFLIVE: u32 = 0x7_01AC;
+/// Écart entre deux plans d'un tuyau.
+pub const PLANE_STEP: u32 = 0x100;
+/// Plans d'un tuyau.
+pub const PLANES: u32 = 5;
+
+/// Champ du format, bits 27 à 23.
+pub const FORMAT_MASK: u32 = 0x0F80_0000;
+/// Huit bits par couleur, quatrième octet ignoré.
+pub const FORMAT_XRGB_8888: u32 = 4 << 24;
+/// Rouge et bleu échangés.
+pub const ORDER_RGBX: u32 = 1 << 20;
+/// Tout ce qui ferait d'une image autre chose que des lignes droites à la
+/// suite : clé de couleur (bits 22 et 21), compression (15 et 4), tuiles
+/// (12 à 10), bascule immédiate (9), miroir (8), rotation (1 et 0).
+pub const LAYOUT_MASK: u32 = 3 << 21 | 1 << 15 | 7 << 10 | 1 << 9 | 1 << 8 | 1 << 4 | 3;
+/// Pas : champ, bits 11 à 0.
+pub const STRIDE_MASK: u32 = 0xFFF;
+/// Octets d'une unité de pas d'une image linéaire.
+pub const STRIDE_UNIT: u32 = 64;
+
+/// Contrôle du curseur. `intel_cursor_regs.h`.
+pub const CURSOR_CTL: u32 = 0x7_0080;
+/// Mode du curseur ; nul : éteint.
+pub const CURSOR_MODE: u32 = 0x27;
+
+/// Tailles de la table globale et de la mémoire volée. `i915_reg.h`, comme
+/// les suivants.
+pub const GGC: u32 = 0x10_8040;
+/// Base de la table globale, 64 bits.
+pub const GSMBASE: u32 = 0x10_8100;
+/// Base de la mémoire volée, 64 bits.
+pub const DSMBASE: u32 = 0x10_80C0;
+/// Haut de la mémoire volée réservé à la carte ; taille aux bits 8 et 7.
+pub const STOLEN_RESERVED: u32 = 0x10_82C0;
+/// Vaut 1 quand le micrologiciel a ouvert la mémoire volée au processeur.
+pub const STOLEN_ACCESS: u32 = 0x13_8914;
+
+/// Entrée de table : présente. `intel_gtt.h`, comme les suivants.
+pub const PTE_PRESENT: u64 = 1;
+/// Entrée de table : adresse relative à la base de la table globale.
+pub const PTE_LOCAL: u64 = 2;
+/// Entrée de table : adresse, bits 45 à 12.
+pub const PTE_ADDRESS: u64 = 0x3FFF_FFFF_F000;

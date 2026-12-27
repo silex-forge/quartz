@@ -35,10 +35,11 @@ use basalte_acpi::PhysicalMemory;
 use basalte_acpi::enumerate::CopyView;
 use basalte_manifest::Cap;
 use basalte_sys::{
-    CACHE_UNCACHED, ObjectType, Rights, handle_close, handle_info, interrupt_create,
-    interrupt_msi_message, memory_derive, memory_pin, memory_pin_page, message_info, process_exit,
-    receive, reply,
+    CACHE_UNCACHED, CACHE_WRITE_COMBINING, ObjectType, Rights, handle_close, handle_info,
+    interrupt_create, interrupt_msi_message, memory_derive, memory_pin, memory_pin_page,
+    message_info, process_exit, receive, reply,
 };
+use quartz_igd::Stolen;
 use quartz_pci::{Address, Bar, BarKind, ConfigAccess, Function, inspect, scan};
 use quartz_rt::device::{Config, Functions, PAGE, Sealed, Tables, attach, device, ecam};
 use quartz_rt::{Buffer, Line, Say, entry_refused_line, kernel_why, place, rights, say};
@@ -46,8 +47,8 @@ use quartz_virtio::transport::{Span, locate, locate_shared, memory_bases};
 use quartz_wire::chips::{self, Chips};
 use quartz_wire::registry::{
     self, Action, FUNCTIONS, Interrupt, LABEL, PIN_PAGES_MAX, PIN_TABLES_MAX, PINS, REGISTERS_MAX,
-    Region, Registry, STATUS_DEVICE, STATUS_OK, VirtioLayout, What, granted, pin_fits, pin_tables,
-    status,
+    Region, Registry, STATUS_DEVICE, STATUS_OK, STOLEN_TABLE_BYTES, VirtioLayout, What, granted,
+    pin_fits, pin_tables, status,
 };
 use quartz_wire::{Call, Words};
 
@@ -76,6 +77,9 @@ const CONFIG_VA: u64 = 345 << 30;
 const MSIX_VA: u64 = 346 << 30;
 /// Où la table des droits par puce est projetée.
 const CHIPS_VA: u64 = 347 << 30;
+/// Les registres d'une carte graphique intégrée, le temps de lire où est
+/// sa mémoire volée.
+const DISPLAY_VA: u64 = 348 << 30;
 
 /// Code de sortie : appel au noyau refusé (le superviseur relance).
 const EXIT_KERNEL: u64 = 4;
@@ -149,6 +153,9 @@ struct Device {
     /// graphique accélérée (région partagée virtio d'identifiant 1), si
     /// elle en a une et que le registre l'a admise.
     window: Option<HostWindow>,
+    /// La mémoire volée d'une carte graphique intégrée, si elle en a une
+    /// et que le registre l'a admise.
+    stolen: Option<Stolen>,
 }
 
 /// Des trames de la machine : numéro de la première, et leur nombre.
@@ -423,7 +430,13 @@ fn bring_up(
     let command = config.read(0x04) & 0xFFFF;
     config.write(0x04, command | 0x406);
     let interrupt = interrupt(roots, &mut config, &function);
+    let class = function.header.class;
+    let integrated = function.header.vendor == DISPLAY_VENDOR
+        && (class.base, class.sub, class.interface) == CLASS_VGA;
     let device = Device {
+        stolen: integrated
+            .then(|| stolen_memory(roots, address, bar.address, bar.size))
+            .flatten(),
         registers: (bar.address / PAGE, pages),
         config: config_base,
         address,
@@ -436,6 +449,55 @@ fn bring_up(
         interrupt.map_or(Interrupt::Polled, |(_, kind)| kind),
         layout,
     ))
+}
+
+/// Fabricant et classe des cartes graphiques intégrées dont les registres
+/// disent où est la mémoire volée.
+const DISPLAY_VENDOR: u16 = 0x8086;
+const CLASS_VGA: (u8, u8, u8) = (3, 0, 0);
+
+/// Les registres d'une carte graphique intégrée, par la page dérivée le
+/// temps d'une lecture.
+struct DisplayRegisters<'a> {
+    roots: &'a Roots,
+    base: u64,
+    size: u64,
+}
+
+impl quartz_igd::Registers for DisplayRegisters<'_> {
+    fn read(&mut self, offset: u32) -> u32 {
+        let offset = u64::from(offset);
+        let Some(at) = self
+            .base
+            .checked_add(offset)
+            .filter(|_| offset.saturating_add(4) <= self.size)
+        else {
+            return u32::MAX;
+        };
+        let Ok((page, within, handle)) = device(self.roots.device, at, 4, DISPLAY_VA) else {
+            return u32::MAX;
+        };
+        let value = page.read32(within);
+        page.unmap();
+        let _ = handle_close(handle);
+        value
+    }
+}
+
+/// Où est la mémoire volée de la carte graphique intégrée à `address`,
+/// d'après ses registres ; `None`, avec la raison au journal, si elle n'est
+/// pas où elle doit être. Rien n'est écrit dans la carte. Ce que ses
+/// registres désignent n'est confié que si le noyau accepte de le dériver.
+fn stolen_memory(roots: &Roots, address: u16, base: u64, size: u64) -> Option<Stolen> {
+    let found = quartz_igd::stolen(&mut DisplayRegisters { roots, base, size });
+    if let Err(why) = found {
+        place(Line::new().text(b"devmgr: "), address)
+            .text(b" no stolen memory to lend (")
+            .text(why.why())
+            .text(b")")
+            .say();
+    }
+    found.ok()
 }
 
 /// Coupe la maîtrise du bus de la fonction à `address` et la relit :
@@ -630,6 +692,22 @@ fn threads(view: &mut CopyView<'_>) -> Option<u32> {
         at = at.checked_add(u64::from(len))?;
     }
     Some(count)
+}
+
+/// Dérive `bytes` octets de mémoire réservée à `base` ; rend la poignée,
+/// les droits que le pilote en garde et la taille.
+fn reserved(
+    roots: &Roots,
+    (base, bytes): (u64, u64),
+    kept: Rights,
+    cache: u64,
+) -> Option<(u64, Rights, u64)> {
+    let wanted = rights(kept.union(Rights::TRANSFER));
+    let derived = memory_derive(roots.device, base / PAGE, bytes / PAGE, wanted, cache);
+    if derived.is_err() {
+        say(b"devmgr: stolen memory refused by the kernel\n");
+    }
+    derived.ok().map(|handle| (handle, kept, bytes))
 }
 
 fn answer(handles: u64, words: Words) -> bool {
@@ -863,6 +941,9 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                             {
                                 window_line(address, pages);
                             }
+                            kept.stolen = kept
+                                .stolen
+                                .filter(|stolen| registry.stolen(slot, stolen.bytes));
                         }
                         words
                     }
@@ -970,6 +1051,26 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                         memory_derive(roots.device, first, pages, rights(kept), CACHE_UNCACHED)
                             .ok()
                             .map(|handle| (handle, kept, pages.saturating_mul(PAGE)))
+                    }),
+                    // La table d'adresses et la mémoire volée d'une carte
+                    // intégrée : de la mémoire vive que le micrologiciel a
+                    // réservée. Le noyau juge la plage ; il refuse tout ce
+                    // qu'il n'a pas lui-même reconnu comme tel.
+                    (What::StolenTable, Some(device)) => device.stolen.and_then(|stolen| {
+                        reserved(
+                            &roots,
+                            (stolen.table, STOLEN_TABLE_BYTES),
+                            memory,
+                            CACHE_UNCACHED,
+                        )
+                    }),
+                    (What::StolenMemory, Some(device)) => device.stolen.and_then(|stolen| {
+                        reserved(
+                            &roots,
+                            (stolen.data, stolen.bytes),
+                            memory,
+                            CACHE_WRITE_COMBINING,
+                        )
                     }),
                     // Lier et acquitter, rien d'autre : le message MSI
                     // reste au gestionnaire.

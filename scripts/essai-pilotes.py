@@ -1093,7 +1093,7 @@ def check_network(esp: pathlib.Path, work: pathlib.Path) -> int:
                                "mac=52:54:00:12:34:56",))
     try:
         machine.refused = ["witness: FAILED", "net: FAILED", "panic"]
-        machine.expect(r"^devmgr: chip table read, 3 chip rights$")
+        machine.expect(r"^devmgr: chip table read, 4 chip rights$")
         machine.expect(r"^devmgr: [0-9a-f]{2}:[0-9a-f]{2}\.\d given to class 02\.00\.00, ")
         # Le droit d'une puce Ethernet absente : ni la carte virtio, ni
         # l'e1000e de la machine, de la même classe.
@@ -1136,6 +1136,43 @@ def check_network_death(esp: pathlib.Path, work: pathlib.Path) -> int:
         machine.close()
 
 
+def check_intel_display(esp: pathlib.Path, work: pathlib.Path, decoy: bool) -> int:
+    """`igd-absente` et `igd-leurre` (manifeste `igd`) : aucune machine
+    d'essai n'a la carte Intel ; le pilote d'affichage s'abstient, le dit,
+    et l'écran du micrologiciel reste au pixel près ce qu'il était.
+
+    `igd-absente` : la carte VGA de QEMU, de la même classe, n'est pas
+    donnée à son droit par puce. `igd-leurre` (image construite avec
+    QUARTZ_IGD_LEURRE=1) : elle l'est ; ses registres ne disent rien de
+    connu, le pilote la laisse au micrologiciel sans demander de mémoire
+    volée."""
+    name = "igd-leurre" if decoy else "igd-absente"
+    machine = Machine(esp, work)
+    try:
+        machine.refused = ["igd: FAILED", "devmgr: FAILED", "panic", "screen taken over",
+                           "no stolen memory to lend", "stolen memory refused"]
+        machine.expect(r"^devmgr: chip table read, 4 chip rights$")
+        machine.expect(r"^fb: screen \d+x\d+ ready$")
+        if decoy:
+            said = machine.expect(r"^igd: card at \S+ left to the firmware image "
+                                  r"\((stolen memory closed to the processor)\)$").group(1)
+        else:
+            said = machine.expect(r"^igd: (no supported card)$").group(1)
+        before = machine.screen(work / "avant.ppm")
+        time.sleep(2)
+        after = machine.screen(work / "apres.ppm")
+        if before != after or not any(before[2]):
+            raise SystemExit(f"{name} : l'écran a changé, ou il est noir")
+        log = machine.log()
+        if log.count("igd: ") != 1:
+            raise SystemExit(f"{name} : le pilote a parlé plus d'une fois\n{log[-3000:]}")
+        print(f"{name} : le pilote s'abstient (« {said} »), l'écran {after[0]}x{after[1]} du "
+              "micrologiciel est inchangé")
+        return 0
+    finally:
+        machine.close()
+
+
 def check_intel_wifi(esp: pathlib.Path, work: pathlib.Path) -> int:
     """`wifi-intel-absente` (manifeste `wifi-intel`) : sans AX211, le pilote
     Wi-Fi d'Intel ne reçoit aucune carte, et surtout pas la carte de classe
@@ -1146,7 +1183,7 @@ def check_intel_wifi(esp: pathlib.Path, work: pathlib.Path) -> int:
     try:
         machine.refused = ["iwl: FAILED", "devmgr: FAILED", "panic", "given to class 02.80.00",
                            "iwl: firmware needs more than"]
-        machine.expect(r"^devmgr: chip table read, 3 chip rights$")
+        machine.expect(r"^devmgr: chip table read, 4 chip rights$")
         # Le micrologiciel n'est dans l'image que si l'assemblage l'a reçu
         # (QUARTZ_IWL_FW) : jamais dans le dépôt ni dans la CI. Présent, il
         # est vérifié dans Basalte et compté en pages DMA avant la
@@ -1160,7 +1197,7 @@ def check_intel_wifi(esp: pathlib.Path, work: pathlib.Path) -> int:
         log = machine.log()
         if "iwl: card at" in log or "iwl: hw rev" in log:
             raise SystemExit(f"wifi-intel-absente : une carte confiée au pilote\n{log[-3000:]}")
-        print("wifi-intel-absente : table de 3 droits lue, leurre rocker de classe 02.80.00 "
+        print("wifi-intel-absente : table de 4 droits lue, leurre rocker de classe 02.80.00 "
               f"refusé au droit de l'AX211, le pilote le dit et s'arrête ; {firmware.group(1)}")
         return 0
     finally:
@@ -1190,7 +1227,7 @@ def check_intel_decoy(esp: pathlib.Path, work: pathlib.Path) -> int:
                            "iwl: DMA pages not given", "iwl: firmware ALIVE", "iwl: PNVM given",
                            "iwl: PNVM status", "iwl: PNVM not", "iwl: SKU", "iwl: no PNVM",
                            "iwl: firmware initialized", "iwl: wait refused"]
-        machine.expect(r"^devmgr: chip table read, 3 chip rights$")
+        machine.expect(r"^devmgr: chip table read, 4 chip rights$")
         machine.expect(r"^iwl: PNVM file, \d+ bytes, up to 5 DMA pages, in pieces$")
         firmware = machine.expect(
             r"^iwl: firmware file, \d+ bytes, version 89, IML \d+ bytes, sections 1/1/0, (\d+) DMA pages$")
@@ -1229,7 +1266,7 @@ def check_intel_departure(esp: pathlib.Path, work: pathlib.Path, kept: bool) -> 
     try:
         machine.refused = ["panic", "iwl: hw rev", "iwl: card not identified", "iwl: FAILED",
                            "init: iwl ended" if kept else "bus mastering NOT cut"]
-        machine.expect(r"^devmgr: chip table read, 3 chip rights$")
+        machine.expect(r"^devmgr: chip table read, 4 chip rights$")
         attached = machine.expect(r"^devmgr: (\S+) DMA of \d+ pages attached$")
         address = re.escape(attached.group(1))
         machine.expect(rf"^iwl: card at {address}, \d+ DMA pages$")
@@ -1267,7 +1304,7 @@ def check_intel_quota_part(esp: pathlib.Path, work: pathlib.Path) -> int:
     machine = Machine(esp, work, devices=("rocker,name=leurre",))
     try:
         machine.refused = ["panic", "iwl: DMA pages not given", "iwl: firmware ALIVE", "iwl: firmware not started"]
-        machine.expect(r"^devmgr: chip table read, 3 chip rights$")
+        machine.expect(r"^devmgr: chip table read, 4 chip rights$")
         machine.expect(r"^iwl: firmware file, \d+ bytes, version 89, .* (\d+) DMA pages$")
         card = machine.expect(r"^iwl: card at (\S+), \d+ KiB of registers$")
         failed = machine.expect(r"^iwl: FAILED DMA pages not taken or mapped \((quota exceeded|out of memory)\), "
@@ -1305,7 +1342,7 @@ def check_intel_quota(esp: pathlib.Path, work: pathlib.Path, decoy: bool) -> int
         # lignes d'iwl sur la part sont cherchées à la fin.
         machine.refused = ["no firmware in the boot image", "panic", "iwl: hw rev", "KiB of registers",
                            "iwl: no AX211 card" if decoy else "left untouched"]
-        machine.expect(r"^devmgr: chip table read, 3 chip rights$")
+        machine.expect(r"^devmgr: chip table read, 4 chip rights$")
         failed = machine.expect(
             r"^iwl: FAILED boot entry iwl_ucode not mapped \((quota exceeded|out of memory)\)$")
         if decoy:
@@ -2550,7 +2587,7 @@ def check_gpu_death(esp: pathlib.Path, work: pathlib.Path) -> int:
 # refusé : chaque scénario dit ce qu'il attend.
 IOMMU_DMA = {
     **{variant: (0, 0) for variant in (
-        "ecran", "entrees", "gestionnaire-mort", "gestionnaire-muet", "gestionnaire-muet-gpu",
+        "ecran", "entrees", "igd-absente", "igd-leurre", "gestionnaire-mort", "gestionnaire-muet", "gestionnaire-muet-gpu",
         "gestionnaire-muet-wifi", "gpu-absente",
         "mort", "sans-controleur", "wifi-absente", "wifi-intel-absente", "wifi-intel-quota",
         "wifi-intel-quota-leurre")},
@@ -2667,6 +2704,7 @@ def run() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "entrees"
     known = ("entrees", "mort", "ecran", "sans-controleur", "livre", "reseau", "reseau-mort", "wifi",
+             "igd-absente", "igd-leurre",
              "wifi-absente", "wifi-config", "wifi-intel-absente", "wifi-intel-leurre", "wifi-intel-quota",
              "wifi-intel-quota-leurre", "wifi-intel-quota-part", "wifi-intel-depart", "wifi-intel-depart-garde",
              *USB_VARIANTS,
@@ -2683,6 +2721,8 @@ def run() -> int:
         return check_silent(pathlib.Path(sys.argv[1]), work, variant)
     if variant in PARTITION_VARIANTS:
         return check_partition(pathlib.Path(sys.argv[1]), work, variant)
+    if variant in ("igd-absente", "igd-leurre"):
+        return check_intel_display(pathlib.Path(sys.argv[1]), work, variant == "igd-leurre")
     if variant == "wifi-intel-absente":
         return check_intel_wifi(pathlib.Path(sys.argv[1]), work)
     if variant == "wifi-intel-leurre":
