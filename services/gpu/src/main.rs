@@ -87,9 +87,9 @@ use quartz_virtio_gpu::control::{Control, Cursor, Finished};
 use quartz_virtio_gpu::display::{CONFIG_BYTES, Config, EVENTS_CLEAR, Mode};
 use quartz_virtio_gpu::flip::Flip;
 use quartz_virtio_gpu::scanout::{CURSOR_SIDE, Runs};
-use quartz_virtio_gpu::stage::{Broken, Lots, Names, Picture, Stage};
+use quartz_virtio_gpu::stage::{Broken, Lots, Names, Picture, Prepared, Stage};
 use quartz_virtio_gpu::{FEATURE_EDID, accel};
-use quartz_wire::accel::{self as wire_accel, Offer, Silence};
+use quartz_wire::accel::{self as wire_accel, Ahead, Offer, Silence};
 use quartz_wire::gpu::{self, Action, CAP_CURSOR, CAP_SCANOUT, Server};
 use quartz_wire::registry::{self, Claim, Granted, Interrupt, VirtioLayout, What};
 use quartz_wire::{Call, Words};
@@ -137,11 +137,6 @@ const COPY_CONTEXT: u32 = 2;
 /// Sa ligne de temps du processeur : une barrière y passe quand le fil du
 /// contexte a exécuté ce qui la précède.
 const CONTEXT_TIMELINE: u8 = 0;
-/// Ce qu'une session de l'accélération peut tenir : 64 blobs, 128 Mio.
-const ACCEL_LIMITS: wire_accel::Limits = wire_accel::Limits {
-    blobs: wire_accel::MAX_BLOBS,
-    bytes: 128 << 20,
-};
 /// Ressources : les deux de l'image de balayage (double tampon, sur les
 /// mêmes pages), le curseur, l'image neutre.
 const SCANOUT_ID: u32 = 1;
@@ -191,7 +186,7 @@ fn fail(why: &'static [u8], code: u64) -> ! {
 }
 
 /// Une carte lente, pour le scénario `gpu-lent` : le premier capset et
-/// les soumissions dont le premier mot est [`LATE`](slow::LATE) ne partent
+/// les soumissions dont le deuxième mot est [`LATE`](slow::LATE) ne partent
 /// vers la carte qu'après [`DELAY_NS`](slow::DELAY_NS), celles dont c'est
 /// [`NEVER`](slow::NEVER) ne partent jamais. Pour la session, c'est une
 /// commande partie dont la réponse tarde ou ne vient pas.
@@ -664,9 +659,9 @@ struct Card {
     /// Une commande retenue pour l'essai, et quand la lâcher.
     #[cfg(feature = "essai-lent")]
     held: Option<slow::Held>,
-    /// Premier mot de la dernière soumission, et capset déjà retenu.
+    /// Deuxième mot de la dernière soumission, et capset déjà retenu.
     #[cfg(feature = "essai-lent")]
-    first: u32,
+    mark: u32,
     #[cfg(feature = "essai-lent")]
     slowed: bool,
 }
@@ -814,8 +809,8 @@ impl Card {
                 Step::Capset { .. } if !core::mem::replace(&mut self.slowed, true) => {
                     Some(slow::DELAY_NS)
                 }
-                Step::Submit { .. } if self.first == slow::LATE => Some(slow::DELAY_NS),
-                Step::Submit { .. } if self.first == slow::NEVER => Some(u64::MAX),
+                Step::Submit { .. } if self.mark == slow::LATE => Some(slow::DELAY_NS),
+                Step::Submit { .. } if self.mark == slow::NEVER => Some(u64::MAX),
                 _ => None,
             };
             if let Some(delay) = delay {
@@ -1355,7 +1350,7 @@ fn bring_up(link: &mut ScreenLink<'_>, endpoint: u64) -> Option<(Card, u16, bool
         #[cfg(feature = "essai-lent")]
         held: None,
         #[cfg(feature = "essai-lent")]
-        first: 0,
+        mark: 0,
         #[cfg(feature = "essai-lent")]
         slowed: false,
     };
@@ -1698,6 +1693,8 @@ struct Told {
 struct Turn<'a> {
     driver: &'a mut Driver,
     lent: &'a mut Lent,
+    /// Une reprise que le noyau n'a pas prise : son issue est déjà connue.
+    unasked: Option<()>,
 }
 
 /// Les poignées d'auteur des blobs confiés, par case : elles seules
@@ -1708,10 +1705,12 @@ impl wire_accel::Duty for Turn<'_> {
     type Error = Fault;
 
     fn hear(&mut self) -> Result<Option<wire_accel::Answer>, Fault> {
-        let card = &mut self.driver.card;
-        if let Some(done) = recall::take() {
-            card.landed = Some(recalled(done));
+        // Avant la carte, et à part : les deux peuvent être venues, si la carte
+        // se taisait pendant la reprise.
+        if let Some(done) = self.unasked.take().map(|()| false).or_else(recall::take) {
+            return Ok(Some(wire_accel::Answer::Recalled { done }));
         }
+        let card = &mut self.driver.card;
         card.poll()?;
         #[cfg(feature = "essai-lent")]
         if let Some((command, payload, at)) = card.held
@@ -1753,7 +1752,7 @@ impl wire_accel::Duty for Turn<'_> {
             // pilote que le noyau reprend ce qu'il n'a pas repris.
             let author = self.lent.get_mut(slot).and_then(Option::take);
             if !author.is_some_and(recall::ask) {
-                card.landed = Some(recalled(false));
+                self.unasked = Some(());
             }
             return Ok(());
         }
@@ -1788,15 +1787,6 @@ fn sure(handle: u64) -> bool {
 #[used]
 static TEST_BUILD: [u8; 36] = *b"QUARTZ-TEST-BUILD: gpu essai-temoin\n";
 
-/// L'issue d'une reprise, dite à la session comme une réponse de la carte.
-const fn recalled(done: bool) -> wire_accel::Answer {
-    if done {
-        wire_accel::Answer::Done
-    } else {
-        wire_accel::Answer::Refused
-    }
-}
-
 /// L'accélération côté pilote : la session, le témoin de vie du moteur de
 /// rendu, ce qui a été dit au journal.
 struct Accel {
@@ -1814,6 +1804,11 @@ struct Accel {
     /// Avant cet instant, rien n'est demandé à la carte, et tout « plus
     /// tard » est répondu : le repos d'un pilote relancé.
     opens: u64,
+    /// Quand faire le pas suivant de la première image d'un moteur, si
+    /// personne n'appelle d'ici là ; rien à préparer : jamais.
+    prepares: Ahead,
+    /// Une séance vient de s'ouvrir.
+    greeted: bool,
     told: Told,
 }
 
@@ -1857,7 +1852,31 @@ impl Accel {
             return Ok(());
         }
         let lent = &mut self.lent;
-        wire_accel::pump(&mut self.server, &mut Turn { driver, lent })
+        let mut turn = Turn {
+            driver,
+            lent,
+            unasked: None,
+        };
+        wire_accel::pump(&mut self.server, &mut turn)
+    }
+
+    /// Un appel vient d'arriver : la préparation attend que le pilote soit
+    /// rendu à lui-même ([`Ahead::called`]).
+    fn put_off(&mut self) {
+        self.prepares.called(clock_now(0).unwrap_or(0));
+    }
+
+    /// Fait un pas de la première image d'un moteur ([`Stage::prepare`]), s'il
+    /// est dû ([`Ahead::due`]).
+    fn prepare(&mut self, driver: &mut Driver, now: u64) -> Result<(), Fault> {
+        if core::mem::take(&mut self.greeted) {
+            driver.stage.expect();
+        }
+        if self.prepares.due(now, self.server.flying()) {
+            let done = driver.stage.prepare(&mut driver.card)?;
+            self.prepares.done(now, done == Prepared::More);
+        }
+        Ok(())
     }
 
     /// Dit au journal ce qui a changé : chaque état une fois, les refus de
@@ -1890,7 +1909,7 @@ impl Accel {
         }
         if server.broken() && !self.told.broken {
             self.told.broken = true;
-            say(b"gpu: card does not give back, acceleration closed\n");
+            say(b"gpu: state of the card unknown, acceleration closed\n");
         }
         if server.refusals() > self.told.refusals {
             Line::new()
@@ -1936,6 +1955,7 @@ impl Accel {
         } else {
             u64::MAX
         };
+        let sweep = sweep.min(self.prepares.wake(self.server.flying()));
         let Some(card) = card else {
             return sweep;
         };
@@ -1946,11 +1966,11 @@ impl Accel {
                 sweep
             };
         }
-        let flight = if !self.server.flying() {
+        let flight = if !self.server.flying() && !self.server.recalling_aside() {
             u64::MAX
-        } else if self.server.recalling() {
+        } else if self.server.recalling() || self.server.recalling_aside() {
             // Aucune interruption ne dit la fin d'une reprise.
-            now.saturating_add(if self.server.stuck() {
+            now.saturating_add(if now >= card.deadline {
                 EVENTS_NS
             } else {
                 ACCEL_POLL_NS
@@ -2009,8 +2029,8 @@ impl Accel {
                     return Err(Fault::Broken);
                 }
                 #[cfg(feature = "essai-lent")]
-                if let Some(first) = data.first_chunk::<4>() {
-                    card.first = u32::from_le_bytes(*first);
+                if let Some(mark) = data.get(4..).and_then(<[u8]>::first_chunk::<4>) {
+                    card.mark = u32::from_le_bytes(*mark);
                 }
                 answer(pending);
             }
@@ -2022,12 +2042,15 @@ impl Accel {
                 buffer.set_data(card.capset.get(..bytes).unwrap_or(&[]));
                 let info = message_info(u64::from(len), 0, wire_accel::LABEL, false);
                 let _ = reply(info, words);
+                self.prepares.begin(clock_now(0).unwrap_or(0));
+                self.greeted = true;
             }
             (
                 wire_accel::Action::Grant {
                     slot,
                     offset,
                     bytes,
+                    shareable,
                     words,
                 },
                 Some(card),
@@ -2037,8 +2060,11 @@ impl Accel {
                 // (le noyau ne sait pas encore projeter une mémoire de
                 // périphérique en cache normal ; le mode est rendu au
                 // client, qui le sait).
-                let kept = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
-                let sent = kept.union(Rights::TRANSFER);
+                let shared = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
+                let sent = shared.union(Rights::TRANSFER);
+                // Demandé partageable, le client peut la confier à son tour ;
+                // reprise ici, elle l'est aussi à celui qui l'a reçue.
+                let kept = if shareable { sent } else { shared };
                 // L'auteur seul peut la reprendre : le droit ne se copie pas,
                 // et le client reçoit un double.
                 let wanted = sent.union(Rights::DUPLICATE).union(Rights::REVOKE);
@@ -2250,7 +2276,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         window
     };
     let mut accel = Accel {
-        server: wire_accel::Server::new(renderer, window, capsets, ACCEL_LIMITS),
+        server: wire_accel::Server::new(renderer, window, capsets, wire_accel::SESSION),
         lifeline: None,
         next_sweep: 0,
         lent: [None; wire_accel::MAX_BLOBS],
@@ -2259,6 +2285,8 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             basalte_manifest::StartWord::decode(word).restarts,
             clock_now(0).unwrap_or(0),
         ),
+        prepares: Ahead::IDLE,
+        greeted: false,
         told: Told::default(),
     };
     if accel.offered {
@@ -2295,6 +2323,11 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             fail(b"card broken", EXIT_CARD);
         }
         accel.tell();
+        if let Some(driver) = driver.as_mut()
+            && accel.prepare(driver, now).is_err()
+        {
+            fail(b"card broken", EXIT_CARD);
+        }
         if !interrupts && now >= next_check {
             next_check = now.saturating_add(EVENTS_NS);
             follow(driver.as_mut(), &mut server, &mut buffer);
@@ -2340,6 +2373,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             }
             Ok(message) => {
                 count(Wake::Call);
+                accel.put_off();
                 message
             }
             Err(SysError::TimedOut | SysError::WouldBlock) => {

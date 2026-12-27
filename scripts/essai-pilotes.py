@@ -1867,15 +1867,19 @@ def renderer_session(machine: Machine, pages: int) -> None:
     (taille et droits exacts, ni double, ni morceau plus grand, ni page de
     plus) ; deux blobs à part, écrits et relus ; une soumission relayée ;
     blobs détruits, et la projection gardée du premier, dont la plage sert
-    déjà au blob suivant, est une faute de page."""
+    déjà au blob suivant, est une faute de page ; un blob partageable confié
+    à un second processus sans le droit de le transmettre, qui le perd dès
+    sa destruction."""
     machine.expect(rf"^render: hello, capset of \d+ bytes, first word \d+, "
                    rf"window of {pages} pages$")
     machine.expect(r"^render: blob handles of the exact size, rights read, write, map$")
     machine.expect(r"^render: blobs 256 and 257 mapped apart, cache mode \d, "
                    r"written and read back$")
     if "essai-mort" not in machine.features:
-        machine.expect(r"^render: submission relayed, (taken|refused) by the card$")
+        machine.expect(r"^render: submission relayed, taken by the card$")
         machine.expect(r"^render: blobs destroyed, a kept mapping is a page fault$")
+        machine.expect(r"^render: shareable blob, the right to hand it over and no other$")
+        machine.expect(r"^render: blob taken back from its receiver before its range serves again$")
         machine.expect(r"^render: session reopened$")
 
 
@@ -1971,7 +1975,7 @@ def check_gpu_accel(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
             machine.expect(r"^gpu: renderer gone, 2 blobs to give back to the card$")
             machine.expect(r"^gpu: accelerated session closed, nothing held$")
             screen_served(machine, variant)
-            for line in ("gpu: accelerated commands refused", "gpu: card does not give back",
+            for line in ("gpu: accelerated commands refused", "gpu: state of the card unknown",
                          "gpu: accelerated command unanswered"):
                 if line in machine.log():
                     raise SystemExit(f"{variant} : « {line} » dans le journal")
@@ -2009,7 +2013,7 @@ def check_gpu_accel(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
             machine.expect(r"^init: render ended$", touched.end())
             screen_served(machine, variant)
             for line in ("render: FAILED", "gpu: accelerated commands refused",
-                         "gpu: card does not give back", "gpu: range not taken back",
+                         "gpu: state of the card unknown", "gpu: range not taken back",
                          "acceleration suspended"):
                 if line in machine.log():
                     raise SystemExit(f"{variant} : « {line} » dans le journal")
@@ -2036,14 +2040,22 @@ def check_gpu_accel(esp: pathlib.Path, work: pathlib.Path, variant: str) -> int:
         machine.expect(r"^gpu: accelerated command unanswered, acceleration suspended$",
                        resumed.end())
         screen_served(machine, "soumission tardive")
+        # Tout ce que la session tenait est rendu avant la suivante.
+        machine.expect(r"^gpu: accelerated session closed, nothing held$", closed.end())
         again = machine.expect(r"^render: late answer taken, session reopened$", closed.end())
         screen_served(machine, "session rouverte")
-        # Une soumission sans réponse : l'accélération reste fermée.
+        # Une soumission sans réponse : l'accélération reste fermée, mais ce
+        # qui était confié est repris.
+        machine.expect(r"^render: blob taken back behind a silent card$", again.end())
         machine.expect(r"^render: command never answered, acceleration stays closed$",
                        again.end())
         screen_served(machine, "soumission sans réponse")
-        if "gpu: card does not give back" in machine.log():
-            raise SystemExit("gpu-lent : la carte n'a pas rendu ce qu'elle tenait")
+        # Un blob que la carte ou le noyau garde ne ferme plus l'accélération :
+        # sa plage est condamnée, et c'est une fuite tout autant.
+        for line in ("gpu: state of the card unknown", "gpu: range not taken back",
+                     "gpu: accelerated commands refused"):
+            if line in machine.log():
+                raise SystemExit(f"gpu-lent : « {line} » dans le journal, tout n'est pas rendu")
         print("gpu-lent : capset rendu après trois secondes, pris ; soumission sans réponse en "
               "une seconde, session fermée et elle seule ; réponse tardive, tout rendu à la "
               "carte, session rouverte ; soumission jamais répondue, accélération fermée ; "
@@ -2371,7 +2383,7 @@ def check_gpu_opale_blocked(esp: pathlib.Path, work: pathlib.Path, variant: str)
                               r"next blob (accepted|refused) after (\d+) ms$")
         served = machine.expect(
             r"^presente: presented (\d+) times, (\d+) refused, slowest call (\d+) ms$")
-        for line in ("gpu: card does not give back", "gpu: accelerated commands refused"):
+        for line in ("gpu: state of the card unknown", "gpu: accelerated commands refused"):
             if line in machine.log():
                 raise SystemExit(f"{variant} : « {line} » dans le journal")
         done, refused, worst = (int(served.group(at)) for at in (1, 2, 3))

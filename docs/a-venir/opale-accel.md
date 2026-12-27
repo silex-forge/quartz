@@ -189,7 +189,7 @@ les premières. L'image livrée de Silex ne nomme aucun moteur de rendu.
     `RESOURCE_UNREF` ;
   - **soumettre** : les octets du message, recopiés dans la zone DMA des
     listes (libre hors d'un lot), partent par `SUBMIT_3D`.
-- Budget d'une session : 64 blobs, 128 Mio. Un refus de la carte est dit
+- Budget d'une session : 64 blobs, 192 Mio (128 avant la 0.42.0). Un refus de la carte est dit
   au journal (`gpu: blob refused by the card (create|attach|map)`, `gpu:
   blob not derived from the host window`) et rendu au client ; seule une
   file cassée arrête le pilote, comme en 2D.
@@ -708,3 +708,7 @@ de la seconde relecture) ne sont plus qu'une marge ; le quota reste à 28 Mio.
 0.41.1 : le manifeste d'essai `opale` passe à 44 Mio, comme Silex. Deux images
 de balayage de 3840 × 2160 ne tiennent pas dans 28, et le pilote refusait la
 première (`gpu: first scanout refused, serving none`).
+
+0.42.0 : `FLAG_SHAREABLE` laisse le moteur de rendu confier la poignée d'un blob ;
+budget porté à 192 Mio (`quartz_wire::accel::SESSION`, compte au journal des
+versions) ; image neutre et contexte de copie faits à l'ouverture de la séance.

@@ -21,7 +21,10 @@ source = boot:quartz-gpud
 after = [devmgr]
 caps = [receive, registry:0x038000, log, endpoint:opaled]
 # Une image de balayage de 3840 × 2160 fait 31,6 Mio : 28 ne suffisent pas ;
-# comme Silex.
+# comme Silex. Ce que tient la séance du moteur n'y compte pas : c'est la mémoire
+# de la carte, dans sa fenêtre, 192 Mio au plus (`quartz_wire::accel::SESSION`).
+# En 3840 × 2160 : deux sorties 63,3 + échange 31,6 + une surface partagée plein
+# écran 63,3, soit un peu plus de 158 Mio.
 quota = 44M
 priority = service
 restart = 5/30s

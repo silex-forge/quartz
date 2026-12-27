@@ -114,8 +114,17 @@ restart = 5/30s
 # par l'appel de développement).
 [render]
 source = boot:quartz-render
-after = [gpu]
-caps = [receive, endpoint:gpu]
+after = [gpu, shown]
+caps = [receive, endpoint:gpu, endpoint:shown]
+quota = 1M
+priority = session
+restart = never
+
+# Le destinataire d'un blob partageable, à la place du bureau : le même
+# programme d'essai, qui se reconnaît à ce qu'il ne tient pas le pilote.
+[shown]
+source = boot:quartz-render
+caps = [receive]
 quota = 1M
 priority = session
 restart = never

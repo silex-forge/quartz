@@ -3,6 +3,99 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.42.0 — 2026-12-27 · « La place d'un grand écran »
+
+Sujet sensible (mémoire de la carte confiée plus loin, quota de la fenêtre).
+Pour Opale 0.14.0. Pour un moteur de rendu qui ne demande rien de neuf, les
+droits ne changent pas ; mais son quota grandit, sa première image est préparée
+d'avance, et ce qu'il confie est repris même quand la carte refuse ou se tait.
+
+- **Un droit de plus sur la poignée d'un blob, si le moteur le demande**
+  (`FLAG_SHAREABLE`, 2, à `OP_BLOB_CREATE`). Exactement :
+  - *Qui le donne, à qui.* Le pilote seul, et au seul moteur de rendu que nomme le
+    manifeste, pour un blob que ce moteur vient de créer dans sa séance. Le
+    moteur peut alors remettre la poignée à qui il peut joindre un message : dans
+    Silex, le pilote et ceux qui l'appellent, donc le bureau. Le pilote ne sait
+    pas à qui elle va, et ne le juge pas : c'est au manifeste de ne donner
+    `endpoint:opaled` qu'au bureau.
+  - *Ce qu'il permet.* La poignée porte lire, écrire, projeter et **transmettre**,
+    au lieu des trois premiers. Elle ne désigne que ce blob, jamais le reste de la
+    fenêtre, et ne se projette qu'avec `ACCESS_REVOCABLE`. Elle ne porte ni le
+    droit de dupliquer, ni celui de reprendre. Qui la reçoit a au plus ces
+    droits ; Opale retire « transmettre » : le bureau ne peut pas la passer plus
+    loin (joué sous QEMU, ici avec un destinataire d'essai : la poignée lui
+    arrive sans ce droit, le noyau refuse qu'il la transmette, la reprenne ou en
+    fasse un double, et sa projection est une faute de page dès la destruction
+    du blob, avant que la plage resserve). Un moteur hostile pourrait le lui laisser : il ne
+    livrerait jamais que sa propre mémoire de rendu.
+  - *Comment il est repris.* Le pilote garde la poignée d'auteur, la seule qui
+    porte « reprendre ». À `OP_BLOB_DESTROY`, à « au revoir », au bonjour suivant
+    et à la mort du moteur, il demande la reprise au noyau : toute poignée venue
+    de la sienne meurt, et toute projection est ôtée, chez le moteur comme chez
+    qui l'a reçue. La carte ne détruit le blob et la plage ne ressert qu'après
+    la réponse du noyau ; sans elle, la plage est condamnée. La mort du moteur se
+    voit à son témoin de vie, regardé une fois par seconde (`SWEEP_NS`). Ensuite
+    seulement, et une fois répondue la commande en cours (une seconde au plus),
+    les blobs sont repris **l'un après l'autre**, chacun après que la carte a
+    rendu le précédent : les derniers restent visibles de qui les tient plus
+    longtemps qu'une commande, sans borne fixe si la carte ou le noyau sont
+    lents. Aucune plage ne ressert entre-temps. À la mort du pilote,
+    le noyau reprend tout. Y toucher ensuite est une faute de page, chez le
+    bureau aussi : Opale lui donne une écriture qui y survit.
+  - *Sans le drapeau*, rien ne change : les droits d'avant, au bit près. Tout
+    autre drapeau est refusé, et `FLAG_SHAREABLE` seul aussi.
+- **Une séance tient 192 Mio de la fenêtre au lieu de 128**
+  (`quartz_wire::accel::SESSION`). Le compte, pour un écran de 3840 × 2160 :
+  deux sorties, 63,3 Mio ; un tampon d'échange, 31,6 ; les deux tampons d'une
+  surface partagée plein écran, 63,3. Soit un peu plus de 158 Mio :
+  128 n'y suffisaient pas, et la surface repassait par la copie. Il reste une
+  trentaine de Mio pour de plus petites : une seule surface plein écran est
+  partagée à la fois. Le quart restant d'une fenêtre de 256 Mio aide à trouver un
+  trou, sans le garantir : un blob veut une plage d'un seul tenant, que le
+  morcellement ou une plage condamnée peuvent refuser (`STATUS_WINDOW`).
+- **Un blob que la carte refuse de rendre n'arrête plus la reprise des autres.**
+  Avant, ce refus fermait l'accélération et plus rien n'était repris au moteur ni
+  à qui il avait confié une poignée, jusqu'à la mort du pilote. Maintenant la
+  plage de ce blob est condamnée, elle seule ; la demande reçoit `STATUS_DEVICE`,
+  la séance continue. Le pilote en retient 64 ; à la suivante, il ne saurait plus
+  ce qu'il ne doit pas redonner : l'accélération ferme jusqu'à sa relance.
+  Reprendre est l'affaire du noyau : cela se fait aussi
+  derrière une commande que la carte ne finit pas, et quand l'accélération est
+  condamnée (contexte que la carte refuse de détruire, réponse incohérente).
+- **La première image vient plus vite** : l'image neutre et le contexte de copie
+  sont préparés après l'ouverture de la séance (`Stage::prepare`), un lot de
+  commandes à la fois, quand personne n'a appelé le pilote depuis 5 ms, jamais
+  derrière une commande accélérée. Un appel, de l'écran ou du moteur, qui arrive
+  pendant un pas attend la fin de ce pas et de lui seul : au plus un transfert de
+  4 Mio, ou la création du contexte de copie. Un pas que la carte refuse se défait
+  aux pas suivants, une commande à la fois, puis la préparation s'arrête : l'appel
+  n'attend jamais deux réponses. Derrière une commande sans réponse, elle ne
+  réveille plus le pilote. C'est une attente nouvelle, une
+  fois par séance, pour tout moteur, même s'il n'offre jamais d'image ; et une
+  carte qui se tait pendant un pas fait relancer le pilote au bout d'une seconde,
+  comme pendant toute commande de l'écran. Ce qui n'est pas prêt se fait à la
+  première image, comme avant.
+  Sous QEMU avec Venus, sans relecture de l'écran par l'hôte, montrer la première
+  image prend 6 à 8 ms en 3840 × 2160 et en 1360 × 768, au lieu de 30 et de 15 ;
+  des ordres de grandeur, trois tours.
+- **Un refus passager du contexte de copie ne coûte qu'une image** : il est
+  redemandé à la suivante, huit fois de suite au plus, et de nouveau après un
+  changement de définition ou à la séance suivante. Avant, un seul refus privait
+  l'écran des images du moteur jusqu'au changement de définition.
+- **Banc : la soumission d'essai est une vraie commande de Venus.** Elle portait
+  huit octets invalides ; le processus de rendu de l'hôte (virglrenderer 1.3.0) en
+  meurt, et la barrière qui les suit reste parfois sans réponse :
+  la trace de QEMU la montre partie et jamais revenue. Le pilote fermait alors la
+  séance à bon droit, et le scénario était rouge. C'est maintenant
+  `vkEnumerateInstanceVersion`, que l'hôte accepte toujours, et l'essai exige
+  qu'elle soit prise. La carte muette reste jouée, exprès, par `gpu-lent`.
+- **Banc : `gpu-lent` échoue de nouveau à la moindre fuite** : une plage condamnée
+  ou une commande refusée y sont des fautes, et la séance fermée doit avoir tout
+  rendu avant que la suivante ouvre.
+- **Banc : `gpu-reprise` et `gpu-repos` veulent quatre cœurs libres.** Chaque
+  projection ôtée attend que tous les processeurs l'aient oubliée ; si l'hôte en
+  a suspendu un, chacune attend son tour, et le délai d'une seconde peut passer.
+
 ## 0.41.1 — 2026-12-26 · « À l'heure, jusqu'à la carte »
 
 Aucun changement des protocoles ni du pilote de carte graphique ; celui du

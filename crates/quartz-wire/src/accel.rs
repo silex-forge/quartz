@@ -66,9 +66,17 @@
 //! ([`Server::expired`]), la **session** est condamnée, pas le pilote :
 //! toute demande reçoit [`STATUS_DEVICE`], plus aucune commande ne part.
 //! Si la réponse finit par venir, le pilote rend à la carte tout ce que la
-//! session tenait, et un nouveau « bonjour » est permis. Une carte qui
-//! refuse de rendre ce qu'elle tient laisse l'accélération condamnée
-//! jusqu'à la relance du pilote : on ne sait plus ce que la fenêtre porte.
+//! session tenait, et un nouveau « bonjour » est permis.
+//!
+//! Une carte qui refuse de rendre un blob le garde : sa plage est condamnée
+//! jusqu'à la relance du pilote, elle seule, et la demande qui l'a causé
+//! reçoit [`STATUS_DEVICE`]. Une carte qui refuse de détruire le contexte, ou
+//! dont la réponse n'est pas celle de la commande, laisse l'accélération
+//! condamnée jusqu'à la relance : on ne sait plus ce que la fenêtre porte.
+//!
+//! **Reprendre une mémoire confiée ne dépend jamais de la carte** : c'est le
+//! noyau qui le fait. Muette ou condamnée, elle ne reçoit plus rien, mais les
+//! mémoires sont reprises, l'une après l'autre ([`Server::step`]).
 //!
 //! # Un hôte qui retient la file
 //!
@@ -191,8 +199,12 @@ pub const STATUS_PENDING: u64 = 6;
 /// plages y sont condamnées jusqu'à la relance du pilote.
 pub const STATUS_WINDOW: u64 = 7;
 
-/// Drapeau d'un blob : le client le projette. Le seul servi.
+/// Drapeau d'un blob : le client le projette. Exigé.
 pub const FLAG_MAPPABLE: u64 = 1;
+/// Drapeau d'un blob : le client peut confier sa poignée à un autre, avec les
+/// droits qu'elle porte ou moins. La destruction du blob reprend toute
+/// projection qui en vient, qui que ce soit qui l'ait faite.
+pub const FLAG_SHAREABLE: u64 = 2;
 /// Octets d'une soumission, au plus : ceux qu'un message de Basalte
 /// porte (`MESSAGE_MAX_BYTES`), des mots entiers.
 pub const MAX_SUBMIT_BYTES: u16 = 256;
@@ -290,6 +302,53 @@ pub const fn silence(waited: u64, accel: bool) -> Silence {
     }
 }
 
+/// Calme demandé avant un pas de la première image d'un moteur : aucun appel
+/// depuis ce temps. L'écran passe d'abord ; un appel n'attend jamais plus que
+/// le pas déjà parti.
+pub const QUIET_NS: u64 = 5_000_000;
+
+/// Quand faire d'avance ce que demande la première image d'un moteur : au
+/// calme, et jamais derrière une commande accélérée, qui retiendrait la file
+/// de l'hôte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ahead(Option<u64>);
+
+impl Ahead {
+    /// Rien à préparer.
+    pub const IDLE: Self = Self(None);
+
+    /// Une séance s'ouvre : il y a à préparer.
+    pub const fn begin(&mut self, now: u64) {
+        self.0 = Some(now.saturating_add(QUIET_NS));
+    }
+
+    /// Un appel arrive : le calme recommence.
+    pub const fn called(&mut self, now: u64) {
+        if self.0.is_some() {
+            self.begin(now);
+        }
+    }
+
+    /// Un pas est à faire ; `flying` : une commande accélérée est partie.
+    #[must_use]
+    pub fn due(self, now: u64, flying: bool) -> bool {
+        !flying && self.0.is_some_and(|at| now >= at)
+    }
+
+    /// Le pas est fait ; `more` : un autre le suit, sitôt vu que personne n'a
+    /// appelé pendant celui-ci.
+    pub fn done(&mut self, now: u64, more: bool) {
+        self.0 = more.then_some(now);
+    }
+
+    /// Quand se réveiller pour le pas suivant. Derrière une commande partie,
+    /// jamais : la réponse réveille, et une carte muette n'en a pas.
+    #[must_use]
+    pub fn wake(self, flying: bool) -> u64 {
+        self.0.filter(|_| !flying).unwrap_or(u64::MAX)
+    }
+}
+
 /// Quand un pilote parti à `now` ouvre l'accélération : aussitôt la
 /// première fois, après [`REST_NS`] s'il a été relancé.
 #[must_use]
@@ -300,6 +359,20 @@ pub const fn opening(restarts: u64, now: u64) -> u64 {
         now.saturating_add(REST_NS)
     }
 }
+
+/// Ce que le pilote laisse à la session de son moteur de rendu.
+///
+/// Un écran de 3840 × 2160 y tient avec une surface partagée plein écran :
+/// deux sorties (63,3 Mio), un tampon d'échange (31,6), les deux tampons de la
+/// surface (63,3), soit un peu plus de 158 Mio. Reste une trentaine de Mio
+/// pour des surfaces plus petites. Dans une fenêtre de 256 Mio, un quart
+/// demeure libre, ce qui aide à trouver un trou mais n'en garantit pas : un
+/// blob veut une plage d'un seul tenant, que le morcellement ou une plage
+/// condamnée peuvent refuser. Le client reçoit alors [`STATUS_WINDOW`].
+pub const SESSION: Limits = Limits {
+    blobs: MAX_BLOBS,
+    bytes: 192 << 20,
+};
 
 /// Ce qu'une session peut tenir.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,8 +424,8 @@ pub enum Step {
         offset: u64,
     },
     /// Reprendre au client la mémoire confiée : `memory_revoke`, pas une
-    /// commande de la carte. Réponse : [`Answer::Done`], ou
-    /// [`Answer::Refused`].
+    /// commande de la carte. Réponse : [`Answer::Recalled`]. Peut
+    /// partir alors qu'une commande est en vol, si la carte se tait.
     Revoke {
         /// La case dite par [`Action::Grant`].
         slot: usize,
@@ -386,8 +459,14 @@ pub enum Step {
 pub enum Answer {
     /// Fait, sans donnée.
     Done,
-    /// Refusé.
+    /// Refusé par la carte.
     Refused,
+    /// L'issue de [`Step::Revoke`], du noyau et non de la carte : elles
+    /// peuvent se croiser quand la carte se tait.
+    Recalled {
+        /// Reprise ; faux : le noyau a refusé.
+        done: bool,
+    },
     /// Un capset existe à ce rang.
     Info {
         /// Son identifiant.
@@ -439,6 +518,8 @@ pub enum Action {
         offset: u64,
         /// Taille en octets.
         bytes: u64,
+        /// La copie porte aussi le droit d'être confiée à un autre.
+        shareable: bool,
         /// Les mots de la réponse.
         words: Words,
     },
@@ -494,8 +575,12 @@ struct Blob {
     offset: u64,
     bytes: u64,
     state: State,
+    /// Son client peut en confier la poignée.
+    shareable: bool,
     /// Sa poignée est partie chez le client, et n'est pas reprise.
     given: bool,
+    /// Le noyau a refusé de la reprendre : elle n'est pas redemandée.
+    denied: bool,
     /// L'image qu'il porte, offerte au détenteur de l'écran.
     offer: Option<Offer>,
     /// L'image est remise : le client ne l'a pas reprise.
@@ -503,6 +588,12 @@ struct Blob {
 }
 
 impl Blob {
+    /// Un autre que le pilote en tient la mémoire, et le noyau ne l'a pas
+    /// encore refusée : à reprendre.
+    const fn owed(&self) -> bool {
+        self.given && !self.denied
+    }
+
     /// Chez le client, sous ce numéro ?
     fn is(&self, resource: u64) -> bool {
         self.state == State::Live && u64::from(self.resource) == resource
@@ -570,12 +661,17 @@ pub struct Server {
     flying: bool,
     /// La commande partie a passé son délai.
     stuck: bool,
-    /// La carte a refusé de rendre : plus rien jusqu'à la relance.
+    /// On ne sait plus ce que tient la carte : plus rien pour elle jusqu'à la
+    /// relance.
     broken: bool,
     /// Tout rendre à la carte ; vrai : puis créer le contexte (bonjour).
     closing: Option<bool>,
-    /// Le noyau n'a pas repris un blob depuis que la session se ferme.
+    /// Un blob est resté au client ou à la carte depuis que la session se
+    /// ferme.
     kept: bool,
+    /// La case dont le noyau reprend la mémoire à part : la carte se tait, ou
+    /// n'est plus servie, et une reprise ne dépend pas d'elle.
+    aside: Option<usize>,
     request: Option<Request>,
     outcome: Option<Outcome>,
     blobs: [Option<Blob>; MAX_BLOBS],
@@ -613,6 +709,7 @@ impl Server {
             broken: false,
             closing: None,
             kept: false,
+            aside: None,
             request: None,
             outcome: None,
             blobs: [None; MAX_BLOBS],
@@ -665,6 +762,12 @@ impl Server {
     #[must_use]
     pub const fn recalling(&self) -> bool {
         self.flying && matches!(self.work, Work::Destroy(_, 0))
+    }
+
+    /// Une reprise est-elle partie à part de la carte, muette ou plus servie ?
+    #[must_use]
+    pub const fn recalling_aside(&self) -> bool {
+        self.aside.is_some()
     }
 
     /// Octets de la fenêtre condamnés jusqu'à la relance du pilote.
@@ -778,7 +881,7 @@ impl Server {
         core::iter::once(0).chain(after).filter(fits).min()
     }
 
-    fn create(&mut self, bytes: u64, blob: u64) -> Action {
+    fn create(&mut self, bytes: u64, blob: u64, shareable: bool) -> Action {
         let refuse = |refusal| Action::Reply(status(refusal));
         let held = self.blobs.iter().flatten();
         let used: u64 = held.clone().map(|blob| blob.bytes).sum();
@@ -801,7 +904,9 @@ impl Server {
                 offset,
                 bytes,
                 state: State::Making,
+                shareable,
                 given: false,
+                denied: false,
                 offer: None,
                 handed: false,
             });
@@ -830,12 +935,14 @@ impl Server {
                         resource,
                         offset,
                         bytes,
+                        shareable,
                         state: State::Ready(info),
                         ..
                     }) => Action::Grant {
                         slot,
                         offset,
                         bytes,
+                        shareable,
                         words: [STATUS_OK, u64::from(resource), bytes, u64::from(info)],
                     },
                     _ => Action::Reply(status(STATUS_DEVICE)),
@@ -866,7 +973,7 @@ impl Server {
                 0,
             ) => true,
             ([OP_BLOB_CREATE, bytes, _, flags], 0, 0) => {
-                flags == FLAG_MAPPABLE
+                (flags == FLAG_MAPPABLE || flags == FLAG_MAPPABLE | FLAG_SHAREABLE)
                     && bytes != 0
                     && bytes.is_multiple_of(PAGE)
                     && (self.window == 0 || bytes <= self.window)
@@ -917,7 +1024,9 @@ impl Server {
             return refuse(STATUS_BAD_REQUEST);
         }
         match call.words {
-            [OP_BLOB_CREATE, bytes, blob, _] => self.create(bytes, blob),
+            [OP_BLOB_CREATE, bytes, blob, flags] => {
+                self.create(bytes, blob, flags & FLAG_SHAREABLE != 0)
+            }
             [OP_BLOB_OFFER, resource, size, stride] => refuse(self.offer(resource, size, stride)),
             [OP_BLOB_TAKE, resource, ..] => refuse(self.take(resource)),
             [OP_BLOB_DESTROY, resource, ..] => {
@@ -991,7 +1100,9 @@ impl Server {
         let mut given = false;
         if let Some(Some(blob)) = self.blobs.get_mut(slot) {
             blob.state = State::Making;
-            given = blob.given;
+            given = blob.owed();
+            // Refusée à part, elle l'est aussi pour la fermeture.
+            self.kept |= blob.denied;
         }
         // Que le client n'a jamais eu : rien à reprendre.
         self.work = Work::Destroy(slot, u8::from(!given));
@@ -1031,8 +1142,19 @@ impl Server {
     /// La prochaine commande à envoyer à la carte, si aucune n'est partie ;
     /// le pilote dira sa réponse par [`Server::answered`], ou son délai
     /// passé par [`Server::expired`].
+    ///
+    /// Une carte muette, ou plus servie, ne reçoit rien ; mais les mémoires
+    /// confiées sont reprises quand même, une à la fois : c'est l'affaire du
+    /// noyau. Tant que l'une d'elles est en cours, la carte ne reçoit rien non
+    /// plus : elle ne retire pas un blob que quelqu'un voit.
     pub fn step(&mut self) -> Option<Step> {
-        if self.flying || self.broken {
+        if self.aside.is_some() || self.recalling() {
+            return None;
+        }
+        if self.stuck || self.broken {
+            return self.recall();
+        }
+        if self.flying {
             return None;
         }
         self.resume();
@@ -1075,6 +1197,23 @@ impl Server {
         Some(step)
     }
 
+    /// La reprise suivante, à part de la carte.
+    fn recall(&mut self) -> Option<Step> {
+        let owed = |blob: &Option<Blob>| blob.as_ref().is_some_and(Blob::owed);
+        let slot = self.blobs.iter().position(owed)?;
+        let resource = self.resource(slot)?.resource;
+        self.aside = Some(slot);
+        Some(Step::Revoke { slot, resource })
+    }
+
+    /// Le noyau a repris la mémoire de cette case, ou l'a refusé.
+    fn recalled(&mut self, slot: usize, done: bool) {
+        if let Some(Some(blob)) = self.blobs.get_mut(slot) {
+            blob.given = !done;
+            blob.denied = !done;
+        }
+    }
+
     /// Le travail en cours est fini : l'issue pour le client, s'il en
     /// attend une de cette sorte.
     fn finish(&mut self, request: Request, outcome: Outcome) {
@@ -1085,7 +1224,8 @@ impl Server {
         }
     }
 
-    /// La carte refuse de rendre : on ne sait plus ce qu'elle tient.
+    /// On ne sait plus ce que tient la carte : elle ne reçoit plus rien. Ce qui
+    /// est confié est repris quand même ([`Server::step`]).
     fn condemn(&mut self) {
         self.broken = true;
         self.open = false;
@@ -1100,15 +1240,36 @@ impl Server {
     fn free(&mut self, slot: usize) {
         let freed = self.blobs.get_mut(slot).and_then(Option::take);
         if let Some(blob) = freed.filter(|blob| blob.given) {
-            match self.lost.iter_mut().find(|range| range.is_none()) {
-                Some(range) => *range = Some((blob.offset, blob.bytes)),
-                None => self.condemn(),
-            }
+            self.lose(&blob);
         }
     }
 
-    /// La réponse de la carte à la commande partie.
+    /// La carte refuse de rendre ce blob : elle le tient peut-être encore. Sa
+    /// plage est condamnée, elle seule ; la suite continue.
+    fn forsake(&mut self, slot: usize) {
+        self.kept |= self.closing.is_some();
+        if let Some(blob) = self.blobs.get_mut(slot).and_then(Option::take) {
+            self.lose(&blob);
+        }
+    }
+
+    /// Cette plage n'est plus à personne jusqu'à la relance ; sans place pour
+    /// la retenir, tout ferme.
+    fn lose(&mut self, blob: &Blob) {
+        match self.lost.iter_mut().find(|range| range.is_none()) {
+            Some(range) => *range = Some((blob.offset, blob.bytes)),
+            None => self.condemn(),
+        }
+    }
+
+    /// La réponse de la carte à la commande partie, ou l'issue du noyau à une
+    /// reprise ([`Answer::Recalled`]).
     pub fn answered(&mut self, answer: Answer) {
+        if let (Answer::Recalled { done }, Some(slot)) = (answer, self.aside) {
+            self.aside = None;
+            self.recalled(slot, done);
+            return;
+        }
         if !self.flying {
             return;
         }
@@ -1120,7 +1281,7 @@ impl Server {
                 self.closing = Some(false);
             }
         }
-        if answer == Answer::Refused && !matches!(self.work, Work::Destroy(_, 0)) {
+        if answer == Answer::Refused {
             self.refusals = self.refusals.saturating_add(1);
         }
         let failed = Outcome::Words(status(STATUS_DEVICE));
@@ -1183,12 +1344,9 @@ impl Server {
             }
             // Refusée, la plage reste au client : `free` la condamnera. Le blob
             // quitte la fenêtre quand même.
-            (Work::Destroy(slot, 0), Answer::Done | Answer::Refused) => {
-                let kept = answer == Answer::Refused;
-                if let Some(Some(blob)) = self.blobs.get_mut(slot) {
-                    blob.given = kept;
-                }
-                self.kept |= kept && self.closing.is_some();
+            (Work::Destroy(slot, 0), Answer::Recalled { done }) => {
+                self.recalled(slot, done);
+                self.kept |= !done && self.closing.is_some();
                 self.work = Work::Destroy(slot, 1);
             }
             (Work::Destroy(slot, stage @ 1..=2), Answer::Done) => {
@@ -1200,7 +1358,15 @@ impl Server {
                 let state = if kept { STATUS_DEVICE } else { STATUS_OK };
                 self.finish(Request::Destroy, Outcome::Words(status(state)));
             }
-            // Un refus de rendre, ou une réponse qui n'est pas celle de la
+            (Work::Create(slot, _), Answer::Refused) => {
+                self.forsake(slot);
+                self.finish(Request::Create, failed);
+            }
+            (Work::Destroy(slot, _), Answer::Refused) => {
+                self.forsake(slot);
+                self.finish(Request::Destroy, failed);
+            }
+            // Le contexte refusé, ou une réponse qui n'est pas celle de la
             // commande : l'état de la carte n'est plus connu.
             _ => self.condemn(),
         }
@@ -1284,8 +1450,9 @@ pub fn pump<D: Duty>(server: &mut Server, duty: &mut D) -> Result<(), D::Error> 
             if listen(server, duty)? {
                 continue;
             }
-            return Ok(());
         }
+        // Une carte qui répond encore n'a qu'une commande à la fois ; muette,
+        // elle laisse passer les reprises.
         match server.step() {
             Some(step) => duty.send(step)?,
             None => return Ok(()),

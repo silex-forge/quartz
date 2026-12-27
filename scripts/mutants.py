@@ -38,6 +38,7 @@ import os
 import pathlib
 import resource
 import shutil
+import signal
 import subprocess
 import sys
 import importlib.util
@@ -471,8 +472,12 @@ MUTANTS = [
     ("quartz-virtio-gpu", "src/stage.rs", "        if !shown {\n            return Err(Broken);\n        }\n        self.origin = Origin::Neutral;", "        self.origin = Origin::Neutral;"),
     ("quartz-virtio-gpu", "src/stage.rs", "            flip.offstage();\n            damage.add_all();", "            damage.add_all();"),
     ("quartz-virtio-gpu", "src/stage.rs", "self.copier = if done { Copier::Closed } else { Copier::Lost };", "self.copier = Copier::Closed;"),
-    ("quartz-virtio-gpu", "src/stage.rs", "        if self.copier == Copier::Lost && !self.drop_copier(card)? {\n            return Ok(None);\n        }\n", ""),
-    ("quartz-virtio-gpu", "src/stage.rs", "                    if self.drop_copier(card)? {\n                        self.copier = Copier::Refused;\n                    }\n                    return Ok(None);", "                    return Ok(None);"),
+    ("quartz-virtio-gpu", "src/stage.rs", '            (Copier::Lost, _) => Ok(if self.drop_copier(card)? {', '            (Copier::Lost, _) => Ok(if true {'),
+    ("quartz-virtio-gpu", "src/stage.rs", 'if self.refusals < TRIES =>', 'if self.refusals == 0 =>'),
+    ("quartz-virtio-gpu", "src/stage.rs", 'if self.refusals < TRIES =>', 'if true =>'),
+    ("quartz-virtio-gpu", "src/stage.rs", "const COPIER_STEPS: u8 = 3;", "const COPIER_STEPS: u8 = 2;"),
+    ("quartz-virtio-gpu", "src/stage.rs", '                    self.refusals = 0;\n                    return Ok(Prepared::Ready);', '                    return Ok(Prepared::Ready);'),
+    ("quartz-virtio-gpu", "src/stage.rs", 'Copier::Open(_) | Copier::Bare) {', 'Copier::Open(_)) {'),
     ("quartz-virtio-gpu", "src/stage.rs", "            self.drop_copier(card)?;\n            return Ok(false);", "            return Ok(false);"),
     ("quartz-virtio-gpu", "src/stage.rs", "        *free = Some(resource);\n", ""),
     ("quartz-virtio-gpu", "src/stage.rs", "        if ended {\n            self.hide(card)?;\n        }\n", ""),
@@ -781,6 +786,16 @@ MUTANTS = [
     ("quartz-iwlwifi", "src/ident.rs", '    clear_bits(host, CSR_DBG_LINK_PWR_MGMT_REG, LINK_PWR_MGMT_DISABLED);\n    host.pause(LEAVE_SETTLE_US)?;', '    host.pause(LEAVE_SETTLE_US)?;'),
     ("quartz-wire", "src/delay.rs", '    if ns <= SLEEP_FROM_NS {', '    if ns <= SPIN_MAX_NS {'),
     ("quartz-wire", "src/delay.rs", '    if ns > PAUSE_MAX_NS {', '    if false {'),
+    # Un blob que son client peut confier (0.42.0).
+    ("quartz-wire", "src/accel.rs", 'flags == FLAG_MAPPABLE || flags == FLAG_MAPPABLE | FLAG_SHAREABLE', 'flags & FLAG_MAPPABLE != 0'),
+    ("quartz-wire", "src/accel.rs", 'flags & FLAG_SHAREABLE != 0', 'true'),
+    ("quartz-wire", "src/accel.rs", 'flags & FLAG_SHAREABLE != 0', 'false'),
+    ("quartz-wire", "src/accel.rs", 'bytes: 192 << 20', 'bytes: 128 << 20'),
+    ("quartz-wire", "src/accel.rs", 'bytes: 192 << 20', 'bytes: 158 << 20'),
+    ("quartz-virtio-gpu", "src/stage.rs", '                Prepared::Ready => Prepared::More,\n', '                Prepared::Ready => Prepared::Ready,\n'),
+    ("quartz-virtio-gpu", "src/stage.rs", 'BAND_BYTES.checked_div(stride).unwrap_or(1).max(1)', 'u32::MAX'),
+    ("quartz-virtio-gpu", "src/stage.rs", 'u64::from(done).saturating_mul(u64::from(image.stride()))', '0'),
+    ("quartz-virtio-gpu", "src/stage.rs", '                        y: done,\n', ''),
     # La relecture d'une carte sans interruption (0.41.1).
     ("quartz-wire", "src/delay.rs", 'if busy { self.quick } else { self.next }', 'self.quick'),
     ("quartz-wire", "src/delay.rs", 'if busy { self.quick } else { self.next }', 'self.next'),
@@ -1033,8 +1048,8 @@ MUTANTS = [
     ('quartz-wire', 'src/accel.rs', '            if kept {\n                self.finish(ended', '            if false {\n                self.finish(ended'),
     ('quartz-wire', 'src/accel.rs', 'let kept = core::mem::take(&mut self.kept);', 'let kept = self.kept;'),
     ('quartz-wire', 'src/accel.rs', 'let ended = if hello { Request::Hello } else { Request::Bye };', 'let ended = Request::Bye;'),
-    ('quartz-wire', 'src/accel.rs', 'self.kept |= kept && self.closing.is_some();', 'self.kept = kept && self.closing.is_some();'),
-    ('quartz-wire', 'src/accel.rs', 'self.kept |= kept && self.closing.is_some();', 'self.kept |= kept;'),
+    ("quartz-wire", "src/accel.rs", 'self.kept |= !done && self.closing.is_some();', 'self.kept = !done && self.closing.is_some();'),
+    ("quartz-wire", "src/accel.rs", 'self.kept |= !done && self.closing.is_some();', 'self.kept |= !done;'),
     ('quartz-wire', 'src/accel.rs', 'let state = if kept { STATUS_DEVICE } else { STATUS_OK };', 'let state = STATUS_OK;'),
     ("quartz-wire", "src/accel.rs", "            Some(blob) if !blob.handed => Err(crate::gpu::STATUS_BLOB_TAKEN),", "            Some(blob) if !blob.handed => Err(crate::gpu::STATUS_NO_BLOB),"),
     ("quartz-wire", "src/accel.rs", "        !self.held() && self.request.is_none() && self.work == Work::Idle", "        !self.held() && self.work == Work::Idle"),
@@ -1046,16 +1061,30 @@ MUTANTS = [
     ("quartz-wire", "src/accel.rs", "[OP_BLOB_DESTROY | OP_BLOB_TAKE, _, 0, 0]", "[OP_BLOB_DESTROY | OP_BLOB_TAKE, _, _, _]"),
     ("quartz-wire", "src/accel.rs", "            .filter(|blob| self.open && blob.offer.is_some())", "            .filter(|blob| blob.offer.is_some())"),
     ("quartz-wire", "src/accel.rs", "            .find(|blob| blob.is(u64::from(resource)))", "            .next()"),
-    ("quartz-virtio-gpu", "src/stage.rs", "            Neutral::Lost { attached } => {\n                if !self.undo_neutral(attached, card)? {\n                    return Ok(false);\n                }\n            }", "            Neutral::Lost { .. } => return Ok(false),"),
-    ("quartz-virtio-gpu", "src/stage.rs", "                if !self.undo_neutral(attached, card)? {\n                    return Ok(false);\n                }", "                self.undo_neutral(attached, card)?;"),
-    ("quartz-virtio-gpu", "src/stage.rs", "                self.undo_neutral(attached, card)?;\n                return Ok(false);", "                return Ok(false);"),
-    ("quartz-virtio-gpu", "src/stage.rs", "            attached = true;\n", ""),
-    ("quartz-virtio-gpu", "src/stage.rs", "            self.neutral = Neutral::Lost { attached: false };\n        }\n        let done", "        }\n        let done"),
-    ("quartz-virtio-gpu", "src/stage.rs", "            if !card.run(&[Command::Detach { id }], &[])? {\n                return Ok(false);\n            }\n", "            card.run(&[Command::Detach { id }], &[])?;\n"),
-    ("quartz-virtio-gpu", "src/stage.rs", "        if done {\n            self.neutral = Neutral::Refused;\n        }\n        Ok(done)", "        self.neutral = Neutral::Refused;\n        Ok(done)"),
+    ("quartz-virtio-gpu", "src/stage.rs", "                self.copier = Copier::Lost;\n                Ok(Prepared::Refused)", "                Ok(Prepared::Refused)"),
+    ("quartz-virtio-gpu", "src/stage.rs", "            Neutral::Lost { .. } => return self.step_undo(card),", "            Neutral::Lost { .. } => return Ok(Prepared::Refused),"),
+    ("quartz-virtio-gpu", "src/stage.rs", "                self.neutral = Neutral::Lost { attached: false };\n            }", "            }"),
+    ("quartz-virtio-gpu", "src/stage.rs", "                self.neutral = Neutral::Lost { attached: true };\n            }", "            }"),
+    ("quartz-virtio-gpu", "src/stage.rs", "                self.neutral = Neutral::Lost { attached: true };\n            }", "                self.neutral = Neutral::Lost { attached: false };\n            }"),
+    ("quartz-virtio-gpu", "src/stage.rs", "            Neutral::Lost { attached: false } => (Command::Unref { id }, Neutral::Refused),", "            Neutral::Lost { attached: false } => (Command::Detach { id }, Neutral::Refused),"),
+    ("quartz-virtio-gpu", "src/stage.rs", "        if !card.run(&[command], &[])? {\n            return Ok(Prepared::Refused);\n        }\n", "        card.run(&[command], &[])?;\n"),
+    ("quartz-virtio-gpu", "src/stage.rs", "        self.neutral = after;\n", "        self.neutral = Neutral::Refused;\n"),
+    ("quartz-virtio-gpu", "src/stage.rs", "            Neutral::Making { attached, .. } => self.neutral = Neutral::Lost { attached },", "            Neutral::Making { .. } => self.neutral = Neutral::Refused,"),
+    ("quartz-virtio-gpu", "src/stage.rs", "        self.yielding = done == Prepared::Refused && self.owing();", "        self.yielding = false;"),
+    ("quartz-virtio-gpu", "src/stage.rs", "            self.yielding = undone == Prepared::More && self.owing();", "            self.yielding = false;"),
+    ("quartz-virtio-gpu", "src/stage.rs", "        if core::mem::take(&mut self.yielding) && self.owing() {", "        if core::mem::take(&mut self.yielding) {"),
+    ("quartz-virtio-gpu", "src/stage.rs", "                Prepared::Refused => {\n                    if !owing {\n                        self.undo(card)?;\n                    }\n                    return Ok(false);", "                Prepared::Refused => {\n                    self.undo(card)?;\n                    return Ok(false);"),
+    ("quartz-virtio-gpu", "src/stage.rs", "                Prepared::Refused => {\n                    if !owing {\n                        self.undo(card)?;\n                    }\n                    return Ok(false);", "                Prepared::Refused => {\n                    return Ok(false);"),
+    ("quartz-virtio-gpu", "src/stage.rs", "                Prepared::Refused => {\n                    if !owing {\n                        self.undo(card)?;\n                    }\n                    break;", "                Prepared::Refused => {\n                    break;"),
+    ("quartz-virtio-gpu", "src/stage.rs", "        self.refusals = 0;\n        self.yielding = false;", "        self.refusals = 0;"),
+    ("quartz-wire", "src/accel.rs", "        !flying && self.0.is_some_and(|at| now >= at)", "        self.0.is_some_and(|at| now >= at)"),
+    ("quartz-wire", "src/accel.rs", "        !flying && self.0.is_some_and(|at| now >= at)", "        !flying && self.0.is_some_and(|at| now > at)"),
+    ("quartz-wire", "src/accel.rs", "        self.0.filter(|_| !flying).unwrap_or(u64::MAX)", "        self.0.unwrap_or(u64::MAX)"),
+    ("quartz-wire", "src/accel.rs", "        if self.0.is_some() {\n            self.begin(now);\n        }", "        self.begin(now);"),
+    ("quartz-wire", "src/accel.rs", "        self.0 = more.then_some(now);", "        self.0 = Some(now);"),
     ("quartz-virtio-gpu", "src/stage.rs", "            Neutral::Lost { attached: true } => return Err(Broken),", "            Neutral::Lost { attached: true } => {}"),
-    ("quartz-virtio-gpu", "src/stage.rs", "            Neutral::Lost { attached } => Some(attached),\n            Neutral::Absent", "            Neutral::Lost { .. } => None,\n            Neutral::Absent"),
-    ("quartz-virtio-gpu", "src/stage.rs", "        if self.copier == Copier::Refused {\n            self.copier = Copier::Closed;\n        }\n", ""),
+    ("quartz-virtio-gpu", "src/stage.rs", '        self.refusals = 0;\n        self.origin = Origin::Client;', '        self.origin = Origin::Client;'),
+    ("quartz-virtio-gpu", "src/stage.rs", '    pub const fn expect(&mut self) {\n        self.refusals = 0;', '    pub const fn expect(&mut self) {'),
     ("quartz-virtio-gpu", "src/stage.rs", "matches!(self.neutral, Neutral::Refused | Neutral::Lost { .. })", "matches!(self.neutral, Neutral::Lost { .. })"),
     ("quartz-wire", "src/accel.rs", "        duty.retire(server)?;\n", ""),
     ('quartz-wire', 'src/accel.rs', '    if (recalling || answer.is_none()) && server.flying() && duty.late() {', '    if recalling && server.flying() && duty.late() {'),
@@ -1079,10 +1108,13 @@ MUTANTS = [
     ("quartz-wire", "src/accel.rs", "core::iter::once(0).chain(after)", "after"),
     ("quartz-wire", "src/accel.rs", "Work::Destroy(slot, u8::from(!given))", "Work::Destroy(slot, 1)"),
     ("quartz-wire", "src/accel.rs", "Work::Destroy(slot, u8::from(!given))", "Work::Destroy(slot, 0)"),
-    ("quartz-wire", "src/accel.rs", "blob.given = kept;", "blob.given = false;"),
-    ("quartz-wire", "src/accel.rs", "blob.given = kept;", "blob.given = true;"),
-    ("quartz-wire", "src/accel.rs", "                None => self.condemn(),\n", "                None => {}\n"),
-    ("quartz-wire", "src/accel.rs", " && !matches!(self.work, Work::Destroy(_, 0))", ""),
+    ("quartz-wire", "src/accel.rs", '            blob.given = !done;', '            blob.given = false;'),
+    ("quartz-wire", "src/accel.rs", '            blob.given = !done;', '            blob.given = true;'),
+    ("quartz-wire", "src/accel.rs", '            blob.denied = !done;\n', ''),
+    ("quartz-wire", "src/accel.rs", '            None => self.condemn(),\n', '            None => {}\n'),
+    ("quartz-wire", "src/accel.rs", '            self.kept |= blob.denied;\n', ''),
+    ("quartz-wire", "src/accel.rs", '        self.kept |= self.closing.is_some();\n        if let Some(blob)', '        if let Some(blob)'),
+    ("quartz-wire", "src/accel.rs", '        if let Some(blob) = self.blobs.get_mut(slot).and_then(Option::take) {\n            self.lose(&blob);\n        }', '        self.free(slot);'),
     ("quartz-wire", "src/accel.rs", "self.flying && matches!(self.work, Work::Destroy(_, 0))", "matches!(self.work, Work::Destroy(_, 0))"),
     ("quartz-wire", "src/accel.rs", "                self.work = Work::Destroy(slot, 1);\n", "                self.work = Work::Destroy(slot, 2);\n"),
     ("quartz-wire", "src/accel.rs", "            blob.state = State::Making;\n            given", "            given"),
@@ -1097,7 +1129,7 @@ MUTANTS = [
     ("quartz-wire", "src/accel.rs", "        if call.label != LABEL {\n            return refuse(STATUS_BAD_REQUEST);\n        }\n        if self.client", "        if self.client"),
     ("quartz-wire", "src/accel.rs", "        if self.client != Some(call.caller) {\n            return refuse(STATUS_DENIED);\n        }\n", ""),
     ("quartz-wire", "src/accel.rs", "([OP_HELLO, 0, 0, 0], 0, 1)", "([OP_HELLO, 0, 0, 0], 0, _)"),
-    ("quartz-wire", "src/accel.rs", "                flags == FLAG_MAPPABLE\n                    && bytes != 0", "                bytes != 0"),
+    ("quartz-wire", "src/accel.rs", "                (flags == FLAG_MAPPABLE || flags == FLAG_MAPPABLE | FLAG_SHAREABLE)\n                    && bytes != 0", "                bytes != 0"),
     ("quartz-wire", "src/accel.rs", "                    && bytes != 0\n                    && bytes.is_multiple_of(PAGE)", "                    && bytes.is_multiple_of(PAGE)"),
     ("quartz-wire", "src/accel.rs", "                    && bytes.is_multiple_of(PAGE)\n                    && (self.window", "                    && (self.window"),
     ("quartz-wire", "src/accel.rs", "\n                    && (self.window == 0 || bytes <= self.window)", ""),
@@ -1123,8 +1155,11 @@ MUTANTS = [
     ("quartz-wire", "src/accel.rs", "            self.stuck = true;\n            self.open = false;", "            self.stuck = true;"),
     ("quartz-wire", "src/accel.rs", "        if self.work != Work::Idle {\n            return;\n        }\n        if let Some(slot) = self.blobs.iter().position(Option::is_some) {", "        if let Some(slot) = self.blobs.iter().position(Option::is_some) {"),
     ("quartz-wire", "src/accel.rs", "        } else if self.context {\n            self.work = Work::Parting;", "        } else if false {\n            self.work = Work::Parting;"),
-    ("quartz-wire", "src/accel.rs", "        if self.flying || self.broken {\n            return None;", "        if self.flying {\n            return None;"),
-    ("quartz-wire", "src/accel.rs", "        if self.flying || self.broken {\n            return None;", "        if self.broken {\n            return None;"),
+    ("quartz-wire", "src/accel.rs", '        if self.stuck || self.broken {\n            return self.recall();', '        if self.broken {\n            return self.recall();'),
+    ("quartz-wire", "src/accel.rs", '        if self.stuck || self.broken {\n            return self.recall();', '        if self.stuck {\n            return self.recall();'),
+    ("quartz-wire", "src/accel.rs", '        if self.flying {\n            return None;\n        }\n        self.resume', '        self.resume'),
+    ("quartz-wire", "src/accel.rs", '        if self.aside.is_some() || self.recalling() {', '        if self.recalling() {'),
+    ("quartz-wire", "src/accel.rs", '        if self.aside.is_some() || self.recalling() {', '        if self.aside.is_some() {'),
     ("quartz-wire", "src/accel.rs", "        if self.request == Some(request) {", "        if true {"),
     ("quartz-wire", "src/accel.rs", "        if !self.flying {\n            return;\n        }\n        self.flying = false;", "        self.flying = false;"),
     ("quartz-wire", "src/accel.rs", "            if !self.probing() {\n                self.closing = Some(false);\n            }\n", ""),
@@ -1307,19 +1342,25 @@ def cargo(arguments, limited=False):
     def limit():
         resource.setrlimit(resource.RLIMIT_AS, (ADDRESS_SPACE, ADDRESS_SPACE))
 
+    # Son propre groupe : un essai sans fin est l'enfant de cargo, et lui
+    # survivrait en gardant un cœur.
+    child = subprocess.Popen(
+        ["cargo", *arguments, "--locked", "--offline"],
+        cwd=TREE,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        preexec_fn=limit if limited else None,
+    )
     try:
-        done = subprocess.run(
-            ["cargo", *arguments, "--locked", "--offline"],
-            cwd=TREE,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=TIMEOUT_SECONDS,
-            preexec_fn=limit if limited else None,
-        )
+        return child.wait(timeout=TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
         return None
-    return done.returncode
+    finally:
+        if child.poll() is None:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait()
 
 
 def copy_tree():

@@ -18,17 +18,19 @@
 //!   contexte de copie que donnée et typée ; une soumission refusée
 //!   condamne le contexte (l'hôte refuse alors toutes les suivantes) : il
 //!   est détruit, et refait à la demande. Une destruction refusée interdit
-//!   d'en redemander un tant qu'elle n'est pas faite.
+//!   d'en redemander un tant qu'elle n'est pas faite. Une création refusée
+//!   est redemandée à l'image suivante, [`TRIES`] fois de suite au plus.
 //!
-//! L'image neutre est faite à la première image d'un moteur de rendu, et
+//! L'image neutre est faite avant la première image d'un moteur de rendu, et
 //! aucune n'est montrée sans elle : au moment où il la faut, il ne reste
-//! qu'à la montrer.
+//! qu'à la montrer. Elle et le contexte de copie se préparent par petits pas
+//! ([`Stage::prepare`]), ce qui manque se fait à la première image.
 
 use quartz_fb::{Damage, RawRect};
 
 use crate::accel;
 use crate::blit::{CAPSET_VIRGL2, COPIES_BYTES, TYPED_BYTES, typed};
-use crate::command::Command;
+use crate::command::{Command, Rect};
 use crate::flip::{FLIP_COMMANDS, Flip};
 use crate::scanout::Scanout;
 
@@ -37,6 +39,25 @@ pub const COPIED: usize = 4;
 /// Octets de la commande qui type un blob, en `u32`.
 const TYPED_BYTES_U32: u32 = 44;
 const _: () = assert!(TYPED_BYTES_U32 as usize == TYPED_BYTES);
+
+/// Refus de suite du contexte de copie avant de ne plus le demander, jusqu'à
+/// une nouvelle définition ou une nouvelle séance.
+pub const TRIES: u8 = 8;
+/// Pas du contexte de copie, du pire état à l'ouverture : perdu, fermé, nu.
+const COPIER_STEPS: u8 = 3;
+/// Octets qu'un pas de la préparation fait transférer à la carte, au plus.
+const BAND_BYTES: u32 = 4 << 20;
+
+/// Où en est la préparation ([`Stage::prepare`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prepared {
+    /// Un pas de fait, il en reste.
+    More,
+    /// Tout est prêt.
+    Ready,
+    /// La carte a refusé : la première image essaiera encore.
+    Refused,
+}
 
 /// La carte est en faute : on ne sait plus ce qu'elle montre ou tient.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,12 +120,12 @@ enum Origin {
 /// Le contexte de copie du pilote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Copier {
-    /// Pas encore demandé, ou détruit.
+    /// Pas encore demandé, refusé, ou détruit : rien n'en est chez l'hôte.
     Closed,
-    /// L'hôte n'en veut pas, et rien ne reste chez lui : plus demandé avant
-    /// un changement de définition.
-    Refused,
-    /// Sa destruction a été refusée : son numéro ne se reprend pas.
+    /// Créé, sans ses images.
+    Bare,
+    /// À détruire, ou sa destruction refusée : son numéro ne se reprend pas
+    /// avant.
     Lost,
     /// Ouvert, avec les deux ressources de l'image et ces blobs, typés.
     Open([Option<u32>; COPIED]),
@@ -117,10 +138,16 @@ enum Neutral {
     /// L'hôte vient de la refuser, et rien n'en reste chez lui : redemandée
     /// à la prochaine image d'un moteur, qui ne se montre pas sans elle.
     Refused,
-    /// À moitié faite, et l'hôte refuse de la défaire : son numéro ne se
-    /// reprend pas avant. `attached` : il en tient encore les pages.
+    /// À moitié faite, à défaire : son numéro ne se reprend pas avant. `attached` : il en tient encore les pages.
     Lost {
         attached: bool,
+    },
+    /// Créée. `attached` : l'hôte en tient les pages ; `rows` : lignes
+    /// transférées.
+    Making {
+        image: Scanout,
+        attached: bool,
+        rows: u32,
     },
     Ready(Scanout),
 }
@@ -133,7 +160,12 @@ pub struct Stage {
     image: Option<(Flip, Damage)>,
     origin: Origin,
     copier: Copier,
+    /// Refus de suite du contexte de copie.
+    refusals: u8,
     neutral: Neutral,
+    /// La préparation a été refusée : ce qui en reste se défait, un lot par
+    /// pas, puis elle s'arrête.
+    yielding: bool,
 }
 
 impl Stage {
@@ -145,7 +177,9 @@ impl Stage {
             image: None,
             origin: Origin::Client,
             copier: Copier::Closed,
+            refusals: 0,
             neutral: Neutral::Absent,
+            yielding: false,
         }
     }
 
@@ -168,8 +202,7 @@ impl Stage {
     /// moteur de rendu n'a pas été montrée.
     #[must_use]
     pub const fn refused(&self) -> bool {
-        matches!(self.copier, Copier::Refused)
-            || matches!(self.neutral, Neutral::Refused | Neutral::Lost { .. })
+        self.refusals != 0 || matches!(self.neutral, Neutral::Refused | Neutral::Lost { .. })
     }
 
     /// Toute l'image du client est à présenter.
@@ -193,65 +226,135 @@ impl Stage {
         })
     }
 
-    /// Défait ce que l'hôte a de l'image neutre ; faux s'il refuse.
-    fn undo_neutral(&mut self, attached: bool, card: &mut impl Lots) -> Result<bool, Broken> {
-        let id = self.names.neutral;
-        self.neutral = Neutral::Lost { attached };
-        if attached {
-            if !card.run(&[Command::Detach { id }], &[])? {
-                return Ok(false);
-            }
-            self.neutral = Neutral::Lost { attached: false };
-        }
-        let done = card.run(&[Command::Unref { id }], &[])?;
-        if done {
-            self.neutral = Neutral::Refused;
-        }
-        Ok(done)
+    /// L'hôte garde quelque chose qui est à défaire avant tout le reste.
+    const fn owing(&self) -> bool {
+        matches!(self.neutral, Neutral::Lost { .. }) || matches!(self.copier, Copier::Lost)
     }
 
-    /// Fait au besoin l'image neutre, sans la montrer ; faux si l'hôte la
-    /// refuse : ce qui en est créé est défait. Chaque étape a sa réponse : on
-    /// sait ce qu'il y a à défaire.
-    fn ready_neutral(&mut self, card: &mut impl Lots) -> Result<bool, Broken> {
+    /// Un lot pour défaire ce que l'hôte a de l'image neutre ou du contexte de
+    /// copie ; prêt : rien n'était à défaire.
+    fn step_undo(&mut self, card: &mut impl Lots) -> Result<Prepared, Broken> {
+        let id = self.names.neutral;
+        let (command, after) = match self.neutral {
+            Neutral::Lost { attached: true } => {
+                (Command::Detach { id }, Neutral::Lost { attached: false })
+            }
+            Neutral::Lost { attached: false } => (Command::Unref { id }, Neutral::Refused),
+            _ if self.copier == Copier::Lost => {
+                return Ok(if self.drop_copier(card)? {
+                    Prepared::More
+                } else {
+                    Prepared::Refused
+                });
+            }
+            _ => return Ok(Prepared::Ready),
+        };
+        if !card.run(&[command], &[])? {
+            return Ok(Prepared::Refused);
+        }
+        self.neutral = after;
+        Ok(Prepared::More)
+    }
+
+    /// Défait tout ce qui est à défaire ; faux si l'hôte refuse.
+    fn undo(&mut self, card: &mut impl Lots) -> Result<bool, Broken> {
+        loop {
+            match self.step_undo(card)? {
+                Prepared::More => {}
+                done => return Ok(done == Prepared::Ready),
+            }
+        }
+    }
+
+    /// Un pas de l'image neutre, sans la montrer : une commande, `rows` lignes
+    /// transférées au plus. Refusé, ce qui en est créé est à défaire
+    /// ([`Stage::step_undo`]). Chaque étape a sa réponse : on sait quoi.
+    fn step_neutral(&mut self, rows: u32, card: &mut impl Lots) -> Result<Prepared, Broken> {
         match self.neutral {
-            Neutral::Ready(_) => return Ok(true),
-            Neutral::Lost { attached } => {
-                if !self.undo_neutral(attached, card)? {
+            Neutral::Ready(_) => return Ok(Prepared::Ready),
+            Neutral::Lost { .. } => return self.step_undo(card),
+            Neutral::Absent | Neutral::Refused => {
+                self.neutral = Neutral::Refused;
+                let mode = self.flip().map(|flip| flip.shown().mode());
+                let image = mode.and_then(|mode| Scanout::new(self.names.neutral, mode));
+                if let Some(image) = image
+                    && card.run(&[image.create()], &[])?
+                {
+                    self.neutral = Neutral::Making {
+                        image,
+                        attached: false,
+                        rows: 0,
+                    };
+                    return Ok(Prepared::More);
+                }
+            }
+            Neutral::Making {
+                image,
+                attached: false,
+                ..
+            } => {
+                let id = image.id();
+                if let Some(entries) = card.blank(image.pages())
+                    && card.run(&[Command::Attach { id, entries }], &[])?
+                {
+                    self.neutral = Neutral::Making {
+                        image,
+                        attached: true,
+                        rows: 0,
+                    };
+                    return Ok(Prepared::More);
+                }
+                self.neutral = Neutral::Lost { attached: false };
+            }
+            Neutral::Making {
+                image, rows: done, ..
+            } => {
+                let full = image.full();
+                let height = full.height.saturating_sub(done).min(rows);
+                let band = Command::Transfer {
+                    id: image.id(),
+                    rect: Rect {
+                        y: done,
+                        height,
+                        ..full
+                    },
+                    offset: u64::from(done).saturating_mul(u64::from(image.stride())),
+                };
+                if card.run(&[band], &[])? {
+                    let rows = done.saturating_add(height);
+                    if rows >= full.height {
+                        self.neutral = Neutral::Ready(image);
+                        return Ok(Prepared::Ready);
+                    }
+                    self.neutral = Neutral::Making {
+                        image,
+                        attached: true,
+                        rows,
+                    };
+                    return Ok(Prepared::More);
+                }
+                self.neutral = Neutral::Lost { attached: true };
+            }
+        }
+        Ok(Prepared::Refused)
+    }
+
+    /// Fait au besoin l'image neutre, ou ce qui en manque ; faux si l'hôte la
+    /// refuse.
+    fn ready_neutral(&mut self, card: &mut impl Lots) -> Result<bool, Broken> {
+        loop {
+            let owing = self.owing();
+            match self.step_neutral(u32::MAX, card)? {
+                Prepared::More => {}
+                Prepared::Ready => return Ok(true),
+                Prepared::Refused => {
+                    if !owing {
+                        self.undo(card)?;
+                    }
                     return Ok(false);
                 }
             }
-            Neutral::Absent | Neutral::Refused => {}
         }
-        self.neutral = Neutral::Refused;
-        let mode = self.flip().map(|flip| flip.shown().mode());
-        let Some(image) = mode.and_then(|mode| Scanout::new(self.names.neutral, mode)) else {
-            return Ok(false);
-        };
-        let Some(entries) = card.blank(image.pages()) else {
-            return Ok(false);
-        };
-        let id = image.id();
-        if !card.run(&[image.create()], &[])? {
-            return Ok(false);
-        }
-        let mut attached = false;
-        for command in [
-            Command::Attach { id, entries },
-            Command::Transfer {
-                id,
-                rect: image.full(),
-                offset: 0,
-            },
-        ] {
-            if !card.run(&[command], &[])? {
-                self.undo_neutral(attached, card)?;
-                return Ok(false);
-            }
-            attached = true;
-        }
-        self.neutral = Neutral::Ready(image);
-        Ok(true)
     }
 
     /// Montre l'image neutre ; refusée, la carte est en faute.
@@ -289,35 +392,61 @@ impl Stage {
         Ok(done)
     }
 
-    /// Le contexte de copie et ses images, ouvert au besoin ; rien si l'hôte
-    /// refuse.
-    fn copier(&mut self, card: &mut impl Lots) -> Result<Option<[Option<u32>; COPIED]>, Broken> {
-        if self.copier == Copier::Lost && !self.drop_copier(card)? {
-            return Ok(None);
-        }
+    /// Un pas vers le contexte de copie ouvert, avec ses deux images : un lot.
+    fn step_copier(&mut self, card: &mut impl Lots) -> Result<Prepared, Broken> {
         match (self.copier, self.flip().map(Flip::resources)) {
-            (Copier::Open(blobs), _) => Ok(Some(blobs)),
-            (Copier::Closed, Some([a, b])) => {
+            (Copier::Open(_), _) => Ok(Prepared::Ready),
+            (Copier::Lost, _) => Ok(if self.drop_copier(card)? {
+                Prepared::More
+            } else {
+                Prepared::Refused
+            }),
+            (Copier::Closed, Some(_)) if self.refusals < TRIES => {
                 let create = Command::Accel(accel::Command::ContextCreate {
                     context: self.names.context,
                     capset: CAPSET_VIRGL2,
                 });
-                if !card.run(&[create], &[])? {
-                    self.copier = Copier::Refused;
-                    return Ok(None);
+                if card.run(&[create], &[])? {
+                    self.copier = Copier::Bare;
+                    return Ok(Prepared::More);
                 }
-                if !card.run(&[self.attach(a), self.attach(b)], &[])? {
-                    if self.drop_copier(card)? {
-                        self.copier = Copier::Refused;
-                    }
-                    return Ok(None);
-                }
-                let blobs = [None; COPIED];
-                self.copier = Copier::Open(blobs);
-                Ok(Some(blobs))
+                self.refusals = self.refusals.saturating_add(1);
+                Ok(Prepared::Refused)
             }
-            _ => Ok(None),
+            (Copier::Bare, Some([a, b])) => {
+                if card.run(&[self.attach(a), self.attach(b)], &[])? {
+                    self.copier = Copier::Open([None; COPIED]);
+                    self.refusals = 0;
+                    return Ok(Prepared::Ready);
+                }
+                self.refusals = self.refusals.saturating_add(1);
+                self.copier = Copier::Lost;
+                Ok(Prepared::Refused)
+            }
+            _ => Ok(Prepared::Refused),
         }
+    }
+
+    /// Le contexte de copie et ses images, ouvert au besoin ; rien si l'hôte
+    /// refuse.
+    fn copier(&mut self, card: &mut impl Lots) -> Result<Option<[Option<u32>; COPIED]>, Broken> {
+        for _ in 0..COPIER_STEPS {
+            let owing = self.owing();
+            match self.step_copier(card)? {
+                Prepared::More => {}
+                Prepared::Ready => break,
+                Prepared::Refused => {
+                    if !owing {
+                        self.undo(card)?;
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(match self.copier {
+            Copier::Open(blobs) => Some(blobs),
+            _ => None,
+        })
     }
 
     /// Donne cette image au contexte de copie, et la type ; faux si l'hôte
@@ -392,7 +521,7 @@ impl Stage {
     /// [`Broken`] : une image n'est pas défaite ; ses pages ne sont pas à
     /// rendre.
     pub fn close(&mut self, card: &mut impl Lots) -> Result<(), Broken> {
-        if matches!(self.copier, Copier::Open(_)) {
+        if matches!(self.copier, Copier::Open(_) | Copier::Bare) {
             self.drop_copier(card)?;
         }
         if let Some((flip, _)) = self.image.take()
@@ -400,14 +529,14 @@ impl Stage {
         {
             return Err(Broken);
         }
-        let left = match self.neutral {
-            Neutral::Ready(_) => Some(true),
-            Neutral::Lost { attached } => Some(attached),
-            Neutral::Absent | Neutral::Refused => None,
-        };
-        if let Some(attached) = left {
-            self.undo_neutral(attached, card)?;
+        match self.neutral {
+            Neutral::Ready(_) => self.neutral = Neutral::Lost { attached: true },
+            Neutral::Making { attached, .. } => self.neutral = Neutral::Lost { attached },
+            Neutral::Absent | Neutral::Refused | Neutral::Lost { .. } => {}
         }
+        while matches!(self.neutral, Neutral::Lost { .. })
+            && self.step_undo(card)? == Prepared::More
+        {}
         match self.neutral {
             // Ses pages sont encore chez l'hôte.
             Neutral::Lost { attached: true } => return Err(Broken),
@@ -415,11 +544,52 @@ impl Stage {
             Neutral::Lost { attached: false } => {}
             _ => self.neutral = Neutral::Absent,
         }
-        if self.copier == Copier::Refused {
-            self.copier = Copier::Closed;
-        }
+        self.refusals = 0;
         self.origin = Origin::Client;
         Ok(())
+    }
+
+    /// Une séance s'ouvre : le contexte de copie se redemande, même après
+    /// [`TRIES`] refus.
+    pub const fn expect(&mut self) {
+        self.refusals = 0;
+        self.yielding = false;
+    }
+
+    /// Fait d'avance **un pas** de ce que la première image d'un moteur demande
+    /// et qui ne dépend pas d'elle : l'image neutre, puis le contexte de
+    /// copie. Un pas est un lot de la carte, qui ne transfère pas plus de
+    /// quatre mébioctets : entre deux, l'appelant sert l'écran, qui n'attend
+    /// donc jamais plus d'une réponse. Un pas refusé se défait aux suivants,
+    /// puis la préparation s'arrête. Rien n'en paraît.
+    ///
+    /// # Errors
+    ///
+    /// [`Broken`].
+    pub fn prepare(&mut self, card: &mut impl Lots) -> Result<Prepared, Broken> {
+        if core::mem::take(&mut self.yielding) && self.owing() {
+            let undone = self.step_undo(card)?;
+            self.yielding = undone == Prepared::More && self.owing();
+            return Ok(if self.yielding {
+                Prepared::More
+            } else {
+                Prepared::Refused
+            });
+        }
+        let done = if matches!(self.neutral, Neutral::Ready(_)) {
+            self.step_copier(card)?
+        } else {
+            let stride = self.flip().map_or(1, |flip| flip.shown().stride().max(1));
+            let rows = BAND_BYTES.checked_div(stride).unwrap_or(1).max(1);
+            match self.step_neutral(rows, card)? {
+                // Prête, il reste le contexte.
+                Prepared::Ready => Prepared::More,
+                other => other,
+            }
+        };
+        // Refusé : ce qui en reste se défait aux pas suivants, une fois.
+        self.yielding = done == Prepared::Refused && self.owing();
+        Ok(if self.yielding { Prepared::More } else { done })
     }
 
     /// Montre cette image offerte, changée dans `rects` depuis l'image

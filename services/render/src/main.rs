@@ -3,8 +3,12 @@
 //! (`quartz_wire::accel`).
 //!
 //! ```text
-//! caps = [receive, endpoint:gpu]
+//! caps = [receive, endpoint:gpu, endpoint:shown]
 //! ```
+//!
+//! Une seconde instance, qui ne tient que `receive`, est le destinataire
+//! ([`shown`]) : le moteur lui confie un blob partageable, comme Opale au
+//! bureau.
 //!
 //! Il tient la place qu'Opale tiendra, sans parler Venus. Il vérifie :
 //!
@@ -19,6 +23,9 @@
 //! - que la projection d'un blob exige d'accepter sa reprise, et que celle
 //!   gardée d'un blob détruit est une faute de page, alors que sa plage sert
 //!   déjà au blob suivant ;
+//! - qu'un blob partageable, confié à un autre processus sans le droit de le
+//!   transmettre, y arrive sans ce droit, et que **sa** projection à lui est
+//!   une faute de page sitôt le blob détruit, avant que la plage resserve ;
 //! - qu'un nouveau « bonjour » rouvre la session.
 //!
 //! Puis il dort, vivant : son témoin de vie tient la session ouverte.
@@ -35,9 +42,9 @@
 static TEST_BUILD: [u8; 26] = *b"QUARTZ-TEST-BUILD: render\n";
 
 use basalte_sys::{
-    ACCESS_READ, ACCESS_REVOCABLE, ACCESS_WRITE, ObjectType, Rights, clock_now, handle_close,
-    handle_duplicate, handle_info, memory_create, memory_derive, message_info, process_exit,
-    receive, thread_yield,
+    ACCESS_READ, ACCESS_REVOCABLE, ACCESS_WRITE, Error, ObjectType, Rights, clock_now,
+    handle_close, handle_duplicate, handle_info, memory_create, memory_derive, memory_revoke,
+    message_info, process_exit, receive, reply, thread_yield,
 };
 use quartz_rt::device::Region;
 use quartz_rt::{Buffer, Line, Say, rights, say};
@@ -45,14 +52,23 @@ use quartz_wire::Words;
 #[cfg(feature = "essai-reprise")]
 use quartz_wire::accel::OP_BYE;
 use quartz_wire::accel::{
-    FLAG_MAPPABLE, LABEL, OP_BLOB_CREATE, OP_BLOB_DESTROY, OP_HELLO, OP_RESULT, OP_SUBMIT,
-    STATUS_BAD_REQUEST, STATUS_BUSY, STATUS_DEVICE, STATUS_NONE, STATUS_OK, STATUS_PENDING,
+    FLAG_MAPPABLE, FLAG_SHAREABLE, LABEL, OP_BLOB_CREATE, OP_BLOB_DESTROY, OP_HELLO, OP_RESULT,
+    OP_SUBMIT, STATUS_BAD_REQUEST, STATUS_BUSY, STATUS_DEVICE, STATUS_NONE, STATUS_OK,
+    STATUS_PENDING,
 };
 use quartz_wire::gpu;
 
 /// Poignées du manifeste, dans l'ordre de `caps` (à partir de 2).
 const ENDPOINT: u64 = 2;
 const GPU: u64 = 3;
+const SHOWN: u64 = 4;
+
+/// Au destinataire : ce blob d'une page, joint ; le projeter et y écrire.
+const GIVE: u64 = 1;
+/// Au destinataire : ce que valent la projection et la poignée gardées.
+const LOOK: u64 = 2;
+/// Ce que le destinataire écrit dans le blob.
+const MARK: u32 = 0x5A5A_0014;
 
 /// Où les blobs sont projetés : un gigaoctet chacun.
 const BLOB_VA: u64 = 356 << 30;
@@ -391,13 +407,13 @@ struct Blob {
 /// Demande un blob de `pages` pages : sa ressource, son mode de cache, sa
 /// poignée.
 fn ask_blob(buffer: &mut Buffer, pages: u64) -> (u64, u64, u64) {
+    ask_blob_with(buffer, pages, FLAG_MAPPABLE)
+}
+
+/// Le même, avec ces drapeaux.
+fn ask_blob_with(buffer: &mut Buffer, pages: u64, flags: u64) -> (u64, u64, u64) {
     let wanted = pages.saturating_mul(PAGE);
-    let answer = request(
-        buffer,
-        [OP_BLOB_CREATE, wanted, 0, FLAG_MAPPABLE],
-        &[],
-        None,
-    );
+    let answer = request(buffer, [OP_BLOB_CREATE, wanted, 0, flags], &[], None);
     let ([STATUS_OK, resource, bytes, cache], Some(handle)) = (answer.words, answer.handle) else {
         fail(b"blob create")
     };
@@ -405,6 +421,122 @@ fn ask_blob(buffer: &mut Buffer, pages: u64) -> (u64, u64, u64) {
         fail(b"blob size");
     }
     (resource, cache, handle)
+}
+
+/// Un blob demandé partageable : un droit de plus, celui d'être confié, et
+/// ni celui de le reprendre ni celui d'en faire un double. Confié pour de bon
+/// au destinataire, réduit, puis détruit : le destinataire l'a perdu avant que
+/// la plage resserve.
+fn shareable(buffer: &mut Buffer) {
+    let (resource, _, handle) = ask_blob_with(buffer, 1, FLAG_MAPPABLE | FLAG_SHAREABLE);
+    let exact = Rights::READ
+        .union(Rights::WRITE)
+        .union(Rights::MAP)
+        .union(Rights::TRANSFER);
+    if handle_info(handle, 0).map(|info| info.word >> 8 & 0x7FF) != Ok(rights(exact)) {
+        fail(b"shareable blob with other rights than read, write, map, transfer");
+    }
+    say(b"render: shareable blob, the right to hand it over and no other\n");
+    let access = ACCESS_READ | ACCESS_WRITE | ACCESS_REVOCABLE;
+    let Ok(region) = Region::map(handle, place(4), 1, access) else {
+        fail(b"shareable blob mapping")
+    };
+    region.write32(0, 0);
+    if tell(buffer, GIVE, Some(handle)) != [STATUS_OK, 0, 0, 0] || region.read32(0) != MARK {
+        fail(b"blob not received");
+    }
+    if tell(buffer, LOOK, None) != [STATUS_OK, 1, u64::from(MARK), 0] {
+        fail(b"blob lost by its receiver before its end");
+    }
+    region.unmap();
+    if destroy(buffer, resource) != [STATUS_OK, 0, 0, 0] {
+        fail(b"shareable blob destroy");
+    }
+    let _ = handle_close(handle);
+    // Avant que la plage resserve, puis une fois qu'elle sert à un autre.
+    if tell(buffer, LOOK, None) != [STATUS_OK, 0, 0, 0] {
+        fail(b"a receiver still holds a destroyed blob");
+    }
+    let next = create(buffer, 1, 4);
+    next.region.write32(0, 0x0D0D_0005);
+    if tell(buffer, LOOK, None) != [STATUS_OK, 0, 0, 0] || next.region.read32(0) != 0x0D0D_0005 {
+        fail(b"a receiver sees the next blob");
+    }
+    next.region.unmap();
+    if destroy(buffer, next.resource) != [STATUS_OK, 0, 0, 0] {
+        fail(b"next blob destroy");
+    }
+    let _ = handle_close(next.handle);
+    say(b"render: blob taken back from its receiver before its range serves again\n");
+}
+
+/// Un appel au destinataire ; un blob joint lui arrive sans le droit de le
+/// transmettre, comme Opale le confie au bureau.
+fn tell(buffer: &mut Buffer, what: u64, given: Option<u64>) -> Words {
+    // Une poignée serait prise : si aucune ne vient, le noyau l'a refusée.
+    buffer.accept(1);
+    if let Some(given) = given {
+        buffer.attach(given, Rights::READ.union(Rights::WRITE).union(Rights::MAP));
+    }
+    let info = message_info(0, u64::from(given.is_some()), LABEL, false);
+    match buffer.call(SHOWN, info, [what, 0, 0, 0], Some(RESULT_NS)) {
+        Ok(answer) if answer.info >> 9 & 7 == 0 => answer.words,
+        Ok(_) => fail(b"receiver handed a blob over"),
+        Err(_) => fail(b"call to the receiver"),
+    }
+}
+
+/// Le destinataire d'un blob, à la place du bureau.
+fn shown(buffer: &mut Buffer) -> ! {
+    let mut held = 0;
+    loop {
+        buffer.accept(1);
+        let Ok(message) = receive(ENDPOINT, u64::MAX) else {
+            fail(b"receiver: receive")
+        };
+        let given = (message.info >> 9 & 7 == 1).then(|| buffer.received());
+        let words = match (message.words, given) {
+            ([GIVE, 0, 0, 0], Some(handle)) => {
+                keep(buffer, handle);
+                held = handle;
+                [STATUS_OK, 0, 0, 0]
+            }
+            ([LOOK, 0, 0, 0], None) => match (probe::read(place(0)), handle_info(held, 0)) {
+                (Ok(Some(value)), Ok(_)) => [STATUS_OK, 1, u64::from(value), 0],
+                (Ok(None), Err(_)) => [STATUS_OK, 0, 0, 0],
+                _ => [STATUS_DEVICE, 0, 0, 0],
+            },
+            _ => [STATUS_BAD_REQUEST, 0, 0, 0],
+        };
+        let _ = reply(message_info(0, 0, LABEL, false), words);
+    }
+}
+
+/// Juge le blob reçu, le projette et y écrit ; la projection est gardée.
+fn keep(buffer: &mut Buffer, handle: u64) {
+    let exact = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
+    let info = handle_info(handle, 0);
+    if info.map(|info| (info.word >> 8 & 0x7FF, info.bytes)) != Ok((rights(exact), PAGE)) {
+        fail(b"receiver: other rights than read, write, map, or another size");
+    }
+    if memory_revoke(handle).is_ok() || handle_duplicate(handle, rights(exact), 0, 0).is_ok() {
+        fail(b"receiver: blob taken back or duplicated");
+    }
+    // Le transmettre plus loin, dans la réponse que l'appelant est prêt à
+    // recevoir avec une poignée : refusé, et l'appel attend toujours la sienne.
+    buffer.attach(handle, exact);
+    let sent = reply(message_info(0, 1, LABEL, false), [STATUS_OK, 0, 0, 0]);
+    if sent != Err(Error::AccessDenied) {
+        fail(b"receiver: blob handed over");
+    }
+    let access = ACCESS_READ | ACCESS_WRITE;
+    if Region::map(handle, place(0), 1, access).is_ok() {
+        fail(b"receiver: blob mapped without accepting to lose it");
+    }
+    match Region::map(handle, place(0), 1, access | ACCESS_REVOCABLE) {
+        Ok(region) => region.write32(0, MARK),
+        Err(_) => fail(b"receiver: blob mapping"),
+    }
 }
 
 /// Où le blob de rang `rank` est projeté.
@@ -467,11 +599,20 @@ fn destroy(buffer: &mut Buffer, resource: u64) -> Words {
     request(buffer, [OP_BLOB_DESTROY, resource, 0, 0], &[], None).words
 }
 
-/// Soumet deux mots, le premier `first` : pas du Venus, l'hôte en juge.
-fn submit(buffer: &mut Buffer, first: u32) -> u64 {
-    let mut bytes = [0_u8; 8];
-    if let Some(head) = bytes.first_chunk_mut::<4>() {
-        *head = first.to_le_bytes();
+/// Soumet une commande de Venus que l'hôte accepte toujours, sans réponse ni
+/// effet : `vkEnumerateInstanceVersion` (son numéro, ses drapeaux, un pointeur
+/// présent sur 64 bits). `mark` va dans les drapeaux, dont l'hôte ne regarde
+/// que le bit 0 : elle doit être paire.
+///
+/// Jamais des octets invalides : le processus de rendu de l'hôte
+/// (virglrenderer) en meurt, et la barrière qui les suit reste parfois sans
+/// réponse.
+fn submit(buffer: &mut Buffer, mark: u32) -> u64 {
+    /// `VK_COMMAND_TYPE_vkEnumerateInstanceVersion_EXT`.
+    const VERSION: u32 = 137;
+    let mut bytes = [0_u8; 16];
+    for (place, word) in bytes.chunks_exact_mut(4).zip([VERSION, mark, 1, 0]) {
+        place.copy_from_slice(&word.to_le_bytes());
     }
     let [state, ..] = request(buffer, [OP_SUBMIT, 0, 0, 0], &bytes, None).words;
     state
@@ -586,14 +727,12 @@ fn session(buffer: &mut Buffer, lifeline: u64) -> Option<(u64, u64)> {
         fail(b"resource number used twice");
     }
     say(b"render: blobs destroyed, a kept mapping is a page fault\n");
-    // Une soumission, en dernier : relayée telle quelle, jugée par l'hôte.
-    // Ces octets ne sont pas du Venus : le contexte de l'hôte, qui les
-    // refuse, ne crée plus rien ensuite ; le pilote, lui, n'en sait rien.
-    match submit(buffer, 0) {
-        STATUS_OK => say(b"render: submission relayed, taken by the card\n"),
-        STATUS_DEVICE => say(b"render: submission relayed, refused by the card\n"),
-        _ => fail(b"submission"),
+    shareable(buffer);
+    // Une soumission, en dernier : relayée telle quelle, jouée par l'hôte.
+    if submit(buffer, 0) != STATUS_OK {
+        fail(b"submission");
     }
+    say(b"render: submission relayed, taken by the card\n");
     ring.region.unmap();
     other.region.unmap();
     next.region.unmap();
@@ -943,9 +1082,20 @@ fn slow(buffer: &mut Buffer, lifeline: u64, opened: (u64, u64)) {
         fail(b"blob of the closed session still there");
     }
     say(b"render: late answer taken, session reopened\n");
+    let held = create(buffer, 1, 5);
+    held.region.write32(0, 1);
     if submit(buffer, NEVER) != STATUS_DEVICE {
         fail(b"an unanswered command did not close the session");
     }
+    // La carte se tait ; le noyau, lui, reprend ce qui est confié.
+    let end = clock_now(0).map_or(0, |now| now.saturating_add(2_000_000_000));
+    while probe::read(held.va) != Ok(None) {
+        if clock_now(0).map_or(true, |now| now > end) {
+            fail(b"blob kept behind a silent card");
+        }
+        thread_yield();
+    }
+    say(b"render: blob taken back behind a silent card\n");
     let end = clock_now(0).map_or(0, |now| now.saturating_add(4_000_000_000));
     while clock_now(0).is_ok_and(|now| now < end) {
         let double = handle_duplicate(
@@ -974,6 +1124,9 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let Some(mut buffer) = (unsafe { Buffer::new(word) }) else {
         fail(b"no message buffer")
     };
+    if handle_info(GPU, 0).is_err() {
+        shown(&mut buffer);
+    }
     screen_denied(&mut buffer);
     // Le témoin de vie : une page que ce processus paie.
     let Ok(lifeline) = memory_create(1) else {

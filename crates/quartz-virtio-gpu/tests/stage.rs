@@ -23,7 +23,7 @@ use quartz_virtio_gpu::accel;
 use quartz_virtio_gpu::command::Command;
 use quartz_virtio_gpu::display::Mode;
 use quartz_virtio_gpu::flip::Flip;
-use quartz_virtio_gpu::stage::{Broken, Lots, Names, Picture, Stage};
+use quartz_virtio_gpu::stage::{Broken, Lots, Names, Picture, Prepared, Stage, TRIES};
 
 const SCANOUT: u32 = 0;
 const FRONT: u32 = 1;
@@ -69,6 +69,7 @@ struct Host {
     seen: BTreeSet<u32>,
     refuse: Vec<Refusal>,
     commands: usize,
+    lots: usize,
 }
 
 impl Host {
@@ -84,6 +85,7 @@ impl Host {
             seen: BTreeSet::new(),
             refuse: Vec::new(),
             commands: 0,
+            lots: 0,
         }
     }
 
@@ -219,6 +221,7 @@ impl Host {
 
 impl Lots for Host {
     fn run(&mut self, commands: &[Command], payload: &[u8]) -> Result<bool, Broken> {
+        self.lots += 1;
         // Tout le lot part ; un refus n'arrête pas la suite.
         let mut done = true;
         for command in commands {
@@ -411,6 +414,217 @@ fn a_screen_that_cannot_be_blanked_is_a_broken_card() {
     }
 }
 
+/// Préparée d'avance, la première image du moteur ne coûte que ce qui dépend
+/// d'elle ; l'écran n'en a rien vu, et préparer encore ne coûte rien.
+#[test]
+fn what_the_first_image_needs_is_made_ready_ahead() {
+    let first = |ahead: bool| {
+        let (mut stage, mut host) = started();
+        if ahead {
+            // Un lot par pas : l'appelant sert l'écran entre deux.
+            for left in (0..5).rev() {
+                let before = host.lots;
+                let expected = if left == 0 {
+                    Prepared::Ready
+                } else {
+                    Prepared::More
+                };
+                assert_eq!(stage.prepare(&mut host), Ok(expected));
+                assert_eq!(host.lots, before + 1);
+            }
+            assert_eq!((host.screen(), host.seen.len()), (only(1), 1));
+            let before = host.commands;
+            assert_eq!(stage.prepare(&mut host), Ok(Prepared::Ready));
+            assert_eq!(host.commands, before);
+        }
+        let before = host.commands;
+        assert!(show(&mut stage, &mut host, A, &ALL));
+        assert_eq!(host.screen(), only(10));
+        host.commands - before
+    };
+    // L'image neutre (créée, attachée, transférée), le contexte et ses deux
+    // images.
+    assert_eq!(first(false) - first(true), 6);
+}
+
+/// Refusée ou laissée à n'importe quel pas, la préparation ne laisse rien et
+/// n'interdit rien : ni une image du moteur, ni une présentation du client, ni
+/// un changement de définition.
+#[test]
+fn a_preparation_cut_short_changes_nothing() {
+    for steps in 0..6 {
+        for refused in [false, true] {
+            let begun = || {
+                let (mut stage, mut host) = started();
+                for _ in 0..steps {
+                    stage.prepare(&mut host).unwrap();
+                }
+                if refused && steps < 5 {
+                    host.refuse.push(|_| true);
+                    // Ce qu'il reste à défaire du pas refusé, un lot à la fois :
+                    // l'image (attachée ou non), ou le contexte.
+                    let undone = [0, 1, 2, 0, 1][steps];
+                    for left in (0..=undone).rev() {
+                        let before = host.lots;
+                        let expected = if left == 0 {
+                            Prepared::Refused
+                        } else {
+                            Prepared::More
+                        };
+                        assert_eq!(stage.prepare(&mut host), Ok(expected), "{steps}");
+                        assert_eq!(host.lots, before + 1);
+                    }
+                    assert!(!host.resources.contains_key(&NEUTRAL) || steps > 2);
+                    assert!(host.context.is_none());
+                }
+                assert_eq!(host.screen(), only(1));
+                (stage, host)
+            };
+            let (mut stage, mut host) = begun();
+            assert!(show(&mut stage, &mut host, A, &ALL));
+            assert_eq!(host.screen(), only(10));
+            let (mut stage, mut host) = begun();
+            host.guest = 2;
+            stage.add_all();
+            assert!(stage.present(&mut host).unwrap().is_some());
+            assert_eq!(host.screen(), only(2));
+            stage.close(&mut host).unwrap();
+            assert!(host.resources.is_empty() && host.pages.is_empty());
+            assert!(host.context.is_none());
+        }
+    }
+}
+
+/// Aucun pas ne fait attendre la carte deux fois, quoi que l'hôte refuse : ce
+/// qui est refusé se défait aux pas suivants, et un refus de défaire arrête là.
+#[test]
+fn a_step_never_waits_for_the_card_twice() {
+    let refusals = [
+        (|command| matches!(command, Command::Transfer { id: NEUTRAL, .. })) as Refusal,
+        |command| matches!(command, Command::Attach { id: NEUTRAL, .. }),
+        is_back_given,
+    ];
+    for refusal in refusals {
+        for undoing in [
+            None,
+            Some(is_neutral_detach as Refusal),
+            Some(is_neutral_unref),
+            Some(is_destroy),
+        ] {
+            let (mut stage, mut host) = started();
+            host.refuse.push(refusal);
+            host.refuse.extend(undoing);
+            let mut steps = 0;
+            loop {
+                let before = host.lots;
+                let done = stage.prepare(&mut host).unwrap();
+                assert!(host.lots <= before + 1);
+                steps += 1;
+                assert!(steps < 12, "sans fin");
+                if done != Prepared::More {
+                    assert_eq!(done, Prepared::Refused);
+                    break;
+                }
+            }
+            assert_eq!(host.screen(), only(1));
+            // Laissé là, le reste se défait avant l'image suivante.
+            host.refuse.clear();
+            assert!(show(&mut stage, &mut host, A, &ALL));
+            assert_eq!(host.screen(), only(10));
+        }
+    }
+}
+
+/// Une image du moteur, ou une nouvelle préparation, reprend une préparation
+/// refusée dont il reste à défaire.
+#[test]
+fn an_undoing_left_halfway_does_not_stop_the_next_try() {
+    for shown in [false, true] {
+        let (mut stage, mut host) = started();
+        host.refuse
+            .push(|command| matches!(command, Command::Transfer { id: NEUTRAL, .. }));
+        while !host.refuse.is_empty() {
+            assert_eq!(stage.prepare(&mut host), Ok(Prepared::More));
+        }
+        if shown {
+            assert!(show(&mut stage, &mut host, A, &ALL));
+            assert_eq!(stage.prepare(&mut host), Ok(Prepared::Ready));
+        } else {
+            stage.expect();
+            while stage.prepare(&mut host) == Ok(Prepared::More) {}
+            assert_eq!(stage.prepare(&mut host), Ok(Prepared::Ready));
+        }
+    }
+}
+
+/// Un grand écran se prépare par bandes de quatre mébioctets au plus, qui le
+/// couvrent une fois.
+#[test]
+fn a_large_neutral_image_is_transferred_by_bands() {
+    /// Une carte qui fait tout, et retient les transferts.
+    struct Bands(Vec<(u32, u32, u64)>);
+    impl Lots for Bands {
+        fn run(&mut self, commands: &[Command], _: &[u8]) -> Result<bool, Broken> {
+            for command in commands {
+                if let Command::Transfer { rect, offset, .. } = command {
+                    assert_eq!((rect.x, rect.width), (0, 3840));
+                    self.0.push((rect.y, rect.height, *offset));
+                }
+            }
+            Ok(true)
+        }
+
+        fn blank(&mut self, _: u64) -> Option<u32> {
+            Some(1)
+        }
+    }
+    let flip = Flip::new(FRONT, BACK, Mode::new(3840, 2160).unwrap()).unwrap();
+    let mut stage = Stage::new(NAMES);
+    assert!(stage.install(flip));
+    let mut card = Bands(Vec::new());
+    // Bien plus de pas qu'il n'en faut : sans fin, l'essai échoue au lieu de
+    // tourner.
+    let ends = (0..100).any(|_| stage.prepare(&mut card) != Ok(Prepared::More));
+    assert!(ends, "préparation sans fin");
+    let mut next = 0;
+    for (y, height, offset) in card.0 {
+        assert_eq!((y, offset), (next, u64::from(next) * 3840 * 4));
+        assert!(height != 0 && height * 3840 * 4 <= 4 << 20);
+        next += height;
+    }
+    assert_eq!(next, 2160);
+}
+
+const fn is_context(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Accel(accel::Command::ContextCreate { .. })
+    )
+}
+
+const fn is_back_given(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Accel(accel::Command::ContextAttach { resource: BACK, .. })
+    )
+}
+
+/// Un refus passager du contexte de copie, pendant la préparation ou à une
+/// image, ne coûte que cette image : la suivante le redemande.
+#[test]
+fn a_copy_context_refused_once_is_asked_again() {
+    for refusal in [is_context as Refusal, is_back_given] {
+        let (mut stage, mut host) = started();
+        host.refuse.push(refusal);
+        assert!(!show(&mut stage, &mut host, A, &ALL));
+        assert!(host.context.is_none(), "reste à la carte");
+        assert!(stage.refused());
+        assert!(show(&mut stage, &mut host, A, &ALL));
+        assert!(!stage.refused());
+        assert_eq!(host.screen(), only(10));
+    }
+}
+
 /// Sans image neutre prête, aucune image du moteur n'est montrée.
 #[test]
 fn no_renderer_image_without_a_neutral_one() {
@@ -492,24 +706,32 @@ fn closing_undoes_what_is_left_of_the_neutral_image() {
     assert_eq!(host.screen(), only(10));
 }
 
-/// Un contexte de copie refusé est redemandé après un changement de
-/// définition.
+/// Une carte qui refuse toujours le contexte de copie n'est pas sollicitée sans
+/// fin ; une nouvelle définition ou une nouvelle séance rouvre les essais.
 #[test]
-fn a_refused_copy_context_is_asked_again_after_a_new_mode() {
-    let (mut stage, mut host) = started();
-    host.refuse.push(|command| {
-        matches!(
-            command,
-            Command::Accel(accel::Command::ContextCreate { .. })
-        )
-    });
-    assert!(!show(&mut stage, &mut host, A, &ALL));
-    assert!(!show(&mut stage, &mut host, A, &ALL));
-    stage.close(&mut host).unwrap();
-    let flip = Flip::new(FRONT, BACK, Mode::new(WIDTH, HEIGHT).unwrap()).unwrap();
-    assert_eq!(host.run(&flip.setup(SCANOUT, 1), &[]), Ok(true));
-    assert!(stage.install(flip));
-    assert!(show(&mut stage, &mut host, A, &ALL));
+fn a_copy_context_always_refused_is_asked_a_bounded_number_of_times() {
+    for session in [false, true] {
+        let (mut stage, mut host) = started();
+        for _ in 0..TRIES {
+            host.refuse.push(is_context);
+            assert!(!show(&mut stage, &mut host, A, &ALL));
+            assert!(host.refuse.is_empty(), "pas redemandé");
+        }
+        let commands = host.commands;
+        assert!(!show(&mut stage, &mut host, A, &ALL));
+        assert_eq!(stage.prepare(&mut host), Ok(Prepared::Refused));
+        assert_eq!(host.commands, commands);
+        assert!(stage.refused());
+        if session {
+            stage.expect();
+        } else {
+            stage.close(&mut host).unwrap();
+            let flip = Flip::new(FRONT, BACK, Mode::new(WIDTH, HEIGHT).unwrap()).unwrap();
+            assert_eq!(host.run(&flip.setup(SCANOUT, 1), &[]), Ok(true));
+            assert!(stage.install(flip));
+        }
+        assert!(show(&mut stage, &mut host, A, &ALL));
+    }
 }
 
 /// M3 : une admission refusée n'est pas retenue comme faite, et ne prend
@@ -551,25 +773,6 @@ fn a_fifth_image_waits_for_a_place() {
     assert!(!host.context.as_ref().unwrap().attached.contains(&0x200));
     assert!(show(&mut stage, &mut host, 0x204, &ALL));
     assert_eq!(host.screen(), only(104));
-}
-
-/// M4 : un contexte ouvert à moitié est détruit.
-#[test]
-fn a_half_open_copy_context_is_destroyed() {
-    let (mut stage, mut host) = started();
-    host.refuse.push(|command| {
-        matches!(
-            command,
-            Command::Accel(accel::Command::ContextAttach { resource: BACK, .. })
-        )
-    });
-    assert!(!show(&mut stage, &mut host, A, &ALL));
-    assert!(host.context.is_none(), "contexte laissé chez l'hôte");
-    // Refusé une fois : plus demandé, l'écran du client sert toujours.
-    let commands = host.commands;
-    assert!(!show(&mut stage, &mut host, A, &ALL));
-    assert_eq!(host.commands, commands);
-    assert!(stage.present(&mut host).unwrap().is_some());
 }
 
 /// M4 : une destruction refusée interdit de redemander le même numéro
@@ -720,7 +923,7 @@ fn fuzz_only_live_offers_and_presented_images_are_on_screen() {
                 host.refuse = vec![refusals[rng.below(5) as usize]];
             }
             let resource = *live.iter().next_back().unwrap();
-            let result = match rng.below(4) {
+            let result = match rng.below(5) {
                 0 => {
                     host.guest = (host.guest + 1) % 9 + 1;
                     stage.add_all();
@@ -736,6 +939,7 @@ fn fuzz_only_live_offers_and_presented_images_are_on_screen() {
                     host.blobs.remove(&resource);
                     result.map(|_| ())
                 }
+                2 => stage.prepare(&mut host).map(|_| ()),
                 _ => stage
                     .show(picture(resource), ALL.into_iter(), &mut host)
                     .map(|_| ()),
