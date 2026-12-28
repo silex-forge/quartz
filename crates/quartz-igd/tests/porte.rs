@@ -9,7 +9,9 @@ mod machine;
 use commun::DATA;
 use machine::{HOME_AT, IMAGES, IMAGES_AT, Machine, PAGES};
 use quartz_igd::takeover::{Doubt, First, Kept, Report, decision};
-use quartz_igd::{Abstain, ENTRIES_MAX, Stolen, TABLE_BYTES, examine, register_page, regs, stolen};
+use quartz_igd::{
+    Abstain, ENTRIES_MAX, Firmware, Plan, Stolen, TABLE_BYTES, examine, register_page, regs, stolen,
+};
 use std::sync::atomic::AtomicU64;
 
 fn kept() -> Box<Kept> {
@@ -102,13 +104,13 @@ fn deux_lectures_differentes_ne_font_pas_un_pret() {
             seen.card.set(regs::PLANE_SIZE, 30 << 16 | 47);
         }
         let (firmware, place) = (examine(&mut seen).unwrap(), stolen(&mut seen).unwrap());
-        assert_ne!(decision(&firmware, &place), gate.decision(), "cas {rank}");
+        assert_ne!(mark(&firmware, &place), gate.decision(), "cas {rank}");
     }
     let (firmware, place) = (
         examine(&mut Machine::new()).unwrap(),
         stolen(&mut Machine::new()).unwrap(),
     );
-    let same = decision(&firmware, &place);
+    let same = mark(&firmware, &place);
     // Chaque réglage gardé, et chaque mot de la place, comptent.
     for register in [
         regs::PLANE_CTL,
@@ -126,7 +128,7 @@ fn deux_lectures_differentes_ne_font_pas_un_pret() {
             examine(&mut seen).ok()
         });
         for other in accepted {
-            assert_ne!(decision(&other, &place), same, "{register:x}");
+            assert_ne!(mark(&other, &place), same, "{register:x}");
         }
     }
     for change in [
@@ -136,7 +138,22 @@ fn deux_lectures_differentes_ne_font_pas_un_pret() {
     ] {
         let mut other = place;
         change(&mut other);
-        assert_ne!(decision(&firmware, &other), same);
+        assert_ne!(mark(&firmware, &other), same);
+    }
+    // La place qui s'en déduit compte aussi, au cas où les deux calculs
+    // différeraient.
+    let plan = Plan::new(&firmware, &place).unwrap();
+    let moves: [fn(&mut Plan); 5] = [
+        |plan| plan.first += 1,
+        |plan| plan.count += 1,
+        |plan| plan.images[0] += 1 << 12,
+        |plan| plan.images[1] += 1 << 12,
+        |plan| plan.pages += 1,
+    ];
+    for change in moves {
+        let mut other = plan;
+        change(&mut other);
+        assert_ne!(decision(&firmware, &place, &other), same);
     }
     assert_eq!(same, gate.decision());
     let kept = kept();
@@ -163,6 +180,12 @@ fn le_gestionnaire_juge_lui_meme_la_frequence() {
             assert_eq!(machine.reports, [Report::Untouched]);
         }
     }
+}
+
+/// L'empreinte du pilote qui a relevé cet écran et cette mémoire.
+fn mark(firmware: &Firmware, stolen: &Stolen) -> u64 {
+    let plan = Plan::new(firmware, stolen).unwrap();
+    decision(firmware, stolen, &plan)
 }
 
 fn move_to(machine: &mut Machine, surface: u32) {

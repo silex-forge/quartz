@@ -455,7 +455,7 @@ droits lire et projeter seulement. Un gestionnaire **d'essai** peut l'ouvrir en
 La table d'adresses ne se prête plus (`quoi` 6 retiré en 0.45.0) : le gestionnaire la
 lit, y pose les entrées des deux images et les en retire. Quatre demandes portent sur
 l'écran, toutes avec l'empreinte de ce que le pilote a compris de l'écran et de la mémoire
-volée (`takeover::decision`) :
+volée, et de la place des images qui s'en déduit (`takeover::decision`) :
 
 | Demande | Mots | Réponse |
 |---|---|---|
@@ -477,10 +477,13 @@ renouvelle ; un pilote sans image nouvelle garde l'écran par `OP_RENEW` (`RENEW
 qui n'écrit aucun registre. Passé ce délai, sur une demande refusée par cette machine, si la
 carte est réclamée de nouveau, ou si les images n'ont pas pu être remises, le gestionnaire
 commence à rendre : remontrer l'image du micrologiciel si l'une des nôtres a pu l'être, la
-voir balayée **dans tous les cas**, puis rendre la table ; dix essais au plus, à 200 ms au
-moins l'un de l'autre, quoi que le pilote redemande. Il n'efface pas les deux images (dette
+voir balayée **dans tous les cas**, puis rendre la table ; dix essais comptés au plus, à 200 ms
+au moins l'un de l'autre, quoi que le pilote redemande (sans horloge, ils ne sont pas comptés). Il n'efface pas les deux images (dette
 D12). « Rendre » n'est accordé qu'une fois tout cela fait ; abandonné, il est refusé pour
-toujours.
+toujours. « Montrer » l'est quand le gestionnaire a vu la carte prendre l'image et son compteur
+avancer (un rafraîchissement d'attente, 250 ms au plus) ; « garder », si le balayage avance ;
+aucune demande, si l'échéance passe pendant qu'elle est examinée ou si l'horloge se tait
+(`takeover::granted`). Un second emprunt est refusé sans toucher au premier.
 Une carte ne s'ouvre qu'une fois, par un gestionnaire
 qui n'a pas été relancé. La page de ce registre ne se prête pas : elle porte aussi le
 transcodeur et des moteurs qui exécutent une liste d'écritures lue en mémoire. Un refus
@@ -811,7 +814,8 @@ compositeur reprend (`… gpu-mort`).
 
 **Écran perdu** (`STATUS_LOST`, 9, 0.45.0 ; `quartz-igdd` d'essai seulement) : le
 gestionnaire n'a pas confirmé le retour au tampon du micrologiciel ; la carte montre peut-être
-encore une image du pilote. Le compositeur **verrouille et ne prend aucune saisie**, puis
+encore une image du pilote, ou, si les images prêtées n'ont pas pu lui servir, un balayage que
+personne n'a confirmé. Le compositeur **verrouille et ne prend aucune saisie**, puis
 redemande `OP_HELLO` ; toute autre réponse dit que le retour est confirmé. Toute demande
 reçoit cet état tant qu'il dure, pour toujours si le gestionnaire est mort ou a abandonné.
 **Le pilote ne prévient pas** : le compositeur l'interroge régulièrement, même immobile. Un

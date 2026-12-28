@@ -86,11 +86,6 @@ struct Manager<'a, 'b> {
 
 impl Lender for Manager<'_, '_> {
     fn ask(&mut self, decision: u64, want: Want) -> bool {
-        let want = match want {
-            Want::Show(rank) => registry::Want::Show(u8::try_from(rank).unwrap_or(u8::MAX)),
-            Want::Renew => registry::Want::Renew,
-            Want::Return => registry::Want::Return,
-        };
         registry::ask(self.link, self.claim, decision, want).is_ok()
     }
 }
@@ -137,24 +132,26 @@ enum Refusal {
     Untried(&'static [u8]),
     /// Le gestionnaire a refusé les images ; ce qu'il a fait, il le dit.
     Refused,
-    /// Les images sont prêtées, la table posée : à rendre.
+    /// Les images sont prêtées, ou le sont peut-être : à rendre.
     Useless(&'static [u8]),
 }
 
 /// L'image du compositeur et les nôtres ; au premier refus, ce qui était pris
-/// est rendu.
+/// est rendu, et [`Swap`] vient avec si le gestionnaire ne l'a pas confirmé.
+#[allow(clippy::result_large_err)] // une fois par processus
 fn take(
     link: &mut ScreenLink<'_>,
     claim: &Claim,
     card: &mut Card,
     survey: &Survey,
-) -> Result<(Swap, Held, Held), Refusal> {
-    let swap = Swap::new(card, survey).map_err(|why| Refusal::Untried(why.why()))?;
+) -> Result<(Swap, Held, Held), (Refusal, Option<Swap>)> {
+    let untried = |why| (Refusal::Untried(why), None);
+    let mut swap = Swap::new(card, survey).map_err(|why| untried(why.why()))?;
     // Avant de rien demander : le quota peut manquer.
     let canvas = memory_create(swap.canvas() / PAGE)
         .ok()
         .and_then(|handle| Held::map(handle, CANVAS_VA, swap.canvas()))
-        .ok_or(Refusal::Untried(b"no memory for the image (quota?)"))?;
+        .ok_or_else(|| untried(b"no memory for the image (quota?)"))?;
     let images = match registry::borrow(link, claim, swap.decision()) {
         Ok(images) if images.bytes == swap.images() => {
             Held::map(images.handle, IMAGES_VA, images.bytes)
@@ -164,29 +161,34 @@ fn take(
             let _ = handle_close(images.handle);
             Err(Refusal::Useless(b"images of an unexpected size"))
         }
-        Err(_) => Err(Refusal::Refused),
+        Err(registry::Error::Refused(_)) => Err(Refusal::Refused),
+        // Muet, ou incompris : il a pu prêter.
+        Err(_) => Err(Refusal::Useless(b"no believable answer to the request")),
     };
     match images {
         Ok(images) => Ok((swap, canvas, images)),
         Err(refusal) => {
             canvas.release();
-            if matches!(refusal, Refusal::Useless(_)) {
-                let _ = registry::ask(link, claim, swap.decision(), registry::Want::Return);
-            }
-            Err(refusal)
+            let lost = matches!(refusal, Refusal::Useless(_))
+                && !swap.abandon(&mut Manager { link, claim });
+            Err((refusal, lost.then_some(swap)))
         }
     }
 }
 
+/// Pas de bascule : le lien, et l'écran que le gestionnaire n'a pas dit rendu.
+type Without<'l, 'b> = (&'l mut ScreenLink<'b>, Option<(Claim, Swap)>);
+
 /// Prend de quoi basculer ; sinon la raison au journal, et tout ce que ce
 /// pilote tenait est rendu, registres compris.
+#[allow(clippy::result_large_err)] // une fois par processus
 fn start<'l, 'b>(
     link: &'l mut ScreenLink<'b>,
     claim: Claim,
     mut card: Card,
     survey: &Survey,
-) -> Result<(Board<'l, 'b>, Swap), &'l mut ScreenLink<'b>> {
-    let refusal = match take(link, &claim, &mut card, survey) {
+) -> Result<(Board<'l, 'b>, Swap), Without<'l, 'b>> {
+    let (refusal, lost) = match take(link, &claim, &mut card, survey) {
         Ok((swap, canvas, images)) => {
             if swap.troubled() {
                 say(
@@ -213,7 +215,7 @@ fn start<'l, 'b>(
         ),
         Refusal::Useless(why) => line(b"no image shown, screen left to the device manager", why),
     }
-    Err(link)
+    Err((link, lost.map(|swap| (claim, swap))))
 }
 
 /// L'écran est quitté. Ce qui est rendu, le gestionnaire le dit.
@@ -257,9 +259,9 @@ mod trial {
         for x in (0..width).step_by(BAR as usize) {
             columns(board, swap, x, false);
         }
-        let end = board.now().unwrap_or(0).saturating_add(HOLD_NS);
+        let end = board.now().ok_or(Doubt::Clock)?.saturating_add(HOLD_NS);
         let (mut frames, mut x) = (0_u64, 0);
-        while board.now().is_some_and(|now| now < end) {
+        while board.now().ok_or(Doubt::Clock)? < end {
             columns(board, swap, x, true);
             swap.present(board)?;
             columns(board, swap, x, false);
@@ -277,21 +279,18 @@ mod trial {
         if let Ok((mut board, mut swap)) = start(link, claim, card, survey) {
             say(b"igd: takeover: trial, a black bar crossing eight others for 10 s\n");
             match play(&mut board, &mut swap) {
-                Ok(frames) => {
-                    let given = swap.leave(&mut board);
-                    Line::new()
-                        .text(b"igd: takeover: ")
-                        .decimal(frames)
-                        .text(b" images scanned, no fault seen in the card's registers, pixels NOT checked")
-                        .say();
-                    say(if given {
-                        b"igd: takeover: screen given back\n" as &[u8]
-                    } else {
-                        b"igd: takeover: screen NOT given back\n"
-                    });
-                }
+                Ok(frames) => Line::new()
+                    .text(b"igd: takeover: ")
+                    .decimal(frames)
+                    .text(b" images scanned, no fault seen in the card's registers, pixels NOT checked")
+                    .say(),
                 Err(doubt) => quit(doubt),
             }
+            say(if swap.leave(&mut board) {
+                b"igd: takeover: screen given back\n" as &[u8]
+            } else {
+                b"igd: takeover: screen NOT given back\n"
+            });
         }
         process_exit(0)
     }
@@ -305,10 +304,11 @@ mod desktop {
     use super::{Board, Manager, ScreenLink, Survey, Swap, quit, say, start};
     use crate::{Card, Claim, EXIT_KERNEL};
     use basalte_sys::{
-        Error, Rights, clock_now, handle_close, handle_duplicate, message_info, process_exit,
+        Error, Message, Rights, handle_close, handle_duplicate, message_info, process_exit,
         receive, reply,
     };
-    use quartz_igd::takeover::RENEW_NS;
+    use quartz_igd::Clock;
+    use quartz_igd::takeover::Doubt;
     use quartz_rt::{Buffer, rights};
     use quartz_wire::gpu::{self, Action, CAP_SCANOUT, Server};
     use quartz_wire::{Call, Words};
@@ -346,8 +346,20 @@ mod desktop {
                 say(b"igd: takeover: serving the compositor, two images\n");
                 serve(endpoint, board, swap)
             }
-            Err(link) => refuse(link, endpoint, None),
+            Err((link, lost)) => refuse(link, endpoint, lost),
         }
+    }
+
+    /// Répond qu'il n'y a pas d'écran à offrir ou, `lost`, qu'il est perdu.
+    fn answer(message: &Message, lost: bool) {
+        let mut server = Server::new(None, 0);
+        server.set_lost(lost);
+        let call = Call::from_info(message.label, message.info, message.words);
+        let words = match server.decide(&call) {
+            Action::Reply(words) => words,
+            _ => gpu::status(gpu::STATUS_DEVICE),
+        };
+        let _ = reply(message_info(0, 0, gpu::LABEL, false), words);
     }
 
     /// Pas d'écran à offrir, et le dire à qui demande. `lost` : un écran quitté
@@ -356,29 +368,28 @@ mod desktop {
     ///
     /// Personne n'est prévenu : le compositeur l'apprend en demandant.
     pub fn refuse(link: &mut ScreenLink<'_>, endpoint: u64, mut lost: Option<(Claim, Swap)>) -> ! {
-        let mut server = Server::new(None, 0);
         loop {
             link.buffer.accept(0);
             let Ok(message) = receive(endpoint, u64::MAX) else {
                 process_exit(EXIT_KERNEL)
             };
-            server.set_lost(lost.is_some());
-            let call = Call::from_info(message.label, message.info, message.words);
-            let words = match server.decide(&call) {
-                Action::Reply(words) => words,
-                _ => gpu::status(gpu::STATUS_DEVICE),
-            };
-            let _ = reply(message_info(0, 0, gpu::LABEL, false), words);
-            // Après avoir répondu : un gestionnaire occupé ou figé ne retarde
+            // Répondre, puis demander : un gestionnaire occupé ou figé ne retarde
             // pas « écran perdu ». Le retour se dit donc à l'appel suivant.
+            answer(&message, lost.is_some());
             let link = &mut *link;
             lost.take_if(|(claim, swap)| swap.ask_back(&mut Manager { link, claim }));
         }
     }
 
-    /// L'écran est quitté : rend tout, et garde de quoi demander s'il est
-    /// revenu.
-    fn quitted(board: Board<'_, '_>, swap: Swap, endpoint: u64) -> ! {
+    /// L'écran est perdu : le dire à qui attend déjà, le quitter, rendre tout,
+    /// et garder de quoi demander s'il est revenu.
+    fn quit_for_good(mut board: Board<'_, '_>, mut swap: Swap, endpoint: u64, doubt: Doubt) -> ! {
+        quit(doubt);
+        board.link.buffer.accept(0);
+        if let Ok(message) = receive(endpoint, 0) {
+            answer(&message, true);
+        }
+        let given = swap.leave(&mut board);
         let Board {
             link,
             claim,
@@ -389,24 +400,20 @@ mod desktop {
         images.release();
         canvas.release();
         card.release();
-        refuse(link, endpoint, (!swap.returned()).then_some((claim, swap)))
+        refuse(link, endpoint, (!given).then_some((claim, swap)))
     }
 
     fn serve(endpoint: u64, mut board: Board<'_, '_>, mut swap: Swap) -> ! {
-        let now = || clock_now(0).unwrap_or(0);
         let mode = (swap.firmware().width, swap.firmware().height);
         // Une génération tirée de l'horloge : le compositeur voit un pilote
-        // relancé.
-        let mut server = Server::new(Some(mode), CAP_SCANOUT).starting_at(now().max(1));
-        let mut due = now().saturating_add(RENEW_NS);
+        // relancé. Sans heure, le premier `tend` quitte l'écran.
+        let born = board.now().unwrap_or(1).max(1);
+        let mut server = Server::new(Some(mode), CAP_SCANOUT).starting_at(born);
         loop {
-            if now() >= due {
-                if let Err(doubt) = swap.renew(&mut board) {
-                    quit(doubt);
-                    quitted(board, swap, endpoint)
-                }
-                due = now().saturating_add(RENEW_NS);
-            }
+            let due = match swap.tend(&mut board) {
+                Ok(due) => due,
+                Err(doubt) => quit_for_good(board, swap, endpoint, doubt),
+            };
             board.link.buffer.accept(0);
             let message = match receive(endpoint, due) {
                 Ok(message) => message,
@@ -427,19 +434,12 @@ mod desktop {
                 Action::Present(rects) => {
                     rects.iter().flatten().for_each(|rect| swap.add(*rect));
                     match swap.present(&mut board) {
-                        Ok((count, pixels)) => {
-                            due = now().saturating_add(RENEW_NS);
-                            Some(Server::presented(count, pixels))
-                        }
+                        Ok((count, pixels)) => Some(Server::presented(count, pixels)),
                         Err(doubt) => {
-                            quit(doubt);
-                            let words = gpu::status(if swap.returned() {
-                                gpu::STATUS_DEVICE
-                            } else {
-                                gpu::STATUS_LOST
-                            });
-                            let _ = reply(message_info(0, 0, gpu::LABEL, false), words);
-                            quitted(board, swap, endpoint)
+                            // Avant d'interroger encore le gestionnaire.
+                            let lost = gpu::status(gpu::STATUS_LOST);
+                            let _ = reply(message_info(0, 0, gpu::LABEL, false), lost);
+                            quit_for_good(board, swap, endpoint, doubt)
                         }
                     }
                 }

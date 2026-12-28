@@ -22,7 +22,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use super::commun::Card;
 use quartz_igd::takeover::{
-    Canvas, Entries, First, Journal, Lender, Memory, Report, Surface, Tenure, Want,
+    Canvas, Doubt, Entries, First, Journal, Lender, Memory, Report, Surface, Swap, Tenure, Want,
 };
 use quartz_igd::{Abstain, Clock, Gate, Pipe, Registers, Stolen, regs, stolen};
 use quartz_wire::registry::DISPLAY_RUNS;
@@ -108,8 +108,13 @@ pub struct Faults {
     /// Rafraîchissements de retard avant de prendre une adresse à nous.
     pub late: u32,
     /// Qui lit l'adresse montrée est suspendu juste avant, une seule fois,
-    /// alors que la nôtre est demandée et pas encore prise.
+    /// alors qu'une autre est demandée et pas encore prise.
     pub nap: Option<u64>,
+    /// L'horloge ne répond pas à cette seule question, comptée depuis le
+    /// début ([`Machine::asked_time`]).
+    pub gap: Option<u32>,
+    /// Suspendu juste avant cette lecture, une seule fois, et combien.
+    pub stall: Option<(usize, u64)>,
 }
 
 /// Ce qu'un autre écrit dans une entrée.
@@ -144,7 +149,7 @@ pub struct Machine {
     unread: BTreeSet<u64>,
     /// Rafraîchissements où l'image du micrologiciel est montrée depuis que
     /// le pilote l'a redemandée ; `None` : jamais redemandée.
-    back: Option<u32>,
+    pub back: Option<u32>,
     /// Une image à nous a été demandée.
     asked: bool,
     /// Ce dont dépendait le dernier balayage jugé.
@@ -159,6 +164,8 @@ pub struct Machine {
     /// Les registres lus, dans l'ordre, et combien l'étaient à la première
     /// bascule.
     pub reads: Vec<u32>,
+    /// Questions posées à l'horloge.
+    pub asked_time: u32,
     pub before_show: Option<usize>,
     /// Ce que le gestionnaire a dit.
     pub reports: Vec<Report>,
@@ -218,6 +225,7 @@ impl Machine {
             cached: BTreeMap::new(),
             seen: Vec::new(),
             reads: Vec::new(),
+            asked_time: 0,
             before_show: None,
             reports: Vec::new(),
             since_show: 0,
@@ -457,8 +465,11 @@ impl Registers for Machine {
         {
             self.card.set(register, value);
         }
+        let due = |at: &mut (usize, u64)| at.0 == self.reads.len();
+        if let Some((_, ns)) = self.faults.stall.take_if(due) {
+            self.pause(ns);
+        }
         if offset == regs::PLANE_SURFLIVE
-            && IMAGES.contains(&self.armed())
             && self.live() != self.armed()
             && let Some(ns) = self.faults.nap.take()
         {
@@ -608,7 +619,9 @@ impl Clock for Machine {
         } else {
             self.now
         };
-        (!self.faults.clockless).then_some(now)
+        self.asked_time += 1;
+        let gap = self.faults.gap == Some(self.asked_time - 1);
+        (!self.faults.clockless && !gap).then_some(now)
     }
 
     fn pause(&mut self, ns: u64) {
@@ -634,6 +647,8 @@ pub struct Rig<'a> {
     pub canvas: Vec<u32>,
     /// Le gestionnaire ne répond plus.
     pub orphan: bool,
+    /// Demandes faites au gestionnaire.
+    pub demanded: u32,
     /// Gestes du pilote, et celui où il meurt.
     pub accesses: usize,
     pub death: Option<usize>,
@@ -649,6 +664,7 @@ impl<'a> Rig<'a> {
             decision,
             canvas: vec![0; (WIDTH * HEIGHT) as usize],
             orphan: false,
+            demanded: 0,
             accesses: 0,
             death: None,
             asleep: None,
@@ -663,6 +679,23 @@ impl<'a> Rig<'a> {
     /// Ce que le gestionnaire a dit en dernier.
     pub fn last(&self) -> Report {
         *self.machine.reports.last().unwrap()
+    }
+
+    /// Quitte l'écran sur une erreur, comme le service, et rend la raison :
+    /// celle du gestionnaire si c'est lui qui a refusé.
+    pub fn settle<T>(&mut self, swap: &mut Swap, done: Result<T, Doubt>) -> Result<T, Doubt> {
+        let Err(doubt) = done else {
+            return done;
+        };
+        let ended = self.machine.reports.iter().find_map(|report| match report {
+            Report::Ended(why) => Some(*why),
+            _ => None,
+        });
+        swap.leave(self);
+        Err(match doubt {
+            Doubt::Refused => ended.unwrap_or(doubt),
+            _ => doubt,
+        })
     }
 
     pub fn paint(&mut self, color: impl Fn(u32, u32) -> u32) {
@@ -764,6 +797,7 @@ impl Lender for Rig<'_> {
     fn ask(&mut self, decision: u64, want: Want) -> bool {
         self.access();
         assert!(!self.machine.unsettled[0], "demande sans barrière");
+        self.demanded += 1;
         let confined = !self.machine.faults.unconfined;
         let granted = !self.orphan && self.tenure.ask(self.machine, decision, want, || confined);
         self.access();

@@ -2,8 +2,8 @@
 //! Rien ne se décide ici.
 
 use super::{
-    Attempt, Doubt, Event, Journal, Judged, Kept, Loan, Memory, Order, State, Surface, Want,
-    decision,
+    Attempt, Doubt, Event, Journal, Judged, Kept, Loan, Memory, Order, RETRY_NS, State, Surface,
+    Want, granted,
 };
 use crate::survey::watch;
 use crate::{Clock, Registers};
@@ -32,11 +32,11 @@ impl<'k> Tenure<'k> {
             Err(_) if attempt.posed == 0 => Event::Untouched,
             Err(_) => Event::Unposed,
         };
-        let loan = Loan::new(decision(&judged.firmware, &judged.layout.stolen()));
+        let loan = Loan::new(judged.decision());
         let mut tenure = Self { attempt, loan };
         let held = tenure.run(board, || false, event);
-        // Posée, mais sans heure : déjà en train d'être rendue.
-        (tenure, ready.and(held.then_some(()).ok_or(Doubt::Scan)))
+        // Posée, mais sans heure : à rendre déjà.
+        (tenure, ready.and(held.then_some(()).ok_or(Doubt::Clock)))
     }
 
     /// Où en est le prêt.
@@ -48,14 +48,14 @@ impl<'k> Tenure<'k> {
     /// L'heure où appeler [`Self::tick`] au plus tard ; `None` : plus rien ne
     /// sera lu ni écrit.
     #[must_use]
-    pub const fn deadline(&self) -> Option<u64> {
+    pub fn deadline(&self) -> Option<u64> {
         self.loan.deadline()
     }
 
     /// Le pilote demande `want` au titre de `decision`. `confined` : le noyau
     /// dit-il, à cet instant, que le DMA de la carte est traduit ?
     ///
-    /// Pour [`Want::Return`], vrai dit une seule chose : l'image du
+    /// Vrai : accordé, au sens de [`granted`]. Pour [`Want::Return`], cela dit une seule chose : l'image du
     /// micrologiciel a été vue balayée, et la table est rendue.
     pub fn ask(
         &mut self,
@@ -84,17 +84,23 @@ impl<'k> Tenure<'k> {
         confined: impl Fn() -> bool,
         mut event: Event,
     ) -> bool {
+        let kind = self.loan.kind(event);
         loop {
             let step = self.loan.on(event, board.now());
             if let Some(report) = step.report {
                 board.note(report);
             }
             event = match step.order {
-                Order::Answer(granted) => return granted,
+                Order::Done => return granted(kind, self.loan.state()),
                 Order::Check { .. } if !confined() => Event::Checked(Err(Doubt::Refused)),
                 Order::Check { on, next } => Event::Checked(self.attempt.check(board, on, next)),
-                Order::Show(rank) => Event::Written(self.attempt.show(board, rank)),
-                Order::Home { shown } => Event::Scanned(self.attempt.home(board, shown)),
+                Order::Show(rank) => Event::Taken(self.attempt.show(board, rank)),
+                Order::Home { shown, wait } => {
+                    if wait {
+                        board.pause(RETRY_NS);
+                    }
+                    Event::Scanned(self.attempt.home(board, shown))
+                }
                 Order::Restore => Event::Restored(self.attempt.restore(board)),
             };
         }

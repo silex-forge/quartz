@@ -82,13 +82,20 @@ regards ne s'y voit pas ; la sous-alimentation, elle, reste marquée.
 
 ## D10 — Les services qui reprennent l'écran ne sont essayés qu'en s'abstenant
 
+**Bloquante avant tout branchement au bureau.**
+
 La bascule, le retour et la reprise sans le pilote sont joués sur la carte simulée de
 `quartz-igd`. `services/igd/src/takeover.rs` et `services/devmgr/src/opening.rs`
 (projections, effacement, écriture de l'adresse, échéances) ne sont exécutés sous QEMU que
 jusqu'à leur abstention : aucune carte de QEMU n'a de mémoire volée. `essai-bascule`, qui
 sert le compositeur, est compilée et contrôlée, mais aucun scénario ne l'exécute : la
 réponse « écran perdu » n'est essayée que dans `quartz_wire::gpu` et `Swap::returned`, pas
-dans la boucle du service, le journal que dans `Tenure::news`, ni la libération de ses ressources sur un refus.
+dans la boucle du service, ni la libération de ses ressources sur un refus. Le journal
+ne l'est que par `Journal::note`. Ce que le pilote demande et ce que le gestionnaire en fait
+sont joués par le protocole (`tests/fil.rs`) ; restent les boucles des deux services, faites
+d'appels au noyau, que l'hôte ne sait pas jouer : l'ordre « répondre, puis interroger le
+gestionnaire » n'y est vérifié que par relecture (`un_doute_se_dit_avant_de_quitter` montre
+seulement que `Swap` le permet).
 
 Ce que la carte simulée ne joue pas : une mort entre deux pixels d'une même moitié de
 ligne, le gestionnaire interrompu en pleine réponse, une trame répétée (l'essai des vingt
@@ -106,6 +113,9 @@ demande mal formée, ou d'un autre droit, est refusée avant elle et n'y change 
 250 ms pour confirmer, et chacun des dix essais est à 200 ms au moins du précédent. Il
 suppose un gestionnaire vivant et une horloge qui avance : arrêtée sur une valeur, elle
 suspend l'échéance (le pilote, lui, quitte alors l'écran au premier compteur incohérent).
+Muette, elle finit le prêt à la première demande ou au premier passage ; chaque essai de
+rendre attend alors, sans compter dans les dix, et le gestionnaire essaie tant qu'elle se
+tait. Cette attente n'est qu'une suite de cessions du cœur, faute de rien pour mesurer 200 ms.
 
 Ce qui reste, **bloquant avant tout branchement au bureau** :
 
@@ -128,9 +138,10 @@ Ce qui reste, **bloquant avant tout branchement au bureau** :
   machine, et plus personne ne répond « écran perdu » ;
 - **retour confirmé, puis écran changé par un autre** : la confirmation est acquise, le
   pilote ne regarde plus l'écran qu'il a quitté ;
-- **images refusées à la remise** : si le pilote ne peut pas projeter ce qu'il vient
-  d'emprunter, il demande le retour une fois et n'offre pas d'écran, sans dire « écran perdu »
-  si ce retour n'est pas confirmé. Aucune adresse n'a changé, mais le balayage a pu s'arrêter ;
+- **emprunt refusé par le gestionnaire lui-même après la pose** (horloge muette, poignée
+  refusée par le noyau) : sa réponse ne dit pas si la table a été touchée, et le pilote n'offre
+  simplement pas d'écran, sans dire « écran perdu ». Aucune adresse n'a changé, mais le balayage
+  a pu s'arrêter ; le gestionnaire essaie de le confirmer et le dit au journal ;
 - **une panique du noyau serait invisible** : il la peint dans l'image du micrologiciel,
   que la carte ne balaie pas tant qu'une image du pilote est montrée. L'écran reste figé sur
   le bureau. Déduit du code de Basalte, jamais essayé ; demande à Basalte ;
@@ -138,9 +149,13 @@ Ce qui reste, **bloquant avant tout branchement au bureau** :
   surveille le compositeur est à décider ;
 - **l'image du micrologiciel est celle d'avant** : le compositeur doit la recomposer entière
   avant d'accepter une saisie (demande à l'assemblage) ;
-- pendant qu'il vérifie, efface ou rend, le gestionnaire ne répond à aucun autre pilote. Il
-  relit à chaque image les entrées de table de l'image demandée et de ses gardes (plusieurs
-  milliers de lectures sans cache) : durée jamais mesurée sur une vraie carte.
+- **le gestionnaire occupé ne répond à aucun autre pilote** : 500 ms pour compter les
+  rafraîchissements, puis l'effacement et la pose ; à chaque image, la relecture de ses
+  entrées de table et de ses gardes (plusieurs milliers de lectures sans cache), puis
+  l'attente que la carte la prenne, un rafraîchissement d'ordinaire et 250 ms au plus ; autant
+  par essai de rendre. Durées jamais mesurées sur une vraie carte. **Un pilote hostile peut
+  répéter `OP_RENEW` sans limite** et l'occuper en continu : une cadence minimale est à
+  prévoir.
 
 ## D12 — Le pilote dessine ce qu'il veut dans ses deux images
 

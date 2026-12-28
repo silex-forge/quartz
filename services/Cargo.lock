@@ -128,6 +128,7 @@ name = "quartz-igd"
 version = "0.45.0"
 dependencies = [
  "quartz-fb",
+ "quartz-wire",
 ]
 
 [[package]]

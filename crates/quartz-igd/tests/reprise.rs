@@ -70,6 +70,7 @@ fn run<T>(
         left -= 16_000_000;
         shown = swap.renew(&mut rig);
     }
+    shown = rig.settle(swap, shown);
     if shown.is_ok() {
         swap.leave(&mut rig);
     }
@@ -435,7 +436,7 @@ fn sans_balayage_vu_la_table_reste_a_chaque_essai() {
         assert_eq!(given, Report::Stuck(Stuck::Unconfirmed));
         for tries in 2..5 {
             retry(machine, &mut tenure);
-            assert!(matches!(tenure.state(), State::Returning { tries: t, .. } if t == tries));
+            assert!(matches!(tenure.state(), State::Returning { debt, .. } if debt.tries == tries));
             assert_eq!(machine.posed(), COUNT, "la table reste");
         }
         machine.faults.countless = false;
@@ -657,6 +658,18 @@ fn un_ecran_qui_change_avant_la_pose_n_est_pas_touche() {
     let (_, ready, given) = opened(&mut machine);
     assert_eq!((ready, given), (Err(Doubt::Changed), nothing));
     assert_eq!((machine.writes, machine.tried), (BLANK_WORDS, 0));
+
+    // La mémoire volée change de place pendant la pose, après son dernier
+    // regard : la table est posée, rien n'est prêté.
+    let third = clean.reads.iter().enumerate().filter(version).nth(2);
+    let place = clean.card.registers[&regs::DSMBASE] + (1 << 20);
+    let mut machine = Machine::with(Faults {
+        at_read: Some((third.unwrap().0, regs::DSMBASE, place)),
+        ..Faults::default()
+    });
+    let (_, ready, _) = opened(&mut machine);
+    assert_eq!(ready, Err(Doubt::Changed));
+    assert_ne!(machine.tried, 0);
 }
 
 /// Un autre change l'adresse montrée au tout dernier regard d'avant la
@@ -676,7 +689,7 @@ fn un_ecran_pris_par_un_autre_au_dernier_regard_est_laisse() {
     });
     assert_eq!(
         said(&mut machine),
-        (Err(Doubt::Refused), Report::Stuck(Stuck::Foreign))
+        (Err(Doubt::NotTaken), Report::Stuck(Stuck::Foreign))
     );
     assert_eq!(machine.before_show, None);
 }

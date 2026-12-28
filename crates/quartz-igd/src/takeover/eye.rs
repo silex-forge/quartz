@@ -16,6 +16,9 @@ pub const CONFIRM_NS: u64 = 250_000_000;
 /// balayage déjà commencé, les deux suivants en sont des entiers.
 pub(super) const CONFIRM_FRAMES: u32 = 3;
 
+/// Un compteur immobile plus longtemps est arrêté : 100 ms.
+pub const STILL_NS: u64 = 2 * SLOWEST_NS;
+
 /// Une attente, finie même si l'horloge ne répond pas, s'arrête ou rampe.
 pub(super) struct Watch {
     now: u64,
@@ -60,8 +63,8 @@ pub(super) struct Pulse {
     /// L'heure juste avant et juste après le dernier regard : on a pu être
     /// suspendu au milieu.
     at: (u64, u64),
-    /// Temps passé depuis le dernier rafraîchissement compté.
-    still: u64,
+    /// L'heure, au plus tard, du regard qui a vu le compteur changer.
+    moved: u64,
 }
 
 impl Pulse {
@@ -73,20 +76,22 @@ impl Pulse {
                 since: frame,
                 frame,
                 at,
-                still: 0,
+                moved: at.1,
             });
             return true;
         };
-        let least = at.0.saturating_sub(pulse.at.1);
         let most = at.1.saturating_sub(pulse.at.0);
         // Un recul fait ici un nombre immense.
         let step = u64::from(frame.wrapping_sub(pulse.frame));
-        pulse.still = pulse.still.saturating_add(least);
-        let sound = pulse.still <= SLOWEST_NS.saturating_mul(2).saturating_mul(step.max(1))
+        // Compté depuis ce regard-là, demandes et vérifications comprises : un
+        // compteur arrêté se voit au premier regard au-delà de deux des plus
+        // longs rafraîchissements, si pressé que soit qui demande.
+        let still = at.0.saturating_sub(pulse.moved);
+        let sound = still <= STILL_NS.saturating_mul(step.max(1))
             && step <= (most / FASTEST_NS).saturating_add(1);
         if step != 0 {
             pulse.frame = frame;
-            pulse.still = 0;
+            pulse.moved = at.1;
         }
         pulse.at = at;
         sound
@@ -115,6 +120,48 @@ impl Eye {
             Err(Doubt::Fault)
         } else {
             Ok(())
+        }
+    }
+
+    /// Un regard : l'écran a ses réglages, sans faute nouvelle, et son compteur
+    /// avance depuis le regard d'avant (`pulse`). Sans heure, rien de cela ne se
+    /// juge.
+    pub fn glance(
+        &self,
+        board: &mut (impl Registers + Clock),
+        pulse: &mut Option<Pulse>,
+    ) -> Result<Seen, Doubt> {
+        let before = board.now();
+        let seen = look(board, &self.firmware);
+        let at = before.zip(board.now()).ok_or(Doubt::Clock)?;
+        self.trust(&seen)?;
+        Pulse::follow(pulse, seen.frame, at)
+            .then_some(seen)
+            .ok_or(Doubt::Scan)
+    }
+
+    /// Attend que la carte prenne `address`, qui vient d'être demandée, et que
+    /// son compteur ait dépassé celui du regard d'avant la demande (`pulse`).
+    /// Un rafraîchissement donne les deux : rien de plus à attendre.
+    pub fn taken(
+        &self,
+        board: &mut (impl Registers + Clock),
+        address: u32,
+        pulse: &mut Option<Pulse>,
+    ) -> Result<(), Doubt> {
+        let start = pulse.map(|pulse| pulse.frame);
+        let mut watch = Watch::new(board, CONFIRM_NS);
+        loop {
+            let seen = self.glance(board, pulse)?;
+            if seen.armed != address {
+                return Err(Doubt::NotTaken);
+            }
+            if seen.live == address && start.is_some_and(|start| start != seen.frame) {
+                return Ok(());
+            }
+            if !watch.tick(board) {
+                return Err(Doubt::NotTaken);
+            }
         }
     }
 
@@ -168,7 +215,7 @@ impl Eye {
 
 #[cfg(test)]
 mod tests {
-    use super::{FASTEST_NS, Pulse, SLOWEST_NS};
+    use super::{FASTEST_NS, Pulse, SLOWEST_NS, STILL_NS};
 
     /// Un balayage régulier l'est aussi longtemps qu'on le regarde ; arrêté,
     /// il ne l'est plus.
@@ -184,6 +231,19 @@ mod tests {
         assert!(look(99));
         assert!(look(99));
         assert!(!look(99));
+    }
+
+    /// Des regards longs et serrés : le temps qu'ils prennent compte aussi.
+    #[test]
+    fn regarder_sans_cesse_ne_cache_pas_un_compteur_arrete() {
+        let (mut pulse, mut now) = (None, 0);
+        let mut look = || {
+            let at = (now, now + 1_000);
+            now = at.1;
+            Pulse::follow(&mut pulse, 7, at)
+        };
+        let seen = (0..).take_while(|_| look()).count();
+        assert_eq!(seen as u64, STILL_NS / 1_000 + 2);
     }
 
     /// Entre deux regards éloignés, le compteur avance d'autant, ni moins ni

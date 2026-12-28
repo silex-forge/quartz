@@ -11,7 +11,8 @@
 
 use quartz_essai::campaign;
 use quartz_igd::takeover::{
-    Doubt, Event, Loan, Order, RETRY_NS, Report, State, Step, Stuck, TENURE_NS, TRIES, Want,
+    Debt, Doubt, Event, Kind, Loan, Order, RETRY_NS, Report, State, Step, Stuck, TENURE_NS, TRIES,
+    Want, granted,
 };
 
 const MINE: u64 = 0xD0_1234;
@@ -49,8 +50,8 @@ const EVENTS: [Event; 21] = [
     Event::Gone,
     Event::Checked(Ok(())),
     Event::Checked(Err(DOUBT)),
-    Event::Written(true),
-    Event::Written(false),
+    Event::Taken(Ok(())),
+    Event::Taken(Err(DOUBT)),
     Event::Scanned(Ok(())),
     Event::Scanned(Err(STUCK)),
     Event::Restored(Ok(())),
@@ -59,20 +60,23 @@ const EVENTS: [Event; 21] = [
 
 type After = (State, Order, Option<Report>);
 
-const NO: Order = Order::Answer(false);
-const YES: Order = Order::Answer(true);
+const DONE: Order = Order::Done;
 
-const fn returning(shown: bool, at: u64, tries: u32) -> State {
-    State::Returning { shown, at, tries }
+const fn debt(shown: bool, tries: u32, told: bool) -> Debt {
+    Debt { shown, tries, told }
 }
 
-const fn watching(shown: bool, tries: u32, report: Option<Report>) -> After {
-    let state = State::Watching { shown, tries };
-    (state, Order::Home { shown }, report)
+const fn watching(debt: Debt, wait: bool, report: Option<Report>) -> After {
+    let shown = debt.shown;
+    (State::Watching(debt), Order::Home { shown, wait }, report)
 }
 
-const fn refused(shown: bool, doubt: Doubt) -> After {
-    (returning(shown, NOW, 0), NO, Some(Report::Refused(doubt)))
+const fn ended(shown: bool, doubt: Doubt, now: Option<u64>) -> After {
+    let state = State::Returning {
+        debt: debt(shown, 0, false),
+        at: now,
+    };
+    (state, DONE, Some(Report::Ended(doubt)))
 }
 
 const fn kept(on: Option<usize>) -> State {
@@ -83,58 +87,84 @@ const fn kept(on: Option<usize>) -> State {
     }
 }
 
-const fn failed(shown: bool, tries: u32, why: Stuck) -> After {
-    if tries + 1 == TRIES {
-        return (State::Lost, NO, Some(Report::Lost(why)));
+fn failed(owed: Debt, why: Stuck, now: Option<u64>) -> After {
+    if owed.tries == TRIES {
+        return (State::Lost, DONE, Some(Report::Lost(why)));
     }
-    let report = if tries == 0 {
-        Some(Report::Stuck(why))
-    } else {
-        None
+    let state = State::Returning {
+        debt: Debt { told: true, ..owed },
+        at: now.map(|now| now + RETRY_NS),
     };
-    (returning(shown, NOW + RETRY_NS, tries + 1), NO, report)
+    (state, DONE, (!owed.told).then_some(Report::Stuck(why)))
 }
 
 /// Tous les états, avec ce qui les distingue pour les règles.
 fn states() -> Vec<State> {
     let mut states = vec![State::Free, State::Returned, State::Lost];
+    let ons = [None, Some(0), Some(1)];
+    let debts: Vec<_> = [false, true]
+        .into_iter()
+        .flat_map(|shown| {
+            [
+                (0, false),
+                (0, true),
+                (1, false),
+                (4, true),
+                (TRIES - 1, true),
+            ]
+            .map(|(tries, told)| debt(shown, tries, told))
+        })
+        .collect();
     // Une nanoseconde avant l'échéance, à l'échéance, après.
-    for due in [NOW + 1, NOW, NOW - 1] {
-        states.push(State::Posed { until: due });
-        states.extend([0, 1].map(|rank| State::Shown { rank, until: due }));
-        for shown in [false, true] {
-            states.extend([0, 3, TRIES - 1].map(|tries| returning(shown, due, tries)));
+    for until in [NOW + 1, NOW, NOW - 1] {
+        states.push(State::Posed { until });
+        for rank in [0, 1] {
+            states.push(State::Shown { rank, until });
+            states.push(State::Asked { rank, until });
         }
-    }
-    for on in [None, Some(0), Some(1)] {
-        let others = [None, Some(0), Some(1)].into_iter();
-        let nexts = others.filter(|next| next.is_none() || *next != on);
-        states.extend(nexts.map(|next| State::Checking { on, next }));
-    }
-    states.extend([0, 1].map(|rank| State::Asked { rank }));
-    for shown in [false, true] {
-        for tries in [0, 3, TRIES - 1] {
-            states.push(State::Watching { shown, tries });
-            states.push(State::Scanned { shown, tries });
+        for on in ons {
+            let nexts = ons.into_iter().filter(|next| next.is_none() || *next != on);
+            states.extend(nexts.map(|next| State::Checking { on, next, until }));
         }
+        let at = Some(until);
+        states.extend(debts.iter().map(|&debt| State::Returning { debt, at }));
+    }
+    states.extend(
+        debts
+            .iter()
+            .map(|&debt| State::Returning { debt, at: None }),
+    );
+    for debt in debts.into_iter().chain([debt(true, TRIES, true)]) {
+        states.push(State::Watching(debt));
+        states.push(State::Scanned(debt));
     }
     states
 }
 
 /// La table, écrite à part du code : d'abord ce qui est admis, puis, pour
-/// chaque état, le refus de tout le reste.
-fn expected(state: State, event: Event) -> After {
+/// chaque état, le refus de tout le reste. `now` : `NOW`, ou pas d'heure.
+fn expected(state: State, event: Event, now: Option<u64>) -> After {
     let mine = !matches!(event, Event::Ask { decision, .. } if decision != MINE);
     let wanted = match event {
         Event::Ask { want, .. } if mine => Some(want),
         _ => None,
     };
+    let held = match state {
+        State::Free if event == Event::Posed => Some(false),
+        State::Posed { .. } => Some(false),
+        State::Shown { .. } | State::Asked { .. } => Some(true),
+        State::Checking { on, .. } => Some(on.is_some()),
+        _ => None,
+    };
+    if let (Some(shown), None) = (held, now) {
+        return ended(shown, Doubt::Clock, None);
+    }
     match state {
         State::Free => match event {
-            Event::Posed => (kept(None), YES, None),
-            Event::Unposed => watching(false, 0, None),
-            Event::Untouched => (state, NO, Some(Report::Untouched)),
-            _ => (state, NO, None),
+            Event::Posed => (kept(None), DONE, None),
+            Event::Unposed => watching(debt(false, 1, false), false, None),
+            Event::Untouched => (state, DONE, Some(Report::Untouched)),
+            _ => (state, DONE, None),
         },
         State::Posed { until } | State::Shown { until, .. } => {
             let on = match state {
@@ -142,62 +172,60 @@ fn expected(state: State, event: Event) -> After {
                 _ => None,
             };
             let shown = on.is_some();
-            let late = until <= NOW;
-            match (event, wanted) {
-                (Event::Tick, _) if late => watching(shown, 0, Some(Report::Silent)),
-                (Event::Tick, _) => (state, NO, None),
-                (Event::Gone, _) | (_, Some(Want::Return)) => watching(shown, 0, None),
-                (_, Some(Want::Renew)) if !late => {
-                    let next = None;
-                    (
-                        State::Checking { on, next },
-                        Order::Check { on, next },
-                        None,
-                    )
+            let first = debt(shown, 1, false);
+            let next = match (event, wanted) {
+                (Event::Tick, _) if until <= NOW => {
+                    return watching(first, false, Some(Report::Ended(Doubt::Silent)));
                 }
-                (_, Some(Want::Show(rank))) if !late && on != Some(rank) => {
-                    let next = Some(rank);
-                    (
-                        State::Checking { on, next },
-                        Order::Check { on, next },
-                        None,
-                    )
-                }
-                _ => refused(shown, Doubt::Refused),
+                (Event::Tick, _) => return (state, DONE, None),
+                (Event::Gone, _) | (_, Some(Want::Return)) => return watching(first, false, None),
+                (_, Some(Want::Renew)) => None,
+                (_, Some(Want::Show(rank))) if on != Some(rank.into()) => Some(rank.into()),
+                _ => return ended(shown, Doubt::Refused, now),
+            };
+            if until <= NOW {
+                return ended(shown, Doubt::Late, now);
             }
+            let after = State::Checking { on, next, until };
+            (after, Order::Check { on, next }, None)
         }
-        State::Checking { on, next } => match (event, next) {
-            (Event::Checked(Ok(())), None) => (kept(on), YES, None),
+        State::Checking { on, next, until } => match (event, next) {
+            (Event::Checked(Err(doubt)), _) => ended(on.is_some(), doubt, now),
+            _ if until <= NOW => ended(on.is_some(), Doubt::Late, now),
+            (Event::Checked(Ok(())), None) => (kept(on), DONE, None),
             (Event::Checked(Ok(())), Some(rank)) => {
-                (State::Asked { rank }, Order::Show(rank), None)
+                (State::Asked { rank, until }, Order::Show(rank), None)
             }
-            (Event::Checked(Err(doubt)), _) => refused(on.is_some(), doubt),
-            _ => refused(on.is_some(), Doubt::Refused),
+            _ => ended(on.is_some(), Doubt::Refused, now),
         },
-        State::Asked { rank } => match event {
-            Event::Written(true) => (kept(Some(rank)), YES, None),
-            _ => refused(true, Doubt::Refused),
+        State::Asked { rank, until } => match event {
+            Event::Taken(Err(doubt)) => ended(true, doubt, now),
+            _ if until <= NOW => ended(true, Doubt::Late, now),
+            Event::Taken(Ok(())) => (kept(Some(rank)), DONE, None),
+            _ => ended(true, Doubt::Refused, now),
         },
-        State::Returning { shown, at, tries } => {
+        State::Returning { debt: owed, at } => {
             let again = event == Event::Tick || wanted == Some(Want::Return);
-            if again && at <= NOW {
-                watching(shown, tries, None)
-            } else {
-                (state, NO, None)
+            match (again, at, now) {
+                (true, Some(at), Some(now)) if at <= now => {
+                    let tries = owed.tries + 1;
+                    watching(Debt { tries, ..owed }, false, None)
+                }
+                (true, None, _) | (true, _, None) => watching(owed, true, None),
+                _ => (state, DONE, None),
             }
         }
-        State::Watching { shown, tries } => match event {
-            Event::Scanned(Ok(())) => (State::Scanned { shown, tries }, Order::Restore, None),
-            Event::Scanned(Err(why)) => failed(shown, tries, why),
-            _ => failed(shown, tries, Stuck::Unconfirmed),
+        State::Watching(owed) => match event {
+            Event::Scanned(Ok(())) => (State::Scanned(owed), Order::Restore, None),
+            Event::Scanned(Err(why)) => failed(owed, why, now),
+            _ => failed(owed, Stuck::Unconfirmed, now),
         },
-        State::Scanned { shown, tries } => match event {
-            Event::Restored(Ok(())) => (State::Returned, YES, Some(Report::Returned)),
-            Event::Restored(Err(why)) => failed(shown, tries, why),
-            _ => failed(shown, tries, Stuck::TableKept),
+        State::Scanned(owed) => match event {
+            Event::Restored(Ok(())) => (State::Returned, DONE, Some(Report::Returned)),
+            Event::Restored(Err(why)) => failed(owed, why, now),
+            _ => failed(owed, Stuck::TableKept, now),
         },
-        State::Returned if wanted == Some(Want::Return) => (state, YES, None),
-        State::Returned | State::Lost => (state, NO, None),
+        State::Returned | State::Lost => (state, DONE, None),
     }
 }
 
@@ -205,44 +233,74 @@ fn expected(state: State, event: Event) -> After {
 fn chaque_etat_face_a_chaque_evenement() {
     for state in states() {
         for event in EVENTS {
-            let mut loan = Loan::in_state(MINE, state);
-            let Step { order, report } = loan.on(event, Some(NOW));
-            let after = (loan.state(), order, report);
-            assert_eq!(after, expected(state, event), "{state:?} {event:?}");
-        }
-    }
-}
-
-/// Sans heure, rien ne se prête ni ne se garde, et rien n'attend.
-#[test]
-fn sans_heure_rien_ne_se_garde() {
-    for state in states() {
-        for event in EVENTS {
-            let mut loan = Loan::in_state(MINE, state);
-            let step = loan.on(event, None);
-            let what = format!("{state:?} {event:?}");
-            let after = loan.state();
-            let held = matches!(after, State::Posed { .. } | State::Shown { .. });
-            assert!(!held, "{what}");
-            let asked = matches!(step.order, Order::Check { .. });
-            assert!(!asked, "{what}");
-            if event == Event::Tick && matches!(state, State::Returning { .. }) {
-                assert!(matches!(after, State::Watching { .. }), "{what}");
+            for now in [Some(NOW), None] {
+                let mut loan = Loan::in_state(MINE, state);
+                let Step { order, report } = loan.on(event, now);
+                let after = (loan.state(), order, report);
+                let wanted = expected(state, event, now);
+                assert_eq!(after, wanted, "{state:?} {event:?} {now:?}");
             }
         }
     }
 }
 
-/// Seuls les états où il reste à faire donnent une heure.
+/// Chaque demande n'est accordée que dans un état, le sien.
+#[test]
+fn chaque_demande_a_un_seul_etat_ou_etre_accordee() {
+    for state in states() {
+        let on = match state {
+            State::Shown { rank, .. } => Some(rank),
+            _ => None,
+        };
+        let posed = matches!(state, State::Posed { .. });
+        let fits = [
+            (Kind::Borrow, posed),
+            (Kind::Keep(None), posed),
+            (Kind::Keep(Some(0)), on == Some(0)),
+            (Kind::Keep(Some(1)), on == Some(1)),
+            (Kind::Show(0), on == Some(0)),
+            (Kind::Show(1), on == Some(1)),
+            (Kind::Return, state == State::Returned),
+            (Kind::Nothing, false),
+        ];
+        for (kind, fits) in fits {
+            assert_eq!(granted(kind, state), fits, "{kind:?} {state:?}");
+        }
+        let loan = Loan::in_state(MINE, state);
+        assert_eq!(loan.kind(Event::Posed), Kind::Borrow);
+        assert_eq!(loan.kind(ask(Want::Show(1))), Kind::Show(1));
+        assert_eq!(loan.kind(ask(Want::Return)), Kind::Return);
+        let keep = (posed || on.is_some()).then_some(Kind::Keep(on));
+        assert_eq!(loan.kind(ask(Want::Renew)), keep.unwrap_or(Kind::Nothing));
+        for want in [Want::Show(0), Want::Renew, Want::Return] {
+            assert_eq!(loan.kind(stranger(want)), Kind::Nothing);
+        }
+        assert_eq!(loan.kind(Event::Tick), Kind::Nothing);
+    }
+}
+
+/// Seuls les états où il reste à faire donnent une heure ; à la fin des temps,
+/// aucune qui se lirait « jamais ».
 #[test]
 fn l_heure_de_revenir_suit_l_etat() {
     for state in states() {
         let due = match state {
             State::Posed { until } | State::Shown { until, .. } => Some(until),
-            State::Returning { at, .. } => Some(at),
+            State::Returning { at, .. } => Some(at.unwrap_or(0)),
             _ => None,
         };
         assert_eq!(Loan::in_state(MINE, state).deadline(), due, "{state:?}");
+    }
+    for now in [u64::MAX - TENURE_NS, u64::MAX - 1] {
+        let mut loan = Loan::new(MINE);
+        loan.on(Event::Posed, Some(now));
+        assert!(matches!(loan.state(), State::Returning { .. }), "{now}");
+        let mut loan = Loan::in_state(MINE, State::Watching(debt(false, 1, false)));
+        loan.on(
+            Event::Scanned(Err(STUCK)),
+            Some(now.max(u64::MAX - RETRY_NS)),
+        );
+        assert_eq!(loan.deadline(), Some(0), "{now}");
     }
 }
 
@@ -255,100 +313,120 @@ const fn age(state: State) -> u8 {
         | State::Shown { .. }
         | State::Checking { .. }
         | State::Asked { .. } => 1,
-        State::Returning { .. } | State::Watching { .. } | State::Scanned { .. } => 2,
+        State::Returning { .. } | State::Watching(_) | State::Scanned(_) => 2,
         State::Returned | State::Lost => 3,
     }
 }
 
-/// Des suites d'événements quelconques, plausibles ou non. À chaque pas :
-/// montrée, seulement si la bonne décision vient de la demander et que la carte
-/// vient d'être relue ; rendu, seulement si le balayage vient d'être confirmé
-/// et la table rendue ; perdu ou quitté, on n'y revient pas ; au plus dix
-/// essais, et une seule fin.
+/// Des suites de demandes entières, chacune jouée jusqu'à sa réponse comme le
+/// fait `Tenure::run`, l'horloge se taisant n'importe quand. Ce que voit
+/// l'appelant est comparé à ce que la carte vient de prouver **pour cette
+/// demande**, pas à l'état : emprunté, si la pose tient ; montré ou gardé, si la
+/// carte l'a confirmé avant l'échéance et à une heure connue ; rendu, si le
+/// balayage puis la table l'ont été. Perdu ou quitté, on n'y revient pas ; les
+/// essais comptés sont au plus dix, espacés de 200 ms, et la fin est unique.
 #[test]
 #[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
-fn fuzz_les_invariants_tiennent_sur_toute_suite() {
-    let (mut shown, mut returned, mut lost) = (0_u32, 0_u32, 0_u32);
+fn fuzz_une_reponse_favorable_dit_ce_qui_vient_d_etre_prouve() {
+    let mut told = [0_u32; 6];
     campaign("igd-pret", |source| {
         let mut loan = Loan::new(MINE);
         let mut now = 0;
-        let (mut homes, mut ends) = (0, 0);
-        // Les trois derniers événements, le plus récent d'abord.
-        let mut past = [Event::Tick; 3];
-        let mut order = NO;
-        for _ in 0..source.below(120) {
-            // Le plus souvent, l'issue que l'ordre attend.
-            let good = source.below(6) != 0;
-            let event = match order {
-                _ if source.below(12) == 0 => EVENTS[source.index(EVENTS.len())],
-                Order::Check { .. } if good => Event::Checked(Ok(())),
-                Order::Check { .. } => Event::Checked(Err(DOUBT)),
-                Order::Show(_) => Event::Written(good),
-                Order::Home { .. } if source.below(3) == 0 => Event::Scanned(Ok(())),
-                Order::Home { .. } => Event::Scanned(Err(STUCK)),
-                Order::Restore if good => Event::Restored(Ok(())),
-                Order::Restore => Event::Restored(Err(STUCK)),
-                Order::Answer(_) if loan.state() == State::Free => Event::Posed,
-                Order::Answer(_) => match source.below(12) {
+        let (mut counted, mut ends, mut stuck) = (Vec::new(), 0, 0);
+        let mut confirmed = false;
+        for turn in 0..source.below(60) {
+            let first = if turn == 0 {
+                [Event::Posed, Event::Posed, Event::Posed, Event::Unposed][source.index(4)]
+            } else {
+                match source.below(12) {
                     0 => ask(Want::Return),
-                    1 => stranger([Want::Renew, Want::Return][source.index(2)]),
+                    1 => stranger([Want::Renew, Want::Return, Want::Show(0)][source.index(3)]),
                     2..=4 => Event::Tick,
                     5 | 6 => ask(Want::Renew),
-                    _ => ask(Want::Show(source.index(2))),
-                },
+                    7 if source.below(4) == 0 => EVENTS[source.index(EVENTS.len())],
+                    _ => ask(Want::Show(source.index(2) as u8)),
+                }
             };
-            now += [0, 16_000_000, RETRY_NS, TENURE_NS][source.index(4)] * source.below(2);
-            let clock = (source.below(100) != 0).then_some(now);
-            let before = loan.state();
-            let step = loan.on(event, clock);
-            let after = loan.state();
-            past = [event, past[0], past[1]];
-            order = step.order;
-            let what = format!("{before:?} {past:?} {after:?}");
-
-            assert!(age(after) >= age(before), "{what}");
-            if age(before) == 3 {
-                assert_eq!(after, before, "{what}");
+            let start = loan.state();
+            let kind = loan.kind(first);
+            let (mut event, mut proof) = (first, vec![first]);
+            let mut blind = false;
+            loop {
+                now += [1, 16_000_000, RETRY_NS, TENURE_NS][source.index(4)] * source.below(2);
+                let clock = (source.below(12) != 0).then_some(now);
+                blind |= clock.is_none();
+                let before = loan.state();
+                let Step { order, report } = loan.on(event, clock);
+                let after = loan.state();
+                let what = format!("{before:?} {event:?} {clock:?} {after:?}");
+                assert!(age(after) >= age(before), "{what}");
+                assert!(age(before) != 3 || after == before, "{what}");
+                ends += u32::from(matches!(report, Some(Report::Returned | Report::Lost(_))));
+                stuck += u32::from(matches!(report, Some(Report::Stuck(_))));
+                assert!(stuck <= 1 && (ends == 1) == (age(after) == 3), "{what}");
+                let good = source.below(6) != 0;
+                event = match order {
+                    Order::Done => break,
+                    Order::Check { .. } => Event::Checked(good.then_some(()).ok_or(DOUBT)),
+                    Order::Show(rank) => {
+                        assert_eq!(first, ask(Want::Show(rank as u8)), "{what}");
+                        assert_eq!(event, Event::Checked(Ok(())), "{what}");
+                        Event::Taken(good.then_some(()).ok_or(DOUBT))
+                    }
+                    Order::Home { wait, .. } => {
+                        if wait {
+                            now += RETRY_NS;
+                        } else {
+                            counted.push(now);
+                        }
+                        let good = source.below(8) == 0;
+                        Event::Scanned(good.then_some(()).ok_or(STUCK))
+                    }
+                    Order::Restore => {
+                        assert_eq!(event, Event::Scanned(Ok(())), "{what}");
+                        Event::Restored(good.then_some(()).ok_or(STUCK))
+                    }
+                };
+                proof.push(event);
             }
-            if let Order::Show(rank) = order {
-                let asked = [Event::Checked(Ok(())), ask(Want::Show(rank))];
-                assert_eq!(past[..2], asked, "{what}");
-            }
-            if let State::Shown { rank, .. } = after
-                && !matches!(before, State::Shown { rank: old, .. } if old == rank)
-                && !matches!(before, State::Checking { on: Some(old), .. } if old == rank)
-            {
-                shown += 1;
-                let written = [
-                    Event::Written(true),
-                    Event::Checked(Ok(())),
-                    ask(Want::Show(rank)),
-                ];
-                assert_eq!(past, written, "{what}");
-            }
-            if after == State::Returned && before != after {
-                returned += 1;
-                let confirmed = [Event::Restored(Ok(())), Event::Scanned(Ok(()))];
-                assert_eq!(past[..2], confirmed, "{what}");
-            }
-            // « Rendu » ne se répond que rendu, et au pilote de ce prêt.
-            if event == ask(Want::Return) || event == stranger(Want::Return) {
-                let known = event == ask(Want::Return);
-                let said = order == YES;
-                assert_eq!(said, known && after == State::Returned, "{what}");
-            }
-            lost += u32::from(after == State::Lost && before != after);
-            homes += u32::from(matches!(order, Order::Home { .. }));
-            ends += u32::from(matches!(
-                step.report,
-                Some(Report::Returned | Report::Lost(_))
-            ));
-            assert!(homes <= TRIES && ends <= 1, "{what}");
-            assert_eq!(ends == 1, age(after) == 3, "{what}");
+            let end = loan.state();
+            confirmed |= proof.ends_with(&[Event::Scanned(Ok(())), Event::Restored(Ok(()))]);
+            let checked = Event::Checked(Ok(()));
+            let timely = !blind
+                && match start {
+                    State::Posed { until } | State::Shown { until, .. } => now < until,
+                    _ => false,
+                };
+            let proven = match first {
+                Event::Posed => turn == 0 && !blind,
+                Event::Ask { decision, .. } if decision != MINE => false,
+                Event::Ask { want, .. } => match want {
+                    Want::Show(_) => timely && proof[1..] == [checked, Event::Taken(Ok(()))],
+                    Want::Renew => timely && proof[1..] == [checked],
+                    Want::Return => confirmed,
+                },
+                _ => false,
+            };
+            let said = granted(kind, end);
+            assert_eq!(said, proven, "{start:?} {proof:?} {end:?}");
+            let rank = match first {
+                Event::Posed => 0,
+                Event::Ask {
+                    want: Want::Show(_),
+                    ..
+                } => 1,
+                Event::Ask {
+                    want: Want::Renew, ..
+                } => 2,
+                _ => 3,
+            };
+            told[rank] += u32::from(said);
         }
+        assert!(counted.len() <= TRIES as usize, "{counted:?}");
+        let apart = counted.windows(2).all(|two| two[1] - two[0] >= RETRY_NS);
+        assert!(apart, "{counted:?}");
+        told[4] += u32::from(loan.state() == State::Lost);
+        told[5] += u32::from(stuck > 0);
     });
-    assert!(
-        shown > 0 && returned > 0 && lost > 0,
-        "{shown} {returned} {lost}"
-    );
+    assert!(told.iter().all(|&count| count > 0), "{told:?}");
 }

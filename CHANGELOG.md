@@ -14,14 +14,19 @@ simulée, et seule l'abstention est jouée sous QEMU.
 - **Le pilote bascule deux images** (`quartz_igd::takeover::Swap`) : il copie les zones
   abîmées dans l'image cachée, la fait montrer, et attend que la carte en prenne
   l'adresse avant de toucher à l'autre. Le compteur de rafraîchissements est suivi d'une image à la
-  suivante : arrêté, l'écran est quitté. La reprise d'une image fixe de la 0.44.0 est remplacée.
+  suivante : l'écran est quitté au premier regard fait plus de 100 ms après le dernier pas
+  vu. La reprise d'une image fixe de la 0.44.0 est remplacée.
 - **La table d'adresses reste au gestionnaire** (dette D12) : il la lit, y pose les
   entrées et les retire. Le pilote ne reçoit que les pixels de ses deux images, effacés.
   `What::StolenTable` disparaît du registre. Il ne juge que la mémoire qu'il projette, et
-  relit les entrées de l'image demandée avant chaque présentation.
+  relit les entrées de l'image demandée avant chaque présentation ; avant la première,
+  celles des deux images et de celle du micrologiciel.
 - **L'état du prêt est une seule machine à états, pure** (`takeover::Loan`), tenue par le
-  gestionnaire : libre, table posée, image montrée, retour dû, balayage confirmé, rendu,
-  perdu. Ce qu'elle n'admet pas est un refus, et un refus finit le prêt. « Rendu » demande
+  gestionnaire : libre, table posée, image commandée, image montrée, retour dû, balayage
+  confirmé, rendu, perdu. **Une demande n'est accordée que par l'état où elle finit**
+  (`granted`) : un écran rendu en chemin n'accorde rien d'autre que « rendre ». « Montrée »
+  veut dire que le gestionnaire a vu la carte prendre l'image et son compteur avancer ;
+  « gardée », que le compteur avance encore. L'échéance court aussi pendant la demande. Ce qu'elle n'admet pas est un refus, et un refus finit le prêt. « Rendu » demande
   que l'image du micrologiciel ait été **vue balayée**, même si aucune autre n'a été
   montrée, puis la table rendue. Chaque état est essayé face à chaque événement, et des
   suites au hasard vérifient ses invariants.
@@ -29,20 +34,25 @@ simulée, et seule l'abstention est jouée sous QEMU.
   sont quatre demandes distinctes (`OP_BORROW`, `OP_SHOW`, `OP_RENEW`, `OP_RETURN`), qui
   portent toutes l'empreinte de ce que le pilote a compris de l'écran et de la mémoire
   volée. Différente de celle du gestionnaire, elle ne donne ni image ni retour confirmé.
+- **Sans horloge, rien ne se prête** : le prêt finit et le pilote dit l'écran perdu ; les
+  essais de rendre s'attendent alors l'un l'autre sans être comptés. Le journal dit
+  `no clock`, et non plus un pilote muet.
 - **Devant un pilote mort, figé ou muet, le gestionnaire commence à reprendre l'écran**
   (dette D11) : dès la table posée, deux secondes sans nouvelle et il remontre
-  l'image du micrologiciel, puis rend la table, dix essais au plus. Le pilote efface ses
-  images en quittant ; mort, il les laisse en mémoire volée, et à l'écran peut-être si aucun
+  l'image du micrologiciel, puis rend la table, dix essais comptés au plus. Le pilote efface ses
+  images en quittant, si la mémoire volée est toujours où il l'a trouvée ; mort, il les laisse en mémoire volée, et à l'écran peut-être si aucun
   essai n'est confirmé (dette D12, bloquante avant le bureau). Restent dits en dette : gestionnaire mort, panique du noyau invisible,
   compositeur mort, et un pilote compromis vivant, qui dessine ce qu'il veut.
 - **`STATUS_LOST`, « écran perdu »** : tant que le gestionnaire n'a pas confirmé le retour
   de l'écran du micrologiciel, le pilote le dit à toute demande, au lieu de laisser croire
-  au compositeur qu'on le voit. Seul qui interroge le pilote l'apprend.
+  au compositeur qu'on le voit, y compris quand les images prêtées n'ont pas pu lui servir au
+  démarrage. Il répond avant d'interroger de nouveau le gestionnaire. Seul qui interroge le
+  pilote l'apprend.
 - **Un écran à moins de vingt rafraîchissements par seconde n'est plus repris** (dix
   jusqu'ici) : sa confirmation ne tiendrait pas dans les 250 ms données à la carte. Le
   gestionnaire le juge lui-même avant d'écrire, et le passage à blanc livré le dit aussi
-  (`would abstain`). Le compte se fait à un rafraîchissement près : entre 20 et 22 par
-  seconde, l'écran peut être refusé.
+  (`would abstain`). Le compte se fait à un rafraîchissement près : jusqu'à
+  24 par seconde (23,976 compris), l'écran peut être refusé.
 - **`essai-bascule`** : `quartz-igdd` sert les images du compositeur par le protocole de
   la carte graphique, sans curseur matériel. Compilée seulement, aucun scénario ne
   l'exécute. `essai-reprise` montre une barre qui traverse une mire, dix secondes.

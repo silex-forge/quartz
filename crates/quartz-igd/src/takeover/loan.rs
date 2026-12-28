@@ -5,41 +5,46 @@
 //!
 //! | État | Ce qui en sort |
 //! |---|---|
-//! | [`State::Free`] : rien n'est posé | table posée : `Posed` ; pose ratée : `Watching`, ou `Free` si rien n'a été touché |
+//! | [`State::Free`] : rien n'est posé | table posée : `Posed` ; pose ratée : `Watching`, ou `Free` si aucune entrée n'a été touchée |
 //! | [`State::Posed`] : table posée, écran du micrologiciel | demande admise : `Checking` ; refus : `Returning` ; silence ou retour : `Watching` |
-//! | [`State::Shown`] : une des nôtres montrée | de même |
+//! | [`State::Shown`] : une des nôtres vue prise par la carte | de même |
 //! | [`State::Checking`] : demande admise, carte à relire | conforme : `Asked`, ou l'état d'avant ; écart : `Returning` |
-//! | [`State::Asked`] : adresse en cours d'écriture | relue : `Shown` ; sinon : `Returning` |
+//! | [`State::Asked`] : image commandée, à voir prise | vue : `Shown` ; sinon : `Returning` |
 //! | [`State::Returning`] : retour dû à cette heure | l'heure passée : `Watching` |
 //! | [`State::Watching`] : balayage du micrologiciel à confirmer | confirmé : `Scanned` ; sinon `Returning`, ou `Lost` au dernier essai |
 //! | [`State::Scanned`] : balayage confirmé, table à rendre | rendue : `Returned` ; sinon `Returning`, ou `Lost` |
 //! | [`State::Returned`] : balayage confirmé et table rendue | rien |
 //! | [`State::Lost`] : abandonné, on ne sait pas ce que l'écran montre | rien |
 //!
+//! **Une demande n'est accordée que par l'état où elle finit** ([`granted`]) :
+//! une restitution réussie en chemin n'en accorde aucune autre que « rendre ».
+//!
+//! **Sans heure, rien ne se prête** ([`Loan::on`], en tête) : le prêt finit, et
+//! son retour s'essaie sans compter, faute de savoir espacer les essais.
+//!
 //! Tout ce qui n'est pas dans cette table est un refus, et un refus finit le
 //! prêt.
 
-use super::{Doubt, Stuck};
-use crate::{Firmware, Stolen};
+use super::{Doubt, Stuck, Want};
+use crate::{Firmware, Plan, Stolen};
 
 /// Sans nouvelle du pilote pendant ce temps, le gestionnaire commence à tout
 /// rendre : 2 s.
 pub const TENURE_NS: u64 = 2_000_000_000;
-/// Essais de rendre l'écran et la table, au plus.
+/// Essais de rendre l'écran et la table, au plus, ceux que l'heure espace.
 pub const TRIES: u32 = 10;
 /// Entre deux essais : 200 ms.
 pub const RETRY_NS: u64 = 200_000_000;
 
-/// Ce qu'un pilote demande. Aucune adresse : où est chaque image, le
-/// gestionnaire seul le dit.
+/// Ce qui reste dû quand le prêt finit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Want {
-    /// Montrer l'autre image, celle de ce rang.
-    Show(usize),
-    /// Garder ce qui est à l'écran : le pilote vit.
-    Renew,
-    /// Rendre l'écran, ou savoir s'il l'est.
-    Return,
+pub struct Debt {
+    /// Une des nôtres a pu être montrée.
+    pub shown: bool,
+    /// Essais comptés, celui en cours compris.
+    pub tries: u32,
+    /// Un premier échec est déjà dit.
+    pub told: bool,
 }
 
 /// Où en est le prêt.
@@ -53,7 +58,8 @@ pub enum State {
         /// L'échéance.
         until: u64,
     },
-    /// Notre image de ce rang est à l'écran ; à rendre à cette heure.
+    /// Le gestionnaire a vu la carte prendre notre image de ce rang, et son
+    /// compteur avancer ; à rendre à cette heure.
     Shown {
         /// Le rang.
         rank: usize,
@@ -66,35 +72,28 @@ pub enum State {
         on: Option<usize>,
         /// L'image demandée ; `None` : garder celle-là.
         next: Option<usize>,
+        /// L'échéance du prêt, qui court toujours.
+        until: u64,
     },
-    /// L'adresse de cette image s'écrit : elle a pu passer.
+    /// L'image de ce rang est commandée : elle a pu passer, rien ne le dit
+    /// encore.
     Asked {
         /// Le rang.
         rank: usize,
+        /// L'échéance du prêt, qui court toujours.
+        until: u64,
     },
-    /// À rendre à cette heure.
+    /// À rendre à cette heure ; `None` : sans heure, dès que possible.
     Returning {
-        /// Une des nôtres a pu être montrée.
-        shown: bool,
+        /// Ce qui est dû.
+        debt: Debt,
         /// L'heure de l'essai suivant.
-        at: u64,
-        /// Essais manqués.
-        tries: u32,
+        at: Option<u64>,
     },
     /// Le balayage de l'image du micrologiciel est à confirmer.
-    Watching {
-        /// Une des nôtres a pu être montrée.
-        shown: bool,
-        /// Essais manqués.
-        tries: u32,
-    },
+    Watching(Debt),
     /// Balayage confirmé ; la table se rend.
-    Scanned {
-        /// Une des nôtres a pu être montrée.
-        shown: bool,
-        /// Essais manqués.
-        tries: u32,
-    },
+    Scanned(Debt),
     /// Balayage confirmé et table rendue.
     Returned,
     /// Abandonné : ce que l'écran montre n'est pas établi, pour toujours.
@@ -108,7 +107,8 @@ pub enum Event {
     Posed,
     /// La pose a échoué, des entrées ont pu être écrites.
     Unposed,
-    /// La pose a échoué avant la première entrée.
+    /// La pose a échoué avant la première entrée ; la place des images, elle, a
+    /// pu être écrite.
     Untouched,
     /// Le pilote demande `want` au titre de la décision `decision`.
     Ask {
@@ -123,8 +123,8 @@ pub enum Event {
     Gone,
     /// Issue de [`Order::Check`].
     Checked(Result<(), Doubt>),
-    /// Issue de [`Order::Show`] : l'adresse est relue telle qu'écrite.
-    Written(bool),
+    /// Issue de [`Order::Show`] : la carte a pris l'image, et avance.
+    Taken(Result<(), Doubt>),
     /// Issue de [`Order::Home`].
     Scanned(Result<(), Stuck>),
     /// Issue de [`Order::Restore`].
@@ -134,23 +134,25 @@ pub enum Event {
 /// Ce qu'il faut faire, et dont l'issue est l'événement suivant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Order {
-    /// Fini : accordé, ou non.
-    Answer(bool),
-    /// Vérifier que l'écran montre `on` et que la table mène à l'image
-    /// demandée.
+    /// Plus rien : l'état dit ce qui est accordé ([`granted`]).
+    Done,
+    /// Vérifier que l'écran montre `on` et avance, et que la table mène à
+    /// l'image demandée.
     Check {
         /// Notre image à l'écran ; `None` : celle du micrologiciel.
         on: Option<usize>,
         /// L'image demandée ; `None` : garder celle-là.
         next: Option<usize>,
     },
-    /// Écrire l'adresse de l'image de ce rang.
+    /// Écrire l'adresse de l'image de ce rang, et la voir prise.
     Show(usize),
     /// Remontrer l'image du micrologiciel si l'une des nôtres a pu l'être
     /// (`shown`), et la voir balayée dans tous les cas.
     Home {
         /// Une des nôtres a pu être montrée.
         shown: bool,
+        /// Attendre [`RETRY_NS`] d'abord : l'heure n'a pas pu le faire.
+        wait: bool,
     },
     /// Rendre la table d'avant.
     Restore,
@@ -159,18 +161,33 @@ pub enum Order {
 /// Ce qui est à dire au journal, une fois, quand cela arrive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Report {
-    /// La pose n'a rien touché.
+    /// La pose n'a touché aucune entrée de table.
     Untouched,
-    /// Une demande refusée finit le prêt.
-    Refused(Doubt),
-    /// Le pilote s'est tu, ou l'heure manque : le prêt finit.
-    Silent,
-    /// Le premier essai de rendre a échoué ; d'autres suivent.
+    /// Le prêt finit, pour cette raison.
+    Ended(Doubt),
+    /// Un premier essai de rendre a échoué ; d'autres suivent.
     Stuck(Stuck),
     /// Tout est rendu.
     Returned,
     /// Le dernier essai a échoué.
     Lost(Stuck),
+}
+
+impl Report {
+    /// La ligne du journal, et sa raison.
+    #[must_use]
+    pub const fn words(self) -> (&'static [u8], Option<&'static [u8]>) {
+        match self {
+            Self::Untouched => (b"address table never touched, nothing to give back", None),
+            Self::Ended(doubt) => (b"loan ended, taking the screen back", Some(doubt.why())),
+            Self::Stuck(stuck) => (b"screen not given back yet", Some(stuck.why())),
+            Self::Returned => (b"screen and address table given back", None),
+            Self::Lost(stuck) => (
+                b"screen NOT given back, GIVING UP, power the machine off",
+                Some(stuck.why()),
+            ),
+        }
+    }
 }
 
 /// Ce qu'un événement donne.
@@ -182,13 +199,45 @@ pub struct Step {
     pub report: Option<Report>,
 }
 
-/// L'empreinte d'une décision : l'écran et la mémoire volée, tels que compris.
-/// Le pilote et le gestionnaire la calculent chacun de son côté ; égales, ils
-/// parlent du même écran, des mêmes images et des mêmes pages. Elle évite une
+/// La nature d'une demande : ce qu'elle doit avoir obtenu pour être accordée.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Emprunter les images.
+    Borrow,
+    /// Montrer l'image de ce rang.
+    Show(usize),
+    /// Garder à l'écran notre image de ce rang ; `None` : celle du
+    /// micrologiciel.
+    Keep(Option<usize>),
+    /// Rendre l'écran, ou savoir s'il l'est.
+    Return,
+    /// Rien que l'on puisse accorder : pas une demande, une autre décision, ou
+    /// rien à garder.
+    Nothing,
+}
+
+/// Une demande de cette nature, finie dans cet état, est-elle accordée ? La
+/// seule réponse à l'appelant : aucun chemin ne la donne autrement.
+#[must_use]
+pub const fn granted(kind: Kind, state: State) -> bool {
+    match (kind, state) {
+        (Kind::Borrow | Kind::Keep(None), State::Posed { .. })
+        | (Kind::Return, State::Returned) => true,
+        (Kind::Show(wanted) | Kind::Keep(Some(wanted)), State::Shown { rank, .. }) => {
+            wanted == rank
+        }
+        _ => false,
+    }
+}
+
+/// L'empreinte d'une décision : l'écran et la mémoire volée, tels que compris,
+/// et la place des images qui s'en déduit. Le pilote et le gestionnaire la
+/// calculent chacun de son côté ; égales, ils parlent du même écran, des mêmes
+/// images et des mêmes pages. Elle évite une
 /// confusion, pas un mensonge : un pilote hostile peut la recopier, et n'y
 /// gagne que ce qui lui est prêté.
 #[must_use]
-pub fn decision(firmware: &Firmware, stolen: &Stolen) -> u64 {
+pub fn decision(firmware: &Firmware, stolen: &Stolen, plan: &Plan) -> u64 {
     let Firmware {
         pipe,
         width,
@@ -198,8 +247,16 @@ pub fn decision(firmware: &Firmware, stolen: &Stolen) -> u64 {
         step,
         kept,
     } = *firmware;
+    let Plan {
+        first,
+        count,
+        images,
+        pages,
+    } = *plan;
     let screen = [pipe as u32, width, height, stride, surface, step];
-    let words = screen.into_iter().chain(kept).map(u64::from);
+    let place = [first, count, pages];
+    let words = screen.into_iter().chain(kept).chain(place).chain(images);
+    let words = words.map(u64::from);
     // FNV-1a, 64 bits.
     words
         .chain([stolen.table, stolen.data, stolen.bytes])
@@ -216,10 +273,10 @@ pub struct Loan {
     state: State,
 }
 
-const fn answer(granted: bool) -> Step {
+const fn done(report: Option<Report>) -> Step {
     Step {
-        order: Order::Answer(granted),
-        report: None,
+        order: Order::Done,
+        report,
     }
 }
 
@@ -230,10 +287,15 @@ const fn order(order: Order) -> Step {
     }
 }
 
-/// `due` n'est pas passée. Une horloge muette ne fait gagner de temps à
-/// personne.
-fn early(due: u64, now: Option<u64>) -> bool {
-    now.is_some_and(|now| now < due)
+/// `due` est passée. Un prêt sans heure est déjà fini.
+fn late(due: u64, now: Option<u64>) -> bool {
+    now.is_none_or(|now| now >= due)
+}
+
+/// `ns` après `now` ; `None` : pas d'heure, ou plus d'heure à venir (la
+/// dernière veut dire « jamais » pour qui attend).
+fn after(now: Option<u64>, ns: u64) -> Option<u64> {
+    now?.checked_add(ns).filter(|&at| at != u64::MAX)
 }
 
 impl Loan {
@@ -261,80 +323,111 @@ impl Loan {
 
     /// L'heure de [`Event::Tick`] au plus tard ; `None` : plus rien à faire.
     #[must_use]
-    pub const fn deadline(&self) -> Option<u64> {
+    pub fn deadline(&self) -> Option<u64> {
         match self.state {
             State::Posed { until } | State::Shown { until, .. } => Some(until),
-            State::Returning { at, .. } => Some(at),
+            State::Returning { at, .. } => Some(at.unwrap_or(0)),
             _ => None,
+        }
+    }
+
+    /// Ce que `event` demande, à juger dans l'état où il finira ([`granted`]).
+    #[must_use]
+    pub const fn kind(&self, event: Event) -> Kind {
+        match event {
+            Event::Posed => Kind::Borrow,
+            Event::Ask { decision, want } if decision == self.decision => match want {
+                Want::Show(rank) => Kind::Show(rank as usize),
+                Want::Return => Kind::Return,
+                Want::Renew => match self.state {
+                    State::Posed { .. } => Kind::Keep(None),
+                    State::Shown { rank, .. } => Kind::Keep(Some(rank)),
+                    _ => Kind::Nothing,
+                },
+            },
+            _ => Kind::Nothing,
         }
     }
 
     /// Ce que `event` fait à l'heure `now`.
     pub fn on(&mut self, event: Event, now: Option<u64>) -> Step {
-        let known = !matches!(event, Event::Ask { decision, .. } if decision != self.decision);
+        // La règle de l'horloge absente, ici et nulle part ailleurs : un prêt
+        // qui tient encore finit, quoi qu'il arrive.
+        if let (None, Some(shown)) = (now, self.holds(event)) {
+            return self.end(shown, Doubt::Clock, now);
+        }
+        let kind = self.kind(event);
         match self.state {
             State::Free => match event {
                 Event::Posed => self.hold(None, now),
-                Event::Unposed => self.home(false, 0, None),
-                Event::Untouched => Step {
-                    order: Order::Answer(false),
-                    report: Some(Report::Untouched),
-                },
-                _ => answer(false),
+                Event::Unposed => self.home(false, None),
+                Event::Untouched => done(Some(Report::Untouched)),
+                _ => done(None),
             },
-            State::Posed { until } => self.held(None, until, event, known, now),
-            State::Shown { rank, until } => self.held(Some(rank), until, event, known, now),
-            State::Checking { on, next } => match (event, next) {
+            State::Posed { until } => self.held(None, until, event, kind, now),
+            State::Shown { rank, until } => self.held(Some(rank), until, event, kind, now),
+            State::Checking { on, next, until } => match (event, next) {
+                (Event::Checked(Err(doubt)), _) => self.end(on.is_some(), doubt, now),
+                _ if late(until, now) => self.end(on.is_some(), Doubt::Late, now),
                 (Event::Checked(Ok(())), None) => self.hold(on, now),
                 (Event::Checked(Ok(())), Some(rank)) => {
                     // Avant d'écrire : même refusée, l'adresse a pu passer.
-                    self.state = State::Asked { rank };
+                    self.state = State::Asked { rank, until };
                     order(Order::Show(rank))
                 }
-                (Event::Checked(Err(doubt)), _) => self.refuse(on.is_some(), doubt, now),
-                _ => self.refuse(on.is_some(), Doubt::Refused, now),
+                _ => self.end(on.is_some(), Doubt::Refused, now),
             },
-            State::Asked { rank } => match event {
-                Event::Written(true) => self.hold(Some(rank), now),
-                _ => self.refuse(true, Doubt::Refused, now),
+            State::Asked { rank, until } => match event {
+                Event::Taken(Err(doubt)) => self.end(true, doubt, now),
+                _ if late(until, now) => self.end(true, Doubt::Late, now),
+                Event::Taken(Ok(())) => self.hold(Some(rank), now),
+                _ => self.end(true, Doubt::Refused, now),
             },
-            State::Returning { shown, at, tries } => match event {
-                Event::Tick
-                | Event::Ask {
-                    want: Want::Return, ..
-                } if known && !early(at, now) => self.home(shown, tries, None),
-                _ => answer(false),
-            },
-            State::Watching { shown, tries } => match event {
+            State::Returning { debt, at } => {
+                let again = event == Event::Tick || kind == Kind::Return;
+                let spaced = at.is_some() && now.is_some();
+                if !again || spaced && at > now {
+                    return done(None);
+                }
+                // Sans l'une des deux heures, rien ne dit que l'essai d'avant
+                // est assez loin : on attend, et celui-ci ne compte pas.
+                self.watch(
+                    Debt {
+                        tries: debt.tries.saturating_add(u32::from(spaced)),
+                        ..debt
+                    },
+                    !spaced,
+                )
+            }
+            State::Watching(debt) => match event {
                 Event::Scanned(Ok(())) => {
-                    self.state = State::Scanned { shown, tries };
+                    self.state = State::Scanned(debt);
                     order(Order::Restore)
                 }
-                Event::Scanned(Err(why)) => self.fail(shown, tries, why, now),
-                _ => self.fail(shown, tries, Stuck::Unconfirmed, now),
+                Event::Scanned(Err(why)) => self.fail(debt, why, now),
+                _ => self.fail(debt, Stuck::Unconfirmed, now),
             },
-            State::Scanned { shown, tries } => match event {
+            State::Scanned(debt) => match event {
                 Event::Restored(Ok(())) => {
                     self.state = State::Returned;
-                    Step {
-                        order: Order::Answer(true),
-                        report: Some(Report::Returned),
-                    }
+                    done(Some(Report::Returned))
                 }
-                Event::Restored(Err(why)) => self.fail(shown, tries, why, now),
-                _ => self.fail(shown, tries, Stuck::TableKept, now),
+                Event::Restored(Err(why)) => self.fail(debt, why, now),
+                _ => self.fail(debt, Stuck::TableKept, now),
             },
-            State::Returned => answer(
-                known
-                    && matches!(
-                        event,
-                        Event::Ask {
-                            want: Want::Return,
-                            ..
-                        }
-                    ),
-            ),
-            State::Lost => answer(false),
+            State::Returned | State::Lost => done(None),
+        }
+    }
+
+    /// Le prêt tient-il, ou commencerait-il avec `event` ? Et l'une des nôtres
+    /// a-t-elle alors pu être montrée ?
+    const fn holds(&self, event: Event) -> Option<bool> {
+        match self.state {
+            State::Free if matches!(event, Event::Posed) => Some(false),
+            State::Posed { .. } => Some(false),
+            State::Checking { on, .. } => Some(on.is_some()),
+            State::Shown { .. } | State::Asked { .. } => Some(true),
+            _ => None,
         }
     }
 
@@ -344,81 +437,76 @@ impl Loan {
         on: Option<usize>,
         until: u64,
         event: Event,
-        known: bool,
+        kind: Kind,
         now: Option<u64>,
     ) -> Step {
         let shown = on.is_some();
-        let next = match event {
-            Event::Tick if early(until, now) => return answer(false),
-            Event::Tick => return self.home(shown, 0, Some(Report::Silent)),
-            Event::Gone => return self.home(shown, 0, None),
-            Event::Ask { want, .. } if known => match want {
-                Want::Return => return self.home(shown, 0, None),
-                Want::Renew => None,
-                Want::Show(rank) if on != Some(rank) => Some(rank),
-                Want::Show(_) => return self.refuse(shown, Doubt::Refused, now),
-            },
-            _ => return self.refuse(shown, Doubt::Refused, now),
+        let late = late(until, now);
+        let next = match (kind, event) {
+            (_, Event::Tick) if !late => return done(None),
+            (_, Event::Tick) => return self.home(shown, Some(Report::Ended(Doubt::Silent))),
+            (_, Event::Gone) | (Kind::Return, _) => return self.home(shown, None),
+            (Kind::Keep(_), _) => None,
+            (Kind::Show(rank), _) if on != Some(rank) => Some(rank),
+            _ => return self.end(shown, Doubt::Refused, now),
         };
-        if !early(until, now) {
-            return self.refuse(shown, Doubt::Refused, now);
+        if late {
+            return self.end(shown, Doubt::Late, now);
         }
-        self.state = State::Checking { on, next };
+        self.state = State::Checking { on, next, until };
         order(Order::Check { on, next })
     }
 
-    /// Accorde deux secondes de plus. Sans heure, rien ne se prête.
+    /// Accorde deux secondes de plus.
     fn hold(&mut self, on: Option<usize>, now: Option<u64>) -> Step {
-        let Some(until) = now.map(|now| now.saturating_add(TENURE_NS)) else {
-            return self.home(on.is_some(), 0, Some(Report::Silent));
+        let Some(until) = after(now, TENURE_NS) else {
+            return self.end(on.is_some(), Doubt::Clock, now);
         };
         self.state = match on {
             Some(rank) => State::Shown { rank, until },
             None => State::Posed { until },
         };
-        answer(true)
+        done(None)
     }
 
     /// Finit le prêt ; tout est à rendre aussitôt.
-    fn refuse(&mut self, shown: bool, doubt: Doubt, now: Option<u64>) -> Step {
-        let at = now.unwrap_or(0);
-        self.state = State::Returning {
+    fn end(&mut self, shown: bool, doubt: Doubt, now: Option<u64>) -> Step {
+        let debt = Debt {
             shown,
-            at,
             tries: 0,
+            told: false,
         };
-        Step {
-            order: Order::Answer(false),
-            report: Some(Report::Refused(doubt)),
-        }
+        self.state = State::Returning { debt, at: now };
+        done(Some(Report::Ended(doubt)))
     }
 
-    fn home(&mut self, shown: bool, tries: u32, report: Option<Report>) -> Step {
-        self.state = State::Watching { shown, tries };
-        Step {
-            order: Order::Home { shown },
-            report,
-        }
+    /// Rend l'écran sur-le-champ : le premier essai.
+    fn home(&mut self, shown: bool, report: Option<Report>) -> Step {
+        let debt = Debt {
+            shown,
+            tries: 1,
+            told: false,
+        };
+        let step = self.watch(debt, false);
+        Step { report, ..step }
+    }
+
+    fn watch(&mut self, debt: Debt, wait: bool) -> Step {
+        self.state = State::Watching(debt);
+        let shown = debt.shown;
+        order(Order::Home { shown, wait })
     }
 
     /// Un essai de rendre a échoué.
-    fn fail(&mut self, shown: bool, tries: u32, why: Stuck, now: Option<u64>) -> Step {
-        let failed = tries.saturating_add(1);
-        let report = if failed >= TRIES {
+    fn fail(&mut self, debt: Debt, why: Stuck, now: Option<u64>) -> Step {
+        if debt.tries >= TRIES {
             self.state = State::Lost;
-            Some(Report::Lost(why))
-        } else {
-            let at = now.unwrap_or(0).saturating_add(RETRY_NS);
-            self.state = State::Returning {
-                shown,
-                at,
-                tries: failed,
-            };
-            (tries == 0).then_some(Report::Stuck(why))
-        };
-        Step {
-            order: Order::Answer(false),
-            report,
+            return done(Some(Report::Lost(why)));
         }
+        self.state = State::Returning {
+            debt: Debt { told: true, ..debt },
+            at: after(now, RETRY_NS),
+        };
+        done((!debt.told).then_some(Report::Stuck(why)))
     }
 }

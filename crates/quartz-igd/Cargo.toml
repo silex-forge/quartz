@@ -17,11 +17,11 @@ simulation = []
 
 [dependencies]
 quartz-fb.workspace = true
+quartz-wire.workspace = true
 
 [dev-dependencies]
 quartz-igd = { path = ".", features = ["simulation"] }
 quartz-essai.workspace = true
-quartz-wire.workspace = true
 
 [lints]
 workspace = true

@@ -4,7 +4,7 @@
 //! carte simulée des essais emploie la même.
 
 use crate::takeover::{
-    Doubt, Entries, First, Journal, Judged, Kept, Memory, Surface, Tenure, decision, judge,
+    Doubt, Entries, First, Journal, Judged, Kept, Memory, Surface, Tenure, judge,
 };
 use crate::{Abstain, Clock, PAGE, Pipe, Plan, Registers, Stolen};
 
@@ -124,7 +124,7 @@ impl Gate {
     /// chose peut recevoir les images.
     #[must_use]
     pub fn decision(&self) -> u64 {
-        decision(&self.judged.firmware, &self.stolen())
+        self.judged.decision()
     }
 
     /// Le tuyau dont l'adresse s'écrirait.

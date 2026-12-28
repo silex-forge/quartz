@@ -17,22 +17,25 @@
 //! Tant que `quartz_igd::PAGES_PROVEN_FREE` est faux, seule la table
 //! d'adresses est lue, par ce gestionnaire, et rien n'est écrit ni prêté.
 //!
-//! Pendant qu'il efface, pose ou rend, le gestionnaire ne répond à personne
-//! d'autre : une fraction de seconde, bornée par `quartz_igd`.
+//! Pendant qu'il s'en occupe, le gestionnaire ne répond à personne d'autre :
+//! 500 ms pour compter les rafraîchissements, puis l'effacement et la pose ; un
+//! rafraîchissement par image montrée, 250 ms si la carte ne la prend pas, et
+//! autant par essai de rendre. Dette D11.
 
 use core::sync::atomic::AtomicU64;
 
 use basalte_sys::{
     ACCESS_READ, ACCESS_WRITE, CACHE_UNCACHED, CACHE_WRITE_COMBINING, Rights, clock_now,
-    handle_close, memory_derive,
+    handle_close, memory_derive, thread_yield,
 };
-use quartz_igd::takeover::{self, Entries, First, Journal, Kept, Memory, Report, Surface, Tenure};
+use quartz_igd::takeover::{Entries, First, Journal, Kept, Memory, Report, Surface, Tenure};
 use quartz_igd::{
     Abstain, Clock, Gate, Lent, Pipe, Registers, Stolen, TABLE_BYTES, register_page, regs, stolen,
 };
 use quartz_pci::Address;
 use quartz_rt::device::{Functions, PAGE, Region, drain};
 use quartz_rt::{Line, Say, pause, place, rights, say};
+use quartz_wire::delay::REST_YIELDS;
 use quartz_wire::registry::{DISPLAY_PLANE, DISPLAY_RUNS, Want};
 
 use crate::Device;
@@ -180,7 +183,12 @@ impl Clock for Board {
     }
 
     fn pause(&mut self, ns: u64) {
-        let _ = pause(ns);
+        // Sans horloge, rien ne se mesure : au moins, les autres passent.
+        if pause(ns).is_err() {
+            for _ in 0..REST_YIELDS {
+                thread_yield();
+            }
+        }
     }
 }
 
@@ -312,24 +320,10 @@ pub fn find(
 
 impl Journal for Board {
     fn note(&mut self, report: Report) {
-        let (what, why): (&[u8], Option<&[u8]>) = match report {
-            Report::Untouched => (b" address table never touched, nothing to give back", None),
-            Report::Refused(doubt) => (
-                b" request refused, the loan ends, taking the screen back",
-                Some(doubt.why()),
-            ),
-            Report::Silent => (
-                b" no sign from the display driver for 2 s, taking the screen back",
-                None,
-            ),
-            Report::Stuck(stuck) => (b" screen not given back yet", Some(stuck.why())),
-            Report::Returned => (b" screen and address table given back", None),
-            Report::Lost(stuck) => (
-                b" screen NOT given back, GIVING UP, power the machine off",
-                Some(stuck.why()),
-            ),
-        };
-        let line = place(Line::new().text(b"devmgr: "), self.address).text(what);
+        let (what, why) = report.words();
+        let line = place(Line::new().text(b"devmgr: "), self.address)
+            .text(b" ")
+            .text(what);
         match why {
             Some(why) => line.text(b" (").text(why).text(b")").say(),
             None => line.say(),
@@ -416,11 +410,6 @@ impl Screen {
         if slot != self.slot {
             return false;
         }
-        let want = match want {
-            Want::Show(rank) => takeover::Want::Show(rank.into()),
-            Want::Renew => takeover::Want::Renew,
-            Want::Return => takeover::Want::Return,
-        };
         let address = self.board.address;
         let allowed = || confined(address, functions);
         let granted = self.tenure.ask(&mut self.board, decision, want, allowed);

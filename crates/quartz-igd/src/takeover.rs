@@ -43,11 +43,13 @@ mod loan;
 mod swap;
 mod tenure;
 
-pub use eye::CONFIRM_NS;
+pub use eye::{CONFIRM_NS, STILL_NS};
 pub use layout::{Home, Layout, home};
 pub use loan::{
-    Event, Loan, Order, RETRY_NS, Report, State, Step, TENURE_NS, TRIES, Want, decision,
+    Debt, Event, Kind, Loan, Order, RETRY_NS, Report, State, Step, TENURE_NS, TRIES, decision,
+    granted,
 };
+pub use quartz_wire::registry::Want;
 pub use swap::{Canvas, Lender, RENEW_NS, Swap, pixel};
 pub use tenure::Tenure;
 
@@ -57,7 +59,7 @@ use crate::screen::{look, observe};
 use crate::{
     Abstain, Clock, ENTRIES_MAX, Firmware, GUARD_PAGES, PAGE, Pipe, Registers, examine, stolen,
 };
-use eye::{CONFIRM_FRAMES, Eye};
+use eye::{CONFIRM_FRAMES, Eye, Pulse};
 
 /// Lire la table d'adresses.
 pub trait Entries {
@@ -161,6 +163,12 @@ pub enum Doubt {
     Rate,
     /// La carte dit ne pas pouvoir lire l'image.
     Fault,
+    /// L'horloge ne répond pas : ni échéance ni balayage ne se jugent.
+    Clock,
+    /// Le prêt a pris fin avant que la demande soit satisfaite.
+    Late,
+    /// Aucune nouvelle du pilote jusqu'à l'échéance.
+    Silent,
 }
 
 impl Doubt {
@@ -176,6 +184,9 @@ impl Doubt {
             Self::Scan => b"refresh counter stopped or jumped",
             Self::Rate => b"refresh rate too low, or not believable",
             Self::Fault => b"card reports faults reading the image",
+            Self::Clock => b"no clock",
+            Self::Late => b"loan expired before the request was done",
+            Self::Silent => b"no sign from the display driver for 2 s",
         }
     }
 }
@@ -225,6 +236,8 @@ struct Attempt<'k> {
     kept: &'k Kept,
     /// Entrées écrites, ou peut-être écrites, depuis la première.
     posed: u32,
+    /// Le balayage, suivi depuis la pose.
+    pulse: Option<Pulse>,
 }
 
 impl Judged {
@@ -256,6 +269,12 @@ impl Judged {
         board.settle();
     }
 
+    /// L'empreinte de ce qui a été jugé ([`decision`]).
+    pub(crate) fn decision(&self) -> u64 {
+        let layout = &self.layout;
+        decision(&self.firmware, &layout.stolen(), &layout.plan)
+    }
+
     const fn eye(&self) -> Eye {
         Eye {
             firmware: self.firmware,
@@ -268,7 +287,7 @@ impl Judged {
     /// d'avant. Même sur une erreur, ce qui a été posé est à rendre.
     fn take<'k>(
         self,
-        board: &mut (impl Registers + Memory),
+        board: &mut (impl Registers + Memory + Clock),
         kept: &'k Kept,
         paced: bool,
     ) -> (Attempt<'k>, Result<(), Doubt>) {
@@ -276,6 +295,7 @@ impl Judged {
             judged: self,
             kept,
             posed: 0,
+            pulse: None,
         };
         let ready = paced
             .then_some(())
@@ -335,7 +355,7 @@ impl<'k> Attempt<'k> {
 
     /// Pose nos entrées, chacune comparée à la copie, puis relue avant la
     /// suivante : au premier écart, plus rien n'est posé.
-    fn pose(&mut self, board: &mut (impl Registers + Memory)) -> Result<(), Doubt> {
+    fn pose(&mut self, board: &mut (impl Registers + Memory + Clock)) -> Result<(), Doubt> {
         let layout = self.judged.layout;
         if !self.judged.holds(board) {
             return Err(Doubt::Changed);
@@ -363,7 +383,12 @@ impl<'k> Attempt<'k> {
         {
             return Err(Doubt::Table);
         }
-        self.judged.holds(board).then_some(()).ok_or(Doubt::Changed)
+        if !self.judged.holds(board) {
+            return Err(Doubt::Changed);
+        }
+        // De là se compte l'avance du compteur que garder le prêt exige.
+        let eye = self.judged.eye();
+        eye.glance(board, &mut self.pulse).map(|_| ())
     }
 
     /// L'adresse graphique de `on` ; `None` : l'image du micrologiciel.
@@ -394,25 +419,27 @@ impl<'k> Attempt<'k> {
             && ranks.all(|rank| layout.entry(rank) == Some(board.entry(layout.index(rank))))
     }
 
-    /// L'écran montre-t-il `on`, sans faute ni demande en chemin, et la table
-    /// mène-t-elle à `next`, ou à `on` s'il n'y en a pas ? L'écran du
-    /// micrologiciel gardé, tout est relu : les deux images et la sienne.
+    /// L'écran montre-t-il `on`, sans faute ni demande en chemin, et avance-t-il
+    /// ? La table mène-t-elle à `next`, ou à `on` s'il n'y en a pas ? Tant que
+    /// l'écran est celui du micrologiciel, tout est relu : les deux images et la
+    /// sienne, sans laquelle rien ne se rendrait.
     fn check(
-        &self,
-        board: &mut (impl Registers + Entries),
+        &mut self,
+        board: &mut (impl Registers + Entries + Clock),
         on: Option<usize>,
         next: Option<usize>,
     ) -> Result<(), Doubt> {
-        let sound = match next.or(on) {
-            Some(rank) => self.mapped(board, rank),
+        // Un rang inconnu, avant toute écriture.
+        self.address(next).ok_or(Doubt::Refused)?;
+        let sound = match on {
+            Some(on) => self.mapped(board, next.unwrap_or(on)),
             None => (0..2).all(|rank| self.mapped(board, rank)) && self.judged.holds(board),
         };
         if !sound {
             return Err(Doubt::Table);
         }
         // L'écran en dernier, au plus près de ce qui s'en déduit.
-        let seen = look(board, &self.judged.firmware);
-        self.judged.eye().trust(&seen)?;
+        let seen = self.judged.eye().glance(board, &mut self.pulse)?;
         if seen.armed != seen.live {
             return Err(Doubt::NotTaken);
         }
@@ -421,10 +448,20 @@ impl<'k> Attempt<'k> {
             .ok_or(Doubt::Changed)
     }
 
-    /// Demande notre image de rang `rank`, et n'attend pas de la voir.
-    fn show(&self, board: &mut impl Surface, rank: usize) -> bool {
-        self.address(Some(rank))
-            .is_some_and(|address| board.show(self.judged.firmware.pipe, address))
+    /// Demande notre image de rang `rank`, et la voit prise par la carte, dont
+    /// le compteur avance : un rafraîchissement d'ordinaire, [`CONFIRM_NS`] au
+    /// plus.
+    fn show(
+        &mut self,
+        board: &mut (impl Registers + Surface + Clock),
+        rank: usize,
+    ) -> Result<(), Doubt> {
+        let address = self.address(Some(rank)).ok_or(Doubt::Refused)?;
+        if !board.show(self.judged.firmware.pipe, address) {
+            return Err(Doubt::Refused);
+        }
+        let eye = self.judged.eye();
+        eye.taken(board, address, &mut self.pulse)
     }
 
     /// Remontre l'image du micrologiciel si l'une des nôtres a pu l'être

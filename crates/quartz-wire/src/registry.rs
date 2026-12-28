@@ -151,16 +151,20 @@ pub const OP_QUIESCE: u64 = 6;
 /// est la même. Les trois demandes suivantes la présentent aussi.
 ///
 /// Le prêt ne court que pour deux secondes, que chaque demande accordée
-/// renouvelle. Passé ce temps, sur un refus, ou si le pilote le demande, le
-/// gestionnaire commence à remontrer l'image du micrologiciel, et n'en montrera
-/// plus d'autre jusqu'au redémarrage.
+/// renouvelle. Passé ce temps, si « montrer » ou « garder » est refusé, ou si le
+/// pilote le demande, le gestionnaire commence à remontrer l'image du
+/// micrologiciel, et n'en montrera plus d'autre jusqu'au redémarrage. Un second
+/// emprunt refusé ne change rien au premier.
 pub const OP_BORROW: u64 = 7;
-/// Demande : montrer celle des deux images dont le rang est `mots[3]`. Le
+/// Demande : montrer celle des deux images dont le rang est `mots[3]`.
+/// L'accord dit que le gestionnaire a vu la carte la prendre et son compteur
+/// avancer : un rafraîchissement d'attente d'ordinaire, 250 ms au plus. Le
 /// gestionnaire seul sait à quelle adresse, et écrit ce seul registre : sa page
 /// en porte d'autres, dont des moteurs qui exécutent une liste d'écritures lue
 /// en mémoire.
 pub const OP_SHOW: u64 = 8;
-/// Demande : garder ce qui est à l'écran ; le pilote vit.
+/// Demande : garder ce qui est à l'écran ; le pilote vit. Accordée seulement
+/// si le balayage avance.
 pub const OP_RENEW: u64 = 9;
 /// Demande : rendre l'écran. L'accord dit une seule chose : l'image du
 /// micrologiciel a été vue balayée, et la table d'adresses est rendue. À

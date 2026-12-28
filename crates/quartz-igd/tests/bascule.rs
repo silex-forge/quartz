@@ -19,8 +19,8 @@ use machine::{Faults, HOME, IMAGES, IMAGES_AT, Machine, PAGES, Picture, Rig};
 use quartz_essai::campaign;
 use quartz_fb::RawRect;
 use quartz_igd::takeover::{
-    CONFIRM_NS, Doubt, First, Kept, RENEW_NS, RETRY_NS, Report, State, Stuck, Swap, TENURE_NS,
-    TRIES, Want,
+    CONFIRM_NS, Doubt, First, Kept, RENEW_NS, RETRY_NS, Report, STILL_NS, State, Stuck, Swap,
+    TENURE_NS, TRIES, Want,
 };
 use quartz_igd::{Clock, ENTRIES_MAX, regs, survey};
 
@@ -34,32 +34,39 @@ fn kept() -> Box<Kept> {
 /// Ouvre la carte, et confie le pilote et son gestionnaire à `play`.
 fn opened<T>(machine: &mut Machine, play: impl FnOnce(&mut Rig<'_>, &mut Swap) -> T) -> T {
     let seen = machine.clone();
-    split(seen, machine, play)
+    split(seen, machine, play).unwrap()
 }
 
-/// De même, mais le pilote a relevé `seen` et le gestionnaire jugé `machine` ;
-/// le premier n'a présenté sa décision qu'après.
+/// De même, mais le pilote a relevé `seen` et le gestionnaire jugé `machine`.
+/// Le pilote emprunte au titre de ce qu'il a compris ; `None` : refusé.
 fn split<T>(
     mut seen: Machine,
     machine: &mut Machine,
     play: impl FnOnce(&mut Rig<'_>, &mut Swap) -> T,
-) -> T {
+) -> Option<T> {
     let survey = survey(&mut seen);
     let mut swap = Swap::new(&mut seen, &survey).unwrap();
     let gate = machine.gate(First::new(0)).unwrap();
     let kept = kept();
-    let opened = gate.open(machine, gate.decision(), || true, &kept);
-    let (tenure, ready) = opened.unwrap();
+    let (tenure, ready) = gate.open(machine, swap.decision(), || true, &kept)?;
     assert_eq!(ready, Ok(()));
-    let mut rig = Rig::new(machine, tenure, gate.decision());
-    play(&mut rig, &mut swap)
+    assert!(matches!(tenure.state(), State::Posed { .. }));
+    let mut rig = Rig::new(machine, tenure, swap.decision());
+    Some(play(&mut rig, &mut swap))
 }
 
 /// Compose une couleur entière et la présente.
 fn present(rig: &mut Rig<'_>, swap: &mut Swap, color: u32) -> Result<(u64, u64), Doubt> {
     rig.paint(|_, _| color);
     swap.add_all();
-    swap.present(rig)
+    let done = swap.present(rig);
+    rig.settle(swap, done)
+}
+
+/// Donne signe de vie.
+fn renew(rig: &mut Rig<'_>, swap: &mut Swap) -> Result<(), Doubt> {
+    let done = swap.renew(rig);
+    rig.settle(swap, done)
 }
 
 const fn rect(x0: i32, y0: i32, x1: i32, y1: i32) -> RawRect {
@@ -154,7 +161,7 @@ fn mort_n_importe_ou_l_ecran_est_rendu() {
             present(rig, swap, color).unwrap();
         }
         rig.pause(RENEW_NS);
-        swap.renew(rig).unwrap();
+        renew(rig, swap).unwrap();
     }
     let every = opened(&mut Machine::new(), |rig, swap| {
         life(rig, swap);
@@ -194,7 +201,7 @@ fn un_pilote_muet_perd_l_ecran_pour_de_bon() {
         assert_eq!(rig.tenure.deadline(), None);
         let writes = rig.machine.writes;
         assert!(present(rig, swap, 10).is_err());
-        assert_eq!(present(rig, swap, 11), Err(Doubt::Refused));
+        assert_eq!(swap.present(rig), Err(Doubt::Refused));
         for want in [Want::Show(0), Want::Show(1), Want::Renew] {
             assert!(!rig.want(want));
         }
@@ -215,7 +222,7 @@ fn un_signe_de_vie_garde_l_ecran_sans_rien_ecrire() {
         let writes = rig.machine.writes;
         for _ in 0..20 {
             rig.wait(RENEW_NS);
-            assert_eq!(swap.renew(rig), Ok(()));
+            assert_eq!(renew(rig, swap), Ok(()));
         }
         assert_eq!(rig.machine.writes, writes);
         assert_eq!(rig.machine.picture(), Picture::Firmware);
@@ -223,13 +230,13 @@ fn un_signe_de_vie_garde_l_ecran_sans_rien_ecrire() {
         let writes = rig.machine.writes;
         for _ in 0..20 {
             rig.wait(RENEW_NS);
-            assert_eq!(swap.renew(rig), Ok(()));
+            assert_eq!(renew(rig, swap), Ok(()));
         }
         assert_eq!(rig.machine.writes, writes);
         assert_eq!(rig.machine.picture(), Picture::Solid(3));
         // Le DMA n'est plus confiné : le signe de vie ne suffit plus.
         rig.machine.faults.unconfined = true;
-        assert_eq!(swap.renew(rig), Err(Doubt::Refused));
+        assert_eq!(renew(rig, swap), Err(Doubt::Refused));
     });
     machine.assert_given_back("DMA ouvert");
 }
@@ -246,7 +253,7 @@ fn sans_gestionnaire_le_pilote_efface_ses_images() {
             present(rig, swap, 6).unwrap();
             rig.orphan = true;
             let end = if renewed {
-                swap.renew(rig)
+                renew(rig, swap)
             } else {
                 present(rig, swap, 7).map(|_| ())
             };
@@ -321,8 +328,8 @@ fn le_gestionnaire_juge_l_ecran_sans_croire_le_pilote() {
 }
 
 /// L'heure passée, la demande est refusée même si le gestionnaire n'a pas
-/// encore eu le temps de rendre l'écran ; une horloge muette le fait rendre
-/// aussitôt ; une première demande sans réponse fait déjà courir le délai.
+/// encore eu le temps de rendre l'écran ; une horloge muette finit le
+/// prêt, rendu au passage suivant ; une première demande sans réponse fait déjà courir le délai.
 #[test]
 #[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
 fn le_delai_ne_se_rattrape_pas() {
@@ -345,7 +352,10 @@ fn le_delai_ne_se_rattrape_pas() {
         assert_eq!(rig.machine.reports, []);
         rig.machine.faults.clockless = true;
         rig.tenure.tick(rig.machine);
-        assert_eq!(rig.machine.reports, [Report::Silent, Report::Returned]);
+        assert_eq!(rig.machine.reports, [Report::Ended(Doubt::Clock)]);
+        assert_eq!(rig.tenure.deadline(), Some(0));
+        rig.tenure.tick(rig.machine);
+        assert_eq!(rig.last(), Report::Returned);
     });
     machine.assert_given_back("sans heure");
 
@@ -412,7 +422,7 @@ fn un_cycle_court_se_rend() {
         present(rig, swap, 1).unwrap();
         present(rig, swap, 2).unwrap();
         rig.pause(RENEW_NS);
-        swap.renew(rig).unwrap();
+        renew(rig, swap).unwrap();
         rig.wait(TENURE_NS + FRAME);
     });
     machine.assert_given_back("cycle court");
@@ -469,14 +479,12 @@ fn des_bases_deplacees_ferment_tout() {
 #[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
 fn le_premier_signe_de_vie_ne_cache_rien() {
     type Break = fn(&mut Rig<'_>);
-    let cases: [Break; 9] = [
+    let cases: [Break; 8] = [
         // Demandée, puis l'écran d'avant remis par un autre.
         |rig| {
             assert!(rig.want(Want::Show(0)));
             rig.machine.card.set(regs::PLANE_SURF, HOME);
         },
-        // Demandée, pas encore prise.
-        |rig| assert!(rig.want(Want::Show(0))),
         |rig| rig.machine.move_stolen(),
         |rig| rig.machine.table[(IMAGES[0] >> 12) as usize] = machine::RIVAL,
         |rig| rig.machine.table[(IMAGES[1] >> 12) as usize + 1] = machine::RIVAL,
@@ -524,36 +532,273 @@ fn une_entree_changee_pendant_le_pret_ferme_l_image() {
                 rig.machine.table[index as usize] = machine::RIVAL;
                 let want = [Want::Renew, Want::Show(1)][wanted];
                 assert!(!rig.want(want), "{wanted} -{below} +{above}");
-                assert_eq!(rig.last(), Report::Refused(Doubt::Table));
+                assert_eq!(rig.last(), Report::Ended(Doubt::Table));
                 assert_eq!(rig.machine.armed(), IMAGES[0]);
             });
         }
     }
 }
 
-/// Le compteur s'arrête, les adresses suivent encore : vu avant la
-/// cinquième image d'après, et vu aussi d'un bureau immobile.
+/// Le compteur s'arrête, les adresses suivent encore. La première image
+/// demandée ensuite est refusée, sans jamais être dite montrée ; un bureau
+/// immobile perd l'écran au premier regard fait plus de [`STILL_NS`] après le
+/// dernier pas **vu**, donc au second signe de vie au plus tard.
 #[test]
 #[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
 fn un_compteur_arrete_apres_des_bascules_se_voit() {
     for still in [false, true] {
-        let mut machine = Machine::with(Faults {
-            stops_after: Some(30),
-            ..Faults::default()
-        });
-        opened(&mut machine, |rig, swap| {
-            for color in 1..=5 {
-                present(rig, swap, color).unwrap();
-            }
-            let end = (6..60).find_map(|color| {
-                if still {
-                    rig.pause(RENEW_NS);
-                    swap.renew(rig).err()
-                } else {
-                    present(rig, swap, color).err()
-                }
+        for stop in 20..30 {
+            let mut machine = Machine::with(Faults {
+                stops_after: Some(stop),
+                ..Faults::default()
             });
-            assert_eq!(end, Some(Doubt::Scan), "{still}");
+            opened(&mut machine, |rig, swap| {
+                let counter = regs::PIPE_FRMCOUNT;
+                let mut over = 0;
+                let mut color = 0;
+                let end = loop {
+                    color += 1;
+                    let before = rig.machine.card.registers[&counter];
+                    let done = if still && color > 5 {
+                        rig.pause(RENEW_NS);
+                        renew(rig, swap)
+                    } else {
+                        present(rig, swap, color).map(|_| ())
+                    };
+                    // Pas un pas de toute cette demande : arrêté avant elle.
+                    over += u32::from(before == rig.machine.card.registers[&counter]);
+                    if done.is_err() {
+                        break done;
+                    }
+                    assert!(over < 1 + u32::from(still), "{still} {stop}");
+                };
+                assert_eq!(end, Err(Doubt::Scan), "{still} {stop}");
+                assert!(over <= 1 + u32::from(still), "{still} {stop} : {over}");
+            });
+        }
+    }
+}
+
+/// Un pilote qui garde l'écran sans cesse ne cache pas un balayage arrêté : le
+/// gestionnaire le voit lui-même, dans la même limite.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn garder_exige_un_balayage_qui_avance() {
+    for shown in [false, true] {
+        opened(&mut Machine::new(), |rig, swap| {
+            if shown {
+                present(rig, swap, 1).unwrap();
+            }
+            rig.machine.faults.frozen = true;
+            let start = rig.machine.now;
+            while rig.want(Want::Renew) {
+                rig.machine.pause(1_000_000);
+            }
+            assert_eq!(rig.last(), Report::Ended(Doubt::Scan));
+            let spent = rig.machine.now - start;
+            assert!(spent <= STILL_NS + FRAME, "{shown} : {spent}");
+        });
+    }
+}
+
+/// G2 : l'adresse est écrite et relue, mais la carte ne la prend pas : la
+/// demande n'est pas accordée. Prise, elle l'est aussitôt.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn montree_veut_dire_prise_par_la_carte() {
+    opened(&mut Machine::new(), |rig, _| {
+        assert!(rig.want(Want::Show(0)));
+        assert_eq!(rig.machine.live(), IMAGES[0]);
+        rig.machine.faults.deaf = true;
+        assert!(!rig.want(Want::Show(1)));
+        assert_eq!(rig.machine.live(), IMAGES[0]);
+        assert!(matches!(rig.last(), Report::Ended(_)));
+        assert!(matches!(rig.tenure.state(), State::Returning { .. }));
+    });
+}
+
+/// La carte balaie notre image, mais un autre en a déjà demandé une autre :
+/// elle n'est pas dite montrée.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn une_image_prise_puis_remplacee_n_est_pas_montree() {
+    let mut machine = Machine::with(Faults {
+        later: vec![(1, regs::PLANE_SURF, 0x50_0000)],
+        ..Faults::default()
+    });
+    opened(&mut machine, |rig, _| {
+        assert!(!rig.want(Want::Show(0)));
+        assert_eq!(rig.machine.live(), IMAGES[0]);
+        assert_eq!(rig.last(), Report::Ended(Doubt::NotTaken));
+    });
+}
+
+/// G1 : l'horloge se tait à une seule question, n'importe laquelle, pendant la
+/// pose, puis pendant une demande. Ce que voit l'appelant suit l'état où tout a
+/// fini ; aucune restitution réussie n'accorde autre chose qu'elle-même.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn une_heure_manquee_n_accorde_rien() {
+    let all = [
+        None,
+        Some(Want::Renew),
+        Some(Want::Show(0)),
+        Some(Want::Return),
+    ];
+    for want in all {
+        let kept = kept();
+        let play = |machine: &mut Machine| {
+            let gate = machine.gate(First::new(0)).unwrap();
+            let opened = gate.open(machine, gate.decision(), || true, &kept);
+            let (mut tenure, ready) = opened.unwrap();
+            let Some(want) = want else {
+                return (ready.is_ok(), tenure.state());
+            };
+            machine.pause(FRAME);
+            let granted = tenure.ask(machine, gate.decision(), want, || true);
+            (granted, tenure.state())
+        };
+        let mut clean = Machine::new();
+        assert!(play(&mut clean).0);
+        let mut refused = 0;
+        for gap in 0..clean.asked_time {
+            let mut machine = Machine::with(Faults {
+                gap: Some(gap),
+                ..Faults::default()
+            });
+            let (granted, state) = play(&mut machine);
+            let fits = match want {
+                None | Some(Want::Renew) => matches!(state, State::Posed { .. }),
+                Some(Want::Show(_)) => matches!(state, State::Shown { rank: 0, .. }),
+                Some(Want::Return) => state == State::Returned,
+            };
+            assert_eq!(granted, fits, "{want:?}, question {gap} : {state:?}");
+            refused += u32::from(!granted);
+        }
+        assert!(refused > 0, "{want:?}");
+    }
+}
+
+/// I1 : admise avant l'échéance, la demande n'est satisfaite qu'après : refusée,
+/// et aucune adresse n'est écrite.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn l_echeance_court_pendant_la_demande() {
+    for want in [Want::Renew, Want::Show(0)] {
+        opened(&mut Machine::new(), |rig, _| {
+            rig.machine.pause(TENURE_NS - 100_000_000);
+            let next = rig.machine.reads.len() + 2;
+            rig.machine.faults.stall = Some((next, 3 * TENURE_NS));
+            assert!(!rig.want(want), "{want:?}");
+            assert_eq!(rig.last(), Report::Ended(Doubt::Late), "{want:?}");
+            assert_eq!(rig.machine.demands, 0, "{want:?}");
+        });
+    }
+}
+
+/// I2 : tant que l'écran est celui du micrologiciel, montrer relit les deux
+/// images et la sienne ; après, un retour impossible ne se verrait que trop
+/// tard.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn la_premiere_image_relit_tout() {
+    let cases: [fn(&mut Machine); 4] = [
+        |m| m.table[(IMAGES[0] >> 12) as usize] = machine::RIVAL,
+        |m| m.table[(IMAGES[1] >> 12) as usize] = machine::RIVAL,
+        |m| m.home[0] = machine::RIVAL,
+        |m| m.home[1] = machine::RIVAL,
+    ];
+    for change in cases {
+        opened(&mut Machine::new(), |rig, _| {
+            change(rig.machine);
+            assert!(!rig.want(Want::Show(0)));
+            assert_eq!(rig.last(), Report::Ended(Doubt::Table));
+            assert_eq!(rig.machine.demands, 0);
+        });
+    }
+}
+
+/// I5 : sans heure, trente demandes de rendre devant une carte dérangée
+/// n'usent aucun essai, et chacune attend ; l'heure et la carte revenues, tout
+/// se rend.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn sans_heure_les_essais_ne_s_usent_pas() {
+    let mut machine = Machine::new();
+    opened(&mut machine, |rig, _| {
+        rig.machine.faults.clockless = true;
+        let stride = rig.machine.card.registers[&regs::PLANE_STRIDE];
+        rig.machine.card.set(regs::PLANE_STRIDE, 5);
+        assert!(!rig.want(Want::Renew));
+        for _ in 0..3 * TRIES {
+            let before = rig.machine.now;
+            assert!(!rig.want(Want::Return));
+            assert!(rig.machine.now - before >= RETRY_NS);
+        }
+        rig.machine.card.set(regs::PLANE_STRIDE, stride);
+        rig.machine.faults.clockless = false;
+        rig.wait(3 * RETRY_NS);
+        let said = [
+            Report::Ended(Doubt::Clock),
+            Report::Stuck(Stuck::Settings),
+            Report::Returned,
+        ];
+        assert_eq!(rig.machine.reports, said);
+    });
+    machine.assert_given_back("heure revenue");
+}
+
+/// I6 : le pilote sans heure ne sait plus s'il tient l'écran. Il le dit perdu,
+/// au lieu d'attendre une échéance qui ne vient pas ; sinon, il donne signe de
+/// vie à l'heure, et pas avant.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn le_pilote_sans_heure_perd_l_ecran() {
+    opened(&mut Machine::new(), |rig, swap| {
+        let first = swap.tend(rig).unwrap();
+        assert_eq!(first, rig.machine.now + RENEW_NS);
+        let asked = rig.machine.reads.len();
+        assert_eq!(swap.tend(rig), Ok(first));
+        assert_eq!(rig.machine.reads.len(), asked);
+        rig.pause(RENEW_NS);
+        assert_eq!(swap.tend(rig), Ok(first + RENEW_NS));
+        // Une image montrée vaut un signe de vie.
+        rig.pause(RENEW_NS - FRAME);
+        present(rig, swap, 1).unwrap();
+        rig.pause(2 * FRAME);
+        rig.demanded = 0;
+        assert!(swap.tend(rig).unwrap() > rig.machine.now);
+        assert_eq!(rig.demanded, 0);
+        rig.machine.faults.clockless = true;
+        assert_eq!(swap.tend(rig), Err(Doubt::Clock));
+        assert!(!swap.returned());
+        rig.machine.faults.clockless = false;
+        assert_eq!(swap.tend(rig), Err(Doubt::Refused));
+        assert!(swap.leave(rig));
+    });
+}
+
+/// I4 : un doute se rend sans interroger de nouveau le gestionnaire ni effacer :
+/// le service répond d'abord. L'image abandonnée ne l'est qu'en quittant.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn un_doute_se_dit_avant_de_quitter() {
+    for renewed in [false, true] {
+        opened(&mut Machine::new(), |rig, swap| {
+            present(rig, swap, 5).unwrap();
+            rig.orphan = true;
+            rig.demanded = 0;
+            let failed = if renewed {
+                swap.renew(rig).is_err()
+            } else {
+                swap.present(rig).is_err()
+            };
+            assert!(failed && !swap.returned());
+            assert_eq!(rig.demanded, 1);
+            assert_eq!(rig.machine.picture(), Picture::Solid(5));
+            assert!(!swap.leave(rig));
+            assert_eq!(rig.demanded, 2);
+            assert_eq!(rig.machine.picture(), Picture::Solid(0));
         });
     }
 }
@@ -691,7 +936,7 @@ fn une_copie_reprise_apres_le_retour_s_efface() {
             rig.asleep = Some((at, TENURE_NS + 500_000_000));
             // Suspendu tout à la fin, il ne l'apprend qu'au signe suivant.
             if present(rig, swap, 3).is_ok() {
-                assert!(swap.renew(rig).is_err(), "{at}");
+                assert!(renew(rig, swap).is_err(), "{at}");
             }
             assert!(swap.returned(), "{at}");
         });
@@ -792,6 +1037,37 @@ fn les_rafraichissements_d_avant_l_adresse_ne_comptent_pas() {
     }
 }
 
+/// De même au retour : un rafraîchissement prend l'image du micrologiciel, et
+/// trois autres sont comptés avant de la croire.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn le_retour_ne_compte_pas_les_rafraichissements_d_avant() {
+    for frames in 1..6 {
+        opened(&mut Machine::new(), |rig, swap| {
+            present(rig, swap, 1).unwrap();
+            rig.machine.faults.nap = Some(frames * FRAME);
+            assert!(rig.want(Want::Return));
+            assert_eq!(rig.machine.faults.nap, None);
+            assert!(rig.machine.back >= Some(4), "{:?}", rig.machine.back);
+        });
+    }
+}
+
+/// La carte prend la première image, puis dit ne pas pouvoir la lire : le
+/// pilote la quitte sans attendre l'image suivante.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn une_faute_apres_la_premiere_image_se_voit_aussitot() {
+    let mut machine = Machine::with(Faults {
+        later: vec![(2, regs::DE_PIPE_ISR, 1 << 7)],
+        ..Faults::default()
+    });
+    opened(&mut machine, |rig, swap| {
+        swap.add_all();
+        assert_eq!(swap.present(rig), Err(Doubt::Fault));
+    });
+}
+
 /// À toute fréquence acceptée, l'image et le retour se confirment, où que
 /// commence l'attente ; les autres sont refusées avant toute écriture.
 #[test]
@@ -803,16 +1079,21 @@ fn toute_frequence_acceptee_se_confirme() {
             let mut machine = Machine::new();
             machine.period = period * 1_000_000;
             machine.now += machine.period * phase / 8;
-            // Le pilote et le gestionnaire comptent chacun de son côté.
-            let paced = survey(&mut machine.clone()).verdict.is_ok() && {
-                let mut twin = machine.clone();
-                let gate = twin.gate(First::new(0)).unwrap();
-                let kept = kept();
-                let opened = gate.open(&mut twin, gate.decision(), || true, &kept);
-                opened.unwrap().1.is_ok()
-            };
-            if !paced {
-                assert!(period > 45, "{period} refusée");
+            // Le pilote et le gestionnaire comptent chacun de son côté, et
+            // chacun refuse sans rien écrire.
+            let mut twin = machine.clone();
+            let gate = twin.gate(First::new(0)).unwrap();
+            let kept = kept();
+            let opened_twin = gate.open(&mut twin, gate.decision(), || true, &kept);
+            let lent = opened_twin.unwrap().1;
+            if lent.is_err() {
+                assert_eq!((lent, twin.writes), (Err(Doubt::Rate), 0), "{period}");
+            }
+            if period > 50 {
+                assert!(lent.is_err(), "{period} prêtée");
+            }
+            if survey(&mut machine.clone()).verdict.is_err() || lent.is_err() {
+                assert!(period > 41, "{period} refusée");
                 continue;
             }
             assert!(period <= 50, "{period} acceptée");
@@ -854,7 +1135,7 @@ fn fuzz_un_pilote_hostile_n_obtient_que_ses_images() {
                 1 | 2 => Want::Renew,
                 3 | 4 => Want::Show(0),
                 5 | 6 => Want::Show(1),
-                _ => Want::Show(source.index(1 << 16)),
+                _ => Want::Show(source.byte()),
             };
             let other = u64::from(source.below(20) == 0);
             let confined = source.below(10) != 0;
@@ -873,26 +1154,24 @@ fn fuzz_un_pilote_hostile_n_obtient_que_ses_images() {
     });
 }
 
-/// G5 : le pilote a pris l'une des images prêtées pour celle du micrologiciel.
-/// Sa décision n'est pas celle du gestionnaire : rien ne se montre, et l'écran
-/// n'est dit rendu qu'une fois l'image du micrologiciel revenue.
+/// G5, G7 : le pilote a pris l'une de nos places pour l'image du micrologiciel,
+/// ou lu la mémoire volée ailleurs. Il emprunte avec sa décision : rien ne lui
+/// est prêté, rien n'est écrit.
 #[test]
 #[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
-fn deux_releves_divergents_ne_montrent_ni_ne_rendent_rien_de_faux() {
-    let mut seen = Machine::new();
-    seen.card.set(regs::PLANE_SURF, IMAGES[0]);
-    seen.card.set(regs::PLANE_SURFLIVE, IMAGES[0]);
-    let mut machine = Machine::new();
-    split(seen, &mut machine, |rig, swap| {
-        assert_ne!(swap.decision(), rig.decision);
-        assert!(swap.present(rig).is_err());
-        rig.machine.pause(RETRY_NS);
-        assert!(!swap.ask_back(rig));
-        rig.wait(RETRY_NS);
-        assert_eq!(rig.last(), Report::Returned);
-    });
-    assert_eq!(machine.seen, [Picture::Firmware]);
-    machine.assert_given_back("relevés divergents");
+fn deux_releves_divergents_ne_font_pas_d_emprunt() {
+    let theirs: fn(&mut Machine) = |seen| {
+        seen.card.set(regs::PLANE_SURF, IMAGES[0]);
+        seen.card.set(regs::PLANE_SURFLIVE, IMAGES[0]);
+    };
+    for change in [theirs, Machine::move_stolen] {
+        let mut seen = Machine::new();
+        change(&mut seen);
+        let mut machine = Machine::new();
+        assert!(split(seen, &mut machine, |_, _| ()).is_none());
+        assert_eq!(machine.writes, 0);
+        assert_eq!(machine.seen, [Picture::Firmware]);
+    }
 }
 
 /// G6 : rien n'a jamais été montré, et le balayage s'arrête après la pose.
@@ -905,7 +1184,7 @@ fn sans_image_montree_le_balayage_se_confirme_aussi() {
     opened(&mut machine, |rig, swap| {
         rig.machine.faults.frozen = true;
         rig.pause(300_000_000);
-        while swap.renew(rig).is_ok() {
+        while renew(rig, swap).is_ok() {
             rig.pause(300_000_000);
         }
         assert!(!swap.ask_back(rig));
@@ -964,7 +1243,14 @@ fn l_ecran_quitte_ne_se_reprend_pas() {
             assert_eq!(swap.leave(rig), !deaf);
             let accesses = rig.accesses;
             assert_eq!(swap.renew(rig), Err(Doubt::Refused));
+            assert_eq!(swap.present(rig), Err(Doubt::Refused));
+            assert_eq!(swap.tend(rig), Err(Doubt::Refused));
             assert_eq!(rig.accesses, accesses);
+            // Quitter encore n'efface pas une seconde fois : ces pages sont
+            // peut-être déjà à un autre.
+            rig.machine.poke(IMAGES_AT[0], 5);
+            assert_eq!(swap.leave(rig), !deaf);
+            assert_eq!(rig.machine.peek(IMAGES_AT[0]), 5);
         });
     }
 }
