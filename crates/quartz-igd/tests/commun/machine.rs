@@ -101,6 +101,13 @@ pub struct Faults {
     pub shown: Option<(u32, u32)>,
     /// La carte garde une traduction ancienne des pages de notre image.
     pub stale: bool,
+    /// Une entrée qui se lit de travers, une seule fois.
+    pub glitch: Option<u32>,
+    /// Rafraîchissements de retard avant de prendre une adresse à nous.
+    pub late: u32,
+    /// Qui lit l'adresse montrée est suspendu juste avant, une seule fois,
+    /// alors que la nôtre est demandée et pas encore prise.
+    pub nap: Option<u64>,
 }
 
 /// Ce qu'un autre écrit dans une entrée.
@@ -153,6 +160,10 @@ pub struct Machine {
     pub before_show: Option<usize>,
     /// Rafraîchissements depuis la première bascule.
     since_show: u32,
+    /// Rafraîchissements entiers depuis que l'adresse montrée est prise.
+    pub held: u32,
+    /// Durée d'un rafraîchissement.
+    pub period: u64,
     pauses: u32,
 }
 
@@ -205,6 +216,8 @@ impl Machine {
             reads: Vec::new(),
             before_show: None,
             since_show: 0,
+            held: 0,
+            period: FRAME,
             pauses: 0,
         };
         machine.scan();
@@ -272,7 +285,7 @@ impl Machine {
             .sum()
     }
 
-    fn live(&self) -> u32 {
+    pub fn live(&self) -> u32 {
         self.card.registers[&regs::PLANE_SURFLIVE]
     }
 
@@ -362,7 +375,11 @@ impl Machine {
             self.card.set(regs::PIPE_FRMCOUNT, frame);
         }
         let armed = self.armed();
-        if !self.faults.deaf && self.live() != armed {
+        self.held += 1;
+        if self.live() != armed && self.faults.late > 0 {
+            self.faults.late -= 1;
+        } else if !self.faults.deaf && self.live() != armed {
+            self.held = 0;
             self.card.set(regs::PLANE_SURFLIVE, armed);
             if armed == IMAGES[0]
                 && let Some((offset, value)) = self.faults.shown
@@ -435,6 +452,13 @@ impl Registers for Machine {
         {
             self.card.set(register, value);
         }
+        if offset == regs::PLANE_SURFLIVE
+            && IMAGES.contains(&self.armed())
+            && self.live() != self.armed()
+            && let Some(ns) = self.faults.nap.take()
+        {
+            self.pause(ns);
+        }
         if self.known.insert(offset) {
             assert!(exists(offset), "registre inconnu : {offset:#x}");
         }
@@ -446,6 +470,9 @@ impl Registers for Machine {
 impl Entries for Machine {
     fn entry(&mut self, index: u32) -> u64 {
         assert!(index < 1 << 20, "entrée hors de la table");
+        if self.faults.glitch.take_if(|at| *at == index).is_some() {
+            return RIVAL;
+        }
         self.lookup(index)
     }
 }
@@ -543,10 +570,7 @@ impl Memory for Machine {
             image.contains(&offset),
             "interdit : mémoire volée à {offset:#x}"
         );
-        assert!(
-            self.tried == 0 || value == 0,
-            "interdit : table déjà touchée"
-        );
+        assert_eq!(self.tried, 0, "interdit : table déjà touchée");
         self.writes += 1;
         self.unsettled[0] = true;
         // Les bords de page se relisent ; le reste, non.
@@ -579,9 +603,9 @@ impl Clock for Machine {
     fn pause(&mut self, ns: u64) {
         self.pauses += 1;
         assert!(self.pauses < 20_000, "attente sans fin");
-        let before = self.now / FRAME;
+        let before = self.now / self.period;
         self.now += ns;
-        for _ in before..self.now / FRAME {
+        for _ in before..self.now / self.period {
             self.refresh();
         }
     }
@@ -600,6 +624,8 @@ pub struct Rig<'a> {
     /// Gestes du pilote, et celui où il meurt.
     pub accesses: usize,
     pub death: Option<usize>,
+    /// Le geste où il est suspendu, et combien de temps.
+    pub asleep: Option<(usize, u64)>,
 }
 
 impl<'a> Rig<'a> {
@@ -611,6 +637,7 @@ impl<'a> Rig<'a> {
             orphan: false,
             accesses: 0,
             death: None,
+            asleep: None,
         }
     }
 
@@ -647,6 +674,11 @@ impl<'a> Rig<'a> {
     fn access(&mut self) {
         if self.death == Some(self.accesses) {
             resume_unwind(Box::new(Dead));
+        }
+        if let Some((_, ns)) = self.asleep.take_if(|(at, _)| *at == self.accesses) {
+            // Ce qu'il écrivait est vidé, comme à tout changement de contexte.
+            self.machine.unsettled[0] = false;
+            self.wait(ns);
         }
         self.accesses += 1;
     }

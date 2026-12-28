@@ -794,11 +794,13 @@ revient au tampon du micrologiciel (`quartz_wire::screen`) et continue d'y
 composer ; le pilote relancé offre une autre génération, que le
 compositeur reprend (`… gpu-mort`).
 
-**Écran perdu** (`STATUS_LOST`, 9, 0.45.0 ; `quartz-igdd` d'essai seulement) : la carte
-montre une image effacée du pilote, et non le tampon du micrologiciel. Revenir à ce tampon ne
-se verrait pas : le compositeur **verrouille et ne prend aucune saisie**, puis redemande
-`OP_HELLO` ; toute autre réponse dit que l'écran du micrologiciel est revenu. Toute demande
-reçoit cet état tant qu'il dure.
+**Écran perdu** (`STATUS_LOST`, 9, 0.45.0 ; `quartz-igdd` d'essai seulement) : le
+gestionnaire n'a pas confirmé le retour au tampon du micrologiciel ; la carte montre peut-être
+encore une image du pilote. Le compositeur **verrouille et ne prend aucune saisie**, puis
+redemande `OP_HELLO` ; toute autre réponse dit que le retour est confirmé. Toute demande
+reçoit cet état tant qu'il dure, pour toujours si le gestionnaire est mort ou a abandonné.
+**Le pilote ne prévient pas** : le compositeur l'interroge régulièrement, même immobile. Un
+pilote compromis peut taire cet état (dette D12).
 
 Seul le détenteur présente et touche au curseur (`STATUS_NOT_HELD` sinon) ;
 tout autre qui veut l'image reçoit `STATUS_BUSY` ; le détenteur relancé la

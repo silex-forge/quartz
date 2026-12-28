@@ -5,16 +5,15 @@
 use super::Doubt;
 use crate::screen::{Seen, look};
 use crate::survey::{FASTEST_NS, SLOWEST_NS};
-use crate::{Clock, Firmware, Registers};
+use crate::{Clock, Firmware, Registers, regs};
 
 /// Entre deux regards à la carte.
 const LOOK_NS: u64 = 1_000_000;
 /// Temps laissé à la carte pour prendre une adresse : 250 ms.
 pub const CONFIRM_NS: u64 = 250_000_000;
-/// Pas du compteur à voir avant de croire une image montrée : le premier a pu
-/// commencer avant que la carte ne prenne l'adresse, les deux suivants sont des
-/// balayages entiers. Vrai si la carte prend l'adresse et compte au même
-/// instant, ce que rien ici ne mesure.
+/// Pas du compteur à voir avant de croire une image montrée, comptés d'une
+/// lecture faite **après** avoir vu l'adresse prise : le premier finit un
+/// balayage déjà commencé, les deux suivants en sont des entiers.
 pub(super) const CONFIRM_FRAMES: u32 = 3;
 
 /// Une attente, finie même si l'horloge ne répond pas, s'arrête ou rampe.
@@ -157,6 +156,7 @@ impl Eye {
         strict: bool,
         frames: u32,
     ) -> Result<(), Doubt> {
+        let counter = self.firmware.pipe.at(regs::PIPE_FRMCOUNT);
         let mut taken: Option<Beat> = None;
         let mut passed = 0;
         let mut watch = Watch::new(board, CONFIRM_NS);
@@ -169,7 +169,9 @@ impl Eye {
                 return Err(Doubt::NotTaken);
             }
             taken = match taken {
-                None => (seen.live == address).then(|| Beat::new(seen.frame)),
+                // Relu : `seen.frame` date d'avant l'adresse, de plusieurs
+                // rafraîchissements si l'on a été suspendu entre les deux.
+                None => (seen.live == address).then(|| Beat::new(board.read(counter))),
                 Some(_) if seen.live != address => return Err(Doubt::Changed),
                 Some(mut beat) => {
                     if !beat.goes_on(seen.frame, passed, passed) {

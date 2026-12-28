@@ -313,9 +313,7 @@ pub fn find(
 fn told(address: u16, given: Result<Undone, Stuck>, end: bool) {
     let line = place(Line::new().text(b"devmgr: "), address);
     match (given, end) {
-        (Ok(Undone::Everything), _) => line
-            .text(b" screen and address table given back, images erased")
-            .say(),
+        (Ok(Undone::Everything), _) => line.text(b" screen and address table given back").say(),
         (Ok(Undone::Nothing), _) => line
             .text(b" screen and address table never taken, nothing to give back")
             .say(),
@@ -406,28 +404,34 @@ impl Screen {
         surface: u32,
     ) -> bool {
         let address = self.address;
-        let before = self.tenure.given();
+        let held = self.tenure.held();
         let shown = slot == self.slot
             && self.tenure.show(&mut self.board, pipe, surface, || {
                 confined(address, functions)
             });
-        if let Some(given) = self.tenure.given().filter(|_| before.is_none()) {
-            told(address, given, false);
-            self.settled();
+        if held && !self.tenure.held() && self.tenure.given().is_none() {
+            place(Line::new().text(b"devmgr: "), address)
+                .text(b" image refused, the loan ends, taking the screen back")
+                .say();
         }
+        self.settled();
         shown
     }
 
     /// Rend l'écran maintenant ; [`wake`] réessaie s'il le faut. Aussi quand
     /// les images n'ont pas pu être remises au pilote.
     pub fn leave(&mut self) {
-        let given = self.tenure.leave(&mut self.board);
-        told(self.address, given, false);
+        let _ = self.tenure.leave(&mut self.board);
         self.settled();
     }
 
-    /// Tout est rendu, ou abandonné : plus rien ne sera lu ni écrit.
+    /// Après chaque appel au prêt : dit ce qui ne l'a pas encore été, et, une
+    /// fois tout rendu ou abandonné, retire les projections : plus rien ne
+    /// sera lu ni écrit.
     fn settled(&mut self) {
+        if let Some((given, end)) = self.tenure.news() {
+            told(self.address, given, end);
+        }
         if self.tenure.deadline().is_none() {
             self.board.release();
         }
@@ -448,16 +452,10 @@ pub fn wake(screen: &mut Option<Screen>) -> u64 {
     let Some(screen) = screen else {
         return u64::MAX;
     };
-    let before = screen.tenure.given();
-    let ended = screen.tenure.tick(&mut screen.board);
-    let given = screen.tenure.given();
-    if before.is_none() && given.is_some() {
+    let held = screen.tenure.held();
+    let _ = screen.tenure.tick(&mut screen.board);
+    if held && !screen.tenure.held() {
         say(b"devmgr: no sign from the display driver for 2 s, taking the screen back\n");
-    }
-    match (ended, given) {
-        (Some(given), _) => told(screen.address, given, true),
-        (None, Some(given)) if before.is_none() => told(screen.address, given, false),
-        _ => {}
     }
     screen.settled();
     screen.tenure.deadline().unwrap_or(u64::MAX)

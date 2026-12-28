@@ -1,6 +1,6 @@
 //! La porte du gestionnaire : ce qu'elle refuse, quoi que le pilote demande.
 // Code de test : il peut paniquer, indexer et calculer sans garde.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::arithmetic_side_effects, clippy::unwrap_used)]
 
 mod commun;
 #[path = "commun/machine.rs"]
@@ -8,7 +8,7 @@ mod machine;
 
 use commun::DATA;
 use machine::{HOME_AT, IMAGES, IMAGES_AT, Machine, PAGES};
-use quartz_igd::takeover::{First, Kept};
+use quartz_igd::takeover::{ALIVE, First, Kept, home};
 use quartz_igd::{Abstain, ENTRIES_MAX, TABLE_BYTES, examine, register_page, regs};
 use std::sync::atomic::AtomicU64;
 
@@ -71,6 +71,20 @@ fn une_image_qui_sort_de_la_table_ferme_la_porte() {
     move_to(&mut machine, 0xFFFF_F000);
     let found = machine.gate(First::new(0));
     assert_eq!(found.err(), Some(Abstain::HomeUnknown));
+}
+
+/// La dernière page des adresses graphiques est celle du signe de vie : une
+/// image d'une seule page n'y est pas admise, la page d'avant l'est.
+#[test]
+fn le_signe_de_vie_n_est_l_adresse_d_aucune_image() {
+    let mut firmware = examine(&mut Machine::new()).unwrap();
+    let stolen = Machine::new().stolen;
+    firmware.height = 4096 / firmware.stride;
+    for (surface, fits) in [(ALIVE, false), (ALIVE - 4096, true)] {
+        firmware.surface = surface;
+        let found = home(&firmware, &stolen, |_| (DATA + HOME_AT) | 1);
+        assert_eq!(found.is_ok(), fits, "{surface:x}");
+    }
 }
 
 fn move_to(machine: &mut Machine, surface: u32) {

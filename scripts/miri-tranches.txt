@@ -130,7 +130,7 @@ tranche 11 570 1080
 
 # quartz-igd à part (0.44.0) : la carte simulée de la reprise, dont l'image et
 # la table sont relues mot à mot.
-# 0.45.0 : 399 s ici, cœurs 0-3 (70 % du plafond local), dont 170 s pour le seul
+# 0.45.0 : 424 s ici, cœurs 0-3 (74 % du plafond local), dont 169 s pour le seul
 # parcours entier joué sous Miri (tests/bascule.rs, `un_cycle_court_se_rend`).
 tranche 12 570 1080
 12 quartz-igd

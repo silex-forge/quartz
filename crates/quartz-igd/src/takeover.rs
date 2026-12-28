@@ -198,7 +198,7 @@ impl Stuck {
         match self {
             Self::Screen(why) => why.why(),
             Self::Settings => {
-                b"screen or stolen memory settings changed since the takeover, nothing written"
+                b"screen or stolen memory settings changed since the takeover, left as they are"
             }
             Self::Home => b"firmware image no longer whole in the address table",
             Self::Foreign => b"screen changed by another",
@@ -384,17 +384,22 @@ impl<'k> Attempt<'k> {
             && ranks.all(|rank| layout.entry(rank) == Some(board.entry(layout.index(rank))))
     }
 
-    /// Rien de nous n'a été demandé, et l'écran est celui du micrologiciel.
-    fn untouched(&self, board: &mut impl Registers) -> bool {
-        let firmware = self.judged.firmware;
-        let seen = look(board, &firmware);
+    /// Rien de nous n'a été demandé, tout est encore tel que jugé et posé, et
+    /// l'écran est celui du micrologiciel.
+    fn untouched(&self, board: &mut (impl Registers + Entries)) -> bool {
         self.asked == [false; 2]
-            && self.judged.eye().trust(&seen).is_ok()
-            && (seen.armed, seen.live) == (firmware.surface, firmware.surface)
+            && (0..2).all(|rank| self.mapped(board, rank))
+            && self.judged.holds(board)
+            && {
+                let seen = look(board, &self.judged.firmware);
+                self.judged.eye().trust(&seen).is_ok()
+            }
     }
 
-    /// Demande notre image de rang `rank`, et n'attend pas de la voir. Refusé
-    /// tant que la demande d'avant n'est pas prise par la carte.
+    /// Demande notre image de rang `rank`, et n'attend pas de la voir ; déjà à
+    /// l'écran, elle y reste sans que rien ne s'écrive. Tout n'est lu qu'une
+    /// fois : ce qui a été vu de travers ne se relit pas en mieux. Refusé tant
+    /// que la demande d'avant n'est pas prise par la carte.
     fn show(
         &mut self,
         board: &mut (impl Registers + Surface + Entries),
@@ -415,6 +420,9 @@ impl<'k> Attempt<'k> {
         if !self.known(seen.armed) {
             return Err(Doubt::Changed);
         }
+        if seen.armed == *image {
+            return Ok(());
+        }
         // Avant la demande : même refusée, elle a pu passer.
         if let Some(asked) = self.asked.get_mut(rank) {
             *asked = true;
@@ -423,17 +431,6 @@ impl<'k> Attempt<'k> {
             .show(firmware.pipe, *image)
             .then_some(())
             .ok_or(Doubt::Refused)
-    }
-
-    /// Notre image de rang `rank` est-elle à l'écran, sans rien
-    /// d'inattendu ?
-    fn shows(&self, board: &mut (impl Registers + Entries), rank: usize) -> bool {
-        let image = self.judged.layout.plan.images.get(rank).copied();
-        let seen = look(board, &self.judged.firmware);
-        self.judged.eye().trust(&seen).is_ok()
-            && self.asked.get(rank) == Some(&true)
-            && (Some(seen.armed), Some(seen.live)) == (image, image)
-            && self.mapped(board, rank)
     }
 
     /// Rend l'écran, puis la table. Tant que l'image du micrologiciel n'a
@@ -476,6 +473,11 @@ impl<'k> Attempt<'k> {
                     .is_err()
             {
                 return Err(Stuck::Unconfirmed);
+            }
+            // L'attente a pu durer : la table projetée est-elle encore celle
+            // de la carte ?
+            if !self.judged.stays(board) {
+                return Err(Stuck::Settings);
             }
         }
         for (index, kept, ours) in self.touched() {

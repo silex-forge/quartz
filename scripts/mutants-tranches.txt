@@ -55,7 +55,8 @@ tranche 8 1680 1800
 
 # 0.44.0 : quartz-igd passe de la tranche 3 à la sienne (92 mutants,
 # 366 s de compilation et d'essais ici, 550 comptés) ; la tranche 1 gagne 14 mutants de registry.rs, 150 s comptés.
-# 0.45.0 : 153 mutants dans la tranche 8, 1 278 s mesurées ici (à 154), cœurs 0-3.
+# 0.45.0 : mesurées ici, cœurs 0-3 : tranche 8, 1 304 s à 158 mutants (157 livrés) ;
+# tranche 7, 1 143 s à 178, tous tués (un de plus dans gpu.rs).
 # À relire au prochain run de la CI.
 mesure 1 1328
 mesure 2 960
@@ -63,8 +64,8 @@ mesure 3 850
 mesure 4 1324
 mesure 5 1198
 mesure 6 1137
-mesure 7 1138
-mesure 8 1278
+mesure 7 1143
+mesure 8 1304
 
 1 quartz-wire src/registry.rs src/input.rs
 2 quartz-iwlwifi src/init.rs src/pnvm.rs src/nvm.rs src/hcmd.rs

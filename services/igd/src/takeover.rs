@@ -78,9 +78,22 @@ impl Clock for Board<'_, '_> {
     }
 }
 
+/// Le gestionnaire, à qui demander une image.
+struct Manager<'a, 'b> {
+    link: &'a mut ScreenLink<'b>,
+    claim: &'a Claim,
+}
+
+impl Surface for Manager<'_, '_> {
+    fn show(&mut self, pipe: Pipe, address: u32) -> bool {
+        registry::show(self.link, self.claim, pipe as u8, address).is_ok()
+    }
+}
+
 impl Surface for Board<'_, '_> {
     fn show(&mut self, pipe: Pipe, address: u32) -> bool {
-        registry::show(self.link, &self.claim, pipe as u8, address).is_ok()
+        let (link, claim) = (&mut *self.link, &self.claim);
+        Manager { link, claim }.show(pipe, address)
     }
 }
 
@@ -270,7 +283,7 @@ mod trial {
                     say(if given {
                         b"igd: takeover: screen given back\n" as &[u8]
                     } else {
-                        b"igd: takeover: screen NOT given back, images erased\n"
+                        b"igd: takeover: screen NOT given back\n"
                     });
                 }
                 Err(doubt) => quit(doubt),
@@ -285,7 +298,7 @@ pub use trial::run;
 
 #[cfg(feature = "essai-bascule")]
 mod desktop {
-    use super::{Board, ScreenLink, Survey, Swap, quit, say, start};
+    use super::{Board, Manager, ScreenLink, Survey, Swap, quit, say, start};
     use crate::{Card, Claim, EXIT_KERNEL};
     use basalte_sys::{
         Error, Rights, clock_now, handle_close, handle_duplicate, message_info, process_exit,
@@ -333,19 +346,20 @@ mod desktop {
         }
     }
 
-    /// Pas d'écran à offrir, et le dire à qui demande. Tant que `lost` montre
-    /// nos images effacées et non l'écran du micrologiciel, l'écran est perdu
-    /// ([`gpu::STATUS_LOST`]) : le compositeur ne doit rien y croire visible.
-    pub fn refuse(link: &mut ScreenLink<'_>, endpoint: u64, mut lost: Option<(Card, Swap)>) -> ! {
+    /// Pas d'écran à offrir, et le dire à qui demande. `lost` : un écran quitté
+    /// dont le gestionnaire n'a pas confirmé le retour ; jusque-là il est perdu
+    /// ([`gpu::STATUS_LOST`]), et le compositeur ne doit rien y croire visible.
+    ///
+    /// Personne n'est prévenu : le compositeur l'apprend en demandant.
+    pub fn refuse(link: &mut ScreenLink<'_>, endpoint: u64, mut lost: Option<(Claim, Swap)>) -> ! {
         let mut server = Server::new(None, 0);
         loop {
             link.buffer.accept(0);
             let Ok(message) = receive(endpoint, u64::MAX) else {
                 process_exit(EXIT_KERNEL)
             };
-            if let Some((card, _)) = lost.take_if(|(card, swap)| swap.returned(card)) {
-                card.release();
-            }
+            let link = &mut *link;
+            lost.take_if(|(claim, swap)| swap.returned(&mut Manager { link, claim }));
             server.set_lost(lost.is_some());
             let call = Call::from_info(message.label, message.info, message.words);
             let words = match server.decide(&call) {
@@ -356,19 +370,20 @@ mod desktop {
         }
     }
 
-    /// L'écran est quitté : rend l'image du compositeur et les nôtres, garde
-    /// de quoi voir l'écran revenir.
+    /// L'écran est quitté : rend tout, et garde de quoi demander s'il est
+    /// revenu.
     fn quitted(board: Board<'_, '_>, swap: Swap, endpoint: u64) -> ! {
         let Board {
             link,
+            claim,
             card,
             images,
             canvas,
-            ..
         } = board;
         images.release();
         canvas.release();
-        refuse(link, endpoint, Some((card, swap)))
+        card.release();
+        refuse(link, endpoint, Some((claim, swap)))
     }
 
     fn serve(endpoint: u64, mut board: Board<'_, '_>, mut swap: Swap) -> ! {

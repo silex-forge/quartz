@@ -7,7 +7,7 @@ use quartz_fb::{Damage, Geometry, RawFormat, RawMode, RawRect};
 use super::eye::{CONFIRM_FRAMES, Eye, Pulse};
 use super::{ALIVE, Doubt, Surface};
 use crate::screen::look;
-use crate::{Abstain, Clock, Firmware, Outcome, PAGE, Plan, Registers, examine};
+use crate::{Abstain, Clock, Firmware, Outcome, PAGE, Plan, Registers, Stolen, examine, stolen};
 
 /// Au plus entre deux signes de vie du pilote : 500 ms, le quart de
 /// [`super::TENURE_NS`].
@@ -30,6 +30,8 @@ pub trait Canvas {
 pub struct Swap {
     eye: Eye,
     plan: Plan,
+    /// La mémoire volée où sont les images prêtées.
+    stolen: Stolen,
     /// Ce qui manque à chaque image pour être celle du compositeur.
     behind: [Damage; 2],
     /// L'image à l'écran ; `None` : celle du micrologiciel.
@@ -47,7 +49,7 @@ impl Swap {
     ///
     /// La raison de laisser l'écran au micrologiciel.
     pub fn new(card: &mut impl Registers, survey: &Outcome) -> Result<Self, Abstain> {
-        let plan = survey.verdict?;
+        let (plan, stolen) = (survey.verdict?, survey.stolen?);
         let firmware = examine(card)?;
         if survey.firmware != Ok(firmware) {
             return Err(Abstain::Changed);
@@ -69,6 +71,7 @@ impl Swap {
                 trouble: look(card, &firmware).trouble,
             },
             plan,
+            stolen,
             behind: [all; 2],
             on: None,
             pulse: None,
@@ -170,10 +173,19 @@ impl Swap {
         if !sound {
             return Err(Doubt::Scan);
         }
+        if !self.stays(board) {
+            return Err(Doubt::Changed);
+        }
         let expected = self.showing();
         ((seen.armed, seen.live) == (expected, expected))
             .then_some(())
             .ok_or(Doubt::Changed)
+    }
+
+    /// Les images prêtées sont-elles encore dans la mémoire volée de la carte ?
+    /// Sinon, ces pages sont peut-être à un autre : ne plus y écrire.
+    fn stays(&self, card: &mut impl Registers) -> bool {
+        stolen(card) == Ok(self.stolen)
     }
 
     /// L'adresse à l'écran.
@@ -227,29 +239,30 @@ impl Swap {
         })
     }
 
-    /// Rend l'écran, une fois pour toutes. Faux : le gestionnaire ne le
-    /// confirme pas ; il réessaiera s'il vit, et s'il est mort, nos images,
-    /// effacées, ne montrent plus rien qui trompe : l'écran est **perdu**,
-    /// noir, et non rendu ([`Self::returned`]).
-    pub fn leave(&mut self, board: &mut (impl Surface + Canvas)) -> bool {
+    /// Rend l'écran, une fois pour toutes, puis efface nos images : aucune
+    /// copie de ce pilote n'est plus en cours, et rien n'y reste qui trompe.
+    /// Rend [`Self::returned`].
+    pub fn leave(&mut self, board: &mut (impl Registers + Surface + Canvas)) -> bool {
         self.left = true;
-        let Firmware { pipe, surface, .. } = self.eye.firmware;
-        let given = board.show(pipe, surface);
-        if !given {
+        let given = self.returned(board);
+        if self.stays(board) {
             board.wipe();
             board.flush();
         }
         given
     }
-}
 
-impl Swap {
-    /// L'écran est-il celui du micrologiciel ? Sinon, ce qui se dessine dans
-    /// son image ne se voit pas : personne ne doit y accepter de saisie.
-    pub fn returned(&self, card: &mut impl Registers) -> bool {
-        let Firmware { surface, .. } = self.eye.firmware;
-        let seen = look(card, &self.eye.firmware);
-        seen.intact && (seen.armed, seen.live) == (surface, surface)
+    /// Le gestionnaire confirme-t-il le retour de l'écran du micrologiciel ?
+    /// Lui seul l'a vu balayé et la table rendue ; l'adresse lue ici n'en
+    /// dirait rien. Tant que c'est faux, l'écran est **perdu** : ce qui se
+    /// dessine dans l'image du micrologiciel ne se voit peut-être pas, personne
+    /// ne doit y accepter de saisie. Après l'abandon ou la mort du
+    /// gestionnaire, c'est faux pour toujours.
+    ///
+    /// À n'appeler qu'une fois l'écran quitté : c'est le demander.
+    pub fn returned(&self, board: &mut impl Surface) -> bool {
+        let Firmware { pipe, surface, .. } = self.eye.firmware;
+        board.show(pipe, surface)
     }
 }
 

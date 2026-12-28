@@ -123,10 +123,12 @@ pub const STATUS_NO_BLOB: u64 = 7;
 /// Le moteur de rendu a repris cette image pour la réécrire : l'écran n'a pas
 /// changé, montrer la suivante. Ne pas revenir à l'image de balayage.
 pub const STATUS_BLOB_TAKEN: u64 = 8;
-/// **Écran perdu** : la carte montre encore une image du pilote, effacée, et non
-/// l'écran du micrologiciel. Rien de ce que le compositeur dessinerait ne se
-/// voit : il verrouille et ne prend aucune saisie. À redemander par
-/// [`OP_HELLO`] : une autre réponse dit que l'écran du micrologiciel est revenu.
+/// **Écran perdu** : le retour à l'écran du micrologiciel n'est pas confirmé.
+/// La carte montre peut-être encore une image du pilote, et rien de ce que le
+/// compositeur dessinerait ne se verrait : il verrouille et ne prend aucune
+/// saisie. À redemander par [`OP_HELLO`] : une autre réponse dit que le retour
+/// est confirmé. Le pilote ne prévient pas : seul qui l'interroge
+/// régulièrement l'apprend, bureau immobile compris.
 pub const STATUS_LOST: u64 = 9;
 
 /// Rectangles d'un message, au plus.

@@ -66,8 +66,8 @@ Les deux images se dessinent juste après celle du micrologiciel, dans de la mé
 ne prouve que personne d'autre ne s'en sert. Cas connu : `MTL_GSCPSMI_BASEADDR`
 (contournement 14019821291 d'i915, média 13.0) y réserve une part, dans un registre
 qui n'est sûr à lire que moteur média réveillé ; le pilote ne le lit pas. Ce que ces
-pages contenaient n'est ni gardé ni rendu : elles sont effacées avant le prêt et après
-le retour.
+pages contenaient n'est ni gardé ni rendu : elles sont effacées avant le prêt, puis par
+le pilote quand il quitte l'écran.
 
 **Bloquant** : `PAGES_PROVEN_FREE`, dans `crates/quartz-igd/src/gate.rs`, est faux, et
 le gestionnaire refuse toute écriture. **Ne le passer à vrai que dans un commit à part,
@@ -88,20 +88,20 @@ La bascule, le retour et la reprise sans le pilote sont joués sur la carte simu
 jusqu'à leur abstention : aucune carte de QEMU n'a de mémoire volée. `essai-bascule`, qui
 sert le compositeur, est compilée et contrôlée, mais aucun scénario ne l'exécute : la
 réponse « écran perdu » n'est essayée que dans `quartz_wire::gpu` et `Swap::returned`, pas
-dans la boucle du service, ni la libération de ses ressources sur un refus.
+dans la boucle du service, le journal que dans `Tenure::news`, ni la libération de ses ressources sur un refus.
 
 Ce que la carte simulée ne joue pas : une mort entre deux pixels d'une même moitié de
 ligne, le gestionnaire interrompu en pleine réponse, une trame répétée (l'essai des vingt
-images vérifie leur ordre, leur intégrité et leur durée totale, pas chaque
-rafraîchissement). Sous Miri, seuls quelques parcours courts sont joués ; les
+images vérifie leur ordre, leur intégrité et la durée des dix-neuf dernières ensemble, pas
+chaque rafraîchissement). Sous Miri, seuls quelques parcours courts sont joués ; les
 projections réelles (`Region`) n'y sont pas.
 
 ## D11 — Une image qui reste à l'écran
 
 **Traitée en 0.45.0 pour un pilote mort, figé ou muet, sur carte simulée** : dès la table
 posée, deux secondes sans nouvelle du pilote et le gestionnaire **commence** à remontrer
-l'image du micrologiciel, à rendre la table et à effacer les deux images. Ce délai est un
-seuil, pas une borne : le gestionnaire ne regarde l'heure qu'entre deux demandes, la carte a
+l'image du micrologiciel et à rendre la table. Une demande refusée finit le prêt de même, sans
+attendre. Ce délai est un seuil, pas une borne : le gestionnaire ne regarde l'heure qu'entre deux demandes, la carte a
 250 ms pour confirmer, et chacun des dix essais est à 200 ms au moins du précédent. Il
 suppose un gestionnaire vivant et une horloge qui avance : arrêtée sur une valeur, elle
 suspend l'échéance (le pilote, lui, quitte alors l'écran au premier compteur incohérent).
@@ -110,9 +110,17 @@ Ce qui reste, **bloquant avant tout branchement au bureau** :
 
 - **gestionnaire mort : écran perdu.** Un pilote vivant perd ses demandes et efface ses deux
   images ; la carte les balaie toujours, donc **l'écran est noir pendant que le bureau et le
-  clavier continuent**. Le pilote répond `STATUS_LOST` ; verrouiller et refuser toute saisie
-  revient au compositeur (demande à l'assemblage). Même chose si les dix essais échouent. Un
-  gestionnaire relancé n'ouvre plus la carte (`First`) ;
+  clavier continuent**. Le pilote répond `STATUS_LOST` jusqu'à ce que le gestionnaire confirme
+  le retour, donc pour toujours s'il est mort ou si ses dix essais ont échoué ; verrouiller et
+  refuser toute saisie revient au compositeur (demande à l'assemblage). Un gestionnaire
+  relancé n'ouvre plus la carte (`First`) ;
+- **« écran perdu » n'est dit qu'à qui demande** : si le bureau est immobile, le pilote
+  quitte l'écran à son propre signe de vie, et personne n'est prévenu. Une première touche
+  pourrait être remise à une application devant un écran noir. Le compositeur doit
+  interroger `igd` régulièrement, bureau immobile compris (demande à l'assemblage) ;
+- **pilote mort, gestionnaire vivant** : le compositeur ne l'apprend aussi qu'à son appel
+  suivant ; jusque-là, et tant que le retour n'est pas fini, ce qu'il dessine dans `fb` ne se
+  voit pas, et plus personne ne répond « écran perdu » ;
 - **gestionnaire et pilote morts** : la dernière image reste jusqu'au redémarrage de la
   machine, et plus personne ne répond « écran perdu » ;
 - **une panique du noyau serait invisible** : il la peint dans l'image du micrologiciel,
@@ -130,17 +138,29 @@ Ce qui reste, **bloquant avant tout branchement au bureau** :
 
 **Réduite en 0.45.0** : le pilote ne reçoit plus la table et ne demande que trois adresses.
 Avant chaque présentation et chaque signe de vie, le gestionnaire relit que la mémoire volée
-n'a pas bougé et que la table mène l'image demandée aux pages prêtées ; sinon, il refuse. Il
-ne garantit pas ce que la carte lit vraiment : une traduction ancienne qu'elle garderait ne
+n'a pas bougé et que la table mène l'image demandée aux pages prêtées (avant la première
+image : les deux, et celle du micrologiciel) ; au premier écart, il refuse et reprend tout,
+même si la lecture suivante est bonne. Il ne garantit pas ce que la carte lit vraiment : une traduction ancienne qu'elle garderait ne
 se voit pas (essai `une_traduction_ancienne_ne_se_voit_pas`), ni une entrée changée après la
 relecture (D13).
 
-Les images sont prêtées effacées, et effacées de nouveau une fois l'écran rendu ou les
-essais épuisés. Un pilote compromis **et vivant** peut toujours y imiter une invite ou
+Les images sont prêtées effacées. **Le pilote seul les efface ensuite**, en quittant
+l'écran, si la mémoire volée est encore où elle était. Le gestionnaire ne le fait pas : un
+pilote suspendu au milieu d'une copie y réécrirait, le noyau n'offrant pas de lui retirer
+ces pages, et après un abandon plus rien ne dit à qui elles sont. **Un pilote mort ou figé
+laisse donc ses deux dernières images en mémoire volée** jusqu'au redémarrage : hors de
+l'écran si le retour est confirmé, à l'écran si les dix essais échouent. Elles ne sont
+prêtées à personne d'autre avant d'être effacées.
+
+Un pilote compromis **et vivant** peut toujours y imiter une invite ou
 l'écran de verrouillage, comme tout pilote d'écran. Il ne reçoit pas les touches : le
 danger est un complice qui les a, ou une saisie à l'aveugle. Il garde l'accès à ces pages
 après le retour et peut y réécrire, sans qu'elles soient montrées. L'effacement est vérifié
 aux bords de chaque page avant le prêt, pas en son milieu, et pas après le retour.
+
+**Un pilote compromis peut aussi taire la perte de l'écran**, ou dire revenu un écran qui
+montre encore son image : le compositeur n'a que sa parole. `STATUS_LOST` protège d'une
+panne, pas d'un pilote hostile.
 
 ## D13 — Entre lire une entrée et l'écrire
 
@@ -150,3 +170,15 @@ se voie. Aucun autre service n'a cette table ; restent la carte et ses
 microcontrôleurs. De même, le gestionnaire relit l'écran avant d'écrire : un écran changé
 par un autre juste après, puis demandé au retour, serait refusé, et la table resterait à
 nous.
+
+Les autres relevés sont successifs aussi, et rien ne les rend indivisibles :
+
+- les bases de la mémoire volée sont lues avant les entrées, et peuvent changer pendant ce
+  parcours ;
+- une entrée déjà vérifiée peut changer avant que l'adresse ne soit écrite, ou l'image gardée ;
+- au retour, les bases sont relues après l'attente du balayage, juste avant de rendre la
+  table ; elles peuvent encore changer pendant qu'elle s'écrit ;
+- le pilote relit les bases avant de copier ou d'effacer, pas pendant.
+
+Relire réduit ces fenêtres sans les fermer ; les fermer demanderait l'usage exclusif de la
+carte, que rien ici ne donne.

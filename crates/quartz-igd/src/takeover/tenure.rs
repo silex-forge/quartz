@@ -14,7 +14,8 @@ pub const TRIES: u32 = 10;
 pub const RETRY_NS: u64 = 200_000_000;
 
 /// Ce que demande un pilote qui vit et n'a encore rien montré : la dernière
-/// page des adresses graphiques, où aucune image ne tient. Rien n'est écrit.
+/// page des adresses graphiques, où [`super::home`] n'admet aucune image. Rien
+/// n'est écrit.
 pub const ALIVE: u32 = 0xFFFF_F000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +35,8 @@ pub struct Tenure<'k> {
     attempt: Attempt<'k>,
     phase: Phase,
     given: Option<Result<Undone, Stuck>>,
+    /// Ce qui a été dit de l'issue : une issue provisoire, ou la dernière.
+    told: Option<bool>,
 }
 
 impl<'k> Tenure<'k> {
@@ -57,6 +60,7 @@ impl<'k> Tenure<'k> {
             attempt,
             phase,
             given: None,
+            told: None,
         };
         (tenure, ready)
     }
@@ -78,11 +82,33 @@ impl<'k> Tenure<'k> {
         self.given
     }
 
+    /// Le pilote tient encore les images : personne n'a commencé à rendre.
+    #[must_use]
+    pub const fn held(&self) -> bool {
+        matches!(self.phase, Phase::Held(_))
+    }
+
+    /// Ce que le journal n'a pas encore dit : la première issue, puis la
+    /// dernière (vrai), chacune une fois, quel que soit l'appel qui l'a
+    /// donnée. À demander après chaque appel.
+    pub fn news(&mut self) -> Option<(Result<Undone, Stuck>, bool)> {
+        let given = self.given?;
+        let end = self.phase == Phase::Over;
+        if self.told == Some(end) {
+            return None;
+        }
+        self.told = Some(end);
+        Some((given, end))
+    }
+
     /// Le pilote demande l'image à `surface`. Celle du micrologiciel : tout
-    /// est rendu, pour de bon. Une des nôtres : montrée si le DMA est
-    /// `confined` et la table intacte, ou, déjà à l'écran, gardée sans rien
-    /// écrire. [`ALIVE`] : rien, avant la première. Accordées, elles valent
-    /// signe de vie. Tout le reste est refusé.
+    /// est rendu, pour de bon ; vrai une fois ce retour **confirmé**, et alors
+    /// seulement. Une des nôtres : montrée si le DMA est `confined` et la table
+    /// intacte, ou, déjà à l'écran, gardée sans rien écrire. [`ALIVE`] : rien,
+    /// avant la première. Accordées, elles valent signe de vie.
+    ///
+    /// **Un refus finit le prêt** : plus aucune image n'est accordée, et tout
+    /// est à rendre aussitôt ([`Self::tick`]).
     pub fn show(
         &mut self,
         board: &mut (impl Registers + Surface + Memory + Clock),
@@ -93,32 +119,37 @@ impl<'k> Tenure<'k> {
         let Judged {
             firmware, layout, ..
         } = self.attempt.judged;
-        if pipe != firmware.pipe as u8 {
-            return false;
-        }
-        if surface == firmware.surface {
+        let ours = pipe == firmware.pipe as u8;
+        if ours && surface == firmware.surface {
             return self.leave(board).is_ok();
         }
+        let Phase::Held(until) = self.phase else {
+            return false;
+        };
         let rank = layout.plan.images.iter().position(|&at| at == surface);
-        let (Phase::Held(until), Some(now)) = (self.phase, board.now()) else {
-            return false;
+        let now = board.now();
+        let granted = ours
+            && now.is_some_and(|now| now < until)
+            && confined()
+            && match rank {
+                Some(rank) => self.attempt.show(board, rank).is_ok(),
+                None => surface == ALIVE && self.attempt.untouched(board),
+            };
+        let now = now.unwrap_or(0);
+        self.phase = if granted {
+            Phase::Held(now.saturating_add(TENURE_NS))
+        } else {
+            Phase::Leaving { at: now, tries: 0 }
         };
-        if now >= until || !confined() {
-            return false;
-        }
-        let passed = match rank {
-            Some(rank) => self.attempt.shows(board, rank) || self.attempt.show(board, rank).is_ok(),
-            None => surface == ALIVE && self.attempt.untouched(board),
-        };
-        if passed {
-            self.phase = Phase::Held(now.saturating_add(TENURE_NS));
-        }
-        passed
+        granted
     }
 
     /// Rend tout maintenant, quoi que fasse le pilote. Entre deux essais et
-    /// après le dernier, redit l'issue du dernier sans toucher à la carte. Une
-    /// fois tout rendu, ou abandonné, les deux images sont effacées.
+    /// après le dernier, redit l'issue du dernier sans toucher à la carte.
+    ///
+    /// Les images ne sont pas effacées ici : le pilote, suspendu au milieu d'une
+    /// copie, pourrait encore y écrire, et après un abandon rien ne dit plus à
+    /// qui sont ces pages. C'est à lui de le faire ([`super::Swap::leave`]).
     ///
     /// # Errors
     ///
@@ -139,9 +170,6 @@ impl<'k> Tenure<'k> {
         };
         let given = self.attempt.undo(board);
         self.phase = if given.is_ok() || tries >= TRIES {
-            if given != Ok(Undone::Nothing) {
-                self.attempt.judged.erase(board);
-            }
             Phase::Over
         } else {
             Phase::Leaving {

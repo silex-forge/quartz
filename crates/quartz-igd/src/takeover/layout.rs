@@ -32,7 +32,9 @@ pub fn home(
         .saturating_mul(u64::from(firmware.height))
         .div_ceil(PAGE);
     let first = firmware.surface >> 12;
-    if u64::from(first).saturating_add(pages) > ENTRIES {
+    // La dernière page est réservée : son adresse est le signe de vie
+    // ([`super::ALIVE`]).
+    if u64::from(first).saturating_add(pages) >= ENTRIES {
         return Err(Abstain::HomeUnknown);
     }
     let like = read(first);

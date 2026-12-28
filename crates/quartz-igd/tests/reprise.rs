@@ -100,12 +100,8 @@ fn l_image_fixe_est_vue_entiere_puis_tout_est_rendu() {
         machine.seen,
         [Picture::Firmware, Picture::Bars, Picture::Firmware]
     );
-    // L'effacement, les entrées, la bascule ; le retour, les entrées,
-    // l'effacement.
-    assert_eq!(
-        machine.writes,
-        BLANK_WORDS + COUNT + 1 + 1 + COUNT + 2 * PAGES * 512
-    );
+    // L'effacement, les entrées, la bascule ; le retour, les entrées.
+    assert_eq!(machine.writes, BLANK_WORDS + COUNT + 1 + 1 + COUNT);
     machine.assert_given_back("fin");
     machine.assert_erased("fin");
 }
@@ -786,15 +782,15 @@ fn une_image_eparse_ou_hors_de_la_table_n_est_pas_reprise() {
     assert_eq!(stolen.locate((end - 4096) | 1), Some(stolen.bytes - 4096));
     assert_eq!(stolen.locate(end | 1), None);
 
-    // La dernière page de la table, puis une de trop : refusée sans une
-    // lecture.
+    // Jusqu'à l'avant-dernière page de la table, puis la dernière, réservée :
+    // refusée sans une lecture.
     let mut firmware = judge(&mut Machine::new()).unwrap().firmware;
-    firmware.surface = 0xFFFF_E000;
+    firmware.surface = 0xFFFF_D000;
     let found = home(&firmware, &stolen, |index| {
-        whole.home[index as usize - 0xF_FFFE]
+        whole.home[index as usize - 0xF_FFFD]
     });
     assert!(found.is_ok());
-    firmware.surface = 0xFFFF_F000;
+    firmware.surface = 0xFFFF_E000;
     let found = home(&firmware, &stolen, |_| panic!("lu avant d'être borné"));
     assert_eq!(found, Err(Abstain::HomeUnknown));
 }

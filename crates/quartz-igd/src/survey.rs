@@ -7,8 +7,10 @@ use crate::{Abstain, Firmware, Pipe, Plan, Registers, Stolen, examine, regs, scr
 pub const WATCH_NS: u64 = 500_000_000;
 /// Au plus un rafraîchissement par milliseconde.
 pub(crate) const FASTEST_NS: u64 = 1_000_000;
-/// Au moins un par dixième de seconde.
-pub(crate) const SLOWEST_NS: u64 = 100_000_000;
+/// Au moins un toutes les 50 ms : plus lent, l'écran n'est pas repris. Une
+/// adresse et trois rafraîchissements de plus tiennent alors dans
+/// [`crate::takeover::CONFIRM_NS`].
+pub(crate) const SLOWEST_NS: u64 = 50_000_000;
 
 /// L'horloge.
 pub trait Clock {

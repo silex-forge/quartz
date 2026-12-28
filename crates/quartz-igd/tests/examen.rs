@@ -85,18 +85,18 @@ fn un_compteur_ou_une_duree_invraisemblables_sont_une_abstention() {
         (u32::MAX, Err(Abstain::Rate)),
         (100 + 501, Err(Abstain::Rate)),
         (100 + 500, Ok(())),
-        (100 + 5, Ok(())),
-        (100 + 4, Err(Abstain::Rate)),
+        (100 + 10, Ok(())),
+        (100 + 9, Err(Abstain::Rate)),
         (100, Err(Abstain::Still)),
     ] {
         let mut card = Card::new();
         card.later = Some((regs::PIPE_FRMCOUNT, count));
         assert_eq!(survey(&mut card).verdict.map(|_| ()), verdict, "{count}");
     }
-    // Cinq images en 599 ms : moins de dix par seconde, sans arrondi.
+    // Dix images en 599 ms : moins de vingt par seconde, sans arrondi.
     for (late, verdict) in [(0, Ok(())), (99_000_000, Err(Abstain::Rate))] {
         let mut card = Card::new();
-        card.later = Some((regs::PIPE_FRMCOUNT, 100 + 5));
+        card.later = Some((regs::PIPE_FRMCOUNT, 100 + 10));
         card.late = late;
         assert_eq!(survey(&mut card).verdict.map(|_| ()), verdict, "{late}");
     }

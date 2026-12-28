@@ -12,8 +12,8 @@ essayé sur une vraie carte : la bascule est vérifiée dans les scénarios d'un
 simulée, et seule l'abstention est jouée sous QEMU.
 
 - **Le pilote bascule deux images** (`quartz_igd::takeover::Swap`) : il copie les zones
-  abîmées dans l'image cachée, la fait montrer, et attend que la carte la balaie avant
-  de toucher à l'autre. Le compteur de rafraîchissements est suivi d'une image à la
+  abîmées dans l'image cachée, la fait montrer, et attend que la carte en prenne
+  l'adresse avant de toucher à l'autre. Le compteur de rafraîchissements est suivi d'une image à la
   suivante : arrêté, l'écran est quitté. La reprise d'une image fixe de la 0.44.0 est remplacée.
 - **La table d'adresses reste au gestionnaire** (dette D12) : il la lit, y pose les
   entrées et les retire. Le pilote ne reçoit que les pixels de ses deux images, effacés.
@@ -21,11 +21,16 @@ simulée, et seule l'abstention est jouée sous QEMU.
   relit les entrées de l'image demandée avant chaque présentation.
 - **Un pilote mort, figé ou muet ne laisse plus son image** (dette D11) : dès la
   table posée, deux secondes sans nouvelle et le gestionnaire commence à remontrer
-  l'image du micrologiciel, puis rend la table et efface les images (`Tenure`), dix essais
-  au plus. Restent dits en dette : gestionnaire mort, panique du noyau invisible,
+  l'image du micrologiciel, puis rend la table (`Tenure`), dix essais au plus. Une seule
+  relecture défavorable finit le prêt, même si la suivante est bonne. Le pilote efface ses
+  images en quittant ; mort, il les laisse en mémoire volée. Restent dits en dette : gestionnaire mort, panique du noyau invisible,
   compositeur mort, et un pilote compromis vivant, qui dessine ce qu'il veut.
-- **`STATUS_LOST`, « écran perdu »** : si l'écran du micrologiciel n'est pas revenu, le
-  pilote le dit à toute demande, au lieu de laisser croire au compositeur qu'on le voit.
+- **`STATUS_LOST`, « écran perdu »** : tant que le gestionnaire n'a pas confirmé le retour
+  de l'écran du micrologiciel, le pilote le dit à toute demande, au lieu de laisser croire
+  au compositeur qu'on le voit. Seul qui interroge le pilote l'apprend.
+- **Un écran à moins de vingt rafraîchissements par seconde n'est plus repris** (dix
+  jusqu'ici) : sa confirmation ne tiendrait pas dans les 250 ms données à la carte. Le
+  passage à blanc livré le dit aussi (`would abstain`).
 - **`essai-bascule`** : `quartz-igdd` sert les images du compositeur par le protocole de
   la carte graphique, sans curseur matériel. Compilée seulement, aucun scénario ne
   l'exécute. `essai-reprise` montre une barre qui traverse une mire, dix secondes.
