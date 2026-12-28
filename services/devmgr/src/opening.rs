@@ -11,6 +11,9 @@
 //! ce gestionnaire commence à remontrer l'image du micrologiciel et à rendre la
 //! table, sans lui ([`wake`]). Il ne regarde l'heure qu'entre deux demandes.
 //!
+//! À la fin du prêt, les deux images sont reprises au pilote par le noyau, puis
+//! effacées ici, avant que la table ne soit rendue.
+//!
 //! Tout ce qu'il faut pour rendre reste projeté tant que l'écran est pris : le
 //! noyau ne peut plus le refuser au moment de s'en servir.
 //!
@@ -20,13 +23,14 @@
 //! Pendant qu'il s'en occupe, le gestionnaire ne répond à personne d'autre :
 //! 500 ms pour compter les rafraîchissements, puis l'effacement et la pose ; un
 //! rafraîchissement par image montrée, un budget de 250 ms sinon, et
-//! autant par essai de rendre. Dette D11.
+//! autant par essai de rendre ; puis la reprise des images, dont le pilote
+//! choisit la durée dans son quota, et leur effacement. Dette D11.
 
 use core::sync::atomic::AtomicU64;
 
 use basalte_sys::{
-    ACCESS_READ, ACCESS_WRITE, CACHE_UNCACHED, CACHE_WRITE_COMBINING, Rights, clock_now,
-    handle_close, memory_derive, thread_yield,
+    ACCESS_READ, ACCESS_WRITE, CACHE_UNCACHED, CACHE_WRITE_COMBINING, Error, Rights, clock_now,
+    handle_close, handle_duplicate, memory_derive, memory_revoke, thread_yield,
 };
 use quartz_igd::takeover::{Entries, First, Journal, Kept, Memory, Report, State, Surface, Tenure};
 use quartz_igd::{
@@ -97,6 +101,9 @@ struct Board {
     /// Les deux images, pour les effacer, et leur décalage dans la mémoire
     /// volée.
     images: Option<(Held, u64)>,
+    /// Les mêmes pages, dérivées à part pour le pilote : la poignée de l'auteur,
+    /// seule à pouvoir les reprendre. `None` : rien de prêté.
+    lent: Option<u64>,
 }
 
 impl Board {
@@ -118,6 +125,7 @@ impl Board {
             table: None,
             plane: None,
             images: None,
+            lent: None,
         }
     }
 
@@ -147,6 +155,19 @@ impl Board {
         let held = Held::map(self.root, images, IMAGES_VA, access, CACHE_WRITE_COMBINING);
         self.images = held.zip(images.base.checked_sub(place.data));
         self.plane.is_some() && self.images.is_some() && self.map_table(&place, access)
+    }
+
+    /// La mémoire des deux images pour le pilote : une dérivée que ce
+    /// gestionnaire peut reprendre, et dont il garde la poignée ; le pilote en
+    /// reçoit un double, à `kept` seulement. `None` : le noyau refuse, et ce qui
+    /// a été dérivé se reprend avec le reste.
+    fn share(&mut self, images: Lent, kept: Rights) -> Option<u64> {
+        let given = rights(kept.union(Rights::TRANSFER));
+        let own = rights(Rights::DUPLICATE.union(Rights::REVOKE)) | given;
+        let (at, pages) = (images.base / PAGE, images.bytes / PAGE);
+        let lent = memory_derive(self.root, at, pages, own, CACHE_WRITE_COMBINING).ok()?;
+        self.lent = Some(lent);
+        handle_duplicate(lent, given, 0, 0).ok()
     }
 
     /// Retire toutes les projections. Ensuite, tout se lit tout à un et rien
@@ -226,6 +247,19 @@ impl Memory for Board {
 
     fn settle(&mut self) {
         drain();
+    }
+
+    /// L'appel dure ce que durent les projections du pilote, bornées par son
+    /// quota ; ce gestionnaire attend. « Poignée morte » veut dire « déjà
+    /// repris » : c'est celle de l'auteur, que lui seul tient.
+    fn revoke(&mut self) -> bool {
+        let done = self
+            .lent
+            .is_none_or(|lent| matches!(memory_revoke(lent), Ok(()) | Err(Error::InvalidHandle)));
+        if done {
+            self.lent = None;
+        }
+        done
     }
 }
 
@@ -383,14 +417,7 @@ pub fn lend(
         return refused(doubt.why()).or(Err(taken.refusal()));
     }
     let kept = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
-    let derived = memory_derive(
-        root,
-        images.base / PAGE,
-        images.bytes / PAGE,
-        rights(kept.union(Rights::TRANSFER)),
-        CACHE_WRITE_COMBINING,
-    );
-    let Ok(handle) = derived else {
+    let Some(handle) = taken.board.share(images, kept) else {
         taken.gone(slot);
         return refused(b"refused by the kernel").or(Err(taken.refusal()));
     };

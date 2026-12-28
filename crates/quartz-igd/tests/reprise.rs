@@ -20,8 +20,8 @@ use commun::{Card, DATA};
 use machine::{COUNT, FIRST, Faults, Machine, PAGES, Picture, Rig};
 use quartz_essai::campaign;
 use quartz_igd::takeover::{
-    Doubt, First, Kept, Layout, RETRY_NS, Report, State, Stuck, Swap, TRIES, Tenure, home, judge,
-    pixel,
+    Doubt, First, Kept, Layout, Pages, RETRY_NS, Report, State, Stuck, Swap, TRIES, Tenure, home,
+    judge, pixel,
 };
 use quartz_igd::{Abstain, Clock, ENTRIES_MAX, Gate, Stolen, regs, survey};
 
@@ -110,8 +110,10 @@ fn l_image_fixe_est_vue_entiere_puis_tout_est_rendu() {
         machine.seen,
         [Picture::Firmware, Picture::Bars, Picture::Firmware]
     );
-    // L'effacement, les entrées, la bascule ; le retour, les entrées.
-    assert_eq!(machine.writes, BLANK_WORDS + COUNT + 1 + 1 + COUNT);
+    // L'effacement, les entrées, la bascule ; le retour, les images reprises
+    // qui s'effacent, les entrées.
+    let erased = 2 * PAGES * 512;
+    assert_eq!(machine.writes, BLANK_WORDS + COUNT + 1 + 1 + erased + COUNT);
     machine.assert_given_back("fin");
     machine.assert_erased("fin");
 }
@@ -238,8 +240,9 @@ fn une_image_du_micrologiciel_defaite_au_retour_se_dit() {
             for _ in 1..TRIES {
                 retry(machine, &mut tenure);
             }
-            assert_eq!(machine.reports.last(), Some(&Report::Lost(Stuck::Home)));
-            assert_eq!(tenure.state(), State::Lost);
+            let end = Report::Lost(Stuck::Home, Pages::Erased);
+            assert_eq!(machine.reports.last(), Some(&end));
+            assert_eq!(tenure.state(), State::Lost(Pages::Erased));
         });
     }
 }
@@ -305,6 +308,16 @@ fn une_ecriture_perdue_se_voit_avant_la_premiere_entree() {
         );
         assert_eq!(machine.tried, 0);
         assert_eq!(machine.seen, [Picture::Firmware]);
+    }
+    // Un mot qui prend la marque et garde ce qu'elle était : pas effacé.
+    for at in edges {
+        let mut machine = Machine::with(Faults {
+            worn: Some(machine::IMAGES_AT[0] + at),
+            ..Faults::default()
+        });
+        let end = (Err(Doubt::Memory), Report::Untouched);
+        assert_eq!(said(&mut machine), end, "{at:x}");
+        assert_eq!(machine.tried, 0);
     }
 }
 
@@ -571,6 +584,7 @@ fn un_etat_inconnu_au_retour_n_ecrit_rien() {
             }
             let writes = machine.writes;
             for _ in 1..TRIES {
+                assert_eq!(machine.writes, writes, "cas {rank}");
                 machine.pause(RETRY_NS);
                 if rank <= 1 {
                     // L'adresse demandée est prise, et l'adresse montrée
@@ -580,8 +594,10 @@ fn un_etat_inconnu_au_retour_n_ecrit_rien() {
                 tenure.tick(machine);
             }
             let end = machine.reports.last();
-            assert_eq!(end, Some(&Report::Lost(stuck)), "cas {rank}");
-            assert_eq!(machine.writes, writes, "cas {rank}");
+            assert_eq!(end, Some(&Report::Lost(stuck, Pages::Erased)), "cas {rank}");
+            // Abandonné : nos images s'effacent, à leur place, et rien d'autre.
+            let erased = 2 * PAGES * 512;
+            assert_eq!(machine.writes, writes + erased, "cas {rank}");
         });
     }
 }

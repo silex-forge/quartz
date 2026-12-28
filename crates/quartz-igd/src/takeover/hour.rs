@@ -70,6 +70,10 @@ impl<B: Memory> Memory for Hour<'_, B> {
     fn settle(&mut self) {
         self.board.settle();
     }
+
+    fn revoke(&mut self) -> bool {
+        self.board.revoke()
+    }
 }
 
 impl<B: Surface> Surface for Hour<'_, B> {
@@ -93,10 +97,6 @@ impl<B: Lender> Lender for Hour<'_, B> {
 impl<B: Canvas> Canvas for Hour<'_, B> {
     fn copy(&mut self, to: u64, from: u64, bytes: usize) -> bool {
         self.board.copy(to, from, bytes)
-    }
-
-    fn wipe(&mut self) {
-        self.board.wipe();
     }
 
     fn flush(&mut self) {

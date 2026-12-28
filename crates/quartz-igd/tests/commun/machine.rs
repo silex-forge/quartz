@@ -69,6 +69,8 @@ pub struct Faults {
     pub shaken: Option<(u32, u32)>,
     /// Des décalages de mémoire volée où l'écriture se perd.
     pub lost: Option<(u64, u64)>,
+    /// Un mot de mémoire volée qui ne prend que la première écriture.
+    pub worn: Option<u64>,
     /// L'adresse demandée n'est jamais prise.
     pub deaf: bool,
     /// Le balayage n'avance plus.
@@ -115,6 +117,8 @@ pub struct Faults {
     pub gap: Option<u32>,
     /// Suspendu juste avant cette lecture, une seule fois, et combien.
     pub stall: Option<(usize, u64)>,
+    /// Refus du noyau de reprendre les images, avant d'accepter.
+    pub unrevoked: u32,
 }
 
 /// Ce qu'un autre écrit dans une entrée.
@@ -152,6 +156,8 @@ pub struct Machine {
     pub back: Option<u32>,
     /// Une image à nous a été demandée.
     asked: bool,
+    /// Le noyau a repris les images au pilote : y toucher le tue.
+    pub revoked: bool,
     /// Ce dont dépendait le dernier balayage jugé.
     scanned: Option<(u32, u32, Vec<u64>, [u64; PAGES as usize])>,
     poked: bool,
@@ -219,6 +225,7 @@ impl Machine {
             unread: BTreeSet::new(),
             back: None,
             asked: false,
+            revoked: false,
             scanned: None,
             poked: false,
             known: BTreeSet::new(),
@@ -592,7 +599,10 @@ impl Memory for Machine {
             image.contains(&offset),
             "interdit : mémoire volée à {offset:#x}"
         );
-        assert_eq!(self.tried, 0, "interdit : table déjà touchée");
+        if self.tried > 0 {
+            assert!(self.revoked, "interdit : le pilote y écrit peut-être");
+            assert_eq!(value, 0, "interdit : images reprises, pas effacées");
+        }
         self.writes += 1;
         self.unsettled[0] = true;
         // Les bords de page se relisent ; le reste, non.
@@ -603,10 +613,21 @@ impl Memory for Machine {
         if !self.faults.lost.is_some_and(lost) {
             self.poke(offset, value);
         }
+        if self.faults.worn.take_if(|at| *at == offset).is_some() {
+            self.faults.lost = Some((offset, offset + 8));
+        }
     }
 
     fn settle(&mut self) {
         self.unsettled = [false; 2];
+    }
+
+    fn revoke(&mut self) -> bool {
+        assert!(!self.revoked, "reprise une seconde fois");
+        let refused = self.faults.unrevoked > 0;
+        self.faults.unrevoked -= u32::from(refused);
+        self.revoked |= !refused;
+        !refused
     }
 }
 
@@ -756,6 +777,10 @@ impl<'a> Rig<'a> {
 
     /// Le pilote n'écrit que dans l'image que l'écran ne lit pas.
     fn draw(&mut self, at: u64, value: u32) {
+        if self.machine.revoked {
+            // Une faute de page.
+            resume_unwind(Box::new(Dead));
+        }
         let place = IMAGES_AT[0] + at;
         for (surface, start) in IMAGES.into_iter().zip(IMAGES_AT) {
             let image = start..start + u64::from(PAGES) * 4096;
@@ -817,14 +842,6 @@ impl Canvas for Rig<'_> {
             self.draw(to + rank * 4, value);
         }
         true
-    }
-
-    fn wipe(&mut self) {
-        self.access();
-        for at in (IMAGES_AT[0]..IMAGES_AT[1] + u64::from(PAGES) * 4096).step_by(8) {
-            self.machine.poke(at, 0);
-        }
-        self.machine.unsettled[0] = true;
     }
 
     fn flush(&mut self) {

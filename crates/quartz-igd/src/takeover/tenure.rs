@@ -58,8 +58,9 @@ impl<'k> Tenure<'k> {
     /// Le pilote demande `want` au titre de `decision`. `confined` : le noyau
     /// dit-il, à cet instant, que le DMA de la carte est traduit ?
     ///
-    /// Vrai : accordé, au sens de [`granted`]. Pour [`Want::Return`], cela dit une seule chose : l'image du
-    /// micrologiciel a été vue balayée, et la table est rendue.
+    /// Vrai : accordé, au sens de [`granted`]. Pour [`Want::Return`], cela dit que l'image du
+    /// micrologiciel a été vue balayée, que les images prêtées sont reprises au
+    /// pilote et effacées, et que la table est rendue.
     pub fn ask(
         &mut self,
         board: &mut (impl Registers + Surface + Memory + Clock + Journal),
@@ -107,6 +108,8 @@ impl<'k> Tenure<'k> {
                     }
                     Event::Scanned(self.attempt.home(board, shown))
                 }
+                Order::Revoke => Event::Revoked(board.revoke()),
+                Order::Erase => Event::Erased(self.attempt.erase(board)),
                 Order::Restore => Event::Restored(self.attempt.restore(board)),
             };
         }

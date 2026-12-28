@@ -3,16 +3,17 @@
 //!
 //! Ce pilote ne reçoit que les pixels de ses deux images : le gestionnaire
 //! tient la table d'adresses et l'adresse montrée, et commence à rendre l'écran
-//! sans lui s'il se tait deux secondes. L'enchaînement et ses vérifications sont dans
-//! `quartz_igd::takeover`, où ils s'essaient ; ce module n'y met que les
-//! appels au noyau et le journal.
+//! sans lui s'il se tait deux secondes. À la fin du prêt, il reprend les images
+//! et les efface : ce pilote, s'il y écrivait encore, meurt d'une faute de page.
+//! L'enchaînement et ses vérifications sont dans `quartz_igd::takeover`, où ils
+//! s'essaient ; ce module n'y met que les appels au noyau et le journal.
 //!
 //! `essai-reprise` : dix secondes d'une mire dont une barre se déplace à
 //! chaque rafraîchissement (une déchirure la briserait), puis tout est rendu.
 //! `essai-bascule` : les images du compositeur, par le protocole de la carte
 //! graphique (`quartz_wire::gpu`), sans curseur matériel.
 
-use basalte_sys::{ACCESS_READ, ACCESS_WRITE, handle_close, memory_create};
+use basalte_sys::{ACCESS_READ, ACCESS_REVOCABLE, ACCESS_WRITE, handle_close, memory_create};
 use quartz_igd::takeover::{Canvas, Doubt, Lender, Swap, Want};
 use quartz_igd::{Clock, Outcome as Survey, Registers};
 use quartz_rt::device::{PAGE, Region, drain};
@@ -39,7 +40,9 @@ struct Held {
 
 impl Held {
     fn map(handle: u64, va: u64, bytes: u64) -> Option<Self> {
-        match Region::map(handle, va, bytes / PAGE, WRITTEN) {
+        // Sans effet sur la mémoire à nous ; les images prêtées, elles, sont
+        // reprises à la fin du prêt.
+        match Region::map(handle, va, bytes / PAGE, WRITTEN | ACCESS_REVOCABLE) {
             Ok(region) => Some(Self { region, handle }),
             Err(_) => {
                 let _ = handle_close(handle);
@@ -101,13 +104,6 @@ impl Canvas for Board<'_, '_> {
     fn copy(&mut self, to: u64, from: u64, bytes: usize) -> bool {
         let (images, canvas) = (&self.images.region, &self.canvas.region);
         images.copy(to, canvas, from, bytes)
-    }
-
-    fn wipe(&mut self) {
-        let images = &self.images.region;
-        for at in (0..images.bytes()).step_by(8) {
-            images.write64(at, 0);
-        }
     }
 
     fn flush(&mut self) {
@@ -172,8 +168,8 @@ fn take(
         Ok(images) => Ok((swap, canvas, images)),
         Err(refusal) => {
             canvas.release();
-            let lost = matches!(refusal, Refusal::Useless(_))
-                && !swap.abandon(&mut Manager { link, claim });
+            let lost =
+                matches!(refusal, Refusal::Useless(_)) && !swap.leave(&mut Manager { link, claim });
             Err((refusal, lost.then_some(swap)))
         }
     }
@@ -386,13 +382,12 @@ mod desktop {
 
     /// L'écran est perdu : le dire à qui attend déjà, le quitter, rendre tout,
     /// et garder de quoi demander s'il est revenu.
-    fn quit_for_good(mut board: Board<'_, '_>, mut swap: Swap, endpoint: u64, doubt: Doubt) -> ! {
+    fn quit_for_good(board: Board<'_, '_>, mut swap: Swap, endpoint: u64, doubt: Doubt) -> ! {
         quit(doubt);
         board.link.buffer.accept(0);
         if let Ok(message) = receive(endpoint, 0) {
             answer(&message, true);
         }
-        let given = swap.leave(&mut board);
         let Board {
             link,
             claim,
@@ -400,7 +395,13 @@ mod desktop {
             images,
             canvas,
         } = board;
+        // Avant de rien rendre : le gestionnaire les reprend, et y toucher
+        // ensuite tuerait ce pilote.
         images.release();
+        let given = swap.leave(&mut Manager {
+            link: &mut *link,
+            claim: &claim,
+        });
         canvas.release();
         card.release();
         refuse(link, endpoint, (!given).then_some((claim, swap)))

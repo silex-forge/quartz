@@ -10,8 +10,9 @@
 //! dans la mémoire du gestionnaire ; **effacer les deux images**, qui peuvent
 //! garder ce qu'un démarrage précédent montrait ; poser nos entrées, chacune
 //! comparée à la copie avant d'être écrite et relue avant la suivante.
-//! **Retour** : remontrer l'image du micrologiciel, la voir balayée, et alors
-//! seulement remettre les entrées d'après la copie.
+//! **Retour** : remontrer l'image du micrologiciel, la voir balayée ; reprendre
+//! les deux images au pilote et les effacer ; alors seulement remettre les
+//! entrées d'après la copie.
 //!
 //! **Un seul état du prêt** ([`Loan`]), tenu par le gestionnaire, et une seule
 //! décision ([`decision`]) : le pilote la présente à chaque demande, avec ce
@@ -22,9 +23,13 @@
 //! chaque demande accordée le renouvelle. Mort, figé ou muet, le pilote ne le
 //! renouvelle plus : passé ce délai, le gestionnaire **commence** à rendre
 //! l'écran, puis la table. Il lui faut pour cela vivre, avoir une horloge qui
-//! avance, et finir ce qu'il fait. Il n'efface pas les images : c'est au pilote,
-//! en quittant l'écran, s'il vit. Le gestionnaire mort, l'écran est perdu, noir,
-//! jusqu'au redémarrage.
+//! avance, et finir ce qu'il fait. Le gestionnaire mort, l'écran est perdu, figé
+//! sur la dernière image, jusqu'au redémarrage.
+//!
+//! **Rien des images ne survit au prêt** ([`Pages`]) : le noyau les reprend au
+//! pilote, puis le gestionnaire les efface. Un pilote qui y touche ensuite meurt
+//! d'une faute de page. « Rendu » le garantit ; « perdu » dit où cela s'est
+//! arrêté.
 //!
 //! **Une reprise par démarrage.** Rien ne prouve à un gestionnaire relancé que
 //! ce qu'il trouve à l'écran est l'image du micrologiciel : il n'écrit rien
@@ -47,8 +52,8 @@ mod tenure;
 pub use eye::{CONFIRM_NS, STILL_NS};
 pub use layout::{Home, Layout, home};
 pub use loan::{
-    Debt, Event, Kind, Loan, Order, RETRY_NS, Report, State, Step, TENURE_NS, TRIES, decision,
-    granted,
+    Debt, Event, Kind, Loan, Order, Pages, RETRY_NS, Report, State, Step, TENURE_NS, TRIES,
+    decision, granted,
 };
 pub use quartz_wire::registry::Want;
 pub use swap::{Canvas, Lender, RENEW_NS, Swap, pixel};
@@ -78,6 +83,10 @@ pub trait Memory: Entries {
     fn store(&mut self, offset: u64, value: u64);
     /// Ce qui est écrit avant est visible avant ce qui l'est après.
     fn settle(&mut self);
+    /// Reprend au pilote les images prêtées. Vrai : plus aucun processeur ne
+    /// les lit ni ne les écrit pour lui, et il ne peut plus les projeter ; ou
+    /// rien ne lui est prêté. Se redemande sans dommage.
+    fn revoke(&mut self) -> bool;
 }
 
 /// Ce que le gestionnaire a à dire du prêt.
@@ -209,6 +218,12 @@ pub enum Stuck {
     /// L'image du micrologiciel est demandée, son balayage n'est pas
     /// confirmé. La table est laissée : la carte la lit peut-être encore.
     Unconfirmed,
+    /// L'image du micrologiciel est à l'écran, le noyau n'a pas repris les
+    /// nôtres au pilote.
+    Lent,
+    /// L'image du micrologiciel est à l'écran, les nôtres ne s'effacent pas,
+    /// ou plus : la mémoire volée a pu changer de place.
+    Dirty,
     /// L'image du micrologiciel est à l'écran, la table n'est pas rendue.
     TableKept,
 }
@@ -225,6 +240,8 @@ impl Stuck {
             Self::Home => b"firmware image no longer whole in the address table",
             Self::Foreign => b"screen changed by another",
             Self::Unconfirmed => b"firmware image asked for, NOT confirmed",
+            Self::Lent => b"firmware image shown, driver images NOT taken back by the kernel",
+            Self::Dirty => b"firmware image shown, driver images NOT erased",
             Self::TableKept => b"firmware image shown, address table NOT restored",
         }
     }
@@ -260,14 +277,27 @@ impl Judged {
         stolen(board) == Ok(self.layout.stolen())
     }
 
-    /// Met les deux images à zéro.
-    fn erase(&self, board: &mut impl Memory) {
+    /// Met les deux images à zéro ; vrai si les bords de chaque page le
+    /// relisent.
+    fn erase(&self, board: &mut impl Memory) -> bool {
         let start = self.layout.image(0);
         let end = start.saturating_add(self.layout.lent());
         for at in (start..end).step_by(8) {
             board.store(at, 0);
         }
         board.settle();
+        self.edges().all(|at| board.load(at) == 0)
+    }
+
+    /// Le premier et le dernier mot de chaque page des deux images.
+    fn edges(&self) -> impl Iterator<Item = u64> + use<> {
+        const STEP: usize = 4096;
+        const LAST: u64 = PAGE - 8;
+        let start = self.layout.image(0);
+        let end = start.saturating_add(self.layout.lent());
+        (start..end)
+            .step_by(STEP)
+            .flat_map(|page| [page, page.saturating_add(LAST)])
     }
 
     /// L'empreinte de ce qui a été jugé ([`decision`]).
@@ -312,8 +342,6 @@ impl Judged {
     /// Les bords de chaque page sont d'abord marqués et relus, pour savoir que
     /// la mémoire est là ; tout relire sans cache prendrait des secondes.
     fn prepare(&self, board: &mut (impl Registers + Memory), kept: &Kept) -> Result<(), Doubt> {
-        const STEP: usize = 4096;
-        const LAST: u64 = PAGE - 8;
         let layout = self.layout;
         if !self.holds(board) {
             return Err(Doubt::Changed);
@@ -321,25 +349,14 @@ impl Judged {
         for (rank, kept) in (0..layout.plan.count).zip(kept) {
             kept.store(board.entry(layout.index(rank)), Relaxed);
         }
-        let start = layout.image(0);
-        let end = start.saturating_add(layout.lent());
-        let edges = || {
-            (start..end)
-                .step_by(STEP)
-                .flat_map(|page| [page, page.saturating_add(LAST)])
-        };
-        for at in edges() {
+        for at in self.edges() {
             board.store(at, !at);
         }
         board.settle();
-        if !edges().all(|at| board.load(at) == !at) {
+        if !self.edges().all(|at| board.load(at) == !at) {
             return Err(Doubt::Memory);
         }
-        self.erase(board);
-        edges()
-            .all(|at| board.load(at) == 0)
-            .then_some(())
-            .ok_or(Doubt::Memory)
+        self.erase(board).then_some(()).ok_or(Doubt::Memory)
     }
 }
 
@@ -516,7 +533,16 @@ impl<'k> Attempt<'k> {
         home(&firmware, &layout.stolen(), |index| board.entry(index)) == Ok(layout.home)
     }
 
-    /// Rend la table, une fois l'image du micrologiciel vue balayée.
+    /// Efface les deux images, une fois reprises au pilote, si la mémoire volée
+    /// est toujours au même endroit : sinon ces pages sont peut-être à un autre.
+    /// Lire la carte pour le savoir fait aussi arriver ce que le pilote avait
+    /// écrit ; rien de lui ne passe après les zéros.
+    fn erase(&self, board: &mut (impl Registers + Memory)) -> bool {
+        self.judged.stays(board) && self.judged.erase(board)
+    }
+
+    /// Rend la table, une fois l'image du micrologiciel vue balayée et les
+    /// nôtres effacées.
     fn restore(&self, board: &mut (impl Registers + Memory)) -> Result<(), Stuck> {
         let firmware = self.judged.firmware;
         // L'attente a pu durer : la table projetée est-elle encore celle de la

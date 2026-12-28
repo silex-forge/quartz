@@ -22,8 +22,6 @@ pub trait Canvas {
     /// Copie `bytes` octets, de `from` dans la première à `to` dans la
     /// seconde. Faux : une plage sort de sa mémoire.
     fn copy(&mut self, to: u64, from: u64, bytes: usize) -> bool;
-    /// Met à zéro les deux images entières.
-    fn wipe(&mut self);
     /// Ce qui est copié avant est visible de la carte avant ce qui suit.
     fn flush(&mut self);
 }
@@ -322,22 +320,10 @@ impl Swap {
         Ok(())
     }
 
-    /// Rend l'écran, une fois pour toutes, puis efface nos images si la mémoire
-    /// volée est toujours au même endroit : aucune copie de ce pilote n'est plus
-    /// en cours. Déjà quitté, ne fait que redemander. Rend [`Self::returned`].
-    pub fn leave(&mut self, board: &mut (impl Registers + Lender + Canvas)) -> bool {
-        let left = matches!(self.screen, Screen::Lost | Screen::Returned);
-        let given = self.abandon(board);
-        if !left && self.stays(board) {
-            board.wipe();
-            board.flush();
-        }
-        given
-    }
-
-    /// Rend l'écran sans toucher aux images : elles n'ont pas pu être
-    /// projetées. Rend [`Self::returned`].
-    pub fn abandon(&mut self, lender: &mut impl Lender) -> bool {
+    /// Rend l'écran, une fois pour toutes. Les images ne sont plus à ce pilote :
+    /// le gestionnaire les lui reprend et les efface, et **y toucher le tue**.
+    /// Déjà quitté, ne fait que redemander. Rend [`Self::returned`].
+    pub fn leave(&mut self, lender: &mut impl Lender) -> bool {
         if self.screen != Screen::Returned {
             self.screen = Screen::Lost;
         }

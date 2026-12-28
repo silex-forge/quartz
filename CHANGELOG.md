@@ -3,6 +3,31 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.46.0 — 2026-12-28 · « Les images reprises, puis effacées »
+
+Sujet sensible (mémoire reprise à un pilote vivant ; écrire dans une carte allumée).
+**Construction d'essai seulement, et toute écriture y reste fermée**
+(`PAGES_PROVEN_FREE` faux) ; rien de livré ne change. Vérifié sur carte simulée, où le
+noyau n'est que représenté : la révocation de ces pages n'a jamais été jouée.
+
+- **À la fin du prêt, le gestionnaire reprend les deux images au pilote, puis les efface**
+  (dette D12), quelle qu'en soit la cause : retour demandé, demande refusée, silence, mort.
+  Le pilote les tient d'une dérivée révocable dont le gestionnaire garde la poignée
+  (`memory_revoke`, Basalte 0.38.0). La table n'est rendue, et le retour dit confirmé,
+  qu'ensuite. Un pilote mort ne laisse plus d'image derrière lui.
+- **L'ordre est dans la machine du prêt** (`takeover::Loan`) : deux états, `Revoking` et
+  `Erasing`, et les images ne vont que de `Pages::Lent` à `Revoked`, puis `Erased`. Elles se
+  reprennent dès le premier essai de retour, réussi ou non ; elles ne s'effacent que l'image
+  du micrologiciel vue balayée, ou au dernier essai manqué. Une reprise refusée compte comme
+  un essai manqué.
+- **`State::Lost` et le journal disent ce qui reste** : images effacées, non effacées, ou
+  non reprises.
+- **Le pilote n'efface plus rien** : il retire sa projection avant de demander le retour.
+  S'il écrit encore après la fin du prêt, une faute de page le tue. Conséquence, le
+  gestionnaire mort, l'écran reste figé sur la dernière image au lieu de devenir noir
+  (dette D11).
+- L'effacement se relit aux bords de chaque page, à la fin du prêt comme avant.
+
 ## 0.45.0 — 2026-12-28 · « Deux images, un seul état du prêt »
 
 Sujet sensible (écrire dans une carte allumée ; qui décide de ce que l'écran montre).

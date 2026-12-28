@@ -19,8 +19,8 @@ use machine::{Faults, HOME, IMAGES, IMAGES_AT, Machine, PAGES, Picture, Rig};
 use quartz_essai::campaign;
 use quartz_fb::RawRect;
 use quartz_igd::takeover::{
-    CONFIRM_NS, Doubt, First, Kept, RENEW_NS, RETRY_NS, Report, STILL_NS, State, Stuck, Swap,
-    TENURE_NS, TRIES, Want,
+    CONFIRM_NS, Doubt, First, Kept, Pages, RENEW_NS, RETRY_NS, Report, STILL_NS, State, Stuck,
+    Swap, TENURE_NS, TRIES, Want,
 };
 use quartz_igd::{Clock, ENTRIES_MAX, regs, survey};
 use quartz_wire::Call;
@@ -243,36 +243,6 @@ fn un_signe_de_vie_garde_l_ecran_sans_rien_ecrire() {
     machine.assert_given_back("DMA ouvert");
 }
 
-/// D12 : le gestionnaire mort ne peut plus rendre l'écran ; le pilote, au
-/// premier signe, efface ses deux images. Aucune invite ne peut y rester.
-#[test]
-#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
-fn sans_gestionnaire_le_pilote_efface_ses_images() {
-    for renewed in [false, true] {
-        let mut machine = Machine::new();
-        let returned = opened(&mut machine, |rig, swap| {
-            present(rig, swap, 5).unwrap();
-            present(rig, swap, 6).unwrap();
-            rig.orphan = true;
-            let end = if renewed {
-                renew(rig, swap)
-            } else {
-                present(rig, swap, 7).map(|_| ())
-            };
-            assert_eq!(end, Err(Doubt::Refused));
-            rig.wait(FRAME);
-            // Noir, et non rendu : le compositeur doit le savoir.
-            swap.ask_back(rig)
-        });
-        assert_eq!(machine.picture(), Picture::Solid(0));
-        assert!(!returned, "{renewed}");
-        let end = IMAGES_AT[1] + u64::from(PAGES) * 4096;
-        for at in (IMAGES_AT[0]..end).step_by(8) {
-            assert_eq!(machine.peek(at), 0);
-        }
-    }
-}
-
 /// Une carte qui ne prend plus les adresses, ou une faute au milieu des
 /// bascules : l'écran est rendu.
 #[test]
@@ -470,7 +440,7 @@ fn des_bases_deplacees_ferment_tout() {
         assert_eq!(rig.last(), Report::Stuck(Stuck::Settings));
         rig.wait(u64::from(TRIES) * (RETRY_NS + FRAME));
         assert_eq!(rig.tenure.deadline(), None);
-        assert_eq!(rig.last(), Report::Lost(Stuck::Settings));
+        assert_eq!(rig.last(), Report::Lost(Stuck::Settings, Pages::Revoked));
         assert_eq!(rig.machine.writes, writes);
     });
 }
@@ -859,8 +829,8 @@ fn le_pilote_sans_heure_perd_l_ecran() {
     });
 }
 
-/// I4 : un doute se rend sans interroger de nouveau le gestionnaire ni effacer :
-/// le service répond d'abord. L'image abandonnée ne l'est qu'en quittant.
+/// I4 : un doute se rend sans interroger de nouveau le gestionnaire :
+/// le service répond d'abord.
 #[test]
 #[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
 fn un_doute_se_dit_avant_de_quitter() {
@@ -879,7 +849,8 @@ fn un_doute_se_dit_avant_de_quitter() {
             assert_eq!(rig.machine.picture(), Picture::Solid(5));
             assert!(!swap.leave(rig));
             assert_eq!(rig.demanded, 2);
-            assert_eq!(rig.machine.picture(), Picture::Solid(0));
+            // Sans gestionnaire, personne ne l'efface.
+            assert_eq!(rig.machine.picture(), Picture::Solid(5));
         });
     }
 }
@@ -923,8 +894,9 @@ fn le_gestionnaire_reessaie_puis_le_dit() {
             assert!(!swap.leave(rig));
             assert!(rig.tenure.deadline().is_some());
             rig.wait(FRAME);
-            // Effacée par le pilote : rien n'y trompe pendant ce temps.
-            assert_eq!(rig.machine.picture(), Picture::Solid(0));
+            // Reprise au pilote, mais encore balayée : pas effacée d'ici là.
+            assert_eq!(rig.machine.picture(), Picture::Solid(8));
+            assert!(rig.machine.revoked);
             rig.wait(1_000_000_000);
             rig.machine.faults.deaf = !heals;
             for _ in 0..TRIES {
@@ -933,6 +905,8 @@ fn le_gestionnaire_reessaie_puis_le_dit() {
             }
             assert_eq!(rig.last() == Report::Returned, heals);
             assert_eq!(rig.tenure.deadline(), None);
+            let left = [Picture::Solid(0), Picture::Firmware][usize::from(heals)];
+            assert_eq!(rig.machine.picture(), left);
         });
         if heals {
             machine.assert_given_back("carte revenue");
@@ -941,8 +915,8 @@ fn le_gestionnaire_reessaie_puis_le_dit() {
     }
 }
 
-/// La mémoire volée a changé de place : le pilote ne copie ni n'efface plus
-/// rien dans des pages qui sont peut-être à un autre ; changée pendant l'attente
+/// La mémoire volée a changé de place : ni le pilote ni le gestionnaire n'écrivent
+/// plus rien dans des pages qui sont peut-être à un autre ; changée pendant l'attente
 /// du retour, la table n'est pas rendue non plus.
 #[test]
 #[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
@@ -965,7 +939,7 @@ fn dans_une_memoire_deplacee_plus_rien_ne_s_ecrit() {
         present(rig, swap, 1).unwrap();
         rig.machine.faults.returning = Some(Machine::move_stolen);
         assert!(!swap.leave(rig));
-        assert_eq!(rig.last(), Report::Stuck(Stuck::Settings));
+        assert_eq!(rig.last(), Report::Stuck(Stuck::Dirty));
         assert_eq!(rig.machine.posed(), machine::COUNT);
     });
 }
@@ -995,11 +969,12 @@ fn une_lecture_defavorable_ne_s_oublie_pas() {
     }
 }
 
-/// Le pilote est suspendu au milieu d'une copie, l'écran rendu sans lui ; il
-/// reprend, finit sa ligne, comprend, et ne laisse rien derrière lui.
+/// Le pilote est suspendu n'importe où, l'écran rendu sans lui, ses images
+/// reprises et effacées. S'il reprend au milieu d'une copie, il meurt avant
+/// d'écrire ; sinon il comprend. Rien ne reste derrière lui.
 #[test]
 #[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
-fn une_copie_reprise_apres_le_retour_s_efface() {
+fn une_copie_reprise_apres_le_retour_n_ecrit_rien() {
     fn life(rig: &mut Rig<'_>, swap: &mut Swap) {
         present(rig, swap, 1).unwrap();
         present(rig, swap, 2).unwrap();
@@ -1010,20 +985,78 @@ fn une_copie_reprise_apres_le_retour_s_efface() {
         present(rig, swap, 3).unwrap();
         (start, rig.accesses)
     });
+    let (mut killed, mut told) = (0, 0);
     for at in start..end {
         let mut machine = Machine::new();
         opened(&mut machine, |rig, swap| {
             life(rig, swap);
             rig.asleep = Some((at, TENURE_NS + 500_000_000));
             // Suspendu tout à la fin, il ne l'apprend qu'au signe suivant.
-            if present(rig, swap, 3).is_ok() {
-                assert!(renew(rig, swap).is_err(), "{at}");
+            let last = rig.play(|rig| present(rig, swap, 3).and_then(|_| renew(rig, swap)));
+            match last {
+                None => killed += 1,
+                Some(end) => {
+                    assert!(end.is_err() && swap.returned(), "{at}");
+                    told += 1;
+                }
             }
-            assert!(swap.returned(), "{at}");
         });
         machine.assert_given_back(&format!("suspendu à {at}"));
         machine.assert_erased(&format!("suspendu à {at}"));
     }
+    assert!(killed > 20 && told > 5, "{killed} {told}");
+}
+
+/// Un noyau qui refuse un temps de reprendre les images : la table attend, rien
+/// n'est effacé ni dit rendu. S'il refuse jusqu'au bout, tout en reste là, et le
+/// journal le dit.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn sans_reprise_rien_n_est_rendu_ni_efface() {
+    for heals in [true, false] {
+        let mut machine = Machine::new();
+        opened(&mut machine, |rig, swap| {
+            present(rig, swap, 8).unwrap();
+            rig.machine.faults.unrevoked = if heals { 3 } else { u32::MAX };
+            assert!(!swap.leave(rig));
+            assert_eq!(rig.last(), Report::Stuck(Stuck::Lent));
+            let kept = rig.machine.peek(IMAGES_AT[0]);
+            assert_eq!(kept, 0x8_0000_0008);
+            // L'écran, lui, est rendu.
+            assert_eq!(rig.machine.picture(), Picture::Firmware);
+            assert_eq!(rig.machine.posed(), machine::COUNT);
+            rig.wait(u64::from(TRIES) * (RETRY_NS + 2 * CONFIRM_NS));
+            assert_eq!(rig.tenure.deadline(), None);
+            assert_eq!(swap.ask_back(rig), heals);
+            if !heals {
+                assert_eq!(rig.last(), Report::Lost(Stuck::Lent, Pages::Lent));
+                assert_eq!(rig.machine.peek(IMAGES_AT[0]), kept);
+                assert_eq!(rig.machine.posed(), machine::COUNT);
+            }
+        });
+        if heals {
+            machine.assert_given_back("noyau revenu");
+            machine.assert_erased("noyau revenu");
+        }
+    }
+}
+
+/// Une mémoire qui ne s'efface pas : l'écran est rendu, pas la table, et la fin
+/// dit ce qui reste.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn des_images_qui_ne_s_effacent_pas_se_disent() {
+    let mut machine = Machine::new();
+    opened(&mut machine, |rig, swap| {
+        present(rig, swap, 8).unwrap();
+        rig.machine.faults.lost = Some((IMAGES_AT[0], IMAGES_AT[0] + 8));
+        assert!(!swap.leave(rig));
+        assert_eq!(rig.last(), Report::Stuck(Stuck::Dirty));
+        rig.wait(u64::from(TRIES) * (RETRY_NS + 2 * CONFIRM_NS));
+        assert_eq!(rig.last(), Report::Lost(Stuck::Dirty, Pages::Revoked));
+        assert_eq!(rig.machine.picture(), Picture::Firmware);
+        assert_eq!(rig.machine.posed(), machine::COUNT);
+    });
 }
 
 /// L'adresse est revenue, le balayage n'est pas vu : l'écran reste perdu pour
@@ -1073,7 +1106,7 @@ fn la_fin_se_dit_quel_que_soit_le_dernier_essai() {
             let end = if heals {
                 Report::Returned
             } else {
-                Report::Lost(stuck)
+                Report::Lost(stuck, Pages::Erased)
             };
             assert_eq!(rig.machine.reports, [Report::Stuck(stuck), end]);
         });
@@ -1081,22 +1114,26 @@ fn la_fin_se_dit_quel_que_soit_le_dernier_essai() {
 }
 
 /// Un pilote mort devant une carte sourde : le gestionnaire seul fait ses dix
-/// essais. Il n'efface pas les images, où une copie pouvait être en cours.
+/// essais, puis efface les images qu'il a reprises : l'écran est perdu, son
+/// contenu n'y reste pas.
 #[test]
 #[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
-fn l_abandon_ne_touche_pas_aux_images() {
+fn l_abandon_efface_les_images_reprises() {
     let mut machine = Machine::new();
     opened(&mut machine, |rig, swap| {
         present(rig, swap, 8).unwrap();
         rig.machine.faults.deaf = true;
         let writes = rig.machine.writes;
         rig.wait(TENURE_NS + u64::from(TRIES) * (RETRY_NS + 2 * CONFIRM_NS));
-        assert_eq!(rig.last(), Report::Lost(Stuck::Unconfirmed));
+        let end = Report::Lost(Stuck::Unconfirmed, Pages::Erased);
+        assert_eq!(rig.last(), end);
         assert_eq!(rig.tenure.deadline(), None);
-        // Une adresse par essai, rien d'autre.
-        assert_eq!(rig.machine.writes - writes, TRIES);
-        assert_eq!(rig.machine.picture(), Picture::Solid(8));
+        // Une adresse par essai et un seul effacement, rien d'autre.
+        let words = 2 * PAGES * 4096 / 8;
+        assert_eq!(rig.machine.writes - writes, TRIES + words);
+        assert_eq!(rig.machine.picture(), Picture::Solid(0));
     });
+    machine.assert_erased("abandon");
 }
 
 /// Suspendu entre le compteur et l'adresse pendant plusieurs
@@ -1271,8 +1308,9 @@ fn sans_image_montree_le_balayage_se_confirme_aussi() {
         assert!(!swap.ask_back(rig));
         assert!(!rig.machine.reports.contains(&Report::Returned));
         rig.wait(u64::from(TRIES) * (RETRY_NS + 2 * CONFIRM_NS));
-        assert_eq!(rig.last(), Report::Lost(Stuck::Unconfirmed));
-        assert_eq!(rig.tenure.state(), State::Lost);
+        let end = Report::Lost(Stuck::Unconfirmed, Pages::Erased);
+        assert_eq!(rig.last(), end);
+        assert_eq!(rig.tenure.state(), State::Lost(Pages::Erased));
         assert_eq!(rig.machine.posed(), machine::COUNT);
     });
 }
