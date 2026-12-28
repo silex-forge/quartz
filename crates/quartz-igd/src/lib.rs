@@ -21,6 +21,12 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+/// Marque lue dans l'image de démarrage : `simulation` ouvre la porte sans
+/// preuve, aucun binaire qui l'active n'est livrable.
+#[cfg(feature = "simulation")]
+#[used]
+static TEST_BUILD: [u8; 41] = *b"QUARTZ-TEST-BUILD: quartz-igd simulation\n";
+
 mod gate;
 mod plan;
 pub mod regs;

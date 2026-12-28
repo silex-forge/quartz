@@ -162,6 +162,12 @@ services() {
             -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-netd -p quartz-gpud -p quartz-igdd -p quartz-diskd -p quartz-partd -p quartz-witness -p quartz-victim -p quartz-render -p quartz-wifid -p quartz-iwld \
             --target x86_64-unknown-none --features "$features" -- -D warnings
     done
+    # `simulation`, que seuls les essais de quartz-igd demandent : un binaire
+    # qui l'active porte la marque, et la construction livrée le refuserait.
+    CARGO_TARGET_DIR="$PWD/target/services" cargo build --manifest-path services/Cargo.toml \
+        --locked --release --target x86_64-unknown-none -p quartz-igdd \
+        --features quartz-igd/simulation --message-format=json >target/services/simulee.json
+    python3 -I scripts/marques-essai.py simulee <target/services/simulee.json
     # La construction livrée : ni fonctionnalité d'essai (dont celle qui écrit
     # les bases physiques au journal, `essai-adresses`), ni marque.
     CARGO_TARGET_DIR="$PWD/target/services" cargo build --manifest-path services/Cargo.toml \

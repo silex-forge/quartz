@@ -27,6 +27,11 @@ noyau n'est que représenté : la révocation de ces pages n'a jamais été jou�
   gestionnaire mort, l'écran reste figé sur la dernière image au lieu de devenir noir
   (dette D11).
 - L'effacement se relit aux bords de chaque page, à la fin du prêt comme avant.
+- **La fonctionnalité `simulation` de `quartz-igd` porte une marque d'essai**
+  (`QUARTZ-TEST-BUILD: quartz-igd simulation`) : la bibliothèque la met dans tout binaire
+  qui l'active, et l'assemblage peut le refuser sans interroger cargo. La porte construit
+  `quartz-igdd` avec elle et vérifie que la construction livrée le refuserait
+  (`marques-essai.py simulee`).
 
 ## 0.45.0 — 2026-12-28 · « Deux images, un seul état du prêt »
 

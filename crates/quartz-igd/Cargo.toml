@@ -12,7 +12,7 @@ publish.workspace = true
 
 [features]
 # `Gate::supposing_free`, pour la carte simulée des essais. Aucun service ne
-# la demande.
+# la demande ; un binaire qui l'active porte `QUARTZ-TEST-BUILD`.
 simulation = []
 
 [dependencies]
