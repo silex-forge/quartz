@@ -19,8 +19,9 @@
 //! de la machine n'est pas immobile (la console du noyau, par exemple, peint
 //! ces lignes dans l'image du micrologiciel tant que personne ne l'a prise).
 //!
-//! Une construction d'essai (`essai-reprise`), jamais livrée, reprend ensuite
-//! l'écran le temps d'une image fixe : tout ce qui écrit est dans
+//! Deux constructions d'essai, jamais livrées, reprennent ensuite l'écran : le
+//! temps d'une mire (`essai-reprise`), ou pour les images du compositeur
+//! (`essai-bascule`, avec `receive`). Tout ce qui écrit est dans
 //! `takeover.rs`.
 //!
 //! **Le journal est privé, à ne pas publier brut** : il dit la définition et
@@ -350,6 +351,10 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let Some(manager) = manager else {
         fail(b"no registry capability")
     };
+    #[cfg(feature = "essai-bascule")]
+    let Some(endpoint) = block.handle(Cap::Receive).map(u64::from) else {
+        fail(b"no receive capability")
+    };
     let mut link = ScreenLink {
         endpoint: manager,
         buffer: &mut buffer,
@@ -370,14 +375,19 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             let _kept = card;
             trial::write_register()
         }
-        #[cfg(all(feature = "essai-reprise", not(feature = "essai-ecriture")))]
-        {
-            let restarts = basalte_manifest::StartWord::decode(word).restarts;
-            takeover::run(&mut link, claim, card, &outcome, restarts)
-        }
+        #[cfg(all(feature = "essai-bascule", not(feature = "essai-ecriture")))]
+        takeover::run(&mut link, endpoint, claim, card, &outcome);
+        #[cfg(all(
+            feature = "essai-reprise",
+            not(any(feature = "essai-ecriture", feature = "essai-bascule"))
+        ))]
+        takeover::run(&mut link, claim, card, &outcome);
         #[cfg(not(any(feature = "essai-ecriture", feature = "essai-reprise")))]
         card.release();
     }
+    #[cfg(feature = "essai-bascule")]
+    takeover::refuse(&mut link, endpoint);
     // Une fin normale : `init` ne relance pas.
+    #[cfg(not(feature = "essai-bascule"))]
     process_exit(0)
 }

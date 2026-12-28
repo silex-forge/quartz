@@ -204,7 +204,7 @@ struct Device {
     /// Ce qu'une carte adoptée, ouverte par cette construction d'essai,
     /// laisse demander.
     #[cfg(feature = "essai-reprise")]
-    opened: Option<quartz_igd::Gate>,
+    opened: Option<opening::Opened>,
 }
 
 impl Device {
@@ -813,6 +813,8 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
 
     #[cfg(feature = "essai-reprise")]
     let mut first = First::new(basalte_manifest::StartWord::decode(word).restarts);
+    #[cfg(feature = "essai-reprise")]
+    let mut screen: Option<opening::Screen> = None;
     let mut registry = Registry::new(u32::try_from(arena_pages).unwrap_or(u32::MAX));
     // La table des droits par puce, par la seule entrée de l'image que le
     // manifeste donne (`boot-entry:chip_rights`), lue une fois. Absente,
@@ -917,8 +919,16 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         // Une poignée au plus est acceptée par message : la mémoire prêtée
         // à « épingler ».
         buffer.accept(1);
-        let Ok(message) = receive(endpoint, u64::MAX) else {
-            fail(b"receive")
+        // Un écran pris se rend à son heure, que son pilote vive ou non.
+        #[cfg(feature = "essai-reprise")]
+        let deadline = opening::wake(&mut screen);
+        #[cfg(not(feature = "essai-reprise"))]
+        let deadline = u64::MAX;
+        let message = match receive(endpoint, deadline) {
+            Ok(message) => message,
+            #[cfg(feature = "essai-reprise")]
+            Err(basalte_sys::Error::TimedOut | basalte_sys::Error::WouldBlock) => continue,
+            Err(_) => fail(b"receive"),
         };
         let call = Call::from_info(message.label, message.info, message.words);
         // La mémoire jointe à « épingler » ; à toute autre demande, une
@@ -937,6 +947,10 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 let _ = answer(0, words);
             }
             Action::Claim { slot, address } => {
+                #[cfg(feature = "essai-reprise")]
+                if let Some(screen) = screen.as_mut() {
+                    screen.claimed(slot);
+                }
                 // Sortie de sa place : si la mise en service échoue, rien de
                 // ce qu'elle tenait n'est rendu deux fois.
                 let previous = devices.get_mut(slot).and_then(Option::take);
@@ -994,7 +1008,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                                     functions.as_ref(),
                                     first.take(),
                                 )
-                                .filter(|gate| registry.open(slot, gate.stolen_bytes()));
+                                .filter(|opened| registry.open(slot, opened.bytes()));
                             }
                         }
                         // La fenêtre de l'hôte : gardée seulement si le
@@ -1029,12 +1043,9 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 surface,
             } => {
                 #[cfg(feature = "essai-reprise")]
-                let written = devices
-                    .get(slot)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|device| {
-                        opening::show(roots.device, device, functions.as_ref(), pipe, surface)
-                    });
+                let written = screen
+                    .as_mut()
+                    .is_some_and(|screen| screen.show(slot, functions.as_ref(), pipe, surface));
                 // Jamais demandé : ce gestionnaire n'ouvre aucune carte.
                 #[cfg(not(feature = "essai-reprise"))]
                 let written = {
@@ -1133,8 +1144,8 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                             })
                     }
                     #[cfg(feature = "essai-reprise")]
-                    (What::StolenTable | What::StolenMemory, Some(device)) => {
-                        opening::lend(roots.device, device, functions.as_ref(), what, rank)
+                    (What::StolenMemory, Some(device)) => {
+                        opening::lend(roots.device, slot, device, functions.as_ref(), &mut screen)
                     }
                     // La mémoire DMA n'est ouverte qu'à la fonction du
                     // pilote (son domaine de l'IOMMU) ; si le noyau

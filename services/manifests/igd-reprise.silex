@@ -1,8 +1,8 @@
-# La reprise de l'ecran d'une carte Intel integree, le temps d'une image fixe :
+# La reprise de l'ecran d'une carte Intel integree, le temps d'une mire animee :
 # construction d'essai seulement (`quartz-devmgr/essai-reprise`,
 # `quartz-igdd/essai-reprise`), pour le scenario `igd-reprise`.
 [system]
-reserve = 6M
+reserve = 44M
 
 [fb]
 source = boot:quartz-fbd
@@ -20,12 +20,12 @@ restart = 5/30s
 
 # Le droit de sa puce et le journal, rien d'autre. Jamais relance : un second
 # processus ne saurait pas ce que le premier a pris, ni meme si c'etait a ce
-# demarrage. Si le pilote meurt image montree, elle reste jusqu'au redemarrage
-# de la machine. Le quota paie les tables de pages de la memoire volee.
+# demarrage. S'il meurt image montree, le gestionnaire rend l'ecran en deux
+# secondes. Le quota paie l'image qu'il compose (3840 x 2160 au plus).
 [igd]
 source = boot:quartz-igdd
 after = [devmgr]
 caps = [registry:0x02030000, log]
-quota = 2M
+quota = 40M
 priority = service
 restart = never

@@ -49,10 +49,11 @@
 //! utiles ([`DISPLAY_RUNS`]), en lecture ([`What::DisplayRegisters`]).
 //! L'écrire demande que le gestionnaire l'ait ouverte ([`Registry::open`]),
 //! ce qu'aucun gestionnaire livré ne fait : alors seulement se prennent, au
-//! seul droit par puce, la table d'adresses et la mémoire que le
+//! seul droit par puce, les pixels de deux images, dans la mémoire que le
 //! micrologiciel a prise à la mémoire vive, la **mémoire volée** ; et le
 //! gestionnaire écrit pour lui l'adresse de l'image du tuyau allumé
-//! ([`OP_SHOW`]). Aucune page de registres ne se prend en écriture.
+//! ([`OP_SHOW`]). Ni la table d'adresses de la carte ni une page de registres
+//! en écriture ne se prennent : qui les tient choisit ce que l'écran lit.
 //!
 //! Six demandes, étiquette de protocole [`LABEL`], aucun octet joint, une
 //! poignée jointe à la seule demande « épingler » :
@@ -143,6 +144,11 @@ pub const OP_QUIESCE: u64 = 6;
 /// l'image à l'adresse graphique `mots[3]`. Le gestionnaire
 /// écrit ce seul registre : sa page en porte d'autres, dont des moteurs qui
 /// exécutent une liste d'écritures lue en mémoire.
+///
+/// Une image du pilote n'est montrée que pour deux secondes, que chaque
+/// demande renouvelle, même celle de l'image déjà à l'écran. Passé ce temps,
+/// ou si le pilote le demande, le gestionnaire remontre l'image du
+/// micrologiciel, et n'en montrera plus d'autre jusqu'au redémarrage.
 pub const OP_SHOW: u64 = 7;
 /// Mémoires qu'un pilote fait épingler pour une fonction, au plus : une
 /// par rang, de 0 à `PINS - 1` (l'image de balayage, celle du curseur).
@@ -274,10 +280,7 @@ pub const DISPLAY_RUNS: [(u16, u16); 7] = [
 pub const DISPLAY_PLANE: u16 = 0x70;
 /// Tuyaux d'une carte.
 pub const DISPLAY_PIPES: u8 = 4;
-/// Octets de la table d'adresses d'une carte graphique intégrée : 8 Mio,
-/// toujours.
-pub const STOLEN_TABLE_BYTES: u64 = 8 << 20;
-/// Octets de mémoire volée confiés, au plus : 512 Mio.
+/// Octets des deux images confiées, en mémoire volée, au plus : 512 Mio.
 pub const STOLEN_MAX: u64 = 512 << 20;
 /// Classe d'une carte graphique compatible VGA, celle des cartes
 /// intégrées.
@@ -327,12 +330,10 @@ pub enum What {
     /// `rang` dans [`DISPLAY_RUNS`] (lecture, projection) : voir
     /// [`take_display`].
     DisplayRegisters = 5,
-    /// La table d'adresses d'une carte graphique intégrée
-    /// ([`STOLEN_TABLE_BYTES`]) : rang 0, lecture et projection ; rang 1,
-    /// écriture aussi, voir [`take_table_to_write`].
-    StolenTable = 6,
-    /// Sa mémoire volée, sans la partie réservée à la carte (lecture,
-    /// écriture, projection, écriture combinée) : voir [`take_stolen`].
+    /// Les pixels des deux images d'une carte graphique intégrée, effacés, en
+    /// mémoire volée (lecture, écriture, projection, écriture combinée) :
+    /// voir [`take_stolen`]. 6 fut la table d'adresses, qui ne se prête plus
+    /// (0.45.0).
     StolenMemory = 7,
 }
 
@@ -344,7 +345,6 @@ impl What {
             3 => Self::Interrupt,
             4 => Self::HostWindow,
             5 => Self::DisplayRegisters,
-            6 => Self::StolenTable,
             7 => Self::StolenMemory,
             _ => return None,
         })
@@ -585,7 +585,7 @@ impl Entry {
         match what {
             What::Registers => !self.lit,
             What::DisplayRegisters => self.lit,
-            What::StolenTable | What::StolenMemory => self.stolen != 0,
+            What::StolenMemory => self.stolen != 0,
             What::Dma | What::Interrupt | What::HostWindow => true,
         }
     }
@@ -595,7 +595,6 @@ impl Entry {
 fn rank_of(what: u64, rank: u64) -> Option<u8> {
     let most = match What::from_word(what)? {
         What::DisplayRegisters => DISPLAY_RUNS.len(),
-        What::StolenTable => 2,
         _ => 1,
     };
     u8::try_from(rank)
@@ -1077,11 +1076,10 @@ impl Registry {
         }
     }
 
-    /// Ouvre la carte adoptée de la case `slot`, dont la mémoire volée fait
-    /// `bytes` octets : la table d'adresses, cette mémoire et l'image du tuyau
-    /// allumé ([`OP_SHOW`]) pourront être **demandées**. Ce qui est confié, en
-    /// lecture ou en écriture, le gestionnaire en décide à chaque demande
-    /// (`quartz_igd::Gate`). `false`, rien n'est ouvert :
+    /// Ouvre la carte adoptée de la case `slot`, dont les deux images font
+    /// `bytes` octets : leurs pixels et l'image du tuyau allumé ([`OP_SHOW`])
+    /// pourront être **demandés**. Ce qui est confié, le gestionnaire en
+    /// décide à chaque demande (`quartz_igd::Gate`). `false`, rien n'est ouvert :
     /// fonction qui n'est pas adoptée, pas une carte intégrée d'Intel, tenue
     /// par un autre droit qu'un droit par puce ; mémoire vide, qui n'est pas
     /// faite de pages entières ou de plus de [`STOLEN_MAX`]. Une nouvelle
@@ -1207,7 +1205,6 @@ pub fn take<L: Link>(link: &mut L, claim: &Claim, what: What) -> Result<u64, Err
     let expected = match what {
         What::Registers => claim.registers,
         What::Dma => claim.dma_pages.saturating_mul(PAGE),
-        What::StolenTable => STOLEN_TABLE_BYTES,
         // La première suite.
         What::DisplayRegisters => return take_display(link, claim, 0),
         What::Interrupt => 0,
@@ -1230,15 +1227,6 @@ pub fn take_display<L: Link>(link: &mut L, claim: &Claim, run: u8) -> Result<u64
         .map_or(0, |&(_, pages)| u64::from(pages));
     let bytes = pages.saturating_mul(PAGE);
     take_exact(link, claim, (What::DisplayRegisters, run), bytes)
-}
-
-/// Prend la table d'adresses en écriture. [`take`] la prend en lecture.
-///
-/// # Errors
-///
-/// [`Error`] ([`STATUS_DEVICE`] : le gestionnaire ne la confie pas).
-pub fn take_table_to_write<L: Link>(link: &mut L, claim: &Claim) -> Result<u64, Error<L::Error>> {
-    take_exact(link, claim, (What::StolenTable, 1), STOLEN_TABLE_BYTES)
 }
 
 /// Demande l'image à l'adresse graphique `surface` sur le tuyau `pipe` d'une
@@ -1320,13 +1308,13 @@ pub fn take_window<L: Link>(link: &mut L, claim: &Claim) -> Result<Granted, Erro
     take_sized(link, claim, What::HostWindow, WINDOW_MAX)
 }
 
-/// Prend la mémoire volée d'une carte graphique intégrée : la poignée et
-/// sa taille, jugée comme celle de la fenêtre ([`take_window`]), de
+/// Prend les pixels des deux images d'une carte graphique intégrée : la
+/// poignée et leur taille, jugée comme celle de la fenêtre ([`take_window`]), de
 /// [`STOLEN_MAX`] au plus.
 ///
 /// # Errors
 ///
-/// [`Error`] ([`STATUS_NONE`] : pas de mémoire volée à confier) ; une
+/// [`Error`] ([`STATUS_NONE`] : pas d'image à confier) ; une
 /// poignée qui n'est pas celle attendue est fermée.
 pub fn take_stolen<L: Link>(link: &mut L, claim: &Claim) -> Result<Granted, Error<L::Error>> {
     take_sized(link, claim, What::StolenMemory, STOLEN_MAX)

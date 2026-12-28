@@ -1,7 +1,7 @@
 //! Une carte d'affichage allumée : ses registres, page par page et en
-//! lecture ; puis, si le gestionnaire l'ouvre, la table d'adresses, la
-//! mémoire volée et l'image montrée, au seul pilote que la table des puces
-//! nomme.
+//! lecture ; puis, si le gestionnaire l'ouvre, les pixels de deux images et
+//! celle qui est montrée, au seul pilote que la table des puces nomme. Jamais
+//! la table d'adresses de la carte.
 // Code de test : il peut paniquer, indexer et calculer sans garde.
 #![allow(
     clippy::arithmetic_side_effects,
@@ -14,8 +14,8 @@ use quartz_wire::chips::Chips;
 use quartz_wire::registry::{
     Action, Claim, DISPLAY_PIPES, DISPLAY_PLANE, DISPLAY_RUNS, Error, Function, Granted, Interrupt,
     LABEL, Link, OP_CLAIM, OP_SHOW, OP_TAKE, Registry, STATUS_BAD_REQUEST, STATUS_DENIED,
-    STATUS_NONE, STATUS_OK, STOLEN_MAX, STOLEN_TABLE_BYTES, What, granted, show, status, take,
-    take_display, take_stolen, take_table_to_write,
+    STATUS_NONE, STATUS_OK, STOLEN_MAX, What, granted, show, status, take, take_display,
+    take_stolen,
 };
 use quartz_wire::{Call, Words};
 
@@ -75,7 +75,7 @@ fn given(what: What, rank: u8) -> Action {
 
 const NONE: Action = Action::Reply(status(STATUS_NONE));
 const BAD: Action = Action::Reply(status(STATUS_BAD_REQUEST));
-const WRITTEN: [What; 2] = [What::StolenTable, What::StolenMemory];
+const IMAGES: What = What::StolenMemory;
 
 /// Une carte d'Intel adoptée, tenue par le droit de sa puce.
 fn adopted() -> Registry {
@@ -87,12 +87,10 @@ fn adopted() -> Registry {
 
 #[test]
 fn les_registres_d_une_carte_allumee_se_prennent_page_par_page() {
-    let words = [
-        What::DisplayRegisters,
-        What::StolenTable,
-        What::StolenMemory,
-    ];
-    assert_eq!(words.map(|what| what as u64), [5, 6, 7]);
+    assert_eq!(
+        [What::DisplayRegisters, IMAGES].map(|what| what as u64),
+        [5, 7]
+    );
     let mut registry = machine(0x8086, VGA, true);
     in_service(&mut registry, CHIP);
     // Avant l'adoption, l'inverse.
@@ -119,9 +117,7 @@ fn les_registres_d_une_carte_allumee_se_prennent_page_par_page() {
         );
     }
     // Rien ne s'écrit tant que le gestionnaire n'a pas ouvert la carte.
-    for what in WRITTEN {
-        assert_eq!(take_of(&mut registry, CHIP, what, 0), NONE);
-    }
+    assert_eq!(take_of(&mut registry, CHIP, IMAGES, 0), NONE);
     // Une nouvelle réclamation l'oublie.
     in_service(&mut registry, CHIP);
     assert_eq!(
@@ -152,19 +148,19 @@ fn show_of(registry: &mut Registry, caller: u64, pipe: u64, surface: u64) -> Act
 }
 
 #[test]
-fn une_carte_ouverte_prete_la_table_et_la_memoire_et_montre_une_image() {
+fn une_carte_ouverte_prete_deux_images_et_en_montre_une() {
     const DENIED: Action = Action::Reply(status(STATUS_DENIED));
     let mut registry = adopted();
     assert_eq!(show_of(&mut registry, CHIP, 0, 0x1000), NONE);
     assert!(registry.open(0, 104 * MIB));
-    for what in WRITTEN {
-        assert_eq!(take_of(&mut registry, CHIP, what, 0), given(what, 0));
+    assert_eq!(take_of(&mut registry, CHIP, IMAGES, 0), given(IMAGES, 0));
+    assert_eq!(take_of(&mut registry, CHIP, IMAGES, 1), BAD);
+    // La table d'adresses, 6 jusqu'à la 0.44, ne se prend plus, ni en lecture
+    // ni en écriture.
+    for rank in 0..3 {
+        let table = registry.decide(&call(CHIP, [OP_TAKE, CARD, 6, rank]));
+        assert_eq!(table, BAD);
     }
-    // La table seule se prend aussi en écriture, au rang 1.
-    let table = What::StolenTable;
-    assert_eq!(take_of(&mut registry, CHIP, table, 1), given(table, 1));
-    assert_eq!(take_of(&mut registry, CHIP, table, 2), BAD);
-    assert_eq!(take_of(&mut registry, CHIP, What::StolenMemory, 1), BAD);
     // Où une image se montre, c'est la porte du gestionnaire qui le juge
     // (`quartz_igd::Gate`) ; ici, la forme de la demande.
     for (pipe, surface) in [(0_u8, 0_u32), (3, 0xFFFF_F000)] {
@@ -188,16 +184,12 @@ fn une_carte_ouverte_prete_la_table_et_la_memoire_et_montre_une_image() {
     }
     // Un autre droit n'en voit rien.
     for other in [CLASS, 0x03_80_00] {
-        for what in WRITTEN {
-            assert_eq!(take_of(&mut registry, other, what, 0), DENIED);
-        }
+        assert_eq!(take_of(&mut registry, other, IMAGES, 0), DENIED);
         assert_eq!(show_of(&mut registry, other, 0, 0x1000), DENIED);
     }
     // Une nouvelle réclamation la referme.
     in_service(&mut registry, CHIP);
-    for what in WRITTEN {
-        assert_eq!(take_of(&mut registry, CHIP, what, 0), NONE);
-    }
+    assert_eq!(take_of(&mut registry, CHIP, IMAGES, 0), NONE);
     assert_eq!(show_of(&mut registry, CHIP, 0, 0x1000), NONE);
 }
 
@@ -286,19 +278,9 @@ impl Link for Manager {
 #[test]
 fn le_client_ne_croit_que_la_taille_attendue() {
     type Take = fn(&mut Manager) -> Result<u64, Error<()>>;
-    let cases: [(Take, u64, [u64; 2]); 5] = [
+    let cases: [(Take, u64, [u64; 2]); 3] = [
         (|m| take_display(m, &CLAIM, 0), 3 * 4096, [5, 0]),
         (|m| take_display(m, &CLAIM, 3), 4 * 4096, [5, 3]),
-        (
-            |m| take_table_to_write(m, &CLAIM),
-            STOLEN_TABLE_BYTES,
-            [6, 1],
-        ),
-        (
-            |m| take(m, &CLAIM, What::StolenTable),
-            STOLEN_TABLE_BYTES,
-            [6, 0],
-        ),
         (
             |m| take(m, &CLAIM, What::DisplayRegisters),
             3 * 4096,
@@ -353,7 +335,6 @@ fn aucune_page_de_registres_ne_se_prend_en_ecriture() {
                         | What::Interrupt
                         | What::HostWindow
                         | What::DisplayRegisters
-                        | What::StolenTable
                         | What::StolenMemory
                 ),
                 "{what:?}"

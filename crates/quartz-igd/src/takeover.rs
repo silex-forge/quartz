@@ -1,23 +1,26 @@
-//! Reprendre l'écran le temps d'une image fixe, puis tout rendre.
+//! Reprendre l'écran, y basculer deux images, et tout rendre.
 //!
-//! L'ordre est la sûreté. **Aller** : juger sans rien écrire ([`judge`]) ;
-//! copier les entrées de table visées **dans la mémoire du pilote** ;
-//! dessiner notre image dans de la mémoire volée loin de celle du
-//! micrologiciel, et la relire ; poser nos entrées, chacune comparée à la
-//! copie avant d'être écrite et relue avant la suivante ; montrer l'image,
-//! et n'y croire que si la carte la balaie sans s'arrêter ni se plaindre.
-//! **Retour** ([`Attempt::undo`]) : remontrer l'image du micrologiciel, la
-//! voir balayée, et alors seulement remettre les entrées d'après la copie.
+//! **Deux rôles, deux processus.** Le **gestionnaire** tient la table
+//! d'adresses et le seul registre écrit, l'adresse du plan ; il n'en confie
+//! rien ([`Tenure`]). Le **pilote** ne reçoit que les pixels de deux images
+//! et demande laquelle montrer ([`Swap`]). Il ne peut donc faire lire à la
+//! carte ni une autre mémoire, ni l'image du micrologiciel redessinée.
 //!
-//! **Une reprise par démarrage, et pas de restitution après une mort.** Rien
-//! ne prouve à un pilote relancé que ce qu'il trouve vient de son
-//! prédécesseur et non du démarrage d'avant : il n'écrit donc rien
-//! ([`First`]). Si le pilote meurt image montrée, elle reste à l'écran
-//! jusqu'au redémarrage de la machine ou jusqu'à ce qu'un autre change la
-//! carte.
+//! **Aller** : juger sans rien écrire ([`judge`]) ; copier les entrées visées
+//! dans la mémoire du gestionnaire ; **effacer les deux images**, qui peuvent
+//! garder ce qu'un démarrage précédent montrait ; poser nos entrées, chacune
+//! comparée à la copie avant d'être écrite et relue avant la suivante.
+//! **Retour** : remontrer l'image du micrologiciel, la voir balayée, et alors
+//! seulement remettre les entrées d'après la copie.
 //!
-//! Un seul registre s'écrit, l'adresse du plan, et le trait qui l'écrit
-//! ([`Surface`]) ne sait pas en nommer un autre.
+//! **Une image montrée l'est pour deux secondes** ([`TENURE_NS`]), que chaque
+//! demande du pilote renouvelle. Mort, figé ou muet, il ne renouvelle plus, et
+//! le gestionnaire rend l'écran. Celui-ci mort, le pilote efface ses deux
+//! images.
+//!
+//! **Une reprise par démarrage.** Rien ne prouve à un gestionnaire relancé que
+//! ce qu'il trouve à l'écran est l'image du micrologiciel : il n'écrit rien
+//! ([`First`]).
 //!
 //! **Pas d'invalidation de la table.** Pour ces puces, i915
 //! (`gen8_ggtt_invalidate`) n'écrit pas non plus `GFX_FLSH_CNTL` quand la
@@ -26,15 +29,21 @@
 //! de ce que l'affichage lit ([`crate::GUARD_PAGES`]), et une image fausse
 //! se juge à l'œil, pas aux registres.
 
+mod eye;
 mod layout;
+mod swap;
+mod tenure;
 
+pub use eye::CONFIRM_NS;
 pub use layout::{Home, Layout, home};
+pub use swap::{Canvas, RENEW_NS, Swap, pixel};
+pub use tenure::{RETRY_NS, TENURE_NS, TRIES, Tenure};
 
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use crate::screen::{Seen, look, observe};
-use crate::survey::{FASTEST_NS, SLOWEST_NS};
-use crate::{Abstain, Clock, ENTRIES_MAX, Firmware, Outcome as Survey, Pipe, Registers, examine};
+use crate::screen::{look, observe};
+use crate::{Abstain, Clock, ENTRIES_MAX, Firmware, PAGE, Pipe, Registers, examine, stolen};
+use eye::{CONFIRM_FRAMES, Eye};
 
 /// Lire la table d'adresses.
 pub trait Entries {
@@ -61,92 +70,15 @@ pub trait Surface {
     fn show(&mut self, pipe: Pipe, address: u32) -> bool;
 }
 
-/// Entre deux regards à la carte.
-const LOOK_NS: u64 = 1_000_000;
-/// Temps laissé à la carte pour prendre une adresse : 250 ms.
-pub const CONFIRM_NS: u64 = 250_000_000;
-/// Rafraîchissements entiers à regarder avant de croire une image montrée.
-const CONFIRM_FRAMES: u32 = 2;
-
-/// La table d'avant, dans la mémoire du pilote : personne d'autre ne peut la
-/// changer. [`crate::Plan`] ne vise jamais plus d'entrées. Atomique pour
+/// La table d'avant, dans la mémoire du gestionnaire : personne d'autre ne
+/// peut la changer. [`crate::Plan`] ne vise jamais plus d'entrées. Atomique pour
 /// tenir dans une variable statique sans `unsafe` ; un seul fil y touche.
 #[allow(clippy::cast_possible_truncation)] // 32 768
 pub type Kept = [AtomicU64; ENTRIES_MAX as usize];
 
-/// Une attente, finie même si l'horloge ne répond pas, s'arrête ou rampe.
-struct Watch {
-    now: u64,
-    end: u64,
-}
-
-impl Watch {
-    fn new(clock: &mut impl Clock, ns: u64) -> Self {
-        let now = clock.now().unwrap_or(0);
-        Self {
-            now,
-            end: now.saturating_add(ns),
-        }
-    }
-
-    /// Attend un peu, et rend la durée passée ; `None` quand le temps est
-    /// écoulé.
-    fn tick(&mut self, clock: &mut impl Clock) -> Option<u64> {
-        if self.now >= self.end {
-            return None;
-        }
-        clock.pause(LOOK_NS);
-        // Une horloge arrêtée n'allonge pas l'attente.
-        let least = self.now.saturating_add(LOOK_NS);
-        let now = clock.now().map_or(least, |now| now.max(least));
-        let passed = now.saturating_sub(self.now);
-        self.now = now;
-        Some(passed)
-    }
-}
-
-/// Le balayage, suivi d'un regard à l'autre par le compteur de la carte.
-struct Beat {
-    /// Le compteur au premier regard où l'image était balayée.
-    since: u32,
-    frame: u32,
-    /// Temps passé depuis le dernier rafraîchissement compté.
-    still: u64,
-}
-
-impl Beat {
-    const fn new(frame: u32) -> Self {
-        Self {
-            since: frame,
-            frame,
-            still: 0,
-        }
-    }
-
-    /// Rafraîchissements comptés depuis le premier regard.
-    const fn count(&self) -> u32 {
-        self.frame.wrapping_sub(self.since)
-    }
-
-    /// Le compteur vaut `frame`, `passed` nanosecondes après le regard
-    /// d'avant. Faux : il a reculé, bondi, ou n'avance plus.
-    fn goes_on(&mut self, frame: u32, passed: u64) -> bool {
-        // Un recul fait ici un nombre immense.
-        let step = u64::from(frame.wrapping_sub(self.frame));
-        self.still = self.still.saturating_add(passed);
-        let sound = self.still <= SLOWEST_NS.saturating_mul(2)
-            && step <= (passed / FASTEST_NS).saturating_add(1);
-        if step != 0 {
-            self.frame = frame;
-            self.still = 0;
-        }
-        sound
-    }
-}
-
-/// La preuve que ce processus, pilote ou gestionnaire, est le premier de son
-/// service depuis le démarrage. Relancé, il n'en a pas : l'image à l'écran
-/// n'est peut-être plus celle du micrologiciel, et il ne peut pas le savoir.
+/// La preuve que ce processus du gestionnaire est le premier depuis le
+/// démarrage. Relancé, il n'en a pas : l'image à l'écran n'est peut-être plus
+/// celle du micrologiciel, et il ne peut pas le savoir.
 #[derive(Debug)]
 pub struct First(());
 
@@ -169,25 +101,15 @@ pub struct Judged {
     pub trouble: u64,
 }
 
-/// Lit et juge tout ce que [`Judged::show`] suppose. Rien n'est écrit :
-/// `board` ne le permet pas. **Un verdict négatif du passage à blanc est le
-/// verdict** : `survey` dit ce que la carte montrait, elle doit le montrer
-/// encore.
+/// Lit et juge tout ce que la prise de l'écran suppose. Rien n'est écrit :
+/// `board` ne le permet pas.
 ///
 /// # Errors
 ///
 /// La première raison de laisser l'écran au micrologiciel.
-pub fn judge(
-    board: &mut (impl Registers + Entries),
-    survey: &Survey,
-    _: &First,
-) -> Result<Judged, Abstain> {
-    survey.verdict?;
-    let stolen = survey.stolen?;
+pub fn judge(board: &mut (impl Registers + Entries)) -> Result<Judged, Abstain> {
+    let stolen = stolen(board)?;
     let firmware = examine(board)?;
-    if survey.firmware != Ok(firmware) {
-        return Err(Abstain::Changed);
-    }
     let found = home(&firmware, &stolen, |index| board.entry(index))?;
     let judged = Judged {
         firmware,
@@ -279,158 +201,89 @@ impl Stuck {
     }
 }
 
-/// Comment l'essai s'est passé.
+/// Ce que le gestionnaire a pris, et pas encore rendu.
 #[derive(Debug)]
-pub struct Outcome<'k> {
-    /// Rafraîchissements où l'adresse de l'image a été lue, sans faute dite
-    /// par la carte.
-    pub shown: Result<u32, Doubt>,
-    /// Ce qui a été rendu.
-    pub undone: Result<Undone, Stuck>,
-    /// De quoi réessayer de rendre ([`Attempt::undo`]).
-    pub attempt: Attempt<'k>,
-}
-
-/// Ce que ce processus a pris, et pas encore rendu.
-#[derive(Debug)]
-pub struct Attempt<'k> {
+struct Attempt<'k> {
     judged: Judged,
     kept: &'k Kept,
     /// Entrées écrites, ou peut-être écrites, depuis la première.
     posed: u32,
-    /// Notre image a été demandée, et le retour n'est pas confirmé.
-    asked: bool,
+    /// Celles de nos images qui ont été demandées.
+    asked: [bool; 2],
 }
 
 impl Judged {
     /// L'écran et l'image du micrologiciel sont-ils encore ceux qui ont été
     /// jugés ?
-    fn holds(&self, board: &mut (impl Registers + Entries)) -> bool {
+    pub(crate) fn holds(&self, board: &mut (impl Registers + Entries)) -> bool {
         examine(board) == Ok(self.firmware)
             && home(&self.firmware, &self.layout.stolen(), |index| {
                 board.entry(index)
             }) == Ok(self.layout.home)
     }
 
-    /// Montre une image fixe pendant `hold_ns`, puis rend tout. `kept`
-    /// reçoit la table d'avant.
-    pub fn show<'k>(
+    const fn eye(&self) -> Eye {
+        Eye {
+            firmware: self.firmware,
+            trouble: self.trouble,
+        }
+    }
+
+    /// Prend de quoi montrer nos images : les efface et pose leurs entrées de
+    /// table. `kept` reçoit la table d'avant. Même sur une erreur, ce qui est
+    /// rendu doit l'être par [`Attempt::undo`].
+    fn take<'k>(
         self,
-        board: &mut (impl Registers + Surface + Memory + Clock),
+        board: &mut (impl Registers + Memory),
         kept: &'k Kept,
-        hold_ns: u64,
-    ) -> Outcome<'k> {
-        let ready = self.prepare(board, kept);
+    ) -> (Attempt<'k>, Result<(), Doubt>) {
         let mut attempt = Attempt {
             judged: self,
             kept,
             posed: 0,
-            asked: false,
+            asked: [false; 2],
         };
-        let shown = ready
-            .and_then(|()| attempt.pose(board))
-            .and_then(|()| attempt.flip(board))
-            .and_then(|beat| self.hold(board, beat, hold_ns));
-        Outcome {
-            shown,
-            undone: attempt.undo(board),
-            attempt,
-        }
+        let ready = self.prepare(board, kept).and_then(|()| attempt.pose(board));
+        (attempt, ready)
     }
 
-    /// Garde la table, dessine notre image et la relit. Aucune entrée de
-    /// table n'est encore touchée.
+    /// Garde la table et efface les deux images. Aucune entrée de table n'est
+    /// encore touchée.
+    ///
+    /// Les bords de chaque page sont d'abord marqués et relus, pour savoir que
+    /// la mémoire est là ; tout relire sans cache prendrait des secondes.
     fn prepare(&self, board: &mut (impl Registers + Memory), kept: &Kept) -> Result<(), Doubt> {
-        let Self {
-            firmware, layout, ..
-        } = self;
+        const STEP: usize = 4096;
+        const LAST: u64 = PAGE - 8;
+        let layout = self.layout;
         if !self.holds(board) {
             return Err(Doubt::Changed);
         }
         for (rank, kept) in (0..layout.plan.count).zip(kept) {
             kept.store(board.entry(layout.index(rank)), Relaxed);
         }
-        let image = layout.image(0);
-        let words = || (0..layout.bytes()).step_by(8);
-        for at in words() {
-            board.store(image.saturating_add(at), pattern(firmware, at));
+        let start = layout.image(0);
+        let end = start.saturating_add(layout.lent());
+        let edges = || {
+            (start..end)
+                .step_by(STEP)
+                .flat_map(|page| [page, page.saturating_add(LAST)])
+        };
+        for at in edges() {
+            board.store(at, !at);
         }
         board.settle();
-        words()
-            .all(|at| board.load(image.saturating_add(at)) == pattern(firmware, at))
+        if !edges().all(|at| board.load(at) == !at) {
+            return Err(Doubt::Memory);
+        }
+        for at in (start..end).step_by(8) {
+            board.store(at, 0);
+        }
+        board.settle();
+        edges()
+            .all(|at| board.load(at) == 0)
             .then_some(())
             .ok_or(Doubt::Memory)
-    }
-
-    /// L'écran a-t-il ses réglages, sans faute de lecture nouvelle ?
-    fn trust(&self, seen: &Seen) -> Result<(), Doubt> {
-        if !seen.intact {
-            Err(Doubt::Changed)
-        } else if seen.trouble & !self.trouble != 0 {
-            Err(Doubt::Fault)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Attend de voir `address` balayée deux fois en entier, sans que
-    /// l'adresse la quitte ni que le compteur s'arrête ou bondisse. Rend le
-    /// balayage suivi, à poursuivre. À l'aller (`strict`), une faute de la carte suffit à douter.
-    fn confirm(
-        &self,
-        board: &mut (impl Registers + Clock),
-        address: u32,
-        strict: bool,
-    ) -> Result<Beat, Doubt> {
-        let mut taken: Option<Beat> = None;
-        let mut passed = 0;
-        let mut watch = Watch::new(board, CONFIRM_NS);
-        loop {
-            let seen = look(board, &self.firmware);
-            if strict || !seen.intact {
-                self.trust(&seen)?;
-            }
-            if seen.armed != address {
-                return Err(Doubt::NotTaken);
-            }
-            taken = match taken {
-                None => (seen.live == address).then(|| Beat::new(seen.frame)),
-                Some(_) if seen.live != address => return Err(Doubt::Changed),
-                Some(mut beat) => {
-                    if !beat.goes_on(seen.frame, passed) {
-                        return Err(Doubt::Scan);
-                    }
-                    if beat.count() >= CONFIRM_FRAMES {
-                        return Ok(beat);
-                    }
-                    Some(beat)
-                }
-            };
-            passed = watch.tick(board).ok_or(Doubt::NotTaken)?;
-        }
-    }
-
-    /// Garde l'image pendant `ns`, sans cesser de regarder la carte : `beat`
-    /// est le balayage de la confirmation, suivi sans coupure.
-    fn hold(
-        &self,
-        board: &mut (impl Registers + Clock),
-        mut beat: Beat,
-        ns: u64,
-    ) -> Result<u32, Doubt> {
-        let [image, _] = self.layout.plan.images;
-        let mut watch = Watch::new(board, ns);
-        while let Some(passed) = watch.tick(board) {
-            let seen = look(board, &self.firmware);
-            self.trust(&seen)?;
-            if (seen.armed, seen.live) != (image, image) {
-                return Err(Doubt::Changed);
-            }
-            if !beat.goes_on(seen.frame, passed) {
-                return Err(Doubt::Scan);
-            }
-        }
-        Ok(beat.count())
     }
 }
 
@@ -478,21 +331,52 @@ impl<'k> Attempt<'k> {
         self.judged.holds(board).then_some(()).ok_or(Doubt::Changed)
     }
 
-    /// Demande notre image et attend de la voir balayée.
-    fn flip(&mut self, board: &mut (impl Registers + Surface + Clock)) -> Result<Beat, Doubt> {
-        let Firmware { pipe, surface, .. } = self.judged.firmware;
-        let [image, _] = self.judged.layout.plan.images;
-        let seen = look(board, &self.judged.firmware);
-        self.judged.trust(&seen)?;
-        if (seen.armed, seen.live) != (surface, surface) {
+    /// L'adresse est-elle l'image du micrologiciel, ou une des nôtres déjà
+    /// demandée ?
+    fn known(&self, address: u32) -> bool {
+        let Judged {
+            firmware, layout, ..
+        } = self.judged;
+        let ours = layout.plan.images.into_iter().zip(self.asked);
+        address == firmware.surface
+            || ours
+                .into_iter()
+                .any(|(image, asked)| asked && address == image)
+    }
+
+    /// Demande notre image de rang `rank`, et n'attend pas de la voir. Refusé
+    /// tant que la demande d'avant n'est pas prise par la carte.
+    fn show(&mut self, board: &mut (impl Registers + Surface), rank: usize) -> Result<(), Doubt> {
+        let Judged {
+            firmware, layout, ..
+        } = self.judged;
+        let image = layout.plan.images.get(rank).ok_or(Doubt::Refused)?;
+        let seen = look(board, &firmware);
+        self.judged.eye().trust(&seen)?;
+        if seen.armed != seen.live {
+            return Err(Doubt::NotTaken);
+        }
+        if !self.known(seen.armed) {
             return Err(Doubt::Changed);
         }
         // Avant la demande : même refusée, elle a pu passer.
-        self.asked = true;
-        if !board.show(pipe, image) {
-            return Err(Doubt::Refused);
+        if let Some(asked) = self.asked.get_mut(rank) {
+            *asked = true;
         }
-        self.judged.confirm(board, image, true)
+        board
+            .show(firmware.pipe, *image)
+            .then_some(())
+            .ok_or(Doubt::Refused)
+    }
+
+    /// Notre image de rang `rank` est-elle à l'écran, sans rien
+    /// d'inattendu ?
+    fn shows(&self, board: &mut impl Registers, rank: usize) -> bool {
+        let image = self.judged.layout.plan.images.get(rank).copied();
+        let seen = look(board, &self.judged.firmware);
+        self.judged.eye().trust(&seen).is_ok()
+            && self.asked.get(rank) == Some(&true)
+            && (Some(seen.armed), Some(seen.live)) == (image, image)
     }
 
     /// Rend l'écran, puis la table. Tant que l'image du micrologiciel n'a
@@ -500,8 +384,8 @@ impl<'k> Attempt<'k> {
     ///
     /// # Errors
     ///
-    /// [`Stuck`] ; à réessayer ([`TRIES`]).
-    pub fn undo(
+    /// [`Stuck`] ; à réessayer.
+    fn undo(
         &mut self,
         board: &mut (impl Registers + Surface + Memory + Clock),
     ) -> Result<Undone, Stuck> {
@@ -515,19 +399,21 @@ impl<'k> Attempt<'k> {
         if now.pipe != firmware.pipe || now.kept != firmware.kept {
             return Err(Stuck::Settings);
         }
-        let [image, _] = layout.plan.images;
-        let known = |address| address == firmware.surface || self.asked && address == image;
-        if !known(now.surface) || !known(live) {
+        if !self.known(now.surface) || !self.known(live) {
             return Err(Stuck::Foreign);
         }
         if home(&firmware, &layout.stolen(), |index| board.entry(index)) != Ok(layout.home) {
             return Err(Stuck::Home);
         }
-        if self.asked {
+        if self.asked != [false; 2] {
             // Même si l'adresse est déjà la bonne : une demande restée en
             // chemin passe avant celle-ci, jamais après.
             if !board.show(firmware.pipe, firmware.surface)
-                || self.judged.confirm(board, firmware.surface, false).is_err()
+                || self
+                    .judged
+                    .eye()
+                    .confirm(board, firmware.surface, false, CONFIRM_FRAMES)
+                    .is_err()
             {
                 return Err(Stuck::Unconfirmed);
             }
@@ -559,47 +445,3 @@ impl<'k> Attempt<'k> {
         Ok(Undone::Everything)
     }
 }
-
-/// L'image fixe : huit bandes verticales, dans un cadre blanc de quatre
-/// pixels. Rien n'y vient de l'écran d'avant : qui regarde sait que c'est
-/// la nôtre, et une ligne décalée se voit.
-#[must_use]
-pub const fn pixel(firmware: &Firmware, x: u32, y: u32) -> u32 {
-    const BARS: [u32; 8] = [
-        0xFF_FFFF, 0xFF_FF00, 0x00_FFFF, 0x00_FF00, 0xFF_00FF, 0xFF_0000, 0x00_00FF, 0,
-    ];
-    let Firmware { width, height, .. } = *firmware;
-    if x >= width || y >= height {
-        return 0;
-    }
-    let edge = x < 4 || y < 4 || width.saturating_sub(x) <= 4 || height.saturating_sub(y) <= 4;
-    let bar = match x.saturating_mul(8).checked_div(width) {
-        Some(bar) => bar as usize,
-        None => 0,
-    };
-    if edge || bar >= BARS.len() {
-        0xFF_FFFF
-    } else {
-        #[allow(clippy::indexing_slicing)] // borné juste au-dessus
-        BARS[bar]
-    }
-}
-
-/// Les deux pixels à l'octet `at` de l'image.
-fn pattern(firmware: &Firmware, at: u64) -> u64 {
-    let stride = u64::from(firmware.stride).max(1);
-    let (Ok(y), Ok(x)) = (
-        u32::try_from(at.checked_div(stride).unwrap_or(0)),
-        u32::try_from(at.checked_rem(stride).unwrap_or(0) / 4),
-    ) else {
-        return 0;
-    };
-    let [one, two] = [x, x.saturating_add(1)].map(|x| u64::from(pixel(firmware, x, y)));
-    two << 32 | one
-}
-
-/// Essais de rendre l'écran et la table, au plus ; après quoi l'état laissé
-/// se dit, et plus rien ne s'écrit.
-pub const TRIES: u32 = 10;
-/// Entre deux essais : 200 ms.
-pub const RETRY_NS: u64 = 200_000_000;

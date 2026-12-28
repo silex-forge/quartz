@@ -20,9 +20,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
-use super::Card;
-use quartz_igd::Gate;
-use quartz_igd::takeover::{Entries, First, Memory, Surface};
+use super::commun::Card;
+use quartz_igd::takeover::{Canvas, Entries, Memory, Surface, Tenure};
 use quartz_igd::{Clock, Pipe, Registers, Stolen, regs, stolen};
 use quartz_wire::registry::DISPLAY_RUNS;
 
@@ -52,6 +51,8 @@ const FRAME: u64 = 16_000_000;
 pub enum Picture {
     Firmware,
     Bars,
+    /// Une seule couleur ; zéro : effacée.
+    Solid(u32),
     Other,
 }
 
@@ -111,8 +112,6 @@ struct Dead;
 #[derive(Clone)]
 pub struct Machine {
     pub card: Card,
-    /// La porte du vrai gestionnaire, pages supposées libres.
-    gate: Gate,
     pub stolen: Stolen,
     pub table: Vec<u64>,
     /// L'image du micrologiciel dans la table.
@@ -125,11 +124,7 @@ pub struct Machine {
     pub now: u64,
     /// Écritures de toute sorte.
     pub writes: u32,
-    /// Accès de toute sorte, attentes comprises, et celui où le pilote
-    /// meurt.
-    pub accesses: usize,
-    pub death: Option<usize>,
-    /// Entrées que le pilote a voulu poser.
+    /// Entrées que le gestionnaire a voulu poser.
     pub tried: u32,
     /// Écritures en mémoire volée, puis dans la table, depuis la dernière
     /// barrière.
@@ -139,7 +134,7 @@ pub struct Machine {
     /// Rafraîchissements où l'image du micrologiciel est montrée depuis que
     /// le pilote l'a redemandée ; `None` : jamais redemandée.
     back: Option<u32>,
-    /// Notre image a été demandée.
+    /// Une image à nous a été demandée.
     asked: bool,
     /// Ce dont dépendait le dernier balayage jugé.
     scanned: Option<(u32, u32, Vec<u64>, [u64; PAGES as usize])>,
@@ -172,7 +167,7 @@ pub fn ours(rank: u32) -> u64 {
         (384, IMAGES_AT[1])
     };
     let page = rank.saturating_sub(start).min(PAGES - 1);
-    (super::DATA + at + u64::from(page) * 4096) | 1
+    (super::commun::DATA + at + u64::from(page) * 4096) | 1
 }
 
 impl Machine {
@@ -183,21 +178,17 @@ impl Machine {
         card.set(regs::PLANE_STRIDE, STRIDE / 64);
         let stolen = stolen(&mut card).unwrap();
         assert_eq!(stolen.bytes, BYTES);
-        let gate = Gate::supposing_free(&mut card, First::new(0)).unwrap();
         let table: Vec<u64> = (0..2048).map(|at| 0xABC0_0000_0000 + at).collect();
         let mut machine = Self {
             card,
-            gate,
             stolen,
             before: table.clone(),
             table,
-            home: [0, 1].map(|page| (super::DATA + HOME_AT + page * 4096) | 1),
+            home: [0, 1].map(|page| (super::commun::DATA + HOME_AT + page * 4096) | 1),
             low: (0..0xA000 / 8).map(|at| firmware_word(at * 8)).collect(),
             faults: Faults::default(),
             now: 5_000_000_000,
             writes: 0,
-            accesses: 0,
-            death: None,
             tried: 0,
             unsettled: [false; 2],
             unread: BTreeSet::new(),
@@ -255,7 +246,7 @@ impl Machine {
         self.card.registers[&regs::PLANE_SURFLIVE]
     }
 
-    fn armed(&self) -> u32 {
+    pub fn armed(&self) -> u32 {
         self.card.registers[&regs::PLANE_SURF]
     }
 
@@ -267,7 +258,7 @@ impl Machine {
     }
 
     /// Le pixel montré, lu par la table d'adresses.
-    fn pixel(&self, x: u32, y: u32) -> Option<u32> {
+    pub fn pixel(&self, x: u32, y: u32) -> Option<u32> {
         let at = self.live() + y * STRIDE + x * 4;
         let entry = self.cached.get(&(at >> 12)).copied();
         let entry = entry.unwrap_or_else(|| self.lookup(at >> 12));
@@ -276,7 +267,7 @@ impl Machine {
         }
         // Une entrée de mémoire système : l'adresse physique, sur 46 bits.
         let page = entry & 0x3FFF_FFFF_F000;
-        let offset = page.checked_sub(super::DATA)? + u64::from(at % 4096);
+        let offset = page.checked_sub(super::commun::DATA)? + u64::from(at % 4096);
         let word = *self.low.get((offset / 8) as usize)?;
         Some((word >> (offset % 8 * 8)) as u32)
     }
@@ -290,10 +281,13 @@ impl Machine {
             let at = HOME_AT + u64::from(y * STRIDE + x * 4);
             (firmware_word(at & !7) >> (at % 8 * 8)) as u32
         };
+        let first = self.pixel(0, 0).unwrap_or(0);
         if all(&firmware) {
             Picture::Firmware
         } else if all(&bars) {
             Picture::Bars
+        } else if all(&|_, _| first) {
+            Picture::Solid(first)
         } else {
             Picture::Other
         }
@@ -358,31 +352,10 @@ impl Machine {
             }
         }
         if self.armed() == HOME
-            && self.seen.contains(&Picture::Bars)
+            && self.asked
             && let Some(change) = self.faults.returning.take()
         {
             change(self);
-        }
-    }
-
-    /// Compte un accès ; le pilote meurt avant celui de son rang.
-    fn access(&mut self) {
-        if self.death == Some(self.accesses) {
-            resume_unwind(Box::new(Dead));
-        }
-        self.accesses += 1;
-    }
-
-    /// Joue `run` ; `None` : le pilote est mort en route.
-    pub fn play<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> Option<T> {
-        match catch_unwind(AssertUnwindSafe(|| run(self))) {
-            Ok(value) => Some(value),
-            Err(cause) if cause.is::<Dead>() => {
-                self.death = None;
-                self.pauses = 0;
-                None
-            }
-            Err(cause) => resume_unwind(cause),
         }
     }
 
@@ -432,7 +405,6 @@ impl Registers for Machine {
         {
             self.card.set(register, value);
         }
-        self.access();
         if self.known.insert(offset) {
             assert!(exists(offset), "registre inconnu : {offset:#x}");
         }
@@ -443,7 +415,6 @@ impl Registers for Machine {
 
 impl Entries for Machine {
     fn entry(&mut self, index: u32) -> u64 {
-        self.access();
         assert!(index < 1 << 20, "entrée hors de la table");
         self.lookup(index)
     }
@@ -451,14 +422,7 @@ impl Entries for Machine {
 
 impl Surface for Machine {
     fn show(&mut self, pipe: Pipe, address: u32) -> bool {
-        self.access();
         self.judge_conduct(address);
-        // Le gestionnaire : ses refus, et rien de plus.
-        let confined = !self.faults.unconfined;
-        let gate = self.gate;
-        if !gate.shows(pipe as u8, address, &mut self.card, || confined) {
-            return false;
-        }
         self.writes += 1;
         self.before_show.get_or_insert(self.reads.len());
         let (passes, told) = if self.faults.requests.is_empty() {
@@ -474,14 +438,13 @@ impl Surface for Machine {
 }
 
 impl Machine {
-    /// Ce que ce pilote ne doit jamais demander, que le gestionnaire le
-    /// refuse ou non : lui ne voit ni les barrières ni la table.
+    /// Ce que le gestionnaire ne doit jamais écrire.
     fn judge_conduct(&mut self, address: u32) {
         assert_eq!(self.unsettled, [false; 2], "bascule sans barrière");
-        if address == IMAGES[0] {
+        if IMAGES.contains(&address) {
             assert_eq!(self.posed(), COUNT, "table incomplète");
-            assert_eq!((self.armed(), self.live()), (HOME, HOME));
-            assert!(!self.asked, "demandée deux fois");
+            assert_eq!(self.armed(), self.live(), "une demande en chemin");
+            assert_eq!(self.back, None, "montrée après le retour");
             self.asked = true;
         } else {
             assert_eq!(address, HOME, "une adresse inconnue");
@@ -493,7 +456,6 @@ impl Machine {
 
 impl Memory for Machine {
     fn set_entry(&mut self, index: u32, value: u64) {
-        self.access();
         assert!(!self.unsettled[0], "interdit : table sans barrière");
         assert!(self.unread.is_empty(), "interdit : image pas relue");
         let rank = index.checked_sub(FIRST).filter(|rank| *rank < COUNT);
@@ -538,7 +500,6 @@ impl Memory for Machine {
     }
 
     fn load(&mut self, offset: u64) -> u64 {
-        self.access();
         if !self.unsettled[0] {
             self.unread.remove(&offset);
         }
@@ -546,8 +507,7 @@ impl Memory for Machine {
     }
 
     fn store(&mut self, offset: u64, value: u64) {
-        let image = IMAGES_AT[0]..IMAGES_AT[0] + u64::from(PAGES) * 4096;
-        self.access();
+        let image = IMAGES_AT[0]..IMAGES_AT[1] + u64::from(PAGES) * 4096;
         assert!(
             image.contains(&offset),
             "interdit : mémoire volée à {offset:#x}"
@@ -555,7 +515,10 @@ impl Memory for Machine {
         assert_eq!(self.tried, 0, "interdit : table déjà touchée");
         self.writes += 1;
         self.unsettled[0] = true;
-        self.unread.insert(offset);
+        // Les bords de page se relisent ; le reste, non.
+        if [0, 4088].contains(&(offset % 4096)) {
+            self.unread.insert(offset);
+        }
         let lost = |(from, to): (u64, u64)| (from..to).contains(&offset);
         if !self.faults.lost.is_some_and(lost) {
             self.poke(offset, value);
@@ -580,13 +543,165 @@ impl Clock for Machine {
     }
 
     fn pause(&mut self, ns: u64) {
-        self.access();
         self.pauses += 1;
+        assert!(self.pauses < 1_000_000, "attente sans fin");
         assert!(self.pauses < 20_000, "attente sans fin");
         let before = self.now / FRAME;
         self.now += ns;
         for _ in before..self.now / FRAME {
             self.refresh();
         }
+    }
+}
+
+/// Le pilote et son gestionnaire, deux processus : le pilote lit la carte,
+/// dessine et demande ; la vraie [`Tenure`] répond, et se réveille à son
+/// heure, que le pilote vive ou non.
+pub struct Rig<'a> {
+    pub machine: &'a mut Machine,
+    pub tenure: Tenure<'a>,
+    /// La mémoire du compositeur, à lignes serrées.
+    pub canvas: Vec<u32>,
+    /// Le gestionnaire ne répond plus.
+    pub orphan: bool,
+    /// Gestes du pilote, et celui où il meurt.
+    pub accesses: usize,
+    pub death: Option<usize>,
+}
+
+impl<'a> Rig<'a> {
+    pub fn new(machine: &'a mut Machine, tenure: Tenure<'a>) -> Self {
+        Self {
+            machine,
+            tenure,
+            canvas: vec![0; (WIDTH * HEIGHT) as usize],
+            orphan: false,
+            accesses: 0,
+            death: None,
+        }
+    }
+
+    pub fn paint(&mut self, color: impl Fn(u32, u32) -> u32) {
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                self.canvas[(y * WIDTH + x) as usize] = color(x, y);
+            }
+        }
+    }
+
+    /// L'écran montre exactement ce que le compositeur a composé.
+    pub fn assert_shown(&self, when: &str) {
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let wanted = self.canvas[(y * WIDTH + x) as usize];
+                assert_eq!(self.machine.pixel(x, y), Some(wanted), "{when} : {x},{y}");
+            }
+        }
+    }
+
+    /// Le temps passe sans le pilote ; le gestionnaire vit.
+    pub fn wait(&mut self, ns: u64) {
+        let end = self.machine.now + ns;
+        while self.machine.now < end {
+            self.machine.pause(16_000_000);
+            if !self.orphan {
+                self.tenure.tick(self.machine);
+            }
+        }
+    }
+
+    /// Compte un geste ; le pilote meurt avant celui de son rang.
+    fn access(&mut self) {
+        if self.death == Some(self.accesses) {
+            resume_unwind(Box::new(Dead));
+        }
+        self.accesses += 1;
+    }
+
+    /// Joue `run` ; `None` : le pilote est mort en route.
+    pub fn play<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        match catch_unwind(AssertUnwindSafe(|| run(self))) {
+            Ok(value) => Some(value),
+            Err(cause) if cause.is::<Dead>() => {
+                self.death = None;
+                // Le noyau passe à un autre : l'écriture combinée est vidée.
+                self.machine.unsettled[0] = false;
+                None
+            }
+            Err(cause) => resume_unwind(cause),
+        }
+    }
+
+    /// Le pilote n'écrit que dans l'image que l'écran ne lit pas.
+    fn draw(&mut self, at: u64, value: u32) {
+        let place = IMAGES_AT[0] + at;
+        for (surface, start) in IMAGES.into_iter().zip(IMAGES_AT) {
+            let image = start..start + u64::from(PAGES) * 4096;
+            let read = [self.machine.armed(), self.machine.live()].contains(&surface);
+            assert!(!read || !image.contains(&place), "dessine sous le balayage");
+        }
+        let word = place & !7;
+        let shift = place % 8 * 8;
+        let old = self.machine.peek(word);
+        let new = old & !(0xFFFF_FFFF << shift) | u64::from(value) << shift;
+        self.machine.poke(word, new);
+        self.machine.unsettled[0] = true;
+    }
+}
+
+impl Registers for Rig<'_> {
+    fn read(&mut self, offset: u32) -> u32 {
+        self.access();
+        self.machine.read(offset)
+    }
+}
+
+impl Clock for Rig<'_> {
+    fn now(&mut self) -> Option<u64> {
+        self.machine.now()
+    }
+
+    fn pause(&mut self, ns: u64) {
+        self.access();
+        self.machine.pause(ns);
+        if !self.orphan {
+            self.tenure.tick(self.machine);
+        }
+    }
+}
+
+impl Surface for Rig<'_> {
+    fn show(&mut self, pipe: Pipe, address: u32) -> bool {
+        self.access();
+        assert!(!self.machine.unsettled[0], "demande sans barrière");
+        let confined = !self.machine.faults.unconfined;
+        !self.orphan
+            && self
+                .tenure
+                .show(self.machine, pipe as u8, address, || confined)
+    }
+}
+
+impl Canvas for Rig<'_> {
+    fn copy(&mut self, to: u64, from: u64, bytes: usize) -> bool {
+        self.access();
+        assert!(to.is_multiple_of(4) && from.is_multiple_of(4) && bytes.is_multiple_of(4));
+        for rank in 0..bytes as u64 / 4 {
+            let value = self.canvas[(from / 4 + rank) as usize];
+            self.draw(to + rank * 4, value);
+        }
+        true
+    }
+
+    fn wipe(&mut self) {
+        self.access();
+        for at in (IMAGES_AT[0]..IMAGES_AT[1] + u64::from(PAGES) * 4096).step_by(8) {
+            self.machine.poke(at, 0);
+        }
+        self.machine.unsettled[0] = true;
+    }
+
+    fn flush(&mut self) {
+        self.machine.unsettled[0] = false;
     }
 }

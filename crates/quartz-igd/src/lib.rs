@@ -29,10 +29,10 @@ mod stolen;
 mod survey;
 pub mod takeover;
 
-pub use gate::{Gate, Lent, PAGES_PROVEN_FREE, Part, register_page};
+pub use gate::{Gate, Lent, PAGES_PROVEN_FREE, register_page};
 pub use plan::{ENTRIES_MAX, GUARD_PAGES, Plan};
 pub use screen::{Firmware, Pipe, examine};
-pub use stolen::{Stolen, stolen};
+pub use stolen::{Stolen, TABLE_BYTES, stolen};
 pub use survey::{Clock, Outcome, Reading, Refreshed, Tape, WATCH_NS, dump, survey};
 
 /// Taille d'une page, de la mémoire comme de la table d'adresses.

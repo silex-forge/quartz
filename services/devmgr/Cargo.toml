@@ -30,10 +30,10 @@ essai-tables = []
 # `igd-adoption`).
 essai-adoption = []
 # Ouvre une carte Intel intégrée adoptée au pilote qui nomme la puce
-# (`quartz-igdd/essai-reprise`) : la table d'adresses en lecture ; puis, une
-# fois `quartz_igd::PAGES_PROVEN_FREE` vrai seulement, cette table et la
-# mémoire volée en écriture, et l'adresse de l'image, que le gestionnaire
-# écrit lui-même. Jamais livré.
+# (`quartz-igdd/essai-reprise`, `essai-bascule`) : une fois
+# `quartz_igd::PAGES_PROVEN_FREE` vrai seulement, les pixels de deux images.
+# La table d'adresses et l'adresse montrée restent au gestionnaire, qui reprend
+# l'écran si le pilote se tait. Jamais livré.
 essai-reprise = ["dep:quartz-igd"]
 
 [dependencies]

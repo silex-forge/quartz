@@ -450,17 +450,20 @@ droits lire et projeter seulement. Un gestionnaire **d'essai** peut l'ouvrir en
 
 | `quoi` | Rang | Ce qui est confié (lire, écrire, projeter) |
 |---|---|---|
-| 6 | 0 | la table d'adresses, 8 Mio, **en lecture** |
-| 6 | 1 | la même, en écriture ; elle peut viser toute la mémoire physique, l'IOMMU est la seule barrière |
-| 7 | 0 | la mémoire volée, sans la part réservée ; 512 Mio au plus, écriture combinée |
+| 7 | 0 | les pixels de deux images, effacés, en mémoire volée ; 512 Mio au plus, écriture combinée (0.45.0) |
 
-Les prêts en écriture et « montrer » passent par la porte du gestionnaire
-(`quartz_igd::Gate`) : refusés (état 5) tant que `PAGES_PROVEN_FREE` est faux, ou si le
-noyau ne dit plus le DMA de la carte traduit. « Montrer » fait écrire par le
-gestionnaire l'adresse du plan principal, sur le seul tuyau qu'il a vu allumé, et pour
-deux images seulement : celle du micrologiciel, toujours permise porte ouverte, et celle
-qu'il calcule (`Plan`). Écrire et montrer une image nouvelle demandent aussi que l'écran
-soit resté celui de la réclamation. Une carte ne s'ouvre qu'une fois, par un gestionnaire
+La table d'adresses ne se prête plus (`quoi` 6 retiré en 0.45.0) : le gestionnaire la
+lit, y pose les entrées des deux images et les en retire. Le prêt et « montrer » passent
+par `quartz_igd::Gate` et `Tenure` : refusés (état 5) tant que `PAGES_PROVEN_FREE` est
+faux, ou si le noyau ne dit plus le DMA de la carte traduit. « Montrer » fait écrire par
+le gestionnaire l'adresse du plan principal, sur le seul tuyau qu'il a vu allumé, et pour
+trois images seulement : les deux prêtées, si l'écran est resté celui que le gestionnaire
+connaît, et celle du micrologiciel, qui rend tout pour de bon. **Une image du pilote est
+tenue deux secondes** (`TENURE_NS`) : le pilote redemande celle qui est à l'écran pour dire
+qu'il vit (`RENEW_NS`, 500 ms), sans qu'aucun registre soit écrit. Passé ce délai, ou si la
+carte est réclamée de nouveau, le gestionnaire remontre l'image du micrologiciel puis rend
+la table, dix essais au plus.
+Une carte ne s'ouvre qu'une fois, par un gestionnaire
 qui n'a pas été relancé. La page de ce registre ne se prête pas : elle porte aussi le
 transcodeur et des moteurs qui exécutent une liste d'écritures lue en mémoire. Un refus
 ou une réponse perdue ne prouve pas que rien n'a été écrit.

@@ -3,6 +3,29 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.45.0 — 2026-12-28 · « Deux images, et l'écran rendu sans le pilote »
+
+Sujet sensible (écrire dans une carte allumée ; qui décide de ce que l'écran montre).
+**Construction d'essai seulement, et toute écriture y reste fermée**
+(`PAGES_PROVEN_FREE` faux) ; le service livré reste le passage à blanc. Rien n'a été
+essayé sur une vraie carte : la bascule est prouvée sur une carte simulée, et seule
+l'abstention est jouée sous QEMU.
+
+- **Le pilote bascule deux images** (`quartz_igd::takeover::Swap`) : il copie les zones
+  abîmées dans l'image cachée, la fait montrer, et attend que la carte la balaie avant
+  de toucher à l'autre. La reprise d'une image fixe de la 0.44.0 est remplacée.
+- **La table d'adresses reste au gestionnaire** (dette D12) : il la lit, y pose les
+  entrées et les retire. Le pilote ne reçoit que les pixels de ses deux images, effacés.
+  `What::StolenTable` disparaît du registre.
+- **Un pilote mort, figé ou muet ne laisse plus son image** (dette D11) : deux secondes
+  sans nouvelle, et le gestionnaire remontre l'image du micrologiciel puis rend la
+  table (`Tenure`), dix essais au plus. Restent dits en dette : gestionnaire et pilote
+  morts tous deux, et un pilote compromis vivant, qui dessine ce qu'il veut.
+- **`essai-bascule`** : `quartz-igdd` sert les images du compositeur par le protocole de
+  la carte graphique, sans curseur matériel. Compilée seulement, aucun scénario ne
+  l'exécute. `essai-reprise` montre une barre qui traverse une mire, dix secondes.
+- `rt::device::Region::copy` : d'une mémoire projetée à une autre, sans tampon.
+
 ## 0.44.1 — 2026-12-27 · « Miri en treize tranches »
 
 Outillage seulement : ni le code, ni les essais, ni les services ne changent.

@@ -10,8 +10,8 @@
 use crate::{Abstain, Registers, regs};
 
 const MIB: u64 = 1 << 20;
-/// Taille de la table globale.
-const TABLE_BYTES: u64 = 8 * MIB;
+/// Octets de la table globale : 8 Mio, toujours.
+pub const TABLE_BYTES: u64 = 8 * MIB;
 /// Ce qu'on laisse sous la partie réservée que dit
 /// [`regs::STOLEN_RESERVED`] : la carte peut y ranger d'autres données que
 /// ses registres ne disent qu'une fois réveillée.

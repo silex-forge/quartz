@@ -79,7 +79,7 @@ impl Layout {
     }
 
     /// La mémoire volée où tout est rangé.
-    pub(super) const fn stolen(&self) -> Stolen {
+    pub(crate) const fn stolen(&self) -> Stolen {
         self.stolen
     }
 
@@ -87,6 +87,12 @@ impl Layout {
     #[must_use]
     pub const fn bytes(&self) -> u64 {
         (self.plan.pages as u64).saturating_mul(PAGE)
+    }
+
+    /// Octets de nos deux images, qui se suivent.
+    #[must_use]
+    pub const fn lent(&self) -> u64 {
+        self.plan.lent()
     }
 
     /// Décalage, dans la mémoire volée, de notre image de rang `rank`.

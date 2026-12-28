@@ -15,6 +15,9 @@ publish.workspace = true
 # la demande.
 simulation = []
 
+[dependencies]
+quartz-fb.workspace = true
+
 [dev-dependencies]
 quartz-igd = { path = ".", features = ["simulation"] }
 quartz-essai.workspace = true

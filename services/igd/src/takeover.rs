@@ -1,25 +1,23 @@
-//! Reprendre l'écran le temps d'une image fixe, puis tout rendre : essai
-//! seulement, une construction livrée n'a pas ce module.
+//! Reprendre l'écran et y basculer deux images : essai seulement, une
+//! construction livrée n'a pas ce module.
 //!
-//! L'enchaînement entier, ses vérifications et ses replis sont dans
+//! Ce pilote ne reçoit que les pixels de ses deux images : le gestionnaire
+//! tient la table d'adresses et l'adresse montrée, et rend l'écran sans lui
+//! s'il se tait deux secondes. L'enchaînement et ses vérifications sont dans
 //! `quartz_igd::takeover`, où ils s'essaient ; ce module n'y met que les
-//! appels au noyau et le journal. Aucun registre n'est écrit d'ici : le
-//! gestionnaire écrit l'adresse de l'image, et elle seule.
+//! appels au noyau et le journal.
 //!
-//! Une seule reprise par démarrage. Si ce pilote meurt image montrée, elle
-//! reste à l'écran jusqu'au redémarrage de la machine : `init` ne le relance
-//! pas, et un pilote relancé quand même n'écrit rien ([`First`]).
+//! `essai-reprise` : dix secondes d'une mire dont une barre se déplace à
+//! chaque rafraîchissement (une déchirure la briserait), puis tout est rendu.
+//! `essai-bascule` : les images du compositeur, par le protocole de la carte
+//! graphique (`quartz_wire::gpu`), sans curseur matériel.
 
-use core::sync::atomic::AtomicU64;
-
-use basalte_sys::{ACCESS_READ, ACCESS_WRITE, handle_close, process_exit};
-use quartz_igd::takeover::{
-    Entries, First, Kept, Memory, Outcome, RETRY_NS, Surface, TRIES, Undone, judge,
-};
-use quartz_igd::{Clock, Outcome as Survey, Pipe, Registers, Stolen};
+use basalte_sys::{ACCESS_READ, ACCESS_WRITE, handle_close, memory_create};
+use quartz_igd::takeover::{Canvas, Doubt, Surface, Swap};
+use quartz_igd::{Clock, Outcome as Survey, Pipe, Registers};
 use quartz_rt::device::{PAGE, Region, drain};
-use quartz_rt::{Line, Say, ScreenLink, pause, say};
-use quartz_wire::registry::{self, Claim, STOLEN_TABLE_BYTES, What};
+use quartz_rt::{Line, Say, ScreenLink, say};
+use quartz_wire::registry::{self, Claim};
 
 use crate::Card;
 
@@ -28,43 +26,37 @@ use crate::Card;
 #[used]
 static TEST_BUILD: [u8; 37] = *b"QUARTZ-TEST-BUILD: igd essai-reprise\n";
 
-const TABLE_VA: u64 = 377 << 30;
-const STOLEN_VA: u64 = 378 << 30;
-const ARMED_VA: u64 = 379 << 30;
-
-/// Ce que l'image fixe reste à l'écran : le temps de la regarder.
-const HOLD_NS: u64 = 10_000_000_000;
-
-/// La table d'adresses d'avant. Ici, et nulle part où la carte ou un autre
-/// service puisse écrire.
-static KEPT: Kept = [const { AtomicU64::new(0) }; size_of::<Kept>() / 8];
+const IMAGES_VA: u64 = 377 << 30;
+const CANVAS_VA: u64 = 378 << 30;
+const WRITTEN: u64 = ACCESS_READ | ACCESS_WRITE;
 
 /// Une mémoire tenue, projetée.
 struct Held {
     region: Region,
+    /// Gardée ouverte tant qu'elle est projetée ; doublée pour le compositeur.
+    #[cfg_attr(not(feature = "essai-bascule"), allow(dead_code))]
     handle: u64,
 }
 
 impl Held {
-    fn map(handle: u64, va: u64, bytes: u64, access: u64) -> Result<Self, &'static [u8]> {
-        match Region::map(handle, va, bytes / PAGE, access) {
-            Ok(region) => Ok(Self { region, handle }),
+    fn map(handle: u64, va: u64, bytes: u64) -> Option<Self> {
+        match Region::map(handle, va, bytes / PAGE, WRITTEN) {
+            Ok(region) => Some(Self { region, handle }),
             Err(_) => {
                 let _ = handle_close(handle);
-                Err(b"memory not mapped (quota?)")
+                None
             }
         }
     }
 }
 
-/// Tout ce que `quartz_igd::takeover` demande.
+/// Tout ce que [`Swap`] demande.
 struct Board<'l, 'b> {
     link: &'l mut ScreenLink<'b>,
     claim: Claim,
     card: Card,
-    table: Held,
-    /// Prise une fois tout jugé.
-    data: Option<Held>,
+    images: Held,
+    canvas: Held,
 }
 
 impl Registers for Board<'_, '_> {
@@ -83,76 +75,29 @@ impl Clock for Board<'_, '_> {
     }
 }
 
-impl Entries for Board<'_, '_> {
-    fn entry(&mut self, index: u32) -> u64 {
-        self.table.region.read64(u64::from(index).saturating_mul(8))
-    }
-}
-
-impl Memory for Board<'_, '_> {
-    fn set_entry(&mut self, index: u32, value: u64) {
-        let at = u64::from(index).saturating_mul(8);
-        self.table.region.write64(at, value);
-    }
-
-    fn load(&mut self, offset: u64) -> u64 {
-        self.data
-            .as_ref()
-            .map_or(u64::MAX, |data| data.region.read64(offset))
-    }
-
-    fn store(&mut self, offset: u64, value: u64) {
-        if let Some(data) = &self.data {
-            data.region.write64(offset, value);
-        }
-    }
-
-    fn settle(&mut self) {
-        drain();
-    }
-}
-
 impl Surface for Board<'_, '_> {
     fn show(&mut self, pipe: Pipe, address: u32) -> bool {
-        // Les pixels et la table d'abord : l'écriture combinée est vidée
-        // avant que la carte n'apprenne la nouvelle adresse.
-        drain();
         registry::show(self.link, &self.claim, pipe as u8, address).is_ok()
     }
 }
 
-const REFUSED: &[u8] = b"display memory not lent by the device manager";
-const LOCKED: &[u8] = b"writing refused by the device manager";
-const WRITTEN: u64 = ACCESS_READ | ACCESS_WRITE;
-
-/// Prend la table d'adresses, en lecture : juger ne demande rien de plus.
-fn borrow_table(link: &mut ScreenLink<'_>, claim: &Claim) -> Result<Held, &'static [u8]> {
-    let table = registry::take(link, claim, What::StolenTable).map_err(|_| REFUSED)?;
-    Held::map(table, TABLE_VA, STOLEN_TABLE_BYTES, ACCESS_READ)
-}
-
-/// Échange la table tenue en lecture contre la même, en écriture.
-fn arm_table(board: &mut Board<'_, '_>) -> Result<(), &'static [u8]> {
-    let table = registry::take_table_to_write(board.link, &board.claim).map_err(|_| LOCKED)?;
-    let armed = Held::map(table, ARMED_VA, STOLEN_TABLE_BYTES, WRITTEN)?;
-    let read = core::mem::replace(&mut board.table, armed);
-    read.region.release(read.handle);
-    Ok(())
-}
-
-/// Prend la mémoire volée, là où l'examen l'a vue. **La projeter prend
-/// l'écran au noyau** (Basalte 0.44.0) : en dernier, quand tout est jugé.
-fn borrow_data(
-    link: &mut ScreenLink<'_>,
-    claim: &Claim,
-    place: &Stolen,
-) -> Result<Held, &'static [u8]> {
-    let data = registry::take_stolen(link, claim).map_err(|_| LOCKED)?;
-    if data.bytes != place.bytes {
-        let _ = handle_close(data.handle);
-        return Err(b"stolen memory not where expected");
+impl Canvas for Board<'_, '_> {
+    fn copy(&mut self, to: u64, from: u64, bytes: usize) -> bool {
+        let (images, canvas) = (&self.images.region, &self.canvas.region);
+        images.copy(to, canvas, from, bytes)
     }
-    Held::map(data.handle, STOLEN_VA, data.bytes, WRITTEN)
+
+    fn wipe(&mut self) {
+        let images = &self.images.region;
+        for at in (0..images.bytes()).step_by(8) {
+            images.write64(at, 0);
+        }
+    }
+
+    fn flush(&mut self) {
+        // L'écriture combinée part avant que la carte n'apprenne l'adresse.
+        drain();
+    }
 }
 
 fn line(what: &'static [u8], why: &'static [u8]) {
@@ -165,85 +110,266 @@ fn line(what: &'static [u8], why: &'static [u8]) {
         .say();
 }
 
-/// Rien n'a été écrit, et rien ne le sera.
-fn abstain(why: &'static [u8]) -> ! {
-    line(b"not tried, nothing written", why);
-    process_exit(0)
+/// Prend de quoi basculer ; `None`, la raison au journal : ce pilote n'a rien
+/// écrit.
+fn start<'l, 'b>(
+    link: &'l mut ScreenLink<'b>,
+    claim: Claim,
+    mut card: Card,
+    survey: &Survey,
+) -> Result<(Board<'l, 'b>, Swap), &'l mut ScreenLink<'b>> {
+    let ready = Swap::new(&mut card, survey)
+        .map_err(quartz_igd::Abstain::why)
+        .and_then(|swap| {
+            // Avant de rien demander : le quota peut manquer.
+            let canvas = memory_create(swap.canvas() / PAGE)
+                .ok()
+                .and_then(|handle| Held::map(handle, CANVAS_VA, swap.canvas()))
+                .ok_or(b"no memory for the image (quota?)" as &[u8])?;
+            let images = registry::take_stolen(link, &claim)
+                .map_err(|_| b"images refused by the device manager" as &[u8])?;
+            if images.bytes != swap.images() {
+                let _ = handle_close(images.handle);
+                return Err(b"images of an unexpected size");
+            }
+            let images = Held::map(images.handle, IMAGES_VA, images.bytes)
+                .ok_or(b"images not mapped (quota?)" as &[u8])?;
+            Ok((swap, canvas, images))
+        });
+    match ready {
+        Ok((swap, canvas, images)) => {
+            if swap.troubled() {
+                say(
+                    b"igd: takeover: the card already reported faults before us, these are ignored\n",
+                );
+            }
+            Ok((
+                Board {
+                    link,
+                    claim,
+                    card,
+                    images,
+                    canvas,
+                },
+                swap,
+            ))
+        }
+        Err(why) => {
+            line(b"not tried, nothing written", why);
+            Err(link)
+        }
+    }
 }
 
-/// Reprend l'écran le temps d'une image fixe, puis le rend. `survey` est le
-/// passage à blanc qui vient d'être dit au journal ; `restarts`, les relances
-/// de ce service.
-pub fn run(
-    link: &mut ScreenLink<'_>,
-    claim: Claim,
-    card: Card,
-    survey: &Survey,
-    restarts: u64,
-) -> ! {
-    let Some(first) = First::new(restarts) else {
-        abstain(b"started again: screen and table NOT checked, power the machine off")
-    };
-    let place = match survey.verdict.and(survey.stolen) {
-        Ok(place) => place,
-        Err(why) => abstain(why.why()),
-    };
-    let table = match borrow_table(link, &claim) {
-        Ok(table) => table,
-        Err(why) => abstain(why),
-    };
-    let mut board = Board {
-        link,
-        claim,
-        card,
-        table,
-        data: None,
-    };
-    let judged = match judge(&mut board, survey, &first) {
-        Ok(judged) => judged,
-        Err(why) => abstain(why.why()),
-    };
-    if judged.trouble != 0 {
-        say(b"igd: takeover: the card already reported faults before us, these are ignored\n");
-    }
-    // Le jugement est favorable : le reste se demande maintenant, et le
-    // gestionnaire le refuse tant que les pages ne sont pas prouvées libres.
-    if let Err(why) = arm_table(&mut board) {
-        abstain(why);
-    }
-    match borrow_data(board.link, &board.claim, &place) {
-        Ok(data) => board.data = Some(data),
-        Err(why) => abstain(why),
-    }
-    say(b"igd: takeover: trial, eight bars in a white frame for 10 s\n");
-    let Outcome {
-        shown,
-        undone,
-        mut attempt,
-    } = judged.show(&mut board, &KEPT, HOLD_NS);
-    match shown {
-        Ok(frames) => Line::new()
-            .text(b"igd: takeover: image address scanned for ")
-            .decimal(u64::from(frames))
-            .text(b" refreshes, no fault seen in the card's registers, pixels NOT checked")
-            .say(),
-        Err(doubt) => line(b"image not shown, or no longer", doubt.why()),
-    }
-    let mut given = undone;
-    for _ in 1..TRIES {
-        if given.is_ok() {
-            break;
-        }
-        let _ = pause(RETRY_NS);
-        given = attempt.undo(&mut board);
-    }
-    match given {
-        Ok(Undone::Nothing) => say(b"igd: takeover: screen and table never taken\n"),
-        Ok(Undone::Everything) => say(b"igd: takeover: screen and table given back\n"),
-        Err(stuck) => line(
-            b"NOT given back, GIVING UP, power the machine off",
-            stuck.why(),
-        ),
-    }
-    process_exit(0)
+/// L'écran est quitté. Ce qui est rendu, le gestionnaire le dit.
+fn quit(doubt: Doubt) {
+    line(b"image not shown, or no longer", doubt.why());
 }
+
+#[cfg(not(feature = "essai-bascule"))]
+mod trial {
+    use super::{Board, Clock, Doubt, Line, Say, ScreenLink, Survey, Swap, quit, say, start};
+    use crate::{Card, Claim};
+    use basalte_sys::process_exit;
+    use quartz_fb::RawRect;
+    use quartz_igd::takeover::pixel;
+
+    /// Le temps de regarder.
+    const HOLD_NS: u64 = 10_000_000_000;
+    /// Largeur de la barre, et son pas d'une image à l'autre.
+    const BAR: u32 = 8;
+
+    /// Dessine les colonnes de `x` à `x + BAR` : la barre, ou la mire dessous.
+    fn columns(board: &Board<'_, '_>, swap: &mut Swap, x: u32, bar: bool) {
+        let firmware = *swap.firmware();
+        let end = x.saturating_add(BAR).min(firmware.width);
+        for y in 0..firmware.height {
+            for x in x..end {
+                let color = if bar { 0 } else { pixel(&firmware, x, y) };
+                let at = u64::from(y)
+                    .saturating_mul(firmware.width.into())
+                    .saturating_add(x.into())
+                    .saturating_mul(4);
+                board.canvas.region.write32(at, color);
+            }
+        }
+        let [x0, x1, y1] = [x, end, firmware.height].map(|at| i32::try_from(at).unwrap_or(0));
+        swap.add(RawRect { x0, y0: 0, x1, y1 });
+    }
+
+    fn play(board: &mut Board<'_, '_>, swap: &mut Swap) -> Result<u64, Doubt> {
+        let width = swap.firmware().width;
+        for x in (0..width).step_by(BAR as usize) {
+            columns(board, swap, x, false);
+        }
+        let end = board.now().unwrap_or(0).saturating_add(HOLD_NS);
+        let (mut frames, mut x) = (0_u64, 0);
+        while board.now().is_some_and(|now| now < end) {
+            columns(board, swap, x, true);
+            swap.present(board)?;
+            columns(board, swap, x, false);
+            x = x.saturating_add(BAR);
+            if x >= width {
+                x = 0;
+            }
+            frames = frames.saturating_add(1);
+        }
+        Ok(frames)
+    }
+
+    /// Joue la mire, puis rend l'écran.
+    pub fn run(link: &mut ScreenLink<'_>, claim: Claim, card: Card, survey: &Survey) -> ! {
+        if let Ok((mut board, mut swap)) = start(link, claim, card, survey) {
+            say(b"igd: takeover: trial, a black bar crossing eight others for 10 s\n");
+            match play(&mut board, &mut swap) {
+                Ok(frames) => {
+                    let given = swap.leave(&mut board);
+                    Line::new()
+                        .text(b"igd: takeover: ")
+                        .decimal(frames)
+                        .text(b" images scanned, no fault seen in the card's registers, pixels NOT checked")
+                        .say();
+                    say(if given {
+                        b"igd: takeover: screen given back\n" as &[u8]
+                    } else {
+                        b"igd: takeover: screen NOT given back, images erased\n"
+                    });
+                }
+                Err(doubt) => quit(doubt),
+            }
+        }
+        process_exit(0)
+    }
+}
+
+#[cfg(not(feature = "essai-bascule"))]
+pub use trial::run;
+
+#[cfg(feature = "essai-bascule")]
+mod desktop {
+    use super::{Board, ScreenLink, Survey, Swap, quit, say, start};
+    use crate::{Card, Claim, EXIT_KERNEL};
+    use basalte_sys::{
+        Error, Rights, clock_now, handle_close, handle_duplicate, message_info, process_exit,
+        receive, reply,
+    };
+    use quartz_igd::takeover::RENEW_NS;
+    use quartz_rt::{Buffer, rights};
+    use quartz_wire::gpu::{self, Action, CAP_SCANOUT, Server};
+    use quartz_wire::{Call, Words};
+
+    #[used]
+    static TEST_BUILD: [u8; 37] = *b"QUARTZ-TEST-BUILD: igd essai-bascule\n";
+
+    /// Répond avec un double de la mémoire de l'image, réduit à lire, écrire
+    /// et projeter ; rend la réponse à faire si elle n'est pas partie.
+    fn grant(buffer: &mut Buffer, memory: u64, words: Words) -> Option<Words> {
+        let granted = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
+        let wanted = rights(granted.union(Rights::TRANSFER));
+        let Ok(double) = handle_duplicate(memory, wanted, 0, 0) else {
+            return Some(gpu::status(gpu::STATUS_DEVICE));
+        };
+        buffer.attach(double, granted);
+        if reply(message_info(0, 1, gpu::LABEL, false), words).is_ok() {
+            return None;
+        }
+        // Tout ou rien : le double n'est pas parti.
+        let _ = handle_close(double);
+        Some(gpu::status(gpu::STATUS_BAD_REQUEST))
+    }
+
+    /// Reprend l'écran si tout est jugé bon, puis sert le compositeur.
+    pub fn run(
+        link: &mut ScreenLink<'_>,
+        endpoint: u64,
+        claim: Claim,
+        card: Card,
+        survey: &Survey,
+    ) -> ! {
+        match start(link, claim, card, survey) {
+            Ok((mut board, swap)) => {
+                say(b"igd: takeover: serving the compositor, two images\n");
+                serve(endpoint, &mut board, swap)
+            }
+            Err(link) => refuse(link, endpoint),
+        }
+    }
+
+    /// Pas d'écran à offrir, et le dire à qui demande : le compositeur reste
+    /// sur le tampon du micrologiciel.
+    pub fn refuse(link: &mut ScreenLink<'_>, endpoint: u64) -> ! {
+        let mut server = Server::new(None, 0);
+        loop {
+            link.buffer.accept(0);
+            let Ok(message) = receive(endpoint, u64::MAX) else {
+                process_exit(EXIT_KERNEL)
+            };
+            let call = Call::from_info(message.label, message.info, message.words);
+            let words = match server.decide(&call) {
+                Action::Reply(words) => words,
+                _ => gpu::status(gpu::STATUS_DEVICE),
+            };
+            let _ = reply(message_info(0, 0, gpu::LABEL, false), words);
+        }
+    }
+
+    fn serve(endpoint: u64, board: &mut Board<'_, '_>, mut swap: Swap) -> ! {
+        let now = || clock_now(0).unwrap_or(0);
+        let mode = (swap.firmware().width, swap.firmware().height);
+        // Une génération tirée de l'horloge : le compositeur voit un pilote
+        // relancé.
+        let mut server = Server::new(Some(mode), CAP_SCANOUT).starting_at(now().max(1));
+        let mut due = now().saturating_add(RENEW_NS);
+        loop {
+            if now() >= due {
+                if let Err(doubt) = swap.renew(board) {
+                    quit(doubt);
+                    refuse(board.link, endpoint)
+                }
+                due = now().saturating_add(RENEW_NS);
+            }
+            board.link.buffer.accept(0);
+            let message = match receive(endpoint, due) {
+                Ok(message) => message,
+                Err(Error::TimedOut | Error::WouldBlock) => continue,
+                Err(_) => process_exit(EXIT_KERNEL),
+            };
+            let call = Call::from_info(message.label, message.info, message.words);
+            let words = match server.decide(&call) {
+                Action::Reply(words) => Some(words),
+                Action::GrantScanout(words) => {
+                    swap.add_all();
+                    grant(board.link.buffer, board.canvas.handle, words)
+                }
+                Action::Damage(rects) => {
+                    rects.iter().flatten().for_each(|rect| swap.add(*rect));
+                    Some(Server::ok())
+                }
+                Action::Present(rects) => {
+                    rects.iter().flatten().for_each(|rect| swap.add(*rect));
+                    match swap.present(board) {
+                        Ok((count, pixels)) => {
+                            due = now().saturating_add(RENEW_NS);
+                            Some(Server::presented(count, pixels))
+                        }
+                        Err(doubt) => {
+                            quit(doubt);
+                            let words = gpu::status(gpu::STATUS_DEVICE);
+                            let _ = reply(message_info(0, 0, gpu::LABEL, false), words);
+                            refuse(board.link, endpoint)
+                        }
+                    }
+                }
+                // Ni curseur matériel ni image d'un moteur de rendu.
+                _ => Some(gpu::status(gpu::STATUS_DEVICE)),
+            };
+            if let Some(words) = words {
+                // Un appelant mort entre-temps n'attend plus de réponse.
+                let _ = reply(message_info(0, 0, gpu::LABEL, false), words);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "essai-bascule")]
+pub use desktop::{refuse, run};

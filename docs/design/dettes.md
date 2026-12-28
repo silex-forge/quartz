@@ -62,7 +62,7 @@ atteindre sa mémoire volée ; Basalte soupçonne le contraire.
 
 ## D8 — Que les pages visées soient libres n'est pas démontré
 
-L'image se dessine juste après celle du micrologiciel, dans de la mémoire volée. Rien
+Les deux images se dessinent juste après celle du micrologiciel, dans de la mémoire volée. Rien
 ne prouve que personne d'autre ne s'en sert. Cas connu : `MTL_GSCPSMI_BASEADDR`
 (contournement 14019821291 d'i915, média 13.0) y réserve une part, dans un registre
 qui n'est sûr à lire que moteur média réveillé ; le pilote ne le lit pas. Ce que ces
@@ -79,41 +79,43 @@ Après la bascule, le pilote lit l'état instantané des interruptions du tuyau
 (`GEN8_DE_PIPE_ISR`), qu'il n'acquitte jamais. Une lecture refusée entre deux
 regards ne s'y voit pas ; la sous-alimentation, elle, reste marquée.
 
-## D10 — Le service qui reprend l'écran n'est essayé qu'en s'abstenant
+## D10 — Les services qui reprennent l'écran ne sont essayés qu'en s'abstenant
 
-La reprise et le retour sont joués sur la carte simulée de `quartz-igd`. Les modules
-`services/igd/src/takeover.rs` et `services/devmgr/src/opening.rs` (projections,
-écriture de l'adresse) ne sont exécutés sous QEMU que jusqu'à leur abstention : aucune
-carte de QEMU n'a de mémoire volée.
+La bascule, le retour et la reprise sans le pilote sont joués sur la carte simulée de
+`quartz-igd`. `services/igd/src/takeover.rs` et `services/devmgr/src/opening.rs`
+(projections, effacement, écriture de l'adresse, échéances) ne sont exécutés sous QEMU que
+jusqu'à leur abstention : aucune carte de QEMU n'a de mémoire volée. `essai-bascule`, qui
+sert le compositeur, est compilée et contrôlée, mais aucun scénario ne l'exécute.
 
-## D11 — Un pilote mort laisse son image à l'écran
+## D11 — Une image qui reste à l'écran
 
-Un pilote relancé ne rend rien. Une fiche en mémoire volée le permettrait, mais elle
-peut survivre à un redémarrage : si le premier pilote meurt avant de l'effacer, le
-suivant suivrait celle d'un démarrage précédent. Un gestionnaire relancé pendant que
-notre image est montrée n'aide pas non plus : il a oublié celle du micrologiciel, et
-n'ouvre plus la carte (`First`, d'après les relances que dit `init`), pas même pour
-y revenir.
+**Traitée en 0.45.0 pour un pilote mort, figé ou muet** : le gestionnaire remontre l'image
+du micrologiciel et rend la table deux secondes après le dernier signe du pilote, sans rien
+attendre de lui ni du noyau. Ce qui reste :
 
-**Bloquant avant tout branchement au bureau** : un pilote mort y figerait l'écran, et
-l'image restée peut tromper (D12). Piste, plus simple qu'une identité de démarrage : **le
-gestionnaire, qui survit au pilote et connaît l'adresse de l'image du micrologiciel, la
-remet quand il apprend la mort du pilote**. Cela suffit pour une panne, pas pour un
-pilote compromis, qui a pu changer la table ou les pixels.
+- **gestionnaire mort et pilote mort ensuite** : personne ne reprend l'écran, la dernière
+  image reste jusqu'au redémarrage de la machine. Un gestionnaire relancé n'ouvre plus la
+  carte (`First`). Un pilote vivant, lui, perd ses demandes et efface ses deux images ;
+- **la carte refuse de revenir** : dix essais, puis le journal le dit et rien d'autre
+  ne s'écrit ;
+- **l'image du micrologiciel est celle d'avant** : elle montre ce qui y a été dessiné en
+  dernier. Le compositeur doit la recomposer entière avant d'accepter une saisie
+  (demande à l'assemblage) ;
+- pendant qu'il efface ou rend, le gestionnaire ne répond à aucun autre pilote.
 
-## D12 — Qui tient la table d'adresses tient l'écran
+**À vérifier avant tout branchement au bureau** : ce que le compositeur fait de ce retour.
 
-Un pilote compromis à qui la table et la mémoire volée seraient confiées (essai
-seulement, porte ouverte) peut faire montrer à la carte toute la mémoire qu'elle a le
-droit de lire, et redessiner jusqu'à l'image du micrologiciel. Il ne peut écrire aucun
-registre, et le gestionnaire ne montre que deux adresses ; mais elles désignent ce que
-dit la table. **Une image ainsi montrée peut imiter une invite ou l'écran de
-verrouillage**, même après la mort du pilote. Il ne reçoit pas les touches : le danger
-est un complice qui les a, ou une saisie à l'aveugle.
+## D12 — Le pilote dessine ce qu'il veut dans ses deux images
 
-L'essai isolé (ni bureau, ni clavier, ni phrase secrète) l'accepte. **Bloquant avant tout
-branchement au bureau** : la table devra être tenue par le gestionnaire ou par un
-service de confiance, jamais par le pilote.
+**Réduite en 0.45.0** : le pilote ne reçoit plus la table, ne peut plus faire montrer une
+autre mémoire que ses deux images, ni toucher à celle du micrologiciel ; elles lui sont
+prêtées effacées. S'il quitte sans que le retour soit confirmé, il les efface.
+
+Un pilote compromis **et vivant** peut toujours y imiter une invite ou l'écran de
+verrouillage, comme tout pilote d'écran. Il ne reçoit pas les touches : le danger est un
+complice qui les a, ou une saisie à l'aveugle. Il garde aussi l'accès à ces pages après
+le retour, sans qu'elles soient montrées. L'effacement par le gestionnaire est vérifié aux
+bords de chaque page, pas en son milieu.
 
 ## D13 — Entre lire une entrée et l'écrire
 

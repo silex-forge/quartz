@@ -130,6 +130,7 @@ tranche 11 570 1080
 
 # quartz-igd à part (0.44.0) : la carte simulée de la reprise, dont l'image et
 # la table sont relues mot à mot.
+# 0.45.0 : 244 s ici, cœurs 0-3, compilation comprise (43 % du plafond local).
 tranche 12 570 1080
 12 quartz-igd
 

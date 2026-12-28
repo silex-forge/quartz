@@ -87,4 +87,10 @@ impl Plan {
             pages: u32::try_from(pages).ok()?,
         })
     }
+
+    /// Octets des deux images, en pages entières.
+    #[must_use]
+    pub const fn lent(&self) -> u64 {
+        (self.pages as u64).saturating_mul(2).saturating_mul(PAGE)
+    }
 }
