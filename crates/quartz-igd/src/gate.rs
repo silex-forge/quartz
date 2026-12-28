@@ -3,7 +3,9 @@
 //! pilote** : le gestionnaire n'exécute que ce que cette porte rend, et la
 //! carte simulée des essais emploie la même.
 
-use crate::takeover::{Doubt, Entries, First, Judged, Kept, Memory, Tenure, judge};
+use crate::takeover::{
+    Doubt, Entries, First, Journal, Judged, Kept, Memory, Surface, Tenure, decision, judge,
+};
 use crate::{Abstain, Clock, PAGE, Pipe, Plan, Registers, Stolen};
 
 /// Les pages de mémoire volée où une image se dessinerait sont-elles
@@ -118,6 +120,13 @@ impl Gate {
         self.judged.layout.stolen()
     }
 
+    /// L'empreinte de ce qui a été jugé : seul le pilote qui a compris la même
+    /// chose peut recevoir les images.
+    #[must_use]
+    pub fn decision(&self) -> u64 {
+        decision(&self.judged.firmware, &self.stolen())
+    }
+
     /// Le tuyau dont l'adresse s'écrirait.
     #[must_use]
     pub const fn pipe(&self) -> Pipe {
@@ -136,15 +145,18 @@ impl Gate {
     }
 
     /// Efface les deux images et pose leurs entrées de table, avant de prêter
-    /// [`Self::images`]. `None`, rien n'est écrit : pages pas prouvées libres,
-    /// ou DMA pas confiné à cet instant. Avec un [`Doubt`], rien n'est à
-    /// prêter, mais [`Tenure::tick`] a peut-être à rendre.
+    /// [`Self::images`] au pilote qui présente `decision`. `None`, rien n'est
+    /// écrit : autre décision, pages pas prouvées libres, ou DMA pas confiné à
+    /// cet instant. Avec un [`Doubt`], rien n'est à prêter, mais
+    /// [`Tenure::tick`] a peut-être à rendre.
     pub fn open<'k>(
         &self,
-        board: &mut (impl Registers + Memory + Clock),
+        board: &mut (impl Registers + Surface + Memory + Clock + Journal),
+        decision: u64,
         confined: impl FnOnce() -> bool,
         kept: &'k Kept,
     ) -> Option<(Tenure<'k>, Result<(), Doubt>)> {
-        (self.writes && confined()).then(|| Tenure::begin(self.judged, board, kept))
+        (self.writes && decision == self.decision() && confined())
+            .then(|| Tenure::begin(self.judged, board, kept))
     }
 }

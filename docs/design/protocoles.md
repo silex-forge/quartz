@@ -453,19 +453,34 @@ droits lire et projeter seulement. Un gestionnaire **d'essai** peut l'ouvrir en
 | 7 | 0 | les pixels de deux images, effacés, en mémoire volée ; 512 Mio au plus, écriture combinée (0.45.0) |
 
 La table d'adresses ne se prête plus (`quoi` 6 retiré en 0.45.0) : le gestionnaire la
-lit, y pose les entrées des deux images et les en retire. Le prêt et « montrer » passent
-par `quartz_igd::Gate` et `Tenure` : refusés (état 5) tant que `PAGES_PROVEN_FREE` est
-faux, si le noyau ne dit plus le DMA de la carte traduit, ou si la place de la mémoire volée
-ou les entrées de l'image demandée ont changé. « Montrer » fait écrire par le gestionnaire
-l'adresse du plan principal, sur le seul tuyau qu'il a vu allumé, et pour trois images
-seulement : les deux prêtées, si l'écran est resté celui que le gestionnaire connaît, et
-celle du micrologiciel, qui rend tout pour de bon. **Le prêt court pour deux secondes**
-(`TENURE_NS`) : le pilote redemande l'image qui est à l'écran pour dire qu'il vit
-(`RENEW_NS`, 500 ms) ; avant sa première image, il demande `0xFFFF_F000` (`ALIVE`), qui ne
-montre rien. Aucun registre n'est alors écrit. Passé ce délai, ou si la carte est réclamée
-de nouveau, ou si les images n'ont pas pu être remises, le gestionnaire commence à
-remontrer l'image du micrologiciel, puis rend la table et efface les deux images : dix
-essais au plus, quoi que le pilote redemande.
+lit, y pose les entrées des deux images et les en retire. Quatre demandes portent sur
+l'écran, toutes avec l'empreinte de ce que le pilote a compris de l'écran et de la mémoire
+volée (`takeover::decision`) :
+
+| Demande | Mots | Réponse |
+|---|---|---|
+| emprunter | `OP_BORROW` (7), adresse, décision, 0 | état, octets, 0, 0 et une poignée |
+| montrer | `OP_SHOW` (8), adresse, décision, rang 0 ou 1 | état, 0, 0, 0 |
+| garder | `OP_RENEW` (9), adresse, décision, 0 | état, 0, 0, 0 |
+| rendre | `OP_RETURN` (10), adresse, décision, 0 | état, 0, 0, 0 |
+
+Emprunter donne les pixels des deux images, effacés (lire, écrire, projeter). C'est refusé
+(état 5) tant que `PAGES_PROVEN_FREE` est faux, si la décision n'est pas celle du
+gestionnaire, si le noyau ne dit pas le DMA de la carte traduit, si l'écran ne se
+rafraîchit pas assez vite, ou si la place de la mémoire volée ou une entrée a changé. Le
+pilote ne nomme aucune adresse : le gestionnaire seul sait où est l'image d'un rang, et
+écrit l'adresse du plan principal du tuyau qu'il a vu allumé.
+
+**Un seul état du prêt** (`takeover::Loan`, dont la table est en tête du fichier) dit ce qui
+est admis. **Le prêt court pour deux secondes** (`TENURE_NS`), que chaque demande accordée
+renouvelle ; un pilote sans image nouvelle garde l'écran par `OP_RENEW` (`RENEW_NS`, 500 ms),
+qui n'écrit aucun registre. Passé ce délai, sur une demande refusée par cette machine, si la
+carte est réclamée de nouveau, ou si les images n'ont pas pu être remises, le gestionnaire
+commence à rendre : remontrer l'image du micrologiciel si l'une des nôtres a pu l'être, la
+voir balayée **dans tous les cas**, puis rendre la table ; dix essais au plus, à 200 ms au
+moins l'un de l'autre, quoi que le pilote redemande. Il n'efface pas les deux images (dette
+D12). « Rendre » n'est accordé qu'une fois tout cela fait ; abandonné, il est refusé pour
+toujours.
 Une carte ne s'ouvre qu'une fois, par un gestionnaire
 qui n'a pas été relancé. La page de ce registre ne se prête pas : elle porte aussi le
 transcodeur et des moteurs qui exécutent une liste d'écritures lue en mémoire. Un refus

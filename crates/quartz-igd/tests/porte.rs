@@ -8,8 +8,8 @@ mod machine;
 
 use commun::DATA;
 use machine::{HOME_AT, IMAGES, IMAGES_AT, Machine, PAGES};
-use quartz_igd::takeover::{ALIVE, First, Kept, home};
-use quartz_igd::{Abstain, ENTRIES_MAX, TABLE_BYTES, examine, register_page, regs};
+use quartz_igd::takeover::{Doubt, First, Kept, Report, decision};
+use quartz_igd::{Abstain, ENTRIES_MAX, Stolen, TABLE_BYTES, examine, register_page, regs, stolen};
 use std::sync::atomic::AtomicU64;
 
 fn kept() -> Box<Kept> {
@@ -24,7 +24,10 @@ fn tant_que_les_pages_ne_sont_pas_prouvees_libres_rien_ne_s_ecrit() {
     let mut machine = Machine::new();
     let gate = machine.shipped_gate(First::new(0)).unwrap();
     assert!(!gate.writes());
-    assert!(gate.open(&mut machine, || true, &kept()).is_none());
+    assert!(
+        gate.open(&mut machine, gate.decision(), || true, &kept())
+            .is_none()
+    );
     assert_eq!(machine.writes, 0);
 }
 
@@ -33,7 +36,10 @@ fn sans_confinement_rien_ne_s_ouvre() {
     let mut machine = Machine::new();
     let gate = machine.gate(First::new(0)).unwrap();
     assert!(gate.writes());
-    assert!(gate.open(&mut machine, || false, &kept()).is_none());
+    assert!(
+        gate.open(&mut machine, gate.decision(), || false, &kept())
+            .is_none()
+    );
     assert_eq!(machine.writes, 0);
 }
 
@@ -73,17 +79,89 @@ fn une_image_qui_sort_de_la_table_ferme_la_porte() {
     assert_eq!(found.err(), Some(Abstain::HomeUnknown));
 }
 
-/// La dernière page des adresses graphiques est celle du signe de vie : une
-/// image d'une seule page n'y est pas admise, la page d'avant l'est.
+/// Un pilote qui a compris un autre écran, ou une autre mémoire volée de même
+/// taille, ne présente pas la même décision : rien ne s'écrit, rien ne se
+/// prête.
 #[test]
-fn le_signe_de_vie_n_est_l_adresse_d_aucune_image() {
-    let mut firmware = examine(&mut Machine::new()).unwrap();
-    let stolen = Machine::new().stolen;
-    firmware.height = 4096 / firmware.stride;
-    for (surface, fits) in [(ALIVE, false), (ALIVE - 4096, true)] {
-        firmware.surface = surface;
-        let found = home(&firmware, &stolen, |_| (DATA + HOME_AT) | 1);
-        assert_eq!(found.is_ok(), fits, "{surface:x}");
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn deux_lectures_differentes_ne_font_pas_un_pret() {
+    type Change = fn(&mut Machine);
+    let mut machine = Machine::new();
+    let gate = machine.gate(First::new(0)).unwrap();
+    let cases: [Change; 5] = [
+        |m| move_to(m, IMAGES[0]),
+        |m| m.move_stolen(),
+        |m| m.card.set(regs::PLANE_STRIDE, 5),
+        |m| m.card.set(regs::PIPESRC, 47 << 16 | 30),
+        |m| m.card.set(regs::GMD_ID_DISPLAY, 14 << 22 | 12),
+    ];
+    for (rank, change) in cases.into_iter().enumerate() {
+        let mut seen = Machine::new();
+        change(&mut seen);
+        if rank == 3 {
+            seen.card.set(regs::PLANE_SIZE, 30 << 16 | 47);
+        }
+        let (firmware, place) = (examine(&mut seen).unwrap(), stolen(&mut seen).unwrap());
+        assert_ne!(decision(&firmware, &place), gate.decision(), "cas {rank}");
+    }
+    let (firmware, place) = (
+        examine(&mut Machine::new()).unwrap(),
+        stolen(&mut Machine::new()).unwrap(),
+    );
+    let same = decision(&firmware, &place);
+    // Chaque réglage gardé, et chaque mot de la place, comptent.
+    for register in [
+        regs::PLANE_CTL,
+        regs::PLANE_STRIDE,
+        regs::PLANE_SIZE,
+        regs::PLANE_POS,
+        regs::PLANE_OFFSET,
+        regs::TRANSCONF,
+    ] {
+        let mut seen = Machine::new();
+        let value = seen.card.registers.get(&register).copied().unwrap_or(0);
+        // Un bit que l'examen laisse passer, s'il y en a un.
+        let accepted = (0..32).filter_map(|bit| {
+            seen.card.set(register, value ^ 1 << bit);
+            examine(&mut seen).ok()
+        });
+        for other in accepted {
+            assert_ne!(decision(&other, &place), same, "{register:x}");
+        }
+    }
+    for change in [
+        |place: &mut Stolen| place.table ^= 4096,
+        |place: &mut Stolen| place.data ^= 4096,
+        |place: &mut Stolen| place.bytes ^= 4096,
+    ] {
+        let mut other = place;
+        change(&mut other);
+        assert_ne!(decision(&firmware, &other), same);
+    }
+    assert_eq!(same, gate.decision());
+    let kept = kept();
+    let other = gate.open(&mut machine, same ^ 1, || true, &kept);
+    assert!(other.is_none());
+    assert_eq!(machine.writes, 0);
+}
+
+/// Un écran trop lent est refusé par le gestionnaire, quoi que dise le pilote,
+/// avant la première écriture.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn le_gestionnaire_juge_lui_meme_la_frequence() {
+    for (period, fine) in [(16, true), (41, true), (51, false), (100, false)] {
+        let mut machine = Machine::new();
+        machine.period = period * 1_000_000;
+        let gate = machine.gate(First::new(0)).unwrap();
+        let kept = kept();
+        let opened = gate.open(&mut machine, gate.decision(), || true, &kept);
+        let ready = if fine { Ok(()) } else { Err(Doubt::Rate) };
+        assert_eq!(opened.unwrap().1, ready, "{period} ms");
+        if !fine {
+            assert_eq!(machine.writes, 0);
+            assert_eq!(machine.reports, [Report::Untouched]);
+        }
     }
 }
 

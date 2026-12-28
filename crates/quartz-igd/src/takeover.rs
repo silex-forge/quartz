@@ -13,12 +13,18 @@
 //! **Retour** : remontrer l'image du micrologiciel, la voir balayée, et alors
 //! seulement remettre les entrées d'après la copie.
 //!
+//! **Un seul état du prêt** ([`Loan`]), tenu par le gestionnaire, et une seule
+//! décision ([`decision`]) : le pilote la présente à chaque demande, avec ce
+//! qu'il veut, jamais une adresse. Un pilote qui a compris un autre écran ou une
+//! autre mémoire volée ne reçoit rien.
+//!
 //! **Le prêt court pour deux secondes** ([`TENURE_NS`]) dès la table posée, et
-//! chaque demande du pilote le renouvelle. Mort, figé ou muet, il ne renouvelle
-//! plus : passé ce délai, le gestionnaire **commence** à rendre l'écran et la
-//! table, puis efface les deux images. Il lui faut pour cela vivre, avoir une
-//! horloge qui avance, et finir ce qu'il fait. Lui mort, le pilote efface ses
-//! deux images : l'écran est perdu, noir, jusqu'au redémarrage.
+//! chaque demande accordée le renouvelle. Mort, figé ou muet, le pilote ne le
+//! renouvelle plus : passé ce délai, le gestionnaire **commence** à rendre
+//! l'écran, puis la table. Il lui faut pour cela vivre, avoir une horloge qui
+//! avance, et finir ce qu'il fait. Il n'efface pas les images : c'est au pilote,
+//! en quittant l'écran, s'il vit. Le gestionnaire mort, l'écran est perdu, noir,
+//! jusqu'au redémarrage.
 //!
 //! **Une reprise par démarrage.** Rien ne prouve à un gestionnaire relancé que
 //! ce qu'il trouve à l'écran est l'image du micrologiciel : il n'écrit rien
@@ -33,13 +39,17 @@
 
 mod eye;
 mod layout;
+mod loan;
 mod swap;
 mod tenure;
 
 pub use eye::CONFIRM_NS;
 pub use layout::{Home, Layout, home};
-pub use swap::{Canvas, RENEW_NS, Swap, pixel};
-pub use tenure::{ALIVE, RETRY_NS, TENURE_NS, TRIES, Tenure};
+pub use loan::{
+    Event, Loan, Order, RETRY_NS, Report, State, Step, TENURE_NS, TRIES, Want, decision,
+};
+pub use swap::{Canvas, Lender, RENEW_NS, Swap, pixel};
+pub use tenure::Tenure;
 
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -65,6 +75,12 @@ pub trait Memory: Entries {
     fn store(&mut self, offset: u64, value: u64);
     /// Ce qui est écrit avant est visible avant ce qui l'est après.
     fn settle(&mut self);
+}
+
+/// Ce que le gestionnaire a à dire du prêt.
+pub trait Journal {
+    /// Dit `report`.
+    fn note(&mut self, report: Report);
 }
 
 /// Écrire l'adresse du plan principal, et rien d'autre.
@@ -141,6 +157,8 @@ pub enum Doubt {
     NotTaken,
     /// Le balayage s'arrête, recule ou bondit.
     Scan,
+    /// Rien n'établit que l'écran se rafraîchit assez vite.
+    Rate,
     /// La carte dit ne pas pouvoir lire l'image.
     Fault,
 }
@@ -156,18 +174,10 @@ impl Doubt {
             Self::Refused => b"image request not confirmed by the device manager",
             Self::NotTaken => b"image address not taken",
             Self::Scan => b"refresh counter stopped or jumped",
+            Self::Rate => b"refresh rate too low, or not believable",
             Self::Fault => b"card reports faults reading the image",
         }
     }
-}
-
-/// Ce qui a été rendu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Undone {
-    /// Rien n'avait été pris.
-    Nothing,
-    /// L'image du micrologiciel est à l'écran, la table est celle d'avant.
-    Everything,
 }
 
 /// Pourquoi l'écran ou la table ne sont pas rendus.
@@ -215,8 +225,6 @@ struct Attempt<'k> {
     kept: &'k Kept,
     /// Entrées écrites, ou peut-être écrites, depuis la première.
     posed: u32,
-    /// Celles de nos images qui ont été demandées.
-    asked: [bool; 2],
 }
 
 impl Judged {
@@ -256,20 +264,24 @@ impl Judged {
     }
 
     /// Prend de quoi montrer nos images : les efface et pose leurs entrées de
-    /// table. `kept` reçoit la table d'avant. Même sur une erreur, ce qui est
-    /// rendu doit l'être par [`Attempt::undo`].
+    /// table, si l'écran est `paced`, assez rapide. `kept` reçoit la table
+    /// d'avant. Même sur une erreur, ce qui a été posé est à rendre.
     fn take<'k>(
         self,
         board: &mut (impl Registers + Memory),
         kept: &'k Kept,
+        paced: bool,
     ) -> (Attempt<'k>, Result<(), Doubt>) {
         let mut attempt = Attempt {
             judged: self,
             kept,
             posed: 0,
-            asked: [false; 2],
         };
-        let ready = self.prepare(board, kept).and_then(|()| attempt.pose(board));
+        let ready = paced
+            .then_some(())
+            .ok_or(Doubt::Rate)
+            .and_then(|()| self.prepare(board, kept))
+            .and_then(|()| attempt.pose(board));
         (attempt, ready)
     }
 
@@ -354,17 +366,15 @@ impl<'k> Attempt<'k> {
         self.judged.holds(board).then_some(()).ok_or(Doubt::Changed)
     }
 
-    /// L'adresse est-elle l'image du micrologiciel, ou une des nôtres déjà
-    /// demandée ?
-    fn known(&self, address: u32) -> bool {
+    /// L'adresse graphique de `on` ; `None` : l'image du micrologiciel.
+    fn address(&self, on: Option<usize>) -> Option<u32> {
         let Judged {
             firmware, layout, ..
         } = self.judged;
-        let ours = layout.plan.images.into_iter().zip(self.asked);
-        address == firmware.surface
-            || ours
-                .into_iter()
-                .any(|(image, asked)| asked && address == image)
+        match on {
+            Some(rank) => layout.plan.images.get(rank).copied(),
+            None => Some(firmware.surface),
+        }
     }
 
     /// La table mène-t-elle toujours notre image de rang `rank`, et ses
@@ -384,69 +394,47 @@ impl<'k> Attempt<'k> {
             && ranks.all(|rank| layout.entry(rank) == Some(board.entry(layout.index(rank))))
     }
 
-    /// Rien de nous n'a été demandé, tout est encore tel que jugé et posé, et
-    /// l'écran est celui du micrologiciel.
-    fn untouched(&self, board: &mut (impl Registers + Entries)) -> bool {
-        self.asked == [false; 2]
-            && (0..2).all(|rank| self.mapped(board, rank))
-            && self.judged.holds(board)
-            && {
-                let seen = look(board, &self.judged.firmware);
-                self.judged.eye().trust(&seen).is_ok()
-            }
-    }
-
-    /// Demande notre image de rang `rank`, et n'attend pas de la voir ; déjà à
-    /// l'écran, elle y reste sans que rien ne s'écrive. Tout n'est lu qu'une
-    /// fois : ce qui a été vu de travers ne se relit pas en mieux. Refusé tant
-    /// que la demande d'avant n'est pas prise par la carte.
-    fn show(
-        &mut self,
-        board: &mut (impl Registers + Surface + Entries),
-        rank: usize,
+    /// L'écran montre-t-il `on`, sans faute ni demande en chemin, et la table
+    /// mène-t-elle à `next`, ou à `on` s'il n'y en a pas ? L'écran du
+    /// micrologiciel gardé, tout est relu : les deux images et la sienne.
+    fn check(
+        &self,
+        board: &mut (impl Registers + Entries),
+        on: Option<usize>,
+        next: Option<usize>,
     ) -> Result<(), Doubt> {
-        let Judged {
-            firmware, layout, ..
-        } = self.judged;
-        let image = layout.plan.images.get(rank).ok_or(Doubt::Refused)?;
-        if !self.mapped(board, rank) {
+        let sound = match next.or(on) {
+            Some(rank) => self.mapped(board, rank),
+            None => (0..2).all(|rank| self.mapped(board, rank)) && self.judged.holds(board),
+        };
+        if !sound {
             return Err(Doubt::Table);
         }
-        let seen = look(board, &firmware);
+        // L'écran en dernier, au plus près de ce qui s'en déduit.
+        let seen = look(board, &self.judged.firmware);
         self.judged.eye().trust(&seen)?;
         if seen.armed != seen.live {
             return Err(Doubt::NotTaken);
         }
-        if !self.known(seen.armed) {
-            return Err(Doubt::Changed);
-        }
-        if seen.armed == *image {
-            return Ok(());
-        }
-        // Avant la demande : même refusée, elle a pu passer.
-        if let Some(asked) = self.asked.get_mut(rank) {
-            *asked = true;
-        }
-        board
-            .show(firmware.pipe, *image)
+        (Some(seen.armed) == self.address(on))
             .then_some(())
-            .ok_or(Doubt::Refused)
+            .ok_or(Doubt::Changed)
     }
 
-    /// Rend l'écran, puis la table. Tant que l'image du micrologiciel n'a
-    /// pas été **vue balayée**, à cet essai ou à un autre, la table reste. À ne
-    /// plus appeler une fois tout rendu ([`Tenure::leave`] y veille).
-    ///
-    /// # Errors
-    ///
-    /// [`Stuck`] ; à réessayer.
-    fn undo(
-        &mut self,
-        board: &mut (impl Registers + Surface + Memory + Clock),
-    ) -> Result<Undone, Stuck> {
-        if self.posed == 0 {
-            return Ok(Undone::Nothing);
-        }
+    /// Demande notre image de rang `rank`, et n'attend pas de la voir.
+    fn show(&self, board: &mut impl Surface, rank: usize) -> bool {
+        self.address(Some(rank))
+            .is_some_and(|address| board.show(self.judged.firmware.pipe, address))
+    }
+
+    /// Remontre l'image du micrologiciel si l'une des nôtres a pu l'être
+    /// (`shown`), et la voit balayée dans tous les cas : c'est la seule preuve
+    /// que l'écran est revenu. La table n'est pas touchée.
+    fn home(
+        &self,
+        board: &mut (impl Registers + Surface + Entries + Clock),
+        shown: bool,
+    ) -> Result<(), Stuck> {
         let Judged {
             firmware, layout, ..
         } = self.judged;
@@ -456,29 +444,40 @@ impl<'k> Attempt<'k> {
         if now.pipe != firmware.pipe || now.kept != firmware.kept || !stays {
             return Err(Stuck::Settings);
         }
-        if !self.known(now.surface) || !self.known(live) {
+        let known =
+            |address| address == firmware.surface || shown && layout.plan.images.contains(&address);
+        if !known(now.surface) || !known(live) {
             return Err(Stuck::Foreign);
         }
-        if home(&firmware, &layout.stolen(), |index| board.entry(index)) != Ok(layout.home) {
+        if !self.whole(board) {
             return Err(Stuck::Home);
         }
-        if self.asked != [false; 2] {
-            // Même si l'adresse est déjà la bonne : une demande restée en
-            // chemin passe avant celle-ci, jamais après.
-            if !board.show(firmware.pipe, firmware.surface)
-                || self
-                    .judged
-                    .eye()
-                    .confirm(board, firmware.surface, false, CONFIRM_FRAMES)
-                    .is_err()
-            {
-                return Err(Stuck::Unconfirmed);
-            }
-            // L'attente a pu durer : la table projetée est-elle encore celle
-            // de la carte ?
-            if !self.judged.stays(board) {
-                return Err(Stuck::Settings);
-            }
+        // Même si l'adresse est déjà la bonne : une demande restée en chemin
+        // passe avant celle-ci, jamais après.
+        if shown && !board.show(firmware.pipe, firmware.surface) {
+            return Err(Stuck::Unconfirmed);
+        }
+        self.judged
+            .eye()
+            .confirm(board, firmware.surface, false, CONFIRM_FRAMES)
+            .map_err(|_| Stuck::Unconfirmed)
+    }
+
+    /// L'image du micrologiciel est-elle toujours entière dans la table ?
+    fn whole(&self, board: &mut impl Entries) -> bool {
+        let Judged {
+            firmware, layout, ..
+        } = self.judged;
+        home(&firmware, &layout.stolen(), |index| board.entry(index)) == Ok(layout.home)
+    }
+
+    /// Rend la table, une fois l'image du micrologiciel vue balayée.
+    fn restore(&self, board: &mut (impl Registers + Memory)) -> Result<(), Stuck> {
+        let firmware = self.judged.firmware;
+        // L'attente a pu durer : la table projetée est-elle encore celle de la
+        // carte ?
+        if !self.judged.stays(board) {
+            return Err(Stuck::Settings);
         }
         for (index, kept, ours) in self.touched() {
             // Ce qui n'est pas de nous ne s'écrase pas. Entre cette lecture
@@ -496,13 +495,13 @@ impl<'k> Attempt<'k> {
             return Err(Stuck::TableKept);
         }
         // L'image du micrologiciel a pu se défaire pendant l'attente.
-        if home(&firmware, &layout.stolen(), |index| board.entry(index)) != Ok(layout.home) {
+        if !self.whole(board) {
             return Err(Stuck::Home);
         }
         let seen = look(board, &firmware);
         if !seen.intact || (seen.armed, seen.live) != (firmware.surface, firmware.surface) {
             return Err(Stuck::Foreign);
         }
-        Ok(Undone::Everything)
+        Ok(())
     }
 }

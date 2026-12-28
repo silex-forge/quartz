@@ -3,7 +3,7 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
-## 0.45.0 — 2026-12-28 · « Deux images, et l'écran rendu sans le pilote »
+## 0.45.0 — 2026-12-28 · « Deux images, un seul état du prêt »
 
 Sujet sensible (écrire dans une carte allumée ; qui décide de ce que l'écran montre).
 **Construction d'essai seulement, et toute écriture y reste fermée**
@@ -19,18 +19,30 @@ simulée, et seule l'abstention est jouée sous QEMU.
   entrées et les retire. Le pilote ne reçoit que les pixels de ses deux images, effacés.
   `What::StolenTable` disparaît du registre. Il ne juge que la mémoire qu'il projette, et
   relit les entrées de l'image demandée avant chaque présentation.
-- **Un pilote mort, figé ou muet ne laisse plus son image** (dette D11) : dès la
-  table posée, deux secondes sans nouvelle et le gestionnaire commence à remontrer
-  l'image du micrologiciel, puis rend la table (`Tenure`), dix essais au plus. Une seule
-  relecture défavorable finit le prêt, même si la suivante est bonne. Le pilote efface ses
-  images en quittant ; mort, il les laisse en mémoire volée. Restent dits en dette : gestionnaire mort, panique du noyau invisible,
+- **L'état du prêt est une seule machine à états, pure** (`takeover::Loan`), tenue par le
+  gestionnaire : libre, table posée, image montrée, retour dû, balayage confirmé, rendu,
+  perdu. Ce qu'elle n'admet pas est un refus, et un refus finit le prêt. « Rendu » demande
+  que l'image du micrologiciel ait été **vue balayée**, même si aucune autre n'a été
+  montrée, puis la table rendue. Chaque état est essayé face à chaque événement, et des
+  suites au hasard vérifient ses invariants.
+- **Le pilote ne nomme plus d'adresse** : emprunter, montrer (un rang), garder et rendre
+  sont quatre demandes distinctes (`OP_BORROW`, `OP_SHOW`, `OP_RENEW`, `OP_RETURN`), qui
+  portent toutes l'empreinte de ce que le pilote a compris de l'écran et de la mémoire
+  volée. Différente de celle du gestionnaire, elle ne donne ni image ni retour confirmé.
+- **Devant un pilote mort, figé ou muet, le gestionnaire commence à reprendre l'écran**
+  (dette D11) : dès la table posée, deux secondes sans nouvelle et il remontre
+  l'image du micrologiciel, puis rend la table, dix essais au plus. Le pilote efface ses
+  images en quittant ; mort, il les laisse en mémoire volée, et à l'écran peut-être si aucun
+  essai n'est confirmé (dette D12, bloquante avant le bureau). Restent dits en dette : gestionnaire mort, panique du noyau invisible,
   compositeur mort, et un pilote compromis vivant, qui dessine ce qu'il veut.
 - **`STATUS_LOST`, « écran perdu »** : tant que le gestionnaire n'a pas confirmé le retour
   de l'écran du micrologiciel, le pilote le dit à toute demande, au lieu de laisser croire
   au compositeur qu'on le voit. Seul qui interroge le pilote l'apprend.
 - **Un écran à moins de vingt rafraîchissements par seconde n'est plus repris** (dix
   jusqu'ici) : sa confirmation ne tiendrait pas dans les 250 ms données à la carte. Le
-  passage à blanc livré le dit aussi (`would abstain`).
+  gestionnaire le juge lui-même avant d'écrire, et le passage à blanc livré le dit aussi
+  (`would abstain`). Le compte se fait à un rafraîchissement près : entre 20 et 22 par
+  seconde, l'écran peut être refusé.
 - **`essai-bascule`** : `quartz-igdd` sert les images du compositeur par le protocole de
   la carte graphique, sans curseur matériel. Compilée seulement, aucun scénario ne
   l'exécute. `essai-reprise` montre une barre qui traverse une mire, dix secondes.

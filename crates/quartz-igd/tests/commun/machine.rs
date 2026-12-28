@@ -21,7 +21,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use super::commun::Card;
-use quartz_igd::takeover::{Canvas, Entries, First, Memory, Surface, Tenure};
+use quartz_igd::takeover::{
+    Canvas, Entries, First, Journal, Lender, Memory, Report, Surface, Tenure, Want,
+};
 use quartz_igd::{Abstain, Clock, Gate, Pipe, Registers, Stolen, regs, stolen};
 use quartz_wire::registry::DISPLAY_RUNS;
 
@@ -158,6 +160,8 @@ pub struct Machine {
     /// bascule.
     pub reads: Vec<u32>,
     pub before_show: Option<usize>,
+    /// Ce que le gestionnaire a dit.
+    pub reports: Vec<Report>,
     /// Rafraîchissements depuis la première bascule.
     since_show: u32,
     /// Rafraîchissements entiers depuis que l'adresse montrée est prise.
@@ -215,6 +219,7 @@ impl Machine {
             seen: Vec::new(),
             reads: Vec::new(),
             before_show: None,
+            reports: Vec::new(),
             since_show: 0,
             held: 0,
             period: FRAME,
@@ -467,6 +472,12 @@ impl Registers for Machine {
     }
 }
 
+impl Journal for Machine {
+    fn note(&mut self, report: Report) {
+        self.reports.push(report);
+    }
+}
+
 impl Entries for Machine {
     fn entry(&mut self, index: u32) -> u64 {
         assert!(index < 1 << 20, "entrée hors de la table");
@@ -506,7 +517,7 @@ impl Machine {
             self.asked = true;
         } else {
             assert_eq!(address, HOME, "une adresse inconnue");
-            assert!(self.asked, "retour de trop");
+            assert!(self.asked, "écriture de trop");
             self.back = Some(0);
         }
     }
@@ -617,6 +628,8 @@ impl Clock for Machine {
 pub struct Rig<'a> {
     pub machine: &'a mut Machine,
     pub tenure: Tenure<'a>,
+    /// La décision que le gestionnaire a jugée.
+    pub decision: u64,
     /// La mémoire du compositeur, à lignes serrées.
     pub canvas: Vec<u32>,
     /// Le gestionnaire ne répond plus.
@@ -629,16 +642,27 @@ pub struct Rig<'a> {
 }
 
 impl<'a> Rig<'a> {
-    pub fn new(machine: &'a mut Machine, tenure: Tenure<'a>) -> Self {
+    pub fn new(machine: &'a mut Machine, tenure: Tenure<'a>, decision: u64) -> Self {
         Self {
             machine,
             tenure,
+            decision,
             canvas: vec![0; (WIDTH * HEIGHT) as usize],
             orphan: false,
             accesses: 0,
             death: None,
             asleep: None,
         }
+    }
+
+    /// Demande au gestionnaire, sans passer par le pilote.
+    pub fn want(&mut self, want: Want) -> bool {
+        self.tenure.ask(self.machine, self.decision, want, || true)
+    }
+
+    /// Ce que le gestionnaire a dit en dernier.
+    pub fn last(&self) -> Report {
+        *self.machine.reports.last().unwrap()
     }
 
     pub fn paint(&mut self, color: impl Fn(u32, u32) -> u32) {
@@ -736,17 +760,14 @@ impl Clock for Rig<'_> {
     }
 }
 
-impl Surface for Rig<'_> {
-    fn show(&mut self, pipe: Pipe, address: u32) -> bool {
+impl Lender for Rig<'_> {
+    fn ask(&mut self, decision: u64, want: Want) -> bool {
         self.access();
         assert!(!self.machine.unsettled[0], "demande sans barrière");
         let confined = !self.machine.faults.unconfined;
-        let shown = !self.orphan
-            && self
-                .tenure
-                .show(self.machine, pipe as u8, address, || confined);
+        let granted = !self.orphan && self.tenure.ask(self.machine, decision, want, || confined);
         self.access();
-        shown
+        granted
     }
 }
 

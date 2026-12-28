@@ -50,12 +50,13 @@
 //! L'écrire demande que le gestionnaire l'ait ouverte ([`Registry::open`]),
 //! ce qu'aucun gestionnaire livré ne fait : alors seulement se prennent, au
 //! seul droit par puce, les pixels de deux images, dans la mémoire que le
-//! micrologiciel a prise à la mémoire vive, la **mémoire volée** ; et le
-//! gestionnaire écrit pour lui l'adresse de l'image du tuyau allumé
-//! ([`OP_SHOW`]). Ni la table d'adresses de la carte ni une page de registres
-//! en écriture ne se prennent : qui les tient choisit ce que l'écran lit.
+//! micrologiciel a prise à la mémoire vive, la **mémoire volée**
+//! ([`OP_BORROW`]) ; et le gestionnaire écrit pour lui l'adresse de celle qu'il
+//! veut montrer ([`OP_SHOW`]), puis de celle du micrologiciel ([`OP_RETURN`]).
+//! Ni la table d'adresses de la carte ni une page de registres en écriture ne
+//! se prennent : qui les tient choisit ce que l'écran lit.
 //!
-//! Six demandes, étiquette de protocole [`LABEL`], aucun octet joint, une
+//! Dix demandes, étiquette de protocole [`LABEL`], aucun octet joint, une
 //! poignée jointe à la seule demande « épingler » :
 //!
 //! | Demande | Mots | Réponse |
@@ -65,6 +66,10 @@
 //! | décrire virtio | [`OP_VIRTIO`], adresse, partie, 0 | état, décalage, longueur, multiplicateur |
 //! | lister | [`OP_LIST`], quoi, rang, 0 | état, puis deux mots selon [`Listed`], 0 |
 //! | épingler | [`OP_PIN`], adresse, rang, 0 et **une poignée** | état, octets, 0, 0 |
+//! | couper | [`OP_QUIESCE`], adresse, 0, 0 | état, 0, 0, 0 |
+//! | emprunter | [`OP_BORROW`], adresse, décision, 0 | état, octets, 0, 0 et **une poignée** |
+//! | montrer | [`OP_SHOW`], adresse, décision, rang | état, 0, 0, 0 |
+//! | garder, rendre | [`OP_RENEW`], [`OP_RETURN`], adresse, décision, 0 | état, 0, 0, 0 |
 //!
 //! « Réclamer » désigne la fonction de rang `rang` parmi celles de la
 //! classe du demandeur ; le gestionnaire la met en service et la lui
@@ -140,16 +145,27 @@ pub const OP_PIN: u64 = 5;
 /// sortie du pilote (relecture de b054d21, p2). Le gestionnaire la rouvre
 /// à la prochaine réclamation.
 pub const OP_QUIESCE: u64 = 6;
-/// Demande : montrer, sur le tuyau `mots[2]` d'une carte allumée et ouverte,
-/// l'image à l'adresse graphique `mots[3]`. Le gestionnaire
-/// écrit ce seul registre : sa page en porte d'autres, dont des moteurs qui
-/// exécutent une liste d'écritures lue en mémoire.
+/// Demande : prendre les pixels de deux images d'une carte allumée et ouverte
+/// (0.45.0). `mots[2]` est l'empreinte de ce que le pilote a compris de
+/// l'écran et de la mémoire volée ; le gestionnaire ne prête que si la sienne
+/// est la même. Les trois demandes suivantes la présentent aussi.
 ///
 /// Le prêt ne court que pour deux secondes, que chaque demande accordée
-/// renouvelle, même celle de l'image déjà à l'écran. Passé ce temps, ou si le
-/// pilote le demande, le gestionnaire commence à remontrer l'image du
-/// micrologiciel, et n'en montrera plus d'autre jusqu'au redémarrage.
-pub const OP_SHOW: u64 = 7;
+/// renouvelle. Passé ce temps, sur un refus, ou si le pilote le demande, le
+/// gestionnaire commence à remontrer l'image du micrologiciel, et n'en montrera
+/// plus d'autre jusqu'au redémarrage.
+pub const OP_BORROW: u64 = 7;
+/// Demande : montrer celle des deux images dont le rang est `mots[3]`. Le
+/// gestionnaire seul sait à quelle adresse, et écrit ce seul registre : sa page
+/// en porte d'autres, dont des moteurs qui exécutent une liste d'écritures lue
+/// en mémoire.
+pub const OP_SHOW: u64 = 8;
+/// Demande : garder ce qui est à l'écran ; le pilote vit.
+pub const OP_RENEW: u64 = 9;
+/// Demande : rendre l'écran. L'accord dit une seule chose : l'image du
+/// micrologiciel a été vue balayée, et la table d'adresses est rendue. À
+/// redemander sinon.
+pub const OP_RETURN: u64 = 10;
 /// Mémoires qu'un pilote fait épingler pour une fonction, au plus : une
 /// par rang, de 0 à `PINS - 1` (l'image de balayage, celle du curseur).
 pub const PINS: u64 = 2;
@@ -275,11 +291,9 @@ pub const DISPLAY_RUNS: [(u16, u16); 7] = [
     (0x108, 1),
     (0x138, 1),
 ];
-/// La page de l'adresse du plan principal du tuyau A ; les tuyaux se
-/// suivent.
+/// La page de l'adresse du plan principal du tuyau A ; les quatre
+/// tuyaux se suivent.
 pub const DISPLAY_PLANE: u16 = 0x70;
-/// Tuyaux d'une carte.
-pub const DISPLAY_PIPES: u8 = 4;
 /// Octets des deux images confiées, en mémoire volée, au plus : 512 Mio.
 pub const STOLEN_MAX: u64 = 512 << 20;
 /// Classe d'une carte graphique compatible VGA, celle des cartes
@@ -330,11 +344,6 @@ pub enum What {
     /// `rang` dans [`DISPLAY_RUNS`] (lecture, projection) : voir
     /// [`take_display`].
     DisplayRegisters = 5,
-    /// Les pixels des deux images d'une carte graphique intégrée, effacés, en
-    /// mémoire volée (lecture, écriture, projection, écriture combinée) :
-    /// voir [`take_stolen`]. 6 fut la table d'adresses, qui ne se prête plus
-    /// (0.45.0).
-    StolenMemory = 7,
 }
 
 impl What {
@@ -345,7 +354,6 @@ impl What {
             3 => Self::Interrupt,
             4 => Self::HostWindow,
             5 => Self::DisplayRegisters,
-            7 => Self::StolenMemory,
             _ => return None,
         })
     }
@@ -585,7 +593,6 @@ impl Entry {
         match what {
             What::Registers => !self.lit,
             What::DisplayRegisters => self.lit,
-            What::StolenMemory => self.stolen != 0,
             What::Dma | What::Interrupt | What::HostWindow => true,
         }
     }
@@ -600,6 +607,17 @@ fn rank_of(what: u64, rank: u64) -> Option<u8> {
     u8::try_from(rank)
         .ok()
         .filter(|&rank| usize::from(rank) < most)
+}
+
+/// Ce qu'un pilote veut de l'écran qu'il a emprunté.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Want {
+    /// Montrer l'image de ce rang, 0 ou 1.
+    Show(u8),
+    /// Garder ce qui est à l'écran.
+    Renew,
+    /// Rendre l'écran, ou savoir s'il l'est.
+    Return,
 }
 
 /// Ce que le service doit faire d'un appel.
@@ -644,17 +662,24 @@ pub enum Action {
         /// Adresse PCI de la fonction.
         address: u16,
     },
-    /// Écrire l'adresse `surface` dans le plan principal du tuyau `pipe` de
-    /// la carte de la place `slot`, si la porte du gestionnaire l'admet, la
-    /// relire, puis répondre `[STATUS_OK, 0, 0, 0]`, ou
-    /// [`status`] ([`STATUS_DEVICE`]).
-    Show {
+    /// Prêter les deux images de la carte de la place `slot`, si la porte du
+    /// gestionnaire l'admet au titre de `decision` : répondre [`granted`] avec
+    /// la poignée, ou [`status`] ([`STATUS_DEVICE`]).
+    Borrow {
         /// La place.
         slot: usize,
-        /// Le tuyau, inférieur à [`DISPLAY_PIPES`].
-        pipe: u8,
-        /// L'adresse graphique, alignée sur une page.
-        surface: u32,
+        /// L'empreinte de ce que le pilote a compris.
+        decision: u64,
+    },
+    /// Faire `want` du prêt de la place `slot`, puis répondre
+    /// `[STATUS_OK, 0, 0, 0]`, ou [`status`] ([`STATUS_DEVICE`]).
+    Loan {
+        /// La place.
+        slot: usize,
+        /// L'empreinte présentée.
+        decision: u64,
+        /// Ce qui est demandé.
+        want: Want,
     },
     /// Épingler la mémoire jointe pour la fonction de la place `slot`,
     /// l'ouvrir à elle seule (IOMMU) et la garder au rang `rank` (celle
@@ -846,19 +871,28 @@ impl Registry {
                     address: entry.function.address,
                 },
             },
-            [OP_SHOW, address, pipe, surface] => {
-                let pipe = u8::try_from(pipe).ok().filter(|&pipe| pipe < DISPLAY_PIPES);
-                let surface = u32::try_from(surface).ok();
-                let Some((pipe, surface)) = pipe.zip(surface.filter(|at| at & 0xFFF == 0)) else {
-                    return refuse(STATUS_BAD_REQUEST);
+            [
+                op @ (OP_BORROW | OP_SHOW | OP_RENEW | OP_RETURN),
+                address,
+                decision,
+                rank,
+            ] => {
+                let want = match (op, rank) {
+                    (OP_BORROW, 0) => None,
+                    (OP_SHOW, 0) => Some(Want::Show(0)),
+                    (OP_SHOW, 1) => Some(Want::Show(1)),
+                    (OP_RENEW, 0) => Some(Want::Renew),
+                    (OP_RETURN, 0) => Some(Want::Return),
+                    _ => return refuse(STATUS_BAD_REQUEST),
                 };
-                match self.held(right, address) {
-                    None => refuse(STATUS_DENIED),
-                    Some((_, entry)) if entry.stolen == 0 => refuse(STATUS_NONE),
-                    Some((slot, _)) => Action::Show {
+                match (self.held(right, address), want) {
+                    (None, _) => refuse(STATUS_DENIED),
+                    (Some((_, entry)), _) if entry.stolen == 0 => refuse(STATUS_NONE),
+                    (Some((slot, _)), None) => Action::Borrow { slot, decision },
+                    (Some((slot, _)), Some(want)) => Action::Loan {
                         slot,
-                        pipe,
-                        surface,
+                        decision,
+                        want,
                     },
                 }
             }
@@ -1077,8 +1111,7 @@ impl Registry {
     }
 
     /// Ouvre la carte adoptée de la case `slot`, dont les deux images font
-    /// `bytes` octets : leurs pixels et l'image du tuyau allumé ([`OP_SHOW`])
-    /// pourront être **demandés**. Ce qui est confié, le gestionnaire en
+    /// `bytes` octets : elles pourront être **demandées** ([`OP_BORROW`]). Ce qui est confié, le gestionnaire en
     /// décide à chaque demande (`quartz_igd::Gate`). `false`, rien n'est ouvert :
     /// fonction qui n'est pas adoptée, pas une carte intégrée d'Intel, tenue
     /// par un autre droit qu'un droit par puce ; mémoire vide, qui n'est pas
@@ -1210,7 +1243,6 @@ pub fn take<L: Link>(link: &mut L, claim: &Claim, what: What) -> Result<u64, Err
         What::Interrupt => 0,
         // Leur taille n'est pas connue d'avance : jugée à part.
         What::HostWindow => return take_window(link, claim).map(|granted| granted.handle),
-        What::StolenMemory => return take_stolen(link, claim).map(|granted| granted.handle),
     };
     take_exact(link, claim, (what, 0), expected)
 }
@@ -1229,27 +1261,26 @@ pub fn take_display<L: Link>(link: &mut L, claim: &Claim, run: u8) -> Result<u64
     take_exact(link, claim, (What::DisplayRegisters, run), bytes)
 }
 
-/// Demande l'image à l'adresse graphique `surface` sur le tuyau `pipe` d'une
-/// carte ouverte. Une erreur ne dit pas que rien n'a été écrit :
-/// la demande a pu passer et la réponse se perdre.
+/// Demande `want` de l'écran emprunté au titre de `decision`. Une erreur ne dit
+/// pas que rien n'a été écrit : la demande a pu passer et la réponse se perdre.
 ///
 /// # Errors
 ///
-/// [`Error`] ([`STATUS_NONE`] : le gestionnaire n'ouvre pas cette carte ; [`STATUS_DEVICE`] : sa porte refuse cette image, ou
-/// l'écriture n'est pas confirmée).
-pub fn show<L: Link>(
+/// [`Error`] ([`STATUS_NONE`] : le gestionnaire n'ouvre pas cette carte ;
+/// [`STATUS_DEVICE`] : refusé, ou pas confirmé).
+pub fn ask<L: Link>(
     link: &mut L,
     claim: &Claim,
-    pipe: u8,
-    surface: u32,
+    decision: u64,
+    want: Want,
 ) -> Result<(), Error<L::Error>> {
-    let words = [
-        OP_SHOW,
-        u64::from(claim.address),
-        u64::from(pipe),
-        u64::from(surface),
-    ];
-    order(link, words)
+    let (op, rank) = match want {
+        Want::Show(rank) => (OP_SHOW, rank),
+        Want::Renew => (OP_RENEW, 0),
+        Want::Return => (OP_RETURN, 0),
+    };
+    let address = u64::from(claim.address);
+    order(link, [op, address, decision, u64::from(rank)])
 }
 
 /// Une demande dont la réponse n'est qu'un accord, sans poignée.
@@ -1305,29 +1336,32 @@ fn take_exact<L: Link>(
 /// [`Error`] ([`STATUS_NONE`] : la carte n'a pas de fenêtre) ; une poignée
 /// qui n'est pas celle attendue est fermée.
 pub fn take_window<L: Link>(link: &mut L, claim: &Claim) -> Result<Granted, Error<L::Error>> {
-    take_sized(link, claim, What::HostWindow, WINDOW_MAX)
+    let address = u64::from(claim.address);
+    let words = [OP_TAKE, address, What::HostWindow as u64, 0];
+    take_sized(link, words, WINDOW_MAX)
 }
 
-/// Prend les pixels des deux images d'une carte graphique intégrée : la
-/// poignée et leur taille, jugée comme celle de la fenêtre ([`take_window`]), de
+/// Emprunte les pixels des deux images d'une carte graphique intégrée, effacés,
+/// en mémoire volée (lecture, écriture, projection, écriture combinée), au titre
+/// de `decision` : la poignée et leur taille, jugée comme celle de la fenêtre ([`take_window`]), de
 /// [`STOLEN_MAX`] au plus.
 ///
 /// # Errors
 ///
-/// [`Error`] ([`STATUS_NONE`] : pas d'image à confier) ; une
+/// [`Error`] ([`STATUS_NONE`] : pas d'image à confier ; [`STATUS_DEVICE`] : le
+/// gestionnaire n'a pas compris la même chose, ou refuse) ; une
 /// poignée qui n'est pas celle attendue est fermée.
-pub fn take_stolen<L: Link>(link: &mut L, claim: &Claim) -> Result<Granted, Error<L::Error>> {
-    take_sized(link, claim, What::StolenMemory, STOLEN_MAX)
+pub fn borrow<L: Link>(
+    link: &mut L,
+    claim: &Claim,
+    decision: u64,
+) -> Result<Granted, Error<L::Error>> {
+    let words = [OP_BORROW, u64::from(claim.address), decision, 0];
+    take_sized(link, words, STOLEN_MAX)
 }
 
 /// Prend une mémoire dont la taille n'est pas connue d'avance.
-fn take_sized<L: Link>(
-    link: &mut L,
-    claim: &Claim,
-    what: What,
-    most: u64,
-) -> Result<Granted, Error<L::Error>> {
-    let words = [OP_TAKE, u64::from(claim.address), what as u64, 0];
+fn take_sized<L: Link>(link: &mut L, words: Words, most: u64) -> Result<Granted, Error<L::Error>> {
     let (reply, handle) = link.call_for_handle(LABEL, words).map_err(Error::Link)?;
     match (reply, handle) {
         ([STATUS_OK, bytes, 0, 0], Some(granted))

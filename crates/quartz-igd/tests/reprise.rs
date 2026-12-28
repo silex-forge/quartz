@@ -17,10 +17,11 @@ mod machine;
 use std::sync::atomic::AtomicU64;
 
 use commun::{Card, DATA};
-use machine::{COUNT, FIRST, Faults, IMAGES, Machine, PAGES, Picture, Rig};
+use machine::{COUNT, FIRST, Faults, Machine, PAGES, Picture, Rig};
 use quartz_essai::campaign;
 use quartz_igd::takeover::{
-    Doubt, First, Kept, Layout, RETRY_NS, Stuck, Swap, Tenure, Undone, home, judge, pixel,
+    Doubt, First, Kept, Layout, RETRY_NS, Report, State, Stuck, Swap, TRIES, Tenure, home, judge,
+    pixel,
 };
 use quartz_igd::{Abstain, Clock, ENTRIES_MAX, Gate, Stolen, regs, survey};
 
@@ -35,7 +36,7 @@ fn kept() -> Box<Kept> {
     table.try_into().unwrap()
 }
 
-type Said = (Result<(), Doubt>, Result<Undone, Stuck>);
+type Said = (Result<(), Doubt>, Report);
 
 /// Joue l'essai entier : passage à blanc, ouverture, une image à bandes
 /// gardée `HOLD`, retour. `then` a de quoi réessayer.
@@ -54,10 +55,11 @@ fn run<T>(
     kept: &Kept,
     then: impl FnOnce(Rig<'_>, Said) -> T,
 ) -> T {
-    let (tenure, ready): (Tenure<'_>, _) = gate.open(machine, || true, kept).unwrap();
-    let mut rig = Rig::new(machine, tenure);
+    let (tenure, ready): (Tenure<'_>, _) =
+        gate.open(machine, gate.decision(), || true, kept).unwrap();
+    let mut rig = Rig::new(machine, tenure, gate.decision());
     if let Err(doubt) = ready {
-        let given = rig.tenure.leave(rig.machine);
+        let given = rig.last();
         return then(rig, (Err(doubt), given));
     }
     rig.paint(machine::bars);
@@ -71,7 +73,7 @@ fn run<T>(
     if shown.is_ok() {
         swap.leave(&mut rig);
     }
-    let given = rig.tenure.given().unwrap();
+    let given = rig.last();
     then(rig, (shown, given))
 }
 
@@ -79,7 +81,14 @@ fn said(machine: &mut Machine) -> Said {
     show(machine, |_, said| said)
 }
 
-const GIVEN: Result<Undone, Stuck> = Ok(Undone::Everything);
+const GIVEN: Report = Report::Returned;
+
+/// L'essai suivant, à son heure.
+fn retry(machine: &mut Machine, tenure: &mut Tenure<'_>) -> Report {
+    machine.pause(RETRY_NS);
+    tenure.tick(machine);
+    *machine.reports.last().unwrap()
+}
 
 #[test]
 fn juger_n_ecrit_nulle_part() {
@@ -197,7 +206,7 @@ fn une_entree_refusee_ou_disputee_arrete_la_pose() {
             rival: Some(rank),
             ..Faults::default()
         });
-        let kept = Err(Stuck::TableKept);
+        let kept = Report::Stuck(Stuck::TableKept);
         assert_eq!(said(&mut machine), (Err(Doubt::Table), kept));
         assert_eq!((machine.tried, machine.before_show), (rank + 1, None));
         assert_eq!(machine.table[(FIRST + rank) as usize], machine::RIVAL);
@@ -219,13 +228,17 @@ fn une_image_du_micrologiciel_defaite_au_retour_se_dit() {
             ..Faults::default()
         });
         show(&mut machine, |rig, said| {
-            assert_eq!(said, (Ok(()), Err(Stuck::Home)));
+            assert_eq!(said, (Ok(()), Report::Stuck(Stuck::Home)));
             let Rig {
                 machine,
                 mut tenure,
                 ..
             } = rig;
-            assert_eq!(tenure.leave(machine), Err(Stuck::Home));
+            for _ in 1..TRIES {
+                retry(machine, &mut tenure);
+            }
+            assert_eq!(machine.reports.last(), Some(&Report::Lost(Stuck::Home)));
+            assert_eq!(tenure.state(), State::Lost);
         });
     }
 }
@@ -262,7 +275,7 @@ fn une_entree_derangee_n_est_pas_montree() {
         let left = if by == 0 {
             GIVEN
         } else {
-            Err(Stuck::TableKept)
+            Report::Stuck(Stuck::TableKept)
         };
         assert_eq!(undone, left);
         assert_eq!(machine.table[(FIRST + shaken) as usize], 7);
@@ -286,7 +299,7 @@ fn une_ecriture_perdue_se_voit_avant_la_premiere_entree() {
         machine.poke(at, left);
         assert_eq!(
             said(&mut machine),
-            (Err(Doubt::Memory), Ok(Undone::Nothing)),
+            (Err(Doubt::Memory), Report::Untouched),
             "{at:x} {left:x}"
         );
         assert_eq!(machine.tried, 0);
@@ -318,7 +331,7 @@ fn une_faute_de_la_carte_rend_l_ecran() {
         (
             regs::TRANSCONF,
             1,
-            (Err(Doubt::Changed), Err(Stuck::Settings)),
+            (Err(Doubt::Changed), Report::Stuck(Stuck::Settings)),
         ),
     ] {
         let mut machine = Machine::new();
@@ -393,9 +406,8 @@ fn un_balayage_interrompu_n_est_pas_une_image_montree() {
                 ..
             } = rig;
             machine.faults = Faults::default();
-            machine.pause(RETRY_NS);
-            if given.is_err() {
-                assert_eq!(tenure.leave(machine), GIVEN, "{what}");
+            if given != GIVEN {
+                assert_eq!(retry(machine, &mut tenure), GIVEN, "{what}");
             }
             shown
         });
@@ -420,18 +432,17 @@ fn sans_balayage_vu_la_table_reste_a_chaque_essai() {
             ..
         } = rig;
         assert_eq!(shown, Err(Doubt::Scan));
-        assert_eq!(given, Err(Stuck::Unconfirmed));
-        for _ in 0..3 {
-            machine.pause(RETRY_NS);
-            assert_eq!(tenure.leave(machine), Err(Stuck::Unconfirmed));
+        assert_eq!(given, Report::Stuck(Stuck::Unconfirmed));
+        for tries in 2..5 {
+            retry(machine, &mut tenure);
+            assert!(matches!(tenure.state(), State::Returning { tries: t, .. } if t == tries));
             assert_eq!(machine.posed(), COUNT, "la table reste");
         }
         machine.faults.countless = false;
-        machine.pause(RETRY_NS);
-        assert_eq!(tenure.leave(machine), GIVEN);
+        assert_eq!(retry(machine, &mut tenure), GIVEN);
         // Rendu, plus rien ne s'écrit.
         let writes = machine.writes;
-        assert_eq!(tenure.leave(machine), GIVEN);
+        assert_eq!(retry(machine, &mut tenure), GIVEN);
         assert_eq!(machine.writes, writes);
     });
     machine.assert_given_back("compteur revenu");
@@ -453,10 +464,9 @@ fn un_retour_sans_reponse_se_redemande() {
                 mut tenure,
                 ..
             } = rig;
-            assert_eq!(given, Err(Stuck::Unconfirmed));
+            assert_eq!(given, Report::Stuck(Stuck::Unconfirmed));
             assert_eq!(machine.posed(), COUNT);
-            machine.pause(RETRY_NS);
-            assert_eq!(tenure.leave(machine), GIVEN);
+            assert_eq!(retry(machine, &mut tenure), GIVEN);
         });
         machine.assert_given_back("redemandé");
     }
@@ -471,7 +481,7 @@ fn une_entree_changee_par_un_autre_n_est_pas_ecrasee() {
         returning: Some(|machine| machine.table[(FIRST + 10) as usize] = 9),
         ..Faults::default()
     });
-    assert_eq!(said(&mut machine).1, Err(Stuck::TableKept));
+    assert_eq!(said(&mut machine).1, Report::Stuck(Stuck::TableKept));
     assert_eq!(machine.table[(FIRST + 10) as usize], 9);
     assert_eq!(machine.posed(), 0);
 }
@@ -509,12 +519,11 @@ fn un_retour_qui_resiste_se_dit_et_se_reprend() {
                 ..
             } = rig;
             assert!(shown.is_ok());
-            assert_eq!(given, Err(Stuck::TableKept));
+            assert_eq!(given, Report::Stuck(Stuck::TableKept));
             assert_eq!(machine.picture(), Picture::Firmware);
             assert_eq!(machine.posed(), 1);
             machine.faults = Faults::default();
-            machine.pause(RETRY_NS);
-            assert_eq!(tenure.leave(machine), GIVEN);
+            assert_eq!(retry(machine, &mut tenure), GIVEN);
         });
         machine.assert_given_back("entrée revenue");
     }
@@ -526,13 +535,7 @@ fn un_retour_qui_resiste_se_dit_et_se_reprend() {
 #[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
 fn un_etat_inconnu_au_retour_n_ecrit_rien() {
     type Change = fn(&mut Machine);
-    let cases: [(Change, Stuck); 9] = [
-        // Notre seconde image n'est jamais demandée.
-        (|m| m.card.set(regs::PLANE_SURF, IMAGES[1]), Stuck::Foreign),
-        (
-            |m| m.card.set(regs::PLANE_SURFLIVE, IMAGES[1]),
-            Stuck::Foreign,
-        ),
+    let cases: [(Change, Stuck); 7] = [
         (|m| m.card.set(regs::PLANE_SURF, 0x50_0000), Stuck::Foreign),
         (
             |m| m.card.set(regs::PLANE_SURFLIVE, 0x50_0000),
@@ -560,12 +563,23 @@ fn un_etat_inconnu_au_retour_n_ecrit_rien() {
                 mut tenure,
                 ..
             } = rig;
-            assert_eq!(given, Err(Stuck::Unconfirmed));
+            assert_eq!(given, Report::Stuck(Stuck::Unconfirmed));
             machine.faults = Faults::default();
-            machine.pause(RETRY_NS);
-            change(machine);
+            if rank > 1 {
+                change(machine);
+            }
             let writes = machine.writes;
-            assert_eq!(tenure.leave(machine), Err(stuck), "cas {rank}");
+            for _ in 1..TRIES {
+                machine.pause(RETRY_NS);
+                if rank <= 1 {
+                    // L'adresse demandée est prise, et l'adresse montrée
+                    // remplacée, à l'image suivante.
+                    change(machine);
+                }
+                tenure.tick(machine);
+            }
+            let end = machine.reports.last();
+            assert_eq!(end, Some(&Report::Lost(stuck)), "cas {rank}");
             assert_eq!(machine.writes, writes, "cas {rank}");
         });
     }
@@ -587,7 +601,11 @@ fn un_ecran_change_a_la_fin_du_retour_se_dit() {
             at_read: Some((last.unwrap(), register, value)),
             ..Faults::default()
         });
-        assert_eq!(said(&mut machine).1, Err(Stuck::Foreign), "{register:x}");
+        assert_eq!(
+            said(&mut machine).1,
+            Report::Stuck(Stuck::Foreign),
+            "{register:x}"
+        );
     }
 }
 
@@ -615,10 +633,10 @@ fn un_ecran_qui_change_avant_la_pose_n_est_pas_touche() {
             machine.card.set(register, value);
         }
         let kept = kept();
-        let (mut tenure, ready) = gate.open(machine, || true, &kept).unwrap();
-        (first, ready, tenure.leave(machine))
+        let opened = gate.open(machine, gate.decision(), || true, &kept);
+        (first, opened.unwrap().1, machine.reports.last().copied())
     };
-    let nothing = Ok(Undone::Nothing);
+    let nothing = Some(Report::Untouched);
     let mut machine = Machine::new();
     machine.faults.shown = Some((regs::PLANE_STRIDE, 5));
     let (_, ready, given) = opened(&mut machine);
@@ -658,13 +676,13 @@ fn un_ecran_pris_par_un_autre_au_dernier_regard_est_laisse() {
     });
     assert_eq!(
         said(&mut machine),
-        (Err(Doubt::Refused), Err(Stuck::Foreign))
+        (Err(Doubt::Refused), Report::Stuck(Stuck::Foreign))
     );
     assert_eq!(machine.before_show, None);
 }
 
-/// Une horloge qui se tait, s'arrête ou rampe après le passage à blanc :
-/// toute attente finit, et tout est rendu.
+/// Une horloge qui se tait, s'arrête ou rampe après le passage à blanc : le
+/// gestionnaire ne sait plus à quel rythme l'écran avance, et n'écrit rien.
 #[test]
 #[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
 fn une_horloge_en_panne_ne_dure_pas_sans_fin() {
@@ -680,28 +698,10 @@ fn une_horloge_en_panne_ne_dure_pas_sans_fin() {
             ..Faults::default()
         };
         let (shown, given) = run(&mut machine, &gate, &mut swap, &kept(), |_, said| said);
-        // Sans heure qui avance, le balayage ne se suit pas : le pilote
-        // quitte l'écran, tout de suite ou à son premier signe de vie.
-        assert_eq!((shown, given), (Err(Doubt::Scan), GIVEN), "panne {rank}");
-        machine.assert_given_back("horloge en panne");
+        let refused = (Err(Doubt::Rate), Report::Untouched);
+        assert_eq!((shown, given), refused, "panne {rank}");
+        assert_eq!(machine.writes, 0);
     }
-}
-
-/// Une horloge arrêtée et une carte sourde : l'attente finit quand même.
-#[test]
-#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
-fn une_attente_vaine_finit_sans_horloge() {
-    let mut machine = Machine::new();
-    let survey = survey(&mut machine);
-    let gate = machine.gate(First::new(0)).unwrap();
-    let mut swap = Swap::new(&mut machine, &survey).unwrap();
-    machine.faults = Faults {
-        stopped: true,
-        deaf: true,
-        ..Faults::default()
-    };
-    let shown = run(&mut machine, &gate, &mut swap, &kept(), |_, said| said.0);
-    assert_eq!(shown, Err(Doubt::NotTaken));
 }
 
 /// L'adresse demandée est remplacée par un autre pendant que la carte balaie
@@ -782,15 +782,15 @@ fn une_image_eparse_ou_hors_de_la_table_n_est_pas_reprise() {
     assert_eq!(stolen.locate((end - 4096) | 1), Some(stolen.bytes - 4096));
     assert_eq!(stolen.locate(end | 1), None);
 
-    // Jusqu'à l'avant-dernière page de la table, puis la dernière, réservée :
-    // refusée sans une lecture.
+    // Jusqu'à la dernière page de la table, puis une de plus : refusée sans une
+    // lecture.
     let mut firmware = judge(&mut Machine::new()).unwrap().firmware;
-    firmware.surface = 0xFFFF_D000;
+    firmware.surface = 0xFFFF_E000;
     let found = home(&firmware, &stolen, |index| {
-        whole.home[index as usize - 0xF_FFFD]
+        whole.home[index as usize - 0xF_FFFE]
     });
     assert!(found.is_ok());
-    firmware.surface = 0xFFFF_E000;
+    firmware.surface = 0xFFFF_F000;
     let found = home(&firmware, &stolen, |_| panic!("lu avant d'être borné"));
     assert_eq!(found, Err(Abstain::HomeUnknown));
 }

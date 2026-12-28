@@ -1,204 +1,102 @@
-//! Côté gestionnaire : la table et l'adresse montrée, tenues pour le pilote
-//! et reprises dès qu'il se tait.
+//! Côté gestionnaire : ce que le prêt ([`Loan`]) ordonne, fait sur la carte.
+//! Rien ne se décide ici.
 
-use super::{Attempt, Doubt, Judged, Kept, Memory, Stuck, Surface, Undone};
+use super::{
+    Attempt, Doubt, Event, Journal, Judged, Kept, Loan, Memory, Order, State, Surface, Want,
+    decision,
+};
+use crate::survey::watch;
 use crate::{Clock, Registers};
-
-/// Sans nouvelle du pilote pendant ce temps, le gestionnaire commence à tout
-/// rendre : 2 s.
-pub const TENURE_NS: u64 = 2_000_000_000;
-/// Essais de rendre l'écran et la table, au plus ; après quoi l'état laissé
-/// se dit, et plus rien ne s'écrit de soi-même.
-pub const TRIES: u32 = 10;
-/// Entre deux essais : 200 ms.
-pub const RETRY_NS: u64 = 200_000_000;
-
-/// Ce que demande un pilote qui vit et n'a encore rien montré : la dernière
-/// page des adresses graphiques, où [`super::home`] n'admet aucune image. Rien
-/// n'est écrit.
-pub const ALIVE: u32 = 0xFFFF_F000;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    /// Prêtes ; à rendre à cette heure.
-    Held(u64),
-    /// À rendre : le prochain essai, et combien ont échoué.
-    Leaving { at: u64, tries: u32 },
-    /// Rendues, ou abandonnées.
-    Over,
-}
 
 /// Deux images prêtées à un pilote, et tout ce qu'il faut pour les reprendre
 /// sans lui.
 #[derive(Debug)]
 pub struct Tenure<'k> {
     attempt: Attempt<'k>,
-    phase: Phase,
-    given: Option<Result<Undone, Stuck>>,
-    /// Ce qui a été dit de l'issue : une issue provisoire, ou la dernière.
-    told: Option<bool>,
+    loan: Loan,
 }
 
 impl<'k> Tenure<'k> {
-    /// Prend l'écran jugé. Sur [`Doubt`], rien n'est à prêter, et ce qui a
-    /// été touché se rend par [`Self::tick`].
+    /// Prend l'écran jugé, s'il se rafraîchit assez vite pour que son retour
+    /// se confirme. Sur [`Doubt`], rien n'est à prêter, et le retour de ce qui
+    /// a été touché est commencé.
     pub(crate) fn begin(
         judged: Judged,
-        board: &mut (impl Registers + Memory + Clock),
+        board: &mut (impl Registers + Surface + Memory + Clock + Journal),
         kept: &'k Kept,
     ) -> (Self, Result<(), Doubt>) {
-        let (attempt, ready) = judged.take(board, kept);
-        let phase = match ready {
-            // L'heure d'après l'effacement. Sans horloge : à rendre aussitôt.
-            Ok(()) => Phase::Held(board.now().map_or(0, |now| now.saturating_add(TENURE_NS))),
-            Err(_) => Phase::Leaving {
-                at: board.now().unwrap_or(0),
-                tries: 0,
-            },
+        let paced = watch(board, &judged.firmware).is_some_and(|(_, pace)| pace.is_ok());
+        let (attempt, ready) = judged.take(board, kept, paced);
+        let event = match ready {
+            Ok(()) => Event::Posed,
+            Err(_) if attempt.posed == 0 => Event::Untouched,
+            Err(_) => Event::Unposed,
         };
-        let tenure = Self {
-            attempt,
-            phase,
-            given: None,
-            told: None,
-        };
-        (tenure, ready)
+        let loan = Loan::new(decision(&judged.firmware, &judged.layout.stolen()));
+        let mut tenure = Self { attempt, loan };
+        let held = tenure.run(board, || false, event);
+        // Posée, mais sans heure : déjà en train d'être rendue.
+        (tenure, ready.and(held.then_some(()).ok_or(Doubt::Scan)))
     }
 
-    /// L'heure où appeler [`Self::tick`] au plus tard ; `None` : rien à
-    /// faire.
+    /// Où en est le prêt.
+    #[must_use]
+    pub const fn state(&self) -> State {
+        self.loan.state()
+    }
+
+    /// L'heure où appeler [`Self::tick`] au plus tard ; `None` : plus rien ne
+    /// sera lu ni écrit.
     #[must_use]
     pub const fn deadline(&self) -> Option<u64> {
-        match self.phase {
-            Phase::Held(until) => Some(until),
-            Phase::Leaving { at, .. } => Some(at),
-            Phase::Over => None,
-        }
+        self.loan.deadline()
     }
 
-    /// Ce que le dernier essai de rendre a donné.
-    #[must_use]
-    pub const fn given(&self) -> Option<Result<Undone, Stuck>> {
-        self.given
-    }
-
-    /// Le pilote tient encore les images : personne n'a commencé à rendre.
-    #[must_use]
-    pub const fn held(&self) -> bool {
-        matches!(self.phase, Phase::Held(_))
-    }
-
-    /// Ce que le journal n'a pas encore dit : la première issue, puis la
-    /// dernière (vrai), chacune une fois, quel que soit l'appel qui l'a
-    /// donnée. À demander après chaque appel.
-    pub fn news(&mut self) -> Option<(Result<Undone, Stuck>, bool)> {
-        let given = self.given?;
-        let end = self.phase == Phase::Over;
-        if self.told == Some(end) {
-            return None;
-        }
-        self.told = Some(end);
-        Some((given, end))
-    }
-
-    /// Le pilote demande l'image à `surface`. Celle du micrologiciel : tout
-    /// est rendu, pour de bon ; vrai une fois ce retour **confirmé**, et alors
-    /// seulement. Une des nôtres : montrée si le DMA est `confined` et la table
-    /// intacte, ou, déjà à l'écran, gardée sans rien écrire. [`ALIVE`] : rien,
-    /// avant la première. Accordées, elles valent signe de vie.
+    /// Le pilote demande `want` au titre de `decision`. `confined` : le noyau
+    /// dit-il, à cet instant, que le DMA de la carte est traduit ?
     ///
-    /// **Un refus finit le prêt** : plus aucune image n'est accordée, et tout
-    /// est à rendre aussitôt ([`Self::tick`]).
-    pub fn show(
+    /// Pour [`Want::Return`], vrai dit une seule chose : l'image du
+    /// micrologiciel a été vue balayée, et la table est rendue.
+    pub fn ask(
         &mut self,
-        board: &mut (impl Registers + Surface + Memory + Clock),
-        pipe: u8,
-        surface: u32,
-        confined: impl FnOnce() -> bool,
+        board: &mut (impl Registers + Surface + Memory + Clock + Journal),
+        decision: u64,
+        want: Want,
+        confined: impl Fn() -> bool,
     ) -> bool {
-        let Judged {
-            firmware, layout, ..
-        } = self.attempt.judged;
-        let ours = pipe == firmware.pipe as u8;
-        if ours && surface == firmware.surface {
-            return self.leave(board).is_ok();
-        }
-        let Phase::Held(until) = self.phase else {
-            return false;
-        };
-        let rank = layout.plan.images.iter().position(|&at| at == surface);
-        let now = board.now();
-        let granted = ours
-            && now.is_some_and(|now| now < until)
-            && confined()
-            && match rank {
-                Some(rank) => self.attempt.show(board, rank).is_ok(),
-                None => surface == ALIVE && self.attempt.untouched(board),
-            };
-        let now = now.unwrap_or(0);
-        self.phase = if granted {
-            Phase::Held(now.saturating_add(TENURE_NS))
-        } else {
-            Phase::Leaving { at: now, tries: 0 }
-        };
-        granted
+        self.run(board, confined, Event::Ask { decision, want })
     }
 
-    /// Rend tout maintenant, quoi que fasse le pilote. Entre deux essais et
-    /// après le dernier, redit l'issue du dernier sans toucher à la carte.
-    ///
-    /// Les images ne sont pas effacées ici : le pilote, suspendu au milieu d'une
-    /// copie, pourrait encore y écrire, et après un abandon rien ne dit plus à
-    /// qui sont ces pages. C'est à lui de le faire ([`super::Swap::leave`]).
-    ///
-    /// # Errors
-    ///
-    /// [`Stuck`] ; [`Self::tick`] réessaie, [`TRIES`] fois en tout.
-    pub fn leave(
+    /// Le pilote n'est plus là, ou n'a pas reçu les images : tout se rend.
+    pub fn gone(&mut self, board: &mut (impl Registers + Surface + Memory + Clock + Journal)) {
+        self.run(board, || false, Event::Gone);
+    }
+
+    /// Reprend l'écran d'un pilote qui se tait, ou réessaie de le rendre, si
+    /// c'est l'heure.
+    pub fn tick(&mut self, board: &mut (impl Registers + Surface + Memory + Clock + Journal)) {
+        self.run(board, || false, Event::Tick);
+    }
+
+    fn run(
         &mut self,
-        board: &mut (impl Registers + Surface + Memory + Clock),
-    ) -> Result<Undone, Stuck> {
-        if let Some(given) = self.given
-            && (self.phase == Phase::Over || self.early(board))
-        {
-            return given;
-        }
-        let tries = match self.phase {
-            Phase::Leaving { tries, .. } => tries.saturating_add(1),
-            Phase::Held(_) => 1,
-            Phase::Over => TRIES,
-        };
-        let given = self.attempt.undo(board);
-        self.phase = if given.is_ok() || tries >= TRIES {
-            Phase::Over
-        } else {
-            Phase::Leaving {
-                at: board.now().unwrap_or(0).saturating_add(RETRY_NS),
-                tries,
+        board: &mut (impl Registers + Surface + Memory + Clock + Journal),
+        confined: impl Fn() -> bool,
+        mut event: Event,
+    ) -> bool {
+        loop {
+            let step = self.loan.on(event, board.now());
+            if let Some(report) = step.report {
+                board.note(report);
             }
-        };
-        self.given = Some(given);
-        given
-    }
-
-    /// Rend l'écran si le pilote se tait depuis trop longtemps, ou réessaie.
-    /// Une horloge qui ne répond pas ne fait gagner de temps à personne.
-    /// Rend l'issue une fois qu'elle est définitive.
-    pub fn tick(
-        &mut self,
-        board: &mut (impl Registers + Surface + Memory + Clock),
-    ) -> Option<Result<Undone, Stuck>> {
-        self.deadline()?;
-        if self.early(board) {
-            return None;
+            event = match step.order {
+                Order::Answer(granted) => return granted,
+                Order::Check { .. } if !confined() => Event::Checked(Err(Doubt::Refused)),
+                Order::Check { on, next } => Event::Checked(self.attempt.check(board, on, next)),
+                Order::Show(rank) => Event::Written(self.attempt.show(board, rank)),
+                Order::Home { shown } => Event::Scanned(self.attempt.home(board, shown)),
+                Order::Restore => Event::Restored(self.attempt.restore(board)),
+            };
         }
-        let given = self.leave(board);
-        (self.phase == Phase::Over).then_some(given)
-    }
-
-    /// L'heure de [`Self::deadline`] n'est pas passée.
-    fn early(&self, clock: &mut impl Clock) -> bool {
-        self.deadline()
-            .is_some_and(|due| clock.now().is_some_and(|now| now < due))
     }
 }

@@ -26,14 +26,14 @@ use basalte_sys::{
     ACCESS_READ, ACCESS_WRITE, CACHE_UNCACHED, CACHE_WRITE_COMBINING, Rights, clock_now,
     handle_close, memory_derive,
 };
-use quartz_igd::takeover::{Entries, First, Kept, Memory, Stuck, Surface, Tenure, Undone};
+use quartz_igd::takeover::{self, Entries, First, Journal, Kept, Memory, Report, Surface, Tenure};
 use quartz_igd::{
     Abstain, Clock, Gate, Lent, Pipe, Registers, Stolen, TABLE_BYTES, register_page, regs, stolen,
 };
 use quartz_pci::Address;
 use quartz_rt::device::{Functions, PAGE, Region, drain};
 use quartz_rt::{Line, Say, pause, place, rights, say};
-use quartz_wire::registry::{DISPLAY_PLANE, DISPLAY_RUNS};
+use quartz_wire::registry::{DISPLAY_PLANE, DISPLAY_RUNS, Want};
 
 use crate::Device;
 
@@ -86,6 +86,7 @@ impl Held {
 /// tout à un, et rien ne s'y écrit.
 struct Board {
     root: u64,
+    address: u16,
     runs: [Option<Held>; DISPLAY_RUNS.len()],
     table: Option<Held>,
     /// La page qui porte l'adresse de l'image, et son tuyau.
@@ -109,6 +110,7 @@ impl Board {
         });
         Self {
             root,
+            address: device.address,
             runs,
             table: None,
             plane: None,
@@ -248,7 +250,6 @@ impl Opened {
 /// Un écran pris, et de quoi le rendre sans le pilote.
 pub struct Screen {
     slot: usize,
-    address: u16,
     board: Board,
     tenure: Tenure<'static>,
 }
@@ -309,24 +310,30 @@ pub fn find(
     }
 }
 
-/// Dit ce qui est rendu, ou ne l'est pas.
-fn told(address: u16, given: Result<Undone, Stuck>, end: bool) {
-    let line = place(Line::new().text(b"devmgr: "), address);
-    match (given, end) {
-        (Ok(Undone::Everything), _) => line.text(b" screen and address table given back").say(),
-        (Ok(Undone::Nothing), _) => line
-            .text(b" screen and address table never taken, nothing to give back")
-            .say(),
-        (Err(stuck), false) => line
-            .text(b" screen not given back yet (")
-            .text(stuck.why())
-            .text(b")")
-            .say(),
-        (Err(stuck), true) => line
-            .text(b" screen NOT given back, GIVING UP, power the machine off (")
-            .text(stuck.why())
-            .text(b")")
-            .say(),
+impl Journal for Board {
+    fn note(&mut self, report: Report) {
+        let (what, why): (&[u8], Option<&[u8]>) = match report {
+            Report::Untouched => (b" address table never touched, nothing to give back", None),
+            Report::Refused(doubt) => (
+                b" request refused, the loan ends, taking the screen back",
+                Some(doubt.why()),
+            ),
+            Report::Silent => (
+                b" no sign from the display driver for 2 s, taking the screen back",
+                None,
+            ),
+            Report::Stuck(stuck) => (b" screen not given back yet", Some(stuck.why())),
+            Report::Returned => (b" screen and address table given back", None),
+            Report::Lost(stuck) => (
+                b" screen NOT given back, GIVING UP, power the machine off",
+                Some(stuck.why()),
+            ),
+        };
+        let line = place(Line::new().text(b"devmgr: "), self.address).text(what);
+        match why {
+            Some(why) => line.text(b" (").text(why).text(b")").say(),
+            None => line.say(),
+        }
     }
 }
 
@@ -336,6 +343,7 @@ pub fn lend(
     root: u64,
     slot: usize,
     device: &Device,
+    decision: u64,
     functions: Option<&Functions>,
     screen: &mut Option<Screen>,
 ) -> Option<(u64, Rights, u64)> {
@@ -358,24 +366,26 @@ pub fn lend(
     if !allowed() {
         return refused(b"its DMA is not confined");
     }
+    if decision != opened.gate.decision() {
+        return refused(b"the driver did not understand the same screen or memory");
+    }
     let mut board = Board::new(root, device);
     if !board.map_writing(device, &opened.gate) {
         board.release();
         return refused(b"display memory refused by the kernel");
     }
-    let Some((tenure, ready)) = opened.gate.open(&mut board, allowed, &KEPT) else {
+    let Some((tenure, ready)) = opened.gate.open(&mut board, decision, allowed, &KEPT) else {
         board.release();
         return refused(b"closed");
     };
     let images = opened.gate.images();
     let taken = screen.insert(Screen {
         slot,
-        address: device.address,
         board,
         tenure,
     });
     if let Err(doubt) = ready {
-        taken.leave();
+        taken.settled();
         return refused(doubt.why());
     }
     let kept = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
@@ -387,7 +397,7 @@ pub fn lend(
         CACHE_WRITE_COMBINING,
     );
     let Ok(handle) = derived else {
-        taken.leave();
+        taken.gone(slot);
         return refused(b"refused by the kernel");
     };
     say(b"devmgr: two images lent, erased\n");
@@ -395,53 +405,42 @@ pub fn lend(
 }
 
 impl Screen {
-    /// Le pilote de la place `slot` demande l'image à `surface`.
-    pub fn show(
+    /// Le pilote de la place `slot` demande `want` au titre de `decision`.
+    pub fn ask(
         &mut self,
         slot: usize,
         functions: Option<&Functions>,
-        pipe: u8,
-        surface: u32,
+        decision: u64,
+        want: Want,
     ) -> bool {
-        let address = self.address;
-        let held = self.tenure.held();
-        let shown = slot == self.slot
-            && self.tenure.show(&mut self.board, pipe, surface, || {
-                confined(address, functions)
-            });
-        if held && !self.tenure.held() && self.tenure.given().is_none() {
-            place(Line::new().text(b"devmgr: "), address)
-                .text(b" image refused, the loan ends, taking the screen back")
-                .say();
+        if slot != self.slot {
+            return false;
         }
+        let want = match want {
+            Want::Show(rank) => takeover::Want::Show(rank.into()),
+            Want::Renew => takeover::Want::Renew,
+            Want::Return => takeover::Want::Return,
+        };
+        let address = self.board.address;
+        let allowed = || confined(address, functions);
+        let granted = self.tenure.ask(&mut self.board, decision, want, allowed);
         self.settled();
-        shown
+        granted
     }
 
-    /// Rend l'écran maintenant ; [`wake`] réessaie s'il le faut. Aussi quand
-    /// les images n'ont pas pu être remises au pilote.
-    pub fn leave(&mut self) {
-        let _ = self.tenure.leave(&mut self.board);
-        self.settled();
+    /// Le pilote de la place `slot` n'est plus là : la carte est réclamée de
+    /// nouveau, ou les images n'ont pas pu lui être remises.
+    pub fn gone(&mut self, slot: usize) {
+        if slot == self.slot {
+            self.tenure.gone(&mut self.board);
+            self.settled();
+        }
     }
 
-    /// Après chaque appel au prêt : dit ce qui ne l'a pas encore été, et, une
-    /// fois tout rendu ou abandonné, retire les projections : plus rien ne
-    /// sera lu ni écrit.
+    /// Tout est rendu, ou abandonné : plus rien ne sera lu ni écrit.
     fn settled(&mut self) {
-        if let Some((given, end)) = self.tenure.news() {
-            told(self.address, given, end);
-        }
         if self.tenure.deadline().is_none() {
             self.board.release();
-        }
-    }
-
-    /// La carte de la place `slot` est réclamée de nouveau : son pilote
-    /// d'avant n'est plus là.
-    pub fn claimed(&mut self, slot: usize) {
-        if slot == self.slot && self.tenure.given().is_none() {
-            self.leave();
         }
     }
 }
@@ -452,11 +451,7 @@ pub fn wake(screen: &mut Option<Screen>) -> u64 {
     let Some(screen) = screen else {
         return u64::MAX;
     };
-    let held = screen.tenure.held();
-    let _ = screen.tenure.tick(&mut screen.board);
-    if held && !screen.tenure.held() {
-        say(b"devmgr: no sign from the display driver for 2 s, taking the screen back\n");
-    }
+    screen.tenure.tick(&mut screen.board);
     screen.settled();
     screen.tenure.deadline().unwrap_or(u64::MAX)
 }

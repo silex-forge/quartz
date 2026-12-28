@@ -13,8 +13,8 @@
 //! graphique (`quartz_wire::gpu`), sans curseur matériel.
 
 use basalte_sys::{ACCESS_READ, ACCESS_WRITE, handle_close, memory_create};
-use quartz_igd::takeover::{Canvas, Doubt, Surface, Swap};
-use quartz_igd::{Clock, Outcome as Survey, Pipe, Registers};
+use quartz_igd::takeover::{Canvas, Doubt, Lender, Swap, Want};
+use quartz_igd::{Clock, Outcome as Survey, Registers};
 use quartz_rt::device::{PAGE, Region, drain};
 use quartz_rt::{Line, Say, ScreenLink, say};
 use quartz_wire::registry::{self, Claim};
@@ -78,22 +78,27 @@ impl Clock for Board<'_, '_> {
     }
 }
 
-/// Le gestionnaire, à qui demander une image.
+/// Le gestionnaire, qui tient le prêt.
 struct Manager<'a, 'b> {
     link: &'a mut ScreenLink<'b>,
     claim: &'a Claim,
 }
 
-impl Surface for Manager<'_, '_> {
-    fn show(&mut self, pipe: Pipe, address: u32) -> bool {
-        registry::show(self.link, self.claim, pipe as u8, address).is_ok()
+impl Lender for Manager<'_, '_> {
+    fn ask(&mut self, decision: u64, want: Want) -> bool {
+        let want = match want {
+            Want::Show(rank) => registry::Want::Show(u8::try_from(rank).unwrap_or(u8::MAX)),
+            Want::Renew => registry::Want::Renew,
+            Want::Return => registry::Want::Return,
+        };
+        registry::ask(self.link, self.claim, decision, want).is_ok()
     }
 }
 
-impl Surface for Board<'_, '_> {
-    fn show(&mut self, pipe: Pipe, address: u32) -> bool {
+impl Lender for Board<'_, '_> {
+    fn ask(&mut self, decision: u64, want: Want) -> bool {
         let (link, claim) = (&mut *self.link, &self.claim);
-        Manager { link, claim }.show(pipe, address)
+        Manager { link, claim }.ask(decision, want)
     }
 }
 
@@ -150,7 +155,7 @@ fn take(
         .ok()
         .and_then(|handle| Held::map(handle, CANVAS_VA, swap.canvas()))
         .ok_or(Refusal::Untried(b"no memory for the image (quota?)"))?;
-    let images = match registry::take_stolen(link, claim) {
+    let images = match registry::borrow(link, claim, swap.decision()) {
         Ok(images) if images.bytes == swap.images() => {
             Held::map(images.handle, IMAGES_VA, images.bytes)
                 .ok_or(Refusal::Useless(b"images not mapped (quota?)"))
@@ -166,8 +171,7 @@ fn take(
         Err(refusal) => {
             canvas.release();
             if matches!(refusal, Refusal::Useless(_)) {
-                let screen = swap.firmware();
-                let _ = registry::show(link, claim, screen.pipe as u8, screen.surface);
+                let _ = registry::ask(link, claim, swap.decision(), registry::Want::Return);
             }
             Err(refusal)
         }
@@ -358,8 +362,6 @@ mod desktop {
             let Ok(message) = receive(endpoint, u64::MAX) else {
                 process_exit(EXIT_KERNEL)
             };
-            let link = &mut *link;
-            lost.take_if(|(claim, swap)| swap.returned(&mut Manager { link, claim }));
             server.set_lost(lost.is_some());
             let call = Call::from_info(message.label, message.info, message.words);
             let words = match server.decide(&call) {
@@ -367,6 +369,10 @@ mod desktop {
                 _ => gpu::status(gpu::STATUS_DEVICE),
             };
             let _ = reply(message_info(0, 0, gpu::LABEL, false), words);
+            // Après avoir répondu : un gestionnaire occupé ou figé ne retarde
+            // pas « écran perdu ». Le retour se dit donc à l'appel suivant.
+            let link = &mut *link;
+            lost.take_if(|(claim, swap)| swap.ask_back(&mut Manager { link, claim }));
         }
     }
 
@@ -383,7 +389,7 @@ mod desktop {
         images.release();
         canvas.release();
         card.release();
-        refuse(link, endpoint, Some((claim, swap)))
+        refuse(link, endpoint, (!swap.returned()).then_some((claim, swap)))
     }
 
     fn serve(endpoint: u64, mut board: Board<'_, '_>, mut swap: Swap) -> ! {
@@ -427,7 +433,7 @@ mod desktop {
                         }
                         Err(doubt) => {
                             quit(doubt);
-                            let words = gpu::status(if swap.returned(&mut board) {
+                            let words = gpu::status(if swap.returned() {
                                 gpu::STATUS_DEVICE
                             } else {
                                 gpu::STATUS_LOST

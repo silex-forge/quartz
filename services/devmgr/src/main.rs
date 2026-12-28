@@ -949,7 +949,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             Action::Claim { slot, address } => {
                 #[cfg(feature = "essai-reprise")]
                 if let Some(screen) = screen.as_mut() {
-                    screen.claimed(slot);
+                    screen.gone(slot);
                 }
                 // Sortie de sa place : si la mise en service échoue, rien de
                 // ce qu'elle tenait n'est rendu deux fois.
@@ -1037,22 +1037,43 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 };
                 let _ = answer(0, words);
             }
-            Action::Show {
+            #[cfg(feature = "essai-reprise")]
+            Action::Borrow { slot, decision } => {
+                let device = devices.get(slot).and_then(Option::as_ref);
+                let lent = device.and_then(|device| {
+                    let functions = functions.as_ref();
+                    opening::lend(roots.device, slot, device, decision, functions, &mut screen)
+                });
+                match lent {
+                    // La table est déjà posée : si personne ne s'en servira,
+                    // rendue sans attendre l'échéance.
+                    Some((handle, kept, bytes)) => {
+                        if !give(&mut buffer, handle, kept, granted(bytes))
+                            && let Some(screen) = screen.as_mut()
+                        {
+                            screen.gone(slot);
+                        }
+                    }
+                    None => {
+                        let _ = answer(0, status(STATUS_DEVICE));
+                    }
+                }
+            }
+            #[cfg(feature = "essai-reprise")]
+            Action::Loan {
                 slot,
-                pipe,
-                surface,
+                decision,
+                want,
             } => {
-                #[cfg(feature = "essai-reprise")]
-                let written = screen
+                let granted = screen
                     .as_mut()
-                    .is_some_and(|screen| screen.show(slot, functions.as_ref(), pipe, surface));
-                // Jamais demandé : ce gestionnaire n'ouvre aucune carte.
-                #[cfg(not(feature = "essai-reprise"))]
-                let written = {
-                    let _ = (slot, pipe, surface);
-                    false
-                };
-                let _ = answer(0, status(if written { STATUS_OK } else { STATUS_DEVICE }));
+                    .is_some_and(|screen| screen.ask(slot, functions.as_ref(), decision, want));
+                let _ = answer(0, status(if granted { STATUS_OK } else { STATUS_DEVICE }));
+            }
+            // Jamais demandé : ce gestionnaire n'ouvre aucune carte.
+            #[cfg(not(feature = "essai-reprise"))]
+            Action::Borrow { .. } | Action::Loan { .. } => {
+                let _ = answer(0, status(STATUS_DEVICE));
             }
             Action::Quiesce { slot, address } => {
                 // La maîtrise du bus coupée (bit 2 du registre de
@@ -1143,10 +1164,6 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                                     .map(|handle| (handle, kept, pages.saturating_mul(PAGE)))
                             })
                     }
-                    #[cfg(feature = "essai-reprise")]
-                    (What::StolenMemory, Some(device)) => {
-                        opening::lend(roots.device, slot, device, functions.as_ref(), &mut screen)
-                    }
                     // La mémoire DMA n'est ouverte qu'à la fonction du
                     // pilote (son domaine de l'IOMMU) ; si le noyau
                     // refuse, rien n'est donné.
@@ -1192,18 +1209,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 };
                 match derived {
                     Some((handle, kept, bytes)) => {
-                        let gone = !give(&mut buffer, handle, kept, granted(bytes));
-                        // La table est déjà posée, et personne ne s'en
-                        // servira : rendue sans attendre l'échéance.
-                        #[cfg(feature = "essai-reprise")]
-                        if let Some(screen) = screen
-                            .as_mut()
-                            .filter(|_| gone && what == What::StolenMemory)
-                        {
-                            screen.leave();
-                        }
-                        #[cfg(not(feature = "essai-reprise"))]
-                        let _ = gone;
+                        give(&mut buffer, handle, kept, granted(bytes));
                     }
                     None => {
                         let _ = answer(0, status(STATUS_DEVICE));

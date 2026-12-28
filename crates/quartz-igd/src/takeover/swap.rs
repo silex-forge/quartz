@@ -5,7 +5,7 @@
 use quartz_fb::{Damage, Geometry, RawFormat, RawMode, RawRect};
 
 use super::eye::{CONFIRM_FRAMES, Eye, Pulse};
-use super::{ALIVE, Doubt, Surface};
+use super::{Doubt, Want, decision};
 use crate::screen::look;
 use crate::{Abstain, Clock, Firmware, Outcome, PAGE, Plan, Registers, Stolen, examine, stolen};
 
@@ -25,6 +25,26 @@ pub trait Canvas {
     fn flush(&mut self);
 }
 
+/// Le gestionnaire, qui tient le prêt ([`super::Loan`]).
+pub trait Lender {
+    /// Lui demande `want` au titre de `decision`. Faux : refusé, ou sans
+    /// réponse.
+    fn ask(&mut self, decision: u64, want: Want) -> bool;
+}
+
+/// Ce que l'écran montre, pour le pilote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    /// L'image du micrologiciel.
+    Firmware,
+    /// La nôtre, de ce rang.
+    Ours(usize),
+    /// Quitté ; le gestionnaire n'a pas confirmé le retour.
+    Lost,
+    /// Quitté, retour confirmé : acquis pour toujours.
+    Returned,
+}
+
 /// L'enchaînement des images.
 #[derive(Debug, Clone, Copy)]
 pub struct Swap {
@@ -32,13 +52,13 @@ pub struct Swap {
     plan: Plan,
     /// La mémoire volée où sont les images prêtées.
     stolen: Stolen,
+    /// Ce que le gestionnaire doit avoir compris aussi.
+    decision: u64,
     /// Ce qui manque à chaque image pour être celle du compositeur.
     behind: [Damage; 2],
-    /// L'image à l'écran ; `None` : celle du micrologiciel.
-    on: Option<usize>,
+    screen: Screen,
     /// Le balayage, suivi depuis le premier regard.
     pulse: Option<Pulse>,
-    left: bool,
 }
 
 impl Swap {
@@ -72,11 +92,17 @@ impl Swap {
             },
             plan,
             stolen,
+            decision: decision(&firmware, &stolen),
             behind: [all; 2],
-            on: None,
+            screen: Screen::Firmware,
             pulse: None,
-            left: false,
         })
+    }
+
+    /// L'empreinte à présenter pour recevoir les images.
+    #[must_use]
+    pub const fn decision(&self) -> u64 {
+        self.decision
     }
 
     /// L'écran repris.
@@ -126,7 +152,7 @@ impl Swap {
     /// [`Doubt`] : l'écran est quitté pour de bon ([`Self::leave`]).
     pub fn present(
         &mut self,
-        board: &mut (impl Registers + Surface + Canvas + Clock),
+        board: &mut (impl Registers + Lender + Canvas + Clock),
     ) -> Result<(u64, u64), Doubt> {
         self.flip(board).inspect_err(|_| {
             self.leave(board);
@@ -135,30 +161,32 @@ impl Swap {
 
     fn flip(
         &mut self,
-        board: &mut (impl Registers + Surface + Canvas + Clock),
+        board: &mut (impl Registers + Lender + Canvas + Clock),
     ) -> Result<(u64, u64), Doubt> {
-        let rank = usize::from(self.on == Some(0));
+        let rank = match self.screen {
+            Screen::Firmware => 0,
+            Screen::Ours(on) => usize::from(on == 0),
+            Screen::Lost | Screen::Returned => return Err(Doubt::Refused),
+        };
         let (Some(&image), Some(&damage)) = (self.plan.images.get(rank), self.behind.get(rank))
         else {
             return Err(Doubt::Refused);
         };
-        if self.left {
-            return Err(Doubt::Refused);
-        }
         self.at_rest(board)?;
         if !self.draw(board, rank, &damage) {
             return Err(Doubt::Memory);
         }
         board.flush();
         self.at_rest(board)?;
-        if !board.show(self.eye.firmware.pipe, image) {
+        if !board.ask(self.decision, Want::Show(rank)) {
             return Err(Doubt::Refused);
         }
         // La première : des balayages entiers avant d'y croire. Ensuite,
         // l'adresse prise suffit, et le compteur se juge au regard suivant.
-        let frames = if self.on.is_none() { CONFIRM_FRAMES } else { 0 };
+        let first = self.screen == Screen::Firmware;
+        let frames = if first { CONFIRM_FRAMES } else { 0 };
         self.eye.confirm(board, image, true, frames)?;
-        self.on = Some(rank);
+        self.screen = Screen::Ours(rank);
         if let Some(behind) = self.behind.get_mut(rank) {
             behind.clear();
         }
@@ -168,16 +196,22 @@ impl Swap {
     /// L'écran montre bien ce que l'on y a laissé, et rien n'est en chemin.
     /// Le balayage n'a pas cessé depuis le regard d'avant.
     fn at_rest(&mut self, board: &mut (impl Registers + Clock)) -> Result<(), Doubt> {
-        let (seen, sound) = Pulse::look(&mut self.pulse, board, &self.eye.firmware);
+        let before = board.now();
+        let seen = look(board, &self.eye.firmware);
+        let at = before.zip(board.now());
         self.eye.trust(&seen)?;
+        let sound = at.is_some_and(|at| Pulse::follow(&mut self.pulse, seen.frame, at));
         if !sound {
             return Err(Doubt::Scan);
         }
         if !self.stays(board) {
             return Err(Doubt::Changed);
         }
-        let expected = self.showing();
-        ((seen.armed, seen.live) == (expected, expected))
+        let expected = match self.screen {
+            Screen::Ours(rank) => self.plan.images.get(rank).copied(),
+            _ => Some(self.eye.firmware.surface),
+        };
+        ((Some(seen.armed), Some(seen.live)) == (expected, expected))
             .then_some(())
             .ok_or(Doubt::Changed)
     }
@@ -186,13 +220,6 @@ impl Swap {
     /// Sinon, ces pages sont peut-être à un autre : ne plus y écrire.
     fn stays(&self, card: &mut impl Registers) -> bool {
         stolen(card) == Ok(self.stolen)
-    }
-
-    /// L'adresse à l'écran.
-    fn showing(&self) -> u32 {
-        self.on
-            .and_then(|rank| self.plan.images.get(rank).copied())
-            .unwrap_or(self.eye.firmware.surface)
     }
 
     /// Copie `damage` dans l'image de rang `rank`, que l'écran ne lit pas.
@@ -222,15 +249,14 @@ impl Swap {
     /// [`Doubt`] : l'écran est quitté pour de bon ([`Self::leave`]).
     pub fn renew(
         &mut self,
-        board: &mut (impl Registers + Surface + Canvas + Clock),
+        board: &mut (impl Registers + Lender + Canvas + Clock),
     ) -> Result<(), Doubt> {
-        if self.left {
+        if matches!(self.screen, Screen::Lost | Screen::Returned) {
             return Err(Doubt::Refused);
         }
-        let wanted = self.on.map_or(ALIVE, |_| self.showing());
         let known = self.at_rest(board).and_then(|()| {
             board
-                .show(self.eye.firmware.pipe, wanted)
+                .ask(self.decision, Want::Renew)
                 .then_some(())
                 .ok_or(Doubt::Refused)
         });
@@ -242,9 +268,11 @@ impl Swap {
     /// Rend l'écran, une fois pour toutes, puis efface nos images : aucune
     /// copie de ce pilote n'est plus en cours, et rien n'y reste qui trompe.
     /// Rend [`Self::returned`].
-    pub fn leave(&mut self, board: &mut (impl Registers + Surface + Canvas)) -> bool {
-        self.left = true;
-        let given = self.returned(board);
+    pub fn leave(&mut self, board: &mut (impl Registers + Lender + Canvas)) -> bool {
+        if self.screen != Screen::Returned {
+            self.screen = Screen::Lost;
+        }
+        let given = self.ask_back(board);
         if self.stays(board) {
             board.wipe();
             board.flush();
@@ -252,17 +280,23 @@ impl Swap {
         given
     }
 
-    /// Le gestionnaire confirme-t-il le retour de l'écran du micrologiciel ?
-    /// Lui seul l'a vu balayé et la table rendue ; l'adresse lue ici n'en
-    /// dirait rien. Tant que c'est faux, l'écran est **perdu** : ce qui se
+    /// Le retour de l'écran du micrologiciel a été confirmé par le gestionnaire,
+    /// qui seul l'a vu balayé et a rendu la table ; l'adresse lue ici n'en
+    /// dirait rien. Quitté et pas confirmé, l'écran est **perdu** : ce qui se
     /// dessine dans l'image du micrologiciel ne se voit peut-être pas, personne
-    /// ne doit y accepter de saisie. Après l'abandon ou la mort du
-    /// gestionnaire, c'est faux pour toujours.
-    ///
-    /// À n'appeler qu'une fois l'écran quitté : c'est le demander.
-    pub fn returned(&self, board: &mut impl Surface) -> bool {
-        let Firmware { pipe, surface, .. } = self.eye.firmware;
-        board.show(pipe, surface)
+    /// ne doit y accepter de saisie.
+    #[must_use]
+    pub fn returned(&self) -> bool {
+        self.screen == Screen::Returned
+    }
+
+    /// Demande au gestionnaire si l'écran qu'on a quitté est rendu, et le
+    /// retient. Rend [`Self::returned`].
+    pub fn ask_back(&mut self, lender: &mut impl Lender) -> bool {
+        if self.screen == Screen::Lost && lender.ask(self.decision, Want::Return) {
+            self.screen = Screen::Returned;
+        }
+        self.returned()
     }
 }
 

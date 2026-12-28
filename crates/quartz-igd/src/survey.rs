@@ -7,8 +7,9 @@ use crate::{Abstain, Firmware, Pipe, Plan, Registers, Stolen, examine, regs, scr
 pub const WATCH_NS: u64 = 500_000_000;
 /// Au plus un rafraîchissement par milliseconde.
 pub(crate) const FASTEST_NS: u64 = 1_000_000;
-/// Au moins un toutes les 50 ms : plus lent, l'écran n'est pas repris. Une
-/// adresse et trois rafraîchissements de plus tiennent alors dans
+/// Au moins un toutes les 50 ms, **établi** par le comptage, à un
+/// rafraîchissement près : plus lent, ou peut-être plus lent, l'écran n'est pas
+/// repris. Une adresse et trois rafraîchissements de plus tiennent alors dans
 /// [`crate::takeover::CONFIRM_NS`].
 pub(crate) const SLOWEST_NS: u64 = 50_000_000;
 
@@ -81,25 +82,32 @@ pub fn survey(card: &mut (impl Registers + Clock)) -> Outcome {
 }
 
 /// Regarde l'écran [`WATCH_NS`] : il doit avancer, à un rythme d'écran.
-/// `None` sans horloge. Qu'il reste ce qu'il est, [`survey`] le voit.
-fn watch(
+/// `None` sans horloge. Qu'il reste ce qu'il est, l'appelant le voit. Le
+/// passage à blanc et le gestionnaire en jugent de la même façon.
+pub(crate) fn watch(
     card: &mut (impl Registers + Clock),
     firmware: &Firmware,
 ) -> Option<(Refreshed, Result<(), Abstain>)> {
     let counter = firmware.pipe.at(regs::PIPE_FRMCOUNT);
-    let (first, started) = (card.read(counter), card.now()?);
+    // L'heure de part et d'autre de chaque lecture : suspendu entre les deux,
+    // on ne compte pas des rafraîchissements d'un autre temps.
+    let (before, first, started) = (card.now()?, card.read(counter), card.now()?);
     card.pause(WATCH_NS);
-    let (last, ended) = (card.read(counter), card.now()?);
-    let ns = ended.checked_sub(started)?;
+    let (ended, last, after) = (card.now()?, card.read(counter), card.now()?);
+    let (least, ns) = (ended.checked_sub(started)?, after.checked_sub(before)?);
     // Un compteur qui recule fait ici un nombre immense, refusé plus bas ;
     // un saut qui tombe dans les bornes ne se distingue pas d'un balayage.
     let frames = last.wrapping_sub(first);
     let told = u64::from(frames);
-    let state = if ns < WATCH_NS {
+    // `frames` limites vues : la durée entre les deux lectures vaut entre
+    // `frames - 1` et `frames + 1` périodes.
+    let state = if least < WATCH_NS {
         Err(Abstain::Clock)
     } else if frames == 0 {
         Err(Abstain::Still)
-    } else if told.saturating_mul(FASTEST_NS) > ns || told.saturating_mul(SLOWEST_NS) < ns {
+    } else if told.saturating_add(1).saturating_mul(FASTEST_NS) > least
+        || told.saturating_sub(1).saturating_mul(SLOWEST_NS) < ns
+    {
         Err(Abstain::Rate)
     } else {
         Ok(())
