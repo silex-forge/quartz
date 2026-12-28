@@ -1,0 +1,38 @@
+# Silex : la fin d'un pret d'images jouee pour de bon sous QEMU, scenario
+# `igd-revocation` seulement (construction d'essai `quartz-devmgr/`,
+# `quartz-igdd/` et `quartz-inventory/essai-revocation`). Jamais livre.
+
+[system]
+reserve = 44M
+
+[fb]
+source = boot:quartz-fbd
+caps = [receive, framebuffer, log]
+quota = 1M
+priority = service
+restart = 5/30s
+
+[devmgr]
+source = boot:quartz-devmgr
+caps = [receive, acpi, device-root, dma, irq-root, log, boot-entry:chip_rights]
+quota = 1M
+priority = service
+restart = 5/30s
+
+# Le tiers : il interroge le gestionnaire sans cesse.
+[inventory]
+source = boot:quartz-inventory
+after = [devmgr]
+caps = [receive, registry:0x1000000, log]
+quota = 1M
+priority = service
+restart = never
+
+# Une relance, pour qu'`init` dise comment le premier est mort.
+[igd]
+source = boot:quartz-igdd
+after = [devmgr]
+caps = [registry:0x02030000, log]
+quota = 40M
+priority = service
+restart = 1/30s

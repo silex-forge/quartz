@@ -246,15 +246,18 @@ fn quit(doubt: Doubt) {
 #[cfg(not(feature = "essai-bascule"))]
 mod trial {
     use super::{
-        Board, Clock, Doubt, Line, Say, ScreenLink, Survey, Swap, leave, quit, say, start,
+        Board, Clock, Doubt, Line, Manager, Say, ScreenLink, Survey, Swap, leave, quit, say, start,
     };
     use crate::{Card, Claim};
     use basalte_sys::process_exit;
     use quartz_fb::RawRect;
-    use quartz_igd::takeover::pixel;
+    use quartz_igd::takeover::{RETRY_NS, pixel};
+    use quartz_rt::pause;
 
     /// Le temps de regarder.
     const HOLD_NS: u64 = 10_000_000_000;
+    /// Le retour de l'écran est redemandé pendant dix secondes.
+    const RETURN_TRIES: u32 = 50;
     /// Largeur de la barre, et son pas d'une image à l'autre.
     const BAR: u32 = 8;
 
@@ -308,7 +311,16 @@ mod trial {
                     .say(),
                 Err(doubt) => quit(doubt),
             }
-            let (_, _, given) = leave(board, &mut swap);
+            let (link, claim, mut given) = leave(board, &mut swap);
+            // De grandes images s'effacent en plusieurs fois.
+            for _ in 0..RETURN_TRIES {
+                if given {
+                    break;
+                }
+                let _ = pause(RETRY_NS);
+                let (link, claim) = (&mut *link, &claim);
+                given = swap.ask_back(&mut Manager { link, claim });
+            }
             say(if given {
                 b"igd: takeover: screen given back\n" as &[u8]
             } else {

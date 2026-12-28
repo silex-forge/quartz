@@ -30,6 +30,10 @@ essai-reprise = ["dep:quartz-fb"]
 # La même reprise, pour les images du compositeur : `caps = [receive,
 # registry:0x02030000, log]`. Jamais livré non plus.
 essai-bascule = ["essai-reprise"]
+# Pour le scénario `igd-revocation` seulement : après l'examen, emprunte et
+# écrit sans cesse, jusqu'à la faute de page. Demande
+# `quartz-devmgr/essai-revocation`. Jamais livré.
+essai-revocation = []
 
 [dependencies]
 basalte-manifest = { path = "../../target/basalte/lib/manifest" }

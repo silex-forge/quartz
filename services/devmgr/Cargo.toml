@@ -28,13 +28,19 @@ essai-mort = []
 essai-tables = []
 # Adopte la carte VGA de QEMU comme si elle était la carte Intel (scénario
 # `igd-adoption`).
-essai-adoption = []
+essai-adoption = ["quartz-pci/essai-leurre"]
 # Ouvre une carte Intel intégrée adoptée au pilote qui nomme la puce
 # (`quartz-igdd/essai-reprise`, `essai-bascule`) : une fois
 # `quartz_igd::PAGES_PROVEN_FREE` vrai seulement, les pixels de deux images.
 # La table d'adresses et l'adresse montrée restent au gestionnaire, qui reprend
 # l'écran si le pilote se tait. Jamais livré.
 essai-reprise = ["dep:quartz-igd"]
+# Pour le scénario `igd-revocation` seulement : prête la
+# mémoire de la carte VGA de QEMU à un pilote qui y écrit sans cesse, puis la
+# reprend, l'efface et la relit, l'écran feint. Toute autre carte d'affichage,
+# une vraie carte Intel comprise, est refusée ; virtio-gpu garde son chemin
+# ordinaire, sans rien emprunter. Jamais livré.
+essai-revocation = ["essai-adoption", "essai-reprise"]
 
 [dependencies]
 basalte-acpi = { path = "../../target/basalte/lib/acpi" }

@@ -48,6 +48,16 @@ impl<'k> Tenure<'k> {
         self.loan.state()
     }
 
+    /// [`Loan::sliced`], pour les essais.
+    ///
+    /// # Panics
+    ///
+    /// Si `words` est nul.
+    #[cfg(feature = "simulation")]
+    pub const fn sliced(&mut self, words: u64) {
+        self.loan.sliced(words);
+    }
+
     /// L'heure où appeler [`Self::tick`] au plus tard ; `None` : plus rien ne
     /// sera lu ni écrit.
     #[must_use]
@@ -109,7 +119,9 @@ impl<'k> Tenure<'k> {
                     Event::Scanned(self.attempt.home(board, shown))
                 }
                 Order::Revoke => Event::Revoked(board.revoke()),
-                Order::Erase => Event::Erased(self.attempt.erase(board)),
+                Order::Erase { from, count } => {
+                    Event::Erased(self.attempt.erase(board, from, count))
+                }
                 Order::Restore => Event::Restored(self.attempt.restore(board)),
             };
         }

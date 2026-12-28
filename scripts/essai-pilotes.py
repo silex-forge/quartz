@@ -1263,6 +1263,128 @@ def check_intel_display(esp: pathlib.Path, work: pathlib.Path, name: str) -> int
         machine.close()
 
 
+def check_revocation(esp: pathlib.Path, work: pathlib.Path) -> int:
+    """`igd-revocation` (manifeste du même nom, `essai-revocation` du
+    gestionnaire, du pilote et de l'inventaire) : la fin d'un prêt, jouée par le
+    vrai noyau sur la mémoire de la carte VGA de QEMU, déguisée en carte Intel.
+
+    Un fil du pilote y écrit sans cesse et ne demande rien. À l'échéance, le noyau
+    la lui reprend, et l'écriture suivante est une faute de page. Le pilote, vivant,
+    s'entend refuser l'écran, touche encore à la mémoire et en meurt. Le
+    gestionnaire l'efface et la relit. QEMU lit la même mémoire de l'extérieur : pleine avant, à zéro après,
+    et encore deux secondes plus tard. Un tiers interroge le gestionnaire tout du
+    long. L'écran et la table d'adresses sont feints. Les durées sont celles
+    d'une mémoire de QEMU, pas d'une carte."""
+    place, size = 64 << 20, 2 * 3840 * 2160 * 4
+    # `-global` seul retire la carte par défaut. Plusieurs processeurs : sur un
+    # seul, le tiers attend surtout son tour derrière le pilote, qui l'occupe.
+    machine = Machine(esp, work, cores=4,
+                      extra=("-vga", "std", "-global", "VGA.vgamem_mb=128"))
+    try:
+        machine.refused = ["FAILED", "REFUSED", "panic", "OPENED FOR WRITING", "igd crashed, "]
+        filled = machine.expect(
+            r"^igd: revocation trial: memory filled, writing on without a word$")
+        base = vga_memory(machine) + place
+        before = physical(machine, work / "avant.bin", base, size)
+        if 0 in memoryview(before).cast("Q"):
+            raise SystemExit("igd-revocation : mot à zéro dans la mémoire que le pilote a remplie")
+        if "memory taken back" in machine.log():
+            raise SystemExit("igd-revocation : reprise avant la capture d'avant, rien n'est montré")
+        # Chaque ligne ne peut s'écrire qu'une fois la précédente écrite : le
+        # gestionnaire dit la reprise réussie avant de répondre au pilote, qui dit sa
+        # réponse avant de toucher la mémoire, et `init` ne dit la faute qu'ensuite.
+        # « crashed at » : une faute du processeur, à une instruction du programme.
+        taken = machine.expect(
+            r"^devmgr: revocation trial: memory taken back in (\d+) us$", filled.end())
+        alive = machine.expect(
+            r"^igd: revocation trial: page fault there, loan over, touching it again$",
+            taken.end())
+        crashed = machine.expect(r"^init: igd (.*)$", filled.end())
+        if crashed.start() < alive.end():
+            raise SystemExit("igd-revocation : le pilote est mort avant de voir la reprise")
+        if not re.fullmatch(r"crashed at 0x[0-9a-f]+, restarting\r?", crashed[1]):
+            raise SystemExit(f"igd-revocation : fin du pilote sans faute : {crashed[1]}")
+        words = size // 8
+        spent = machine.expect(
+            rf"^devmgr: revocation trial: {words} words of {words} erased and read back in "
+            r"(\d+) us, the first (\d+) in (\d+) us$", taken.end())
+        steps = machine.expect(
+            r"^devmgr: revocation trial: steps (\d+), from (\d+) to (\d+) us$", spent.end())
+        if int(steps[1]) != -(-size // (256 << 10)):
+            raise SystemExit(f"igd-revocation : {steps[1]} tranches")
+        over = machine.expect(
+            r"^devmgr: revocation trial: loan over, memory taken back and erased$", steps.end())
+        away = machine.expect(r"^devmgr: revocation trial: away (\d+) us at most$", over.end())
+        # Lu avant de capturer la mémoire, ce qui fige la machine. Les périodes du
+        # tiers se suivent sans trou : si aucun écart entre deux réponses n'atteint la
+        # moitié de l'effacement, une au moins est arrivée entre son début et sa fin.
+        polled = r"^inventory: revocation trial: (\d+) answers from (\d+) to (\d+) us, (\d+) us apart"
+        begin, end = int(steps[2]), int(steps[3])
+        periods, seen = [], 0
+        while not periods or periods[-1][2] < end:
+            found = machine.expect(polled, seen)
+            periods.append(tuple(map(int, found.groups())))
+            seen = found.end()
+        if periods[0][1] > begin or any(a[2] != b[1] for a, b in zip(periods, periods[1:])):
+            raise SystemExit(f"igd-revocation : le tiers n'a pas couvert l'effacement : {periods}")
+        apart = max(gap for _, first, last, gap in periods if last >= begin and first <= end)
+        for who, waited in (("le tiers a attendu", apart), ("gestionnaire absent", int(away[1]))):
+            if waited >= (end - begin) // 2:
+                raise SystemExit(f"igd-revocation : {who} {waited} us, pour {end - begin} us "
+                                 "d'effacement : la main n'a pas été rendue")
+        after = physical(machine, work / "apres.bin", base, size)
+        # Relancé, il redemande la mémoire : elle ne se prête pas deux fois.
+        machine.expect(r"^igd: revocation trial: nothing lent$", crashed.end())
+        time.sleep(2)
+        if any(after) or any(physical(machine, work / "apres.bin", base, size)):
+            raise SystemExit("igd-revocation : la mémoire n'est pas effacée, vue de QEMU")
+        print(f"igd-revocation : {size >> 10} Kio repris en {taken[1]} us à un pilote qui y écrivait, "
+              "faute de page, puis mort après la reprise ; à zéro vu de QEMU ; effacer et relire "
+              f"{int(spent[2]) >> 7} Kio en {spent[3]} us, tout en {spent[1]} us et {steps[1]} "
+              f"tranches ; gestionnaire absent {away[1]} us au plus ; {apart} us au plus entre deux "
+              f"réponses à un tiers, donc servi pendant les {end - begin} us de l'effacement")
+        return 0
+    finally:
+        machine.close()
+
+
+def check_revocation_refused(esp: pathlib.Path, work: pathlib.Path) -> int:
+    """`igd-revocation-refus` : la même image, une carte VGA de 64 Mio. Ce qui
+    serait prêté commence où sa mémoire finit : rien ne l'est. Le refus d'une
+    vraie carte Intel, que QEMU n'a pas, s'essaie sur l'hôte (`quartz-pci`,
+    `tests/leurre.rs`)."""
+    machine = Machine(esp, work, extra=("-vga", "std", "-global", "VGA.vgamem_mb=64"))
+    try:
+        machine.refused = ["FAILED", "panic", "OPENED FOR WRITING", "memory filled",
+                           "screen and address table feigned"]
+        refused = machine.expect(
+            r"^devmgr: revocation trial: REFUSED, not enough memory of QEMU's VGA card$")
+        machine.expect(r"^igd: revocation trial: nothing lent$", refused.end())
+        time.sleep(1)
+        machine.expect(r"^inventory: revocation trial: \d+ answers", refused.end())
+        print("igd-revocation-refus : carte de 64 Mio, rien n'est prêté ni écrit")
+        return 0
+    finally:
+        machine.close()
+
+
+def vga_memory(machine: Machine) -> int:
+    """L'adresse physique de la mémoire de la carte VGA."""
+    for bus in machine.command("query-pci")["return"]:
+        for device in bus["devices"]:
+            if (device["id"]["vendor"], device["id"]["device"]) == (0x1234, 0x1111):
+                return next(region["address"] for region in device["regions"]
+                            if region["bar"] == 0)
+    raise SystemExit("pas de carte VGA")
+
+
+def physical(machine: Machine, path: pathlib.Path, base: int, size: int) -> bytes:
+    machine.command("pmemsave", val=base, size=size, filename=str(path))
+    data = path.read_bytes()
+    path.unlink()
+    return data
+
+
 def check_intel_wifi(esp: pathlib.Path, work: pathlib.Path) -> int:
     """`wifi-intel-absente` (manifeste `wifi-intel`) : sans AX211, le pilote
     Wi-Fi d'Intel ne reçoit aucune carte, et surtout pas la carte de classe
@@ -2677,7 +2799,7 @@ def check_gpu_death(esp: pathlib.Path, work: pathlib.Path) -> int:
 # refusé : chaque scénario dit ce qu'il attend.
 IOMMU_DMA = {
     **{variant: (0, 0) for variant in (
-        "ecran", "entrees", "igd-absente", "igd-leurre", "igd-adoption", "igd-reprise", "gestionnaire-mort", "gestionnaire-muet", "gestionnaire-muet-gpu",
+        "ecran", "entrees", "igd-absente", "igd-leurre", "igd-adoption", "igd-reprise", "igd-revocation", "igd-revocation-refus", "gestionnaire-mort", "gestionnaire-muet", "gestionnaire-muet-gpu",
         "gestionnaire-muet-wifi", "gpu-absente",
         "mort", "sans-controleur", "wifi-absente", "wifi-intel-absente", "wifi-intel-quota",
         "wifi-intel-quota-leurre")},
@@ -2796,7 +2918,7 @@ def run() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "entrees"
     known = ("entrees", "mort", "ecran", "sans-controleur", "livre", "reseau", "reseau-mort", "reseau-refus", "wifi",
-             "igd-absente", "igd-leurre", "igd-adoption", "igd-reprise",
+             "igd-absente", "igd-leurre", "igd-adoption", "igd-reprise", "igd-revocation", "igd-revocation-refus",
              "wifi-absente", "wifi-config", "wifi-intel-absente", "wifi-intel-leurre", "wifi-intel-quota",
              "wifi-intel-quota-leurre", "wifi-intel-quota-part", "wifi-intel-depart", "wifi-intel-depart-garde",
              *USB_VARIANTS,
@@ -2815,6 +2937,10 @@ def run() -> int:
         return check_partition(pathlib.Path(sys.argv[1]), work, variant)
     if variant in ("igd-absente", "igd-leurre", "igd-adoption", "igd-reprise"):
         return check_intel_display(pathlib.Path(sys.argv[1]), work, variant)
+    if variant == "igd-revocation":
+        return check_revocation(pathlib.Path(sys.argv[1]), work)
+    if variant == "igd-revocation-refus":
+        return check_revocation_refused(pathlib.Path(sys.argv[1]), work)
     if variant == "wifi-intel-absente":
         return check_intel_wifi(pathlib.Path(sys.argv[1]), work)
     if variant == "wifi-intel-leurre":

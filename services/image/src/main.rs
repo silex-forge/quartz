@@ -331,8 +331,8 @@ mod tests {
                 }
             }
         }
-        // Le passage à blanc, et l'essai de reprise.
-        assert_eq!(found, 2);
+        // Le passage à blanc, et les essais de reprise et de révocation.
+        assert_eq!(found, 3);
     }
 
     /// Le passage à blanc : le service `igd` livré n'a pas de quoi écrire

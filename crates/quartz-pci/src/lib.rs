@@ -27,6 +27,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "essai-leurre")]
+pub mod decoy;
+
 /// Accès à l'espace de configuration **d'une** fonction.
 ///
 /// `offset` est un multiple de 4 inférieur à 256 : cette crate n'en demande

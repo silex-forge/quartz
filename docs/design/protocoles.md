@@ -481,7 +481,7 @@ qui n'écrit aucun registre. Passé ce délai, sur une demande refusée par cett
 carte est réclamée de nouveau, ou si les images n'ont pas pu être remises, le gestionnaire
 commence à rendre : remontrer l'image du micrologiciel si l'une des nôtres a pu l'être, la
 voir balayée **dans tous les cas**, reprendre les deux images au pilote (`memory_revoke`, tenté dès
-le premier essai, réussi ou non), les effacer et relire chaque mot, puis rendre la table ; dix essais comptés au plus, à 200 ms
+le premier essai, réussi ou non), les effacer et relire chaque mot (par tranches de 256 Kio : refusé tant qu'il en reste, « rendre » se redemande), puis rendre la table ; dix essais comptés au plus, à 200 ms
 au moins l'un de l'autre, quoi que le pilote redemande (sans horloge, ils ne sont pas comptés, et cet écart n'est pas garanti : dette D11).
 Si l'écran n'est pas revenu au dernier, il efface quand même les images, si elles sont reprises (dette D12 : ce qui peut en rester). « Rendre » n'est accordé qu'une fois tout cela fait ; abandonné, il est refusé pour
 toujours. « Montrer » l'est quand le gestionnaire a vu la carte prendre l'image et son compteur
@@ -933,6 +933,8 @@ autrement que le pilote. Le témoin, programme d'essai, n'a pas `log`.
 | accélération : session, blobs dans la fenêtre, budget, offre et reprise, moteur mort, lent ou hostile (0.40.0) | `crates/quartz-wire/tests/accel.rs`, `crates/quartz-virtio-gpu/tests/{accel,stage}.rs` ; `… gpu-venus`, `gpu-bonjour`, `gpu-rendu-mort`, `gpu-lent`, `gpu-relance` (carte Venus, sautés sans elle), `gpu-opale*` (avec Opale) |
 | accélération : blob repris au moteur de rendu avant que sa plage resserve ; projection gardée = faute de page ; vingt sessions de 95 Mio, chaque page écrite et relue, dans une fenêtre de 256 ; blob repris à un fil qui y écrit sans relâche, arrêté par une faute de page ; reprise tardive ou refusée jamais dite faite (0.41.0) | `crates/quartz-wire/tests/accel.rs`, `crates/quartz-virtio-gpu/tests/recall.rs` ; `… gpu-reprise` (quatre processeurs), et son contre-essai `gpu-sans-reprise` (pilote qui ne reprend rien) |
 | accélération : témoin de vie que son auteur peut reprendre refusé au bonjour ; disparu quand même, il vaut une mort (0.41.0) | `… gpu-reprise` ; `gpu-temoin` (les deux construits avec `essai-temoin`) |
+| fin d'un prêt d'images : mémoire de la carte VGA reprise à un pilote qui y écrit sans cesse : faute de page, puis mort après la reprise ; effacée, relue en entier, et vue à zéro de QEMU ; un tiers servi pendant l'effacement ; écran et table feints (0.47.0) | `… igd-revocation`, avec et sans IOMMU, sans KVM (manifeste du même nom ; `essai-revocation` de `quartz-devmgr`, `quartz-igdd` et `quartz-inventory`) |
+| cette construction ne prête que la mémoire de la carte VGA de QEMU : une vraie carte Intel refusée, une mémoire trop petite aussi (0.47.0) | `crates/quartz-pci/tests/leurre.rs` ; `… igd-revocation-refus` |
 | sans carte virtio-gpu, pilote en vie, « aucune capacité » au témoin | `… gpu-absente` |
 | curseur matériel : la forme que QEMU tient hors de l'image (vue par VNC) est, pixel à pixel, celle du témoin ; déplacé par la souris PS/2, gardé dans l'image ; capture de la carte sans trace du curseur | `… gpu-curseur` (0.31.0), sous KVM et sans KVM |
 | définition changée par la carte (1360 × 768 puis 2560 × 1600, demandée par VNC) : nouvelle image, nouvelle génération, reprise et recomposée à l'échelle 2, curseur gardé, rien de redémarré ; captures identiques à l'image composée | `… gpu-taille` (0.31.0), sous KVM et sans KVM |

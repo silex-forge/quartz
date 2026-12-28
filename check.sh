@@ -149,6 +149,7 @@ services() {
         "quartz-devmgr/essai-adoption quartz-igdd/essai-ecriture" \
         "quartz-devmgr/essai-adoption quartz-devmgr/essai-reprise quartz-igdd/essai-reprise" \
         "quartz-devmgr/essai-reprise quartz-igdd/essai-reprise" \
+        "quartz-devmgr/essai-revocation quartz-igdd/essai-revocation quartz-inventory/essai-revocation" \
         "quartz-devmgr/essai-reprise quartz-igdd/essai-bascule" \
         "quartz-devmgr/essai-mort quartz-witness/sans-gestionnaire" \
         "quartz-devmgr/essai-tables quartz-witness/gpu" \

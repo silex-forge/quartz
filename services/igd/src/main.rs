@@ -30,6 +30,9 @@
 #![no_std]
 #![no_main]
 
+#[cfg(feature = "essai-revocation")]
+#[allow(unsafe_code)]
+mod revocation;
 #[cfg(feature = "essai-reprise")]
 mod takeover;
 
@@ -384,6 +387,11 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         takeover::run(&mut link, claim, card, &outcome);
         #[cfg(not(any(feature = "essai-ecriture", feature = "essai-reprise")))]
         card.release();
+        #[cfg(all(
+            feature = "essai-revocation",
+            not(any(feature = "essai-ecriture", feature = "essai-reprise"))
+        ))]
+        revocation::run(&mut link, &claim);
     }
     #[cfg(feature = "essai-bascule")]
     takeover::refuse(&mut link, endpoint, None);

@@ -8,7 +8,13 @@ repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# La carte VGA de QEMU prise pour la carte Intel : `quartz-devmgr/essai-adoption`
+# et les essais de cette crate. Refusée dans une construction livrée.
+essai-leurre = []
+
 [dev-dependencies]
+quartz-pci = { path = ".", features = ["essai-leurre"] }
 quartz-banc.workspace = true
 quartz-essai.workspace = true
 

@@ -162,14 +162,20 @@ Ce qui reste, **bloquant avant tout branchement au bureau** :
   l'attente que la carte la prenne, un rafraîchissement d'ordinaire, sinon un **budget** de 250 ms,
   comme à chaque essai de rendre ; à la fin du prêt, la reprise des images, dont **un pilote
   hostile choisit la durée** dans son quota (4 096 projections au plus, sans échéance ni
-  abandon), puis leur effacement, **dont chaque mot est relu sans cache** : des secondes peut-être
-  en 3840 × 2160, jamais mesuré. Si le premier essai de retour échoue, cette reprise a lieu la
+  abandon), puis leur effacement, **dont chaque mot est relu sans cache** : 44 à 55 ms
+  en 3840 × 2160 sous QEMU et KVM, qui garde le cache, 521 ms sans KVM (793 au pire) ; sur une vraie carte,
+  des secondes peut-être, jamais mesuré. **Depuis la 0.47.0 il rend la main toutes les
+  256 Kio** (254 tranches), et un autre client est servi entre deux : son attente la plus longue
+  y est de 7 à 9 ms, 25 ms sans KVM, surtout la reprise, qui reste un seul appel, et la tranche qui la
+  suit. Un mot qui ne garde pas le zéro coûte dix effacements entiers au plus, un par essai,
+  l'écran déjà rendu mais le retour refusé jusqu'au dernier. Si le premier essai de retour échoue, cette reprise a lieu la
   dernière image encore affichée, et retarde d'autant les essais suivants. Le budget se juge
   entre deux regards : une suspension ou des lectures lentes s'y ajoutent. Durées jamais mesurées sur une vraie carte. **Un pilote hostile peut
   l'occuper en continu**, en répétant `OP_RENEW` ou en alternant `OP_SHOW` 0 et 1 : chaque accord
   attend un rafraîchissement. Un bureau honnête et animé fait presque de même. Une cadence
   minimale n'y suffirait pas ; piste, à prévoir avant le bureau : un fil à part, comme celui de `quartz-gpud`
-  pour la même révocation. Rien de cela n'est écrit.
+  pour la même révocation. La forme en est arrêtée (un second point d'appel, que ce fil est seul
+  à recevoir), rien n'en est codé : il faut d'abord un journal et un tampon de messages par fil.
 
 ## D12 — Le pilote dessine ce qu'il veut dans ses deux images
 
@@ -185,9 +191,10 @@ que la carte lit vraiment : une traduction ancienne qu'elle garderait ne se voit
 `une_traduction_ancienne_ne_se_voit_pas`), ni une entrée changée après la relecture (D13).
 
 Les images sont prêtées effacées. **À la fin du prêt, elles sont reprises au pilote, puis
-effacées, par le gestionnaire** (0.46.0, sur carte simulée ; le noyau, lui, n'y est que
-représenté : avant la vraie carte, il faut jouer sous QEMU une révocation sur la mémoire
-d'un périphérique ordinaire, qui n'est pas écrite). Le pilote les tient d'une dérivée que le gestionnaire peut révoquer
+effacées, par le gestionnaire** (0.46.0). L'ordre complet n'est joué que sur la carte
+simulée. **La reprise à un pilote vivant qui écrit, sa mort, l'effacement et sa relecture le
+sont par le vrai noyau** sur la mémoire d'une carte VGA de QEMU (0.47.0, scénario
+`igd-revocation`), l'écran et la table feints ; jamais sur la mémoire volée d'une vraie carte. Le pilote les tient d'une dérivée que le gestionnaire peut révoquer
 (`memory_revoke`) ; il n'a ni la poignée de l'auteur, ni de quoi dériver ou prêter la
 sienne. Dès le premier essai de retour, réussi ou non, la reprise est demandée au noyau, et
 redemandée à chaque essai s'il la refuse ; faite, plus aucun processeur ne lit ni n'écrit par

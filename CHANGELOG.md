@@ -3,6 +3,44 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.47.0 — 2026-12-28 · « Reprises pour de bon »
+
+Sujet sensible (mémoire reprise à un pilote vivant). Rien de livré ne change :
+`PAGES_PROVEN_FREE` reste faux, et tout ce qui suit est en construction d'essai.
+
+- **La fin d'un prêt est jouée par le vrai noyau** (scénario QEMU `igd-revocation`), sur la
+  mémoire d'une carte VGA ordinaire : un fil du pilote y écrit sans cesse et ne demande rien ; à
+  l'échéance, `memory_revoke` la lui reprend, et une faute de page dans cette mémoire arrête
+  le fil. Le pilote, encore vivant, demande à garder l'écran : le refus lui dit la reprise
+  faite. Il touche encore à la mémoire, et en meurt ; chaque ligne du journal ne peut
+  s'écrire qu'après la précédente. Le gestionnaire efface 64 800 Kio et les relit. QEMU lit la même
+  mémoire de l'extérieur : pleine avant, à zéro après, et encore deux secondes plus tard.
+  Sans la reprise, le même scénario échoue : l'effacement est réécrit par le pilote.
+- **Ce que ce scénario ne prouve pas** : l'ordre avec un vrai écran et une vraie table, qui y
+  sont **feints** et répondent toujours oui (dette D12) ; une mémoire lue sans cache ou écrite
+  en écriture combinée (sous KVM, c'est de la mémoire ordinaire) ; la reprise à un pilote qui
+  a plusieurs projections ou copies, ou dont plusieurs fils écrivent ; un échec de reprise, d'effacement ou d'horloge.
+- **Cette construction d'essai ne prête que la mémoire de la carte VGA de QEMU** : la carte
+  doit se lire 1234:1111 dans sa configuration, et sa page de contrôle annoncer assez de
+  mémoire. Une vraie 8086:7D55 ou 8086:7D51 est refusée avant l'adoption, comme toute carte
+  d'affichage sauf virtio-gpu, qui se met en service comme d'ordinaire et n'a rien à emprunter : ce chemin ne passe pas par `PAGES_PROVEN_FREE`, et n'écrit donc jamais dans une
+  carte Intel. Ce refus est essayé sur l'hôte (`quartz-pci`, `tests/leurre.rs`), celui d'une
+  carte trop petite sous QEMU (`igd-revocation-refus`).
+- **Mesuré là, donc sur une mémoire de QEMU et pas sur celle d'une carte** : effacer et relire
+  deux images de 1920 × 1080 prend 11 à 14 ms, de 3840 × 2160 44 à 55 ms ; sans KVM, 134 à 208 et 521 à 793 ms.
+  Une vraie mémoire volée, lue sans cache, sera plus lente, de combien n'est pas connu.
+- **L'effacement rend la main** toutes les 256 Kio (`takeover::SLICE`), et le gestionnaire
+  sert un autre client entre deux tranches : un tiers l'interroge sans cesse, et il ne s'est
+  jamais passé plus de 7 à 9 ms entre deux de ses réponses (18 à 25 ms sans KVM). L'effacement,
+  daté sur la même horloge, en dure 48 au moins : des réponses sont donc arrivées pendant. Le
+  scénario échoue si cet écart, ou la plus longue absence du gestionnaire (6 à 7 ms, 15 à 25 ms
+  sans KVM, reprise et journal compris), atteint la moitié de l'effacement. La promesse ne change pas : « rendu » exige que la somme des mots relus à zéro
+  soit tous les mots.
+- **Une heure manquée à n'importe quelle étape d'un essai de rendre**, même revenue depuis, et
+  cet essai ne compte pas : la machine du prêt le retient elle-même, sans dépendre de qui
+  l'appelle.
+- Conséquence pour un pilote : « rendre » peut n'être confirmé qu'à une demande suivante.
+
 ## 0.46.0 — 2026-12-28 · « Les images reprises, puis effacées »
 
 Sujet sensible (mémoire reprise à un pilote vivant ; écrire dans une carte allumée).

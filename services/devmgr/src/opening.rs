@@ -18,13 +18,20 @@
 //! noyau ne peut plus le refuser au moment de s'en servir.
 //!
 //! Tant que `quartz_igd::PAGES_PROVEN_FREE` est faux, seule la table
-//! d'adresses est lue, par ce gestionnaire, et rien n'est écrit ni prêté.
+//! d'adresses est lue, par ce gestionnaire, et rien n'est écrit ni prêté d'une
+//! carte Intel. La construction `essai-revocation` prête et écrit, mais seulement
+//! la mémoire de la carte VGA de QEMU ([`revocation`]).
 //!
 //! Pendant qu'il s'en occupe, le gestionnaire ne répond à personne d'autre :
 //! 500 ms pour compter les rafraîchissements, puis l'effacement et la pose ; un
 //! rafraîchissement par image montrée, un budget de 250 ms sinon, et
 //! autant par essai de rendre ; puis la reprise des images, dont le pilote
-//! choisit la durée dans son quota, et leur effacement. Dette D11.
+//! choisit la durée dans son quota. Leur effacement, lui, rend la main entre deux
+//! tranches. Dette D11.
+#![cfg_attr(feature = "essai-revocation", allow(dead_code))] // l'écran y est feint
+
+#[cfg(feature = "essai-revocation")]
+pub mod revocation;
 
 use core::sync::atomic::AtomicU64;
 

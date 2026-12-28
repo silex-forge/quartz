@@ -1094,6 +1094,63 @@ fn sans_reprise_rien_n_est_rendu_ni_efface() {
     }
 }
 
+/// L'effacement rend la main après chaque tranche, sans rien accorder ni rendre
+/// la table ; le pilote demande encore, ou se tait, et tout finit rendu.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn l_effacement_rend_la_main_entre_deux_tranches() {
+    const WORDS: u64 = PAGES as u64 * 2 * 512;
+    for (slice, asking) in [(512, true), (512, false), (700, true), (WORDS, true)] {
+        let mut machine = Machine::new();
+        opened(&mut machine, |rig, swap| {
+            present(rig, swap, 8).unwrap();
+            rig.tenure.sliced(slice);
+            let turns = WORDS.div_ceil(slice);
+            for turn in 1..=turns {
+                let before = rig.machine.writes;
+                let done = if asking || turn == 1 {
+                    rig.want(Want::Return)
+                } else {
+                    // Un autre que « rendre » n'obtient rien, et n'avance rien.
+                    assert!(!rig.want(Want::Renew));
+                    assert_eq!(rig.machine.writes, before);
+                    rig.tenure.tick(rig.machine);
+                    rig.tenure.state() == State::Returned
+                };
+                assert_eq!(done, turn == turns, "tranche {turn} de {turns}");
+                if !done {
+                    let wrote = u64::from(rig.machine.writes - before);
+                    // Plus l'adresse de l'image du micrologiciel.
+                    assert!(wrote <= slice + 1, "{wrote}");
+                    assert_eq!(rig.tenure.deadline(), Some(0));
+                    assert_eq!(rig.machine.posed(), machine::COUNT);
+                    assert_eq!(rig.machine.picture(), Picture::Firmware);
+                }
+            }
+            assert!(swap.leave(rig));
+        });
+        machine.assert_given_back("tranches");
+    }
+}
+
+/// La mémoire volée change de place entre deux tranches : plus rien ne s'y
+/// écrit.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn la_memoire_deplacee_entre_deux_tranches_ne_s_ecrit_plus() {
+    opened(&mut Machine::new(), |rig, swap| {
+        present(rig, swap, 8).unwrap();
+        rig.tenure.sliced(1024);
+        assert!(!rig.want(Want::Return));
+        rig.machine.move_stolen();
+        let before = rig.machine.writes;
+        rig.tenure.tick(rig.machine);
+        assert_eq!(rig.machine.writes, before);
+        assert!(matches!(rig.tenure.state(), State::Returning { .. }));
+        assert_eq!(rig.last(), Report::Stuck(Stuck::Dirty));
+    });
+}
+
 /// Un seul mot qui ne s'efface pas, où qu'il soit : l'écran est rendu, pas la
 /// table, et la fin dit ce qui reste.
 #[test]

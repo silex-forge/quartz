@@ -13,7 +13,7 @@
 //! | [`State::Returning`] : retour dû à cette heure | l'heure passée : `Watching` |
 //! | [`State::Watching`] : balayage du micrologiciel à confirmer | confirmé ou non : `Revoking` d'abord ; reprises : `Erasing`, ou `Scanned` déjà effacées ; non confirmé : `Returning`, ou la fin au dernier essai |
 //! | [`State::Revoking`] : images à reprendre au pilote | reprises : la suite de `Watching` ; refusé : `Returning`, ou `Lost` au dernier essai |
-//! | [`State::Erasing`] : images reprises, à effacer | écran revenu et chaque mot relu à zéro : `Scanned` ; sinon l'essai est manqué : `Returning`, ou `Lost` au dernier |
+//! | [`State::Erasing`] : images reprises, à effacer par tranches | une tranche faite, il en reste : le même état, à reprendre aussitôt ; la dernière, écran revenu et chaque mot relu à zéro : `Scanned` ; sinon l'essai est manqué : `Returning`, ou `Lost` au dernier |
 //! | [`State::Scanned`] : balayage confirmé, images effacées, table à rendre | rendue : `Returned` ; sinon `Returning`, ou la fin |
 //! | [`State::Returned`] : balayage confirmé, images effacées, table rendue | rien |
 //! | [`State::Lost`] : abandonné, on ne sait pas ce que l'écran montre | rien |
@@ -26,6 +26,11 @@
 //! essai de retour, réussi ou non, effacées une fois reprises, et la table n'est
 //! rendue qu'après, chaque mot relu. Un noyau qui refuse de les reprendre mène à
 //! `Lost(Pages::Lent)`, jamais à `Returned`.
+//!
+//! **L'effacement rend la main** entre deux tranches de [`SLICE`] mots : relire
+//! deux images entières sans cache peut durer, et le gestionnaire sert d'autres
+//! pilotes. Aucune tranche ne juge seule : c'est la somme des mots relus à zéro
+//! qui doit être tous les mots.
 //!
 //! **Une demande n'est accordée que par l'état où elle finit** ([`granted`]) :
 //! une restitution réussie en chemin n'en accorde aucune autre que « rendre ».
@@ -48,6 +53,18 @@ pub const TRIES: u32 = 10;
 /// Entre deux essais : 200 ms.
 pub const RETRY_NS: u64 = 200_000_000;
 
+/// Mots de 64 bits effacés et relus d'une traite : 256 Kio.
+pub const SLICE: u64 = 32 * 1024;
+
+/// Où en est un effacement, tranche après tranche.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Wipe {
+    /// Mots passés, depuis le début des deux images.
+    pub done: u64,
+    /// Ceux d'entre eux qui se sont relus à zéro.
+    pub zeros: u64,
+}
+
 /// Les pages des deux images, du prêt à leur effacement : on n'en revient pas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pages {
@@ -68,6 +85,9 @@ pub struct Debt {
     pub shown: bool,
     /// Essais manqués et comptés.
     pub tries: u32,
+    /// L'heure a manqué à une étape de l'essai en cours : il ne comptera pas,
+    /// même si elle est revenue.
+    pub untimed: bool,
     /// Un premier échec est déjà dit.
     pub told: bool,
 }
@@ -125,13 +145,16 @@ pub enum State {
         /// L'image du micrologiciel est-elle vue balayée ?
         home: Result<(), Stuck>,
     },
-    /// Les images, reprises, s'effacent. Une erreur dans `home` : c'était le
+    /// Les images, reprises, s'effacent ; la tranche suivante est à faire
+    /// aussitôt. Une erreur dans `home` : c'était le
     /// dernier essai, l'écran est perdu.
     Erasing {
         /// Ce qui est dû.
         debt: Debt,
         /// L'image du micrologiciel est-elle vue balayée ?
         home: Result<(), Stuck>,
+        /// Ce qui est fait.
+        wipe: Wipe,
     },
     /// Balayage confirmé, images effacées ; la table se rend.
     Scanned(Debt),
@@ -171,8 +194,8 @@ pub enum Event {
     Scanned(Result<(), Stuck>),
     /// Issue de [`Order::Revoke`] : le noyau l'a-t-il fait ?
     Revoked(bool),
-    /// Issue de [`Order::Erase`] : combien de mots des deux images se relisent
-    /// à zéro. Le prêt juge si c'est tous.
+    /// Issue de [`Order::Erase`] : combien de mots de la tranche se relisent à
+    /// zéro.
     Erased(u64),
     /// Issue de [`Order::Restore`].
     Restored(Result<(), Stuck>),
@@ -203,8 +226,14 @@ pub enum Order {
     },
     /// Reprendre au pilote tout accès aux deux images.
     Revoke,
-    /// Mettre les deux images à zéro, et en relire chaque mot.
-    Erase,
+    /// Mettre à zéro `count` mots des deux images à partir du mot `from`, et
+    /// relire chacun.
+    Erase {
+        /// Le premier.
+        from: u64,
+        /// Leur nombre, [`SLICE`] au plus.
+        count: u64,
+    },
     /// Rendre la table d'avant.
     Restore,
 }
@@ -336,7 +365,14 @@ pub struct Loan {
     decision: u64,
     /// Mots de 64 bits des deux images.
     words: u64,
+    /// Ceux d'une tranche : [`SLICE`].
+    slice: u64,
     state: State,
+}
+
+impl Wipe {
+    /// Rien n'est encore effacé.
+    pub const START: Self = Self { done: 0, zeros: 0 };
 }
 
 impl Debt {
@@ -346,6 +382,7 @@ impl Debt {
             pages: Pages::Lent,
             shown,
             tries: 0,
+            untimed: false,
             told: false,
         }
     }
@@ -375,10 +412,10 @@ fn after(now: Option<u64>, ns: u64) -> Option<u64> {
     now?.checked_add(ns)
 }
 
-/// Les essais manqués, celui-ci compris s'il compte : il a commencé et fini à
-/// une heure connue.
-fn tried(debt: Debt, now: Option<u64>) -> u32 {
-    debt.tries.saturating_add(u32::from(now.is_some()))
+/// Les essais manqués, celui-ci compris s'il compte : l'heure n'a manqué à
+/// aucune de ses étapes, la première et la dernière comprises.
+fn tried(debt: Debt) -> u32 {
+    debt.tries.saturating_add(u32::from(!debt.untimed))
 }
 
 impl Loan {
@@ -388,6 +425,7 @@ impl Loan {
         Self {
             decision,
             words,
+            slice: SLICE,
             state: State::Free,
         }
     }
@@ -399,8 +437,21 @@ impl Loan {
         Self {
             decision,
             words,
+            slice: SLICE,
             state,
         }
+    }
+
+    /// Des tranches de `words` mots, pour les essais : la carte simulée n'a que
+    /// de petites images.
+    ///
+    /// # Panics
+    ///
+    /// Si `words` est nul : l'effacement n'avancerait jamais.
+    #[cfg(feature = "simulation")]
+    pub const fn sliced(&mut self, words: u64) {
+        assert!(words != 0, "tranche vide");
+        self.slice = words;
     }
 
     /// Où il en est.
@@ -415,6 +466,7 @@ impl Loan {
         match self.state {
             State::Posed { until } | State::Shown { until, .. } => Some(until),
             State::Returning { at, .. } => Some(at.unwrap_or(0)),
+            State::Erasing { .. } => Some(0),
             _ => None,
         }
     }
@@ -444,11 +496,19 @@ impl Loan {
         if let (None, Some(shown)) = (now, self.holds(event)) {
             return self.end(shown, Doubt::Clock, now);
         }
+        // Pendant un essai de rendre, une heure manquée se retient.
+        if let State::Watching(debt)
+        | State::Revoking { debt, .. }
+        | State::Erasing { debt, .. }
+        | State::Scanned(debt) = &mut self.state
+        {
+            debt.untimed |= now.is_none();
+        }
         let kind = self.kind(event);
         match self.state {
             State::Free => match event {
                 Event::Posed => self.hold(None, now),
-                Event::Unposed => self.home(false, None),
+                Event::Unposed => self.home(false, None, now),
                 Event::Untouched => done(Some(Report::Untouched)),
                 _ => done(None),
             },
@@ -479,7 +539,7 @@ impl Loan {
                 }
                 // Sans l'une des deux heures, rien ne dit que l'essai d'avant
                 // est assez loin : on attend.
-                self.watch(debt, !spaced)
+                self.watch(debt, !spaced, now)
             }
             State::Watching(debt) => match event {
                 Event::Scanned(home) => self.clear(debt, home, now),
@@ -492,10 +552,28 @@ impl Loan {
                 }
                 self.fail(debt, home.err().unwrap_or(Stuck::Lent), now)
             }
-            State::Erasing { debt, home } => {
-                let pages = match event {
-                    Event::Erased(zeros) if zeros == self.words => Pages::Erased,
-                    _ => debt.pages,
+            State::Erasing { debt, home, wipe } => {
+                let count = self.slice(wipe.done);
+                let zeros = match event {
+                    // Entre deux tranches, on repasse, ou quelqu'un demande.
+                    Event::Tick => return self.erase(debt, home, wipe),
+                    _ if kind == Kind::Return => return self.erase(debt, home, wipe),
+                    Event::Ask { .. } | Event::Gone => return done(None),
+                    Event::Erased(zeros) => zeros.min(count),
+                    _ => 0,
+                };
+                let wipe = Wipe {
+                    done: wipe.done.saturating_add(count),
+                    zeros: wipe.zeros.saturating_add(zeros),
+                };
+                if wipe.done < self.words {
+                    self.state = State::Erasing { debt, home, wipe };
+                    return done(None);
+                }
+                let pages = if wipe.zeros == self.words {
+                    Pages::Erased
+                } else {
+                    debt.pages
                 };
                 let debt = Debt { pages, ..debt };
                 match home {
@@ -541,8 +619,8 @@ impl Loan {
         let late = late(until, now);
         let next = match (kind, event) {
             (_, Event::Tick) if !late => return done(None),
-            (_, Event::Tick) => return self.home(shown, Some(Report::Ended(Doubt::Silent))),
-            (_, Event::Gone) | (Kind::Return, _) => return self.home(shown, None),
+            (_, Event::Tick) => return self.home(shown, Some(Report::Ended(Doubt::Silent)), now),
+            (_, Event::Gone) | (Kind::Return, _) => return self.home(shown, None, now),
             (Kind::Keep(_), _) => None,
             (Kind::Show(rank), _) if on != Some(rank) => Some(rank),
             _ => return self.end(shown, Doubt::Refused, now),
@@ -574,14 +652,14 @@ impl Loan {
     }
 
     /// Rend l'écran sur-le-champ : le premier essai.
-    fn home(&mut self, shown: bool, report: Option<Report>) -> Step {
-        let step = self.watch(Debt::new(shown), false);
+    fn home(&mut self, shown: bool, report: Option<Report>, now: Option<u64>) -> Step {
+        let step = self.watch(Debt::new(shown), false, now);
         Step { report, ..step }
     }
 
-    fn watch(&mut self, debt: Debt, wait: bool) -> Step {
-        self.state = State::Watching(debt);
-        let shown = debt.shown;
+    fn watch(&mut self, debt: Debt, wait: bool, now: Option<u64>) -> Step {
+        let (shown, untimed) = (debt.shown, now.is_none());
+        self.state = State::Watching(Debt { untimed, ..debt });
         order(Order::Home { shown, wait })
     }
 
@@ -592,7 +670,7 @@ impl Loan {
         let (state, next) = match (debt.pages, home) {
             (Pages::Lent, _) => (State::Revoking { debt, home }, Order::Revoke),
             (_, Err(why)) => return self.fail(debt, why, now),
-            (Pages::Revoked, Ok(())) => (State::Erasing { debt, home }, Order::Erase),
+            (Pages::Revoked, Ok(())) => return self.erase(debt, home, Wipe::START),
             (Pages::Erased, Ok(())) => (State::Scanned(debt), Order::Restore),
         };
         self.state = state;
@@ -603,17 +681,27 @@ impl Loan {
     /// efface encore des images reprises : l'écran est perdu, ce qu'il montrait
     /// ne doit pas y rester.
     fn fail(&mut self, debt: Debt, why: Stuck, now: Option<u64>) -> Step {
-        if debt.pages != Pages::Revoked || tried(debt, now) < TRIES {
+        if debt.pages != Pages::Revoked || tried(debt) < TRIES {
             return self.retry(debt, why, now);
         }
-        let home = Err(why);
-        self.state = State::Erasing { debt, home };
-        order(Order::Erase)
+        self.erase(debt, Err(why), Wipe::START)
+    }
+
+    /// Efface la tranche suivante.
+    fn erase(&mut self, debt: Debt, home: Result<(), Stuck>, wipe: Wipe) -> Step {
+        self.state = State::Erasing { debt, home, wipe };
+        let (from, count) = (wipe.done, self.slice(wipe.done));
+        order(Order::Erase { from, count })
+    }
+
+    /// Mots de la tranche qui commence au mot `from`.
+    fn slice(&self, from: u64) -> u64 {
+        self.words.saturating_sub(from).min(self.slice)
     }
 
     /// Le retour s'essaiera de nouveau, ou c'est la fin.
     fn retry(&mut self, debt: Debt, why: Stuck, now: Option<u64>) -> Step {
-        let tries = tried(debt, now);
+        let tries = tried(debt);
         if tries >= TRIES {
             self.state = State::Lost(debt.pages);
             return done(Some(Report::Lost(why, debt.pages)));
@@ -621,6 +709,7 @@ impl Loan {
         self.state = State::Returning {
             debt: Debt {
                 tries,
+                untimed: false,
                 told: true,
                 ..debt
             },

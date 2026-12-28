@@ -177,6 +177,61 @@ fn functions(catalog: &mut Catalog, link: &mut ScreenLink<'_>) -> u64 {
     count
 }
 
+/// Le tiers du scénario `igd-revocation` : ce que le gestionnaire fait attendre
+/// à un autre que le pilote de la carte.
+#[cfg(feature = "essai-revocation")]
+mod trial {
+    use basalte_sys::clock_now;
+    use quartz_rt::{Buffer, Line, Say, ScreenLink};
+    use quartz_wire::registry;
+
+    /// Marque lue dans l'image de démarrage : cette construction n'est pas
+    /// livrable.
+    #[used]
+    static TEST_BUILD: [u8; 46] = *b"QUARTZ-TEST-BUILD: inventory essai-revocation\n";
+
+    const SECOND_NS: u64 = 1_000_000_000;
+    /// Plus que le remplissage, le prêt et l'effacement, même sans KVM.
+    const SECONDS: u32 = 12;
+
+    /// Une demande après l'autre ; chaque seconde, combien ont eu leur réponse, et
+    /// le plus long temps entre deux réponses. Une période commence à la dernière
+    /// réponse de la précédente : dans tout intervalle plus long que ce temps, une
+    /// réponse au moins est arrivée.
+    pub fn poll(endpoint: u64, buffer: &mut Buffer) {
+        let mut link = ScreenLink {
+            endpoint,
+            buffer,
+            timeout: None,
+        };
+        let now = || clock_now(0).unwrap_or_else(|_| super::fail(b"clock"));
+        let mut last = now();
+        for _ in 0..SECONDS {
+            let (start, mut answers, mut longest) = (last, 0u64, 0);
+            while last.saturating_sub(start) < SECOND_NS {
+                if registry::processors(&mut link).is_err() {
+                    super::fail(b"registry (trial)");
+                }
+                let answered = now();
+                longest = longest.max(answered.saturating_sub(last));
+                answers = answers.saturating_add(1);
+                last = answered;
+            }
+            Line::new()
+                .text(b"inventory: revocation trial: ")
+                .decimal(answers)
+                .text(b" answers from ")
+                .decimal(start / 1_000)
+                .text(b" to ")
+                .decimal(last / 1_000)
+                .text(b" us, ")
+                .decimal(longest / 1_000)
+                .text(b" us apart at most")
+                .say();
+        }
+    }
+}
+
 // Le point d'entrée que `basalte-sys` appelle doit garder son nom, et le
 // tampon de messages se prend au mot de départ.
 #[allow(unsafe_code)]
@@ -228,6 +283,11 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         .find(|cap| matches!(cap, Cap::Registry(..)))
         .and_then(|grant| grant.handle)
         .map(u64::from);
+    #[cfg(feature = "essai-revocation")]
+    trial::poll(
+        manager.unwrap_or_else(|| fail(b"no registry capability")),
+        &mut buffer,
+    );
     let functions = match manager {
         Some(endpoint) => {
             let mut link = ScreenLink {

@@ -52,8 +52,8 @@ mod tenure;
 pub use eye::{CONFIRM_NS, STILL_NS};
 pub use layout::{Home, Layout, home};
 pub use loan::{
-    Debt, Event, Kind, Loan, Order, Pages, RETRY_NS, Report, State, Step, TENURE_NS, TRIES,
-    decision, granted,
+    Debt, Event, Kind, Loan, Order, Pages, RETRY_NS, Report, SLICE, State, Step, TENURE_NS, TRIES,
+    Wipe, decision, granted,
 };
 pub use quartz_wire::registry::Want;
 pub use swap::{Canvas, Lender, RENEW_NS, Swap, pixel};
@@ -247,6 +247,28 @@ impl Stuck {
     }
 }
 
+/// Les décalages de `words` mots à partir de `start`.
+fn words(start: u64, words: u64) -> impl Iterator<Item = u64> {
+    (0..words).map(move |word| start.saturating_add(word.saturating_mul(8)))
+}
+
+/// Met à zéro `count` mots à partir de `start`.
+fn clear(board: &mut impl Memory, start: u64, count: u64) {
+    for at in words(start, count) {
+        board.store(at, 0);
+    }
+    board.settle();
+}
+
+/// Met à zéro `count` mots de la mémoire volée à partir de `start`, puis les
+/// relit tous : combien sont à zéro.
+pub fn wipe(board: &mut impl Memory, start: u64, count: u64) -> u64 {
+    clear(board, start, count);
+    words(start, count)
+        .map(|at| u64::from(board.load(at) == 0))
+        .sum()
+}
+
 /// Ce que le gestionnaire a pris, et pas encore rendu.
 #[derive(Debug)]
 struct Attempt<'k> {
@@ -275,21 +297,6 @@ impl Judged {
     /// table projetée n'est peut-être plus la sienne.
     fn stays(&self, board: &mut impl Registers) -> bool {
         stolen(board) == Ok(self.layout.stolen())
-    }
-
-    /// Chaque mot des deux images.
-    fn words(&self) -> impl Iterator<Item = u64> + use<> {
-        let start = self.layout.image(0);
-        let end = start.saturating_add(self.layout.lent());
-        (start..end).step_by(8)
-    }
-
-    /// Met les deux images à zéro.
-    fn erase(&self, board: &mut impl Memory) {
-        for at in self.words() {
-            board.store(at, 0);
-        }
-        board.settle();
     }
 
     /// Le premier et le dernier mot de chaque page des deux images.
@@ -359,7 +366,7 @@ impl Judged {
         if !self.edges().all(|at| board.load(at) == !at) {
             return Err(Doubt::Memory);
         }
-        self.erase(board);
+        clear(board, layout.image(0), layout.lent() / 8);
         self.edges()
             .all(|at| board.load(at) == 0)
             .then_some(())
@@ -540,20 +547,18 @@ impl<'k> Attempt<'k> {
         home(&firmware, &layout.stolen(), |index| board.entry(index)) == Ok(layout.home)
     }
 
-    /// Efface les deux images, une fois reprises au pilote, si la mémoire volée
+    /// Efface `count` mots des deux images à partir du mot `from`, une fois
+    /// reprises au pilote, si la mémoire volée
     /// est toujours au même endroit : sinon ces pages sont peut-être à un autre.
     /// Rend combien de mots se relisent à zéro : tous se relisent, sans cache.
     /// Lire la carte pour le savoir fait aussi arriver ce que le pilote avait
     /// écrit ; rien de lui ne passe après les zéros.
-    fn erase(&self, board: &mut (impl Registers + Memory)) -> u64 {
+    fn erase(&self, board: &mut (impl Registers + Memory), from: u64, count: u64) -> u64 {
         if !self.judged.stays(board) {
             return 0;
         }
-        self.judged.erase(board);
-        self.judged
-            .words()
-            .map(|at| u64::from(board.load(at) == 0))
-            .sum()
+        let start = self.judged.layout.image(0);
+        wipe(board, start.saturating_add(from.saturating_mul(8)), count)
     }
 
     /// Rend la table, une fois l'image du micrologiciel vue balayée et les

@@ -42,7 +42,11 @@ use basalte_sys::{
     interrupt_msi_message, memory_derive, memory_pin, memory_pin_page, message_info, process_exit,
     receive, reply,
 };
-#[cfg(feature = "essai-reprise")]
+#[cfg(all(feature = "essai-reprise", not(feature = "essai-revocation")))]
+use opening as lending;
+#[cfg(feature = "essai-revocation")]
+use opening::revocation as lending;
+#[cfg(all(feature = "essai-reprise", not(feature = "essai-revocation")))]
 use quartz_igd::takeover::First;
 use quartz_pci::{
     ADOPTED_BYTES, Address, Bar, BarKind, Charge, ConfigAccess, Function, Identity, Permit,
@@ -144,10 +148,17 @@ mod trial {
     #[used]
     static TEST_ADOPTION: [u8; 41] = *b"QUARTZ-TEST-BUILD: devmgr essai-adoption\n";
 
-    /// `quartz_pci::charge`, qui adopte aussi la carte VGA de QEMU
-    /// (1234:1111) : ses registres sont lus à travers un segment qui la fait
-    /// passer pour la carte Intel. Le reste du chemin est celui d'une image
-    /// livrée.
+    /// La carte VGA de QEMU, inscrite à l'inventaire comme la carte Intel : le
+    /// registre n'ouvre rien d'une autre.
+    #[cfg(feature = "essai-revocation")]
+    pub fn disguised(mut function: super::registry::Function) -> super::registry::Function {
+        if (function.vendor, function.device) == (0x1234, 0x1111) {
+            (function.vendor, function.device) = (0x8086, 0x7D55);
+        }
+        function
+    }
+
+    /// [`quartz_pci::decoy::adopting`], à la place de `quartz_pci::charge`.
     #[cfg(feature = "essai-adoption")]
     pub fn adopting(
         functions: &mut super::Functions,
@@ -155,26 +166,8 @@ mod trial {
         listed: super::Identity,
         named: bool,
     ) -> super::Charge {
-        struct Disguise<'a>(&'a mut super::Functions);
-        impl quartz_pci::Segment for Disguise<'_> {
-            fn read(&mut self, address: super::Address, offset: u16) -> u32 {
-                match (offset, quartz_pci::Segment::read(self.0, address, offset)) {
-                    (0, DECOY) => INTEL,
-                    (_, value) => value,
-                }
-            }
-        }
-        const DECOY: u32 = 0x1111_1234;
-        const INTEL: u32 = 0x7D55_8086;
-        if (listed.vendor, listed.device) != (0x1234, 0x1111) {
-            return quartz_pci::charge(functions, at, listed, named);
-        }
-        let listed = super::Identity {
-            vendor: 0x8086,
-            device: 0x7D55,
-            ..listed
-        };
-        quartz_pci::charge(&mut Disguise(functions), at, listed, named)
+        let only = cfg!(feature = "essai-revocation");
+        quartz_pci::decoy::adopting(functions, at, listed, named, only)
     }
 }
 
@@ -205,6 +198,9 @@ struct Device {
     /// laisse demander.
     #[cfg(feature = "essai-reprise")]
     opened: Option<opening::Opened>,
+    /// La mémoire de la carte VGA de QEMU que cette construction d'essai prête.
+    #[cfg(feature = "essai-revocation")]
+    lent: Option<quartz_igd::Lent>,
 }
 
 impl Device {
@@ -502,6 +498,8 @@ fn take_lit(address: u16, base: u64) -> Option<Charged> {
         permit: None,
         #[cfg(feature = "essai-reprise")]
         opened: None,
+        #[cfg(feature = "essai-revocation")]
+        lent: None,
     };
     Some((device, Interrupt::Polled, None))
 }
@@ -560,6 +558,8 @@ fn bring_up(
         permit: Some(permit),
         #[cfg(feature = "essai-reprise")]
         opened: None,
+        #[cfg(feature = "essai-revocation")]
+        lent: None,
         registers: (bar.address / PAGE, pages),
         address,
         interrupt: interrupt.map(|(irq, _)| irq),
@@ -811,10 +811,10 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let acpi = handle(Cap::Acpi, b"no acpi capability");
     let arena_pages = handle_info(roots.arena, 0).map_or(0, |info| info.bytes / PAGE);
 
-    #[cfg(feature = "essai-reprise")]
+    #[cfg(all(feature = "essai-reprise", not(feature = "essai-revocation")))]
     let mut first = First::new(basalte_manifest::StartWord::decode(word).restarts);
     #[cfg(feature = "essai-reprise")]
-    let mut screen: Option<opening::Screen> = None;
+    let mut screen: Option<lending::Screen> = None;
     let mut registry = Registry::new(u32::try_from(arena_pages).unwrap_or(u32::MAX));
     // La table des droits par puce, par la seule entrée de l'image que le
     // manifeste donne (`boot-entry:chip_rights`), lue une fois. Absente,
@@ -889,6 +889,8 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 vendor: found.header.vendor,
                 device: found.header.device,
             };
+            #[cfg(feature = "essai-revocation")]
+            let function = trial::disguised(function);
             if registry.push(function) {
                 count = count.saturating_add(1);
             }
@@ -921,7 +923,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         buffer.accept(1);
         // Un écran pris se rend à son heure, que son pilote vive ou non.
         #[cfg(feature = "essai-reprise")]
-        let deadline = opening::wake(&mut screen);
+        let deadline = lending::wake(&mut screen);
         #[cfg(not(feature = "essai-reprise"))]
         let deadline = None::<u64>;
         // Pour le noyau, `u64::MAX` veut dire « jamais ».
@@ -1002,7 +1004,15 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                         // Une carte allumée ne prête que quelques pages.
                         if device.permit.is_none() {
                             registry.adopted(slot);
-                            #[cfg(feature = "essai-reprise")]
+                            #[cfg(feature = "essai-revocation")]
+                            if let Some((kept, functions)) = kept.as_mut().zip(functions.as_mut()) {
+                                kept.lent = lending::find(roots.device, kept, functions)
+                                    .filter(|lent| registry.open(slot, lent.bytes));
+                            }
+                            #[cfg(all(
+                                feature = "essai-reprise",
+                                not(feature = "essai-revocation")
+                            ))]
                             if let Some(kept) = kept.as_mut() {
                                 kept.opened = opening::find(
                                     roots.device,
@@ -1044,7 +1054,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 let device = devices.get(slot).and_then(Option::as_ref);
                 let lent = device.ok_or(STATUS_DEVICE).and_then(|device| {
                     let functions = functions.as_ref();
-                    opening::lend(roots.device, slot, device, decision, functions, &mut screen)
+                    lending::lend(roots.device, slot, device, decision, functions, &mut screen)
                 });
                 match lent {
                     // La table est déjà posée : si personne ne s'en servira,

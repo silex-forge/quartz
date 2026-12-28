@@ -65,20 +65,23 @@ tranche 8 1680 1800
 # gate.rs, plan.rs et regs.rs (18 mutants, 238 s de cette passe) passent à la 6, la plus
 # courte. Les 6 et 8 sont donc comptées, pas rejouées : 1 137 + 238, et 1 622 - 238 - 9
 # (un mutant remplacé).
+# 0.47.0 : tranche 3, 1 374 s à 143 mutants, dont 59 de loan.rs, sans ident.rs, passé à
+# la 7 (26 mutants, 183 s) ; tranche 8, 1 417 s à 106 ; passes entières. La 7 est comptée :
+# 1 143 + 183 ; la 5 aussi, 1 198 + 9 pour les 7 de decoy.rs (quartz-pci).
 # À relire au prochain run de la CI.
 mesure 1 1328
 mesure 2 1232
-mesure 3 1349
+mesure 3 1374
 mesure 4 1324
-mesure 5 1198
+mesure 5 1207
 mesure 6 1375
-mesure 7 1143
-mesure 8 1375
+mesure 7 1326
+mesure 8 1417
 
 1 quartz-wire src/registry.rs src/input.rs
 2 quartz-iwlwifi src/init.rs src/pnvm.rs src/nvm.rs src/hcmd.rs
 2 quartz-igd src/screen.rs src/stolen.rs src/survey.rs
-3 quartz-iwlwifi src/boot.rs src/ucode.rs src/ident.rs
+3 quartz-iwlwifi src/boot.rs src/ucode.rs
 3 quartz-igd src/takeover/loan.rs
 4 quartz-rtw89
 5 quartz-ps2
@@ -96,4 +99,5 @@ mesure 8 1375
 6 quartz-igd src/gate.rs src/plan.rs src/regs.rs
 7 quartz-wire src/delay.rs src/discreet.rs src/frames.rs src/gpu.rs src/inventory.rs src/journal.rs src/lib.rs src/line.rs src/screen.rs src/wifi.rs
 7 quartz-virtio
+7 quartz-iwlwifi src/ident.rs
 8 quartz-igd src/takeover.rs src/takeover/eye.rs src/takeover/hour.rs src/takeover/layout.rs src/takeover/swap.rs src/takeover/tenure.rs

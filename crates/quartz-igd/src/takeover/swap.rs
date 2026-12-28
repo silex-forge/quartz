@@ -322,7 +322,9 @@ impl Swap {
 
     /// Rend l'écran, une fois pour toutes. Les images ne sont plus à ce pilote :
     /// le gestionnaire les lui reprend et les efface, et **y toucher le tue**.
-    /// Déjà quitté, ne fait que redemander. Rend [`Self::returned`].
+    /// Déjà quitté, ne fait que redemander. Rend [`Self::returned`] : de grandes
+    /// images s'effacent en plusieurs fois, et le retour n'est alors confirmé
+    /// que plus tard.
     pub fn leave(&mut self, lender: &mut impl Lender) -> bool {
         if self.screen != Screen::Returned {
             self.screen = Screen::Lost;
