@@ -181,9 +181,10 @@ fn functions(catalog: &mut Catalog, link: &mut ScreenLink<'_>) -> u64 {
 /// à un autre que le pilote de la carte.
 #[cfg(feature = "essai-revocation")]
 mod trial {
-    use basalte_sys::clock_now;
+    use basalte_sys::{ACCESS_READ, clock_now};
+    use quartz_rt::device::{PAGE, Region};
     use quartz_rt::{Buffer, Line, Say, ScreenLink};
-    use quartz_wire::registry;
+    use quartz_wire::registry::{self, Claim, What};
 
     /// Marque lue dans l'image de démarrage : cette construction n'est pas
     /// livrable.
@@ -191,16 +192,41 @@ mod trial {
     static TEST_BUILD: [u8; 46] = *b"QUARTZ-TEST-BUILD: inventory essai-revocation\n";
 
     const SECOND_NS: u64 = 1_000_000_000;
-    /// Plus que le remplissage, le prêt et l'effacement, même sans KVM.
-    const SECONDS: u32 = 12;
+    /// Plus que le remplissage, le harcèlement, le prêt et l'effacement, même sans KVM.
+    const SECONDS: u32 = 24;
 
-    /// Une demande après l'autre ; chaque seconde, combien ont eu leur réponse, et
-    /// le plus long temps entre deux réponses. Une période commence à la dernière
-    /// réponse de la précédente : dans tout intervalle plus long que ce temps, une
-    /// réponse au moins est arrivée.
-    pub fn poll(endpoint: u64, buffer: &mut Buffer) {
+    /// Un temps sans réponse plus long qu'une tranche de processeur est dit, avec
+    /// ses bornes.
+    const LONG_NS: u64 = 20_000_000;
+    /// Où sont projetés les registres d'une autre carte.
+    const REGISTERS_VA: u64 = 360 << 30;
+    /// Une carte réseau de QEMU, à qui personne d'autre ne parle.
+    const CLASS: u32 = 0x02_00_00;
+
+    /// Une autre carte, ses registres repris et rendus sans cesse.
+    fn card(manager: u64, buffer: &mut Buffer) -> Claim {
         let mut link = ScreenLink {
-            endpoint,
+            endpoint: manager,
+            buffer,
+            timeout: None,
+        };
+        match registry::claim(&mut link, CLASS, 0, 0) {
+            Ok(Some(claim)) => claim,
+            _ => super::fail(b"no network card (trial)"),
+        }
+    }
+
+    /// Une demande après l'autre, à `lister` puis à `cards` : le nombre de
+    /// processeurs, et les registres d'une autre carte, que le gestionnaire dérive et
+    /// que ce processus projette puis rend : une réponse compte une fois cela fait.
+    /// Chaque seconde, combien ont eu leur
+    /// réponse, le plus long temps entre deux réponses, et les bornes de chacun de
+    /// ceux qui passent [`LONG_NS`]. Une période commence à la dernière réponse de la
+    /// précédente.
+    pub fn poll(lister: u64, cards: u64, buffer: &mut Buffer) {
+        let claim = card(cards, buffer);
+        let mut link = ScreenLink {
+            endpoint: lister,
             buffer,
             timeout: None,
         };
@@ -208,14 +234,45 @@ mod trial {
         let mut last = now();
         for _ in 0..SECONDS {
             let (start, mut answers, mut longest) = (last, 0u64, 0);
+            let (mut gaps, mut long) = ([(0, 0); 50], 0u64);
             while last.saturating_sub(start) < SECOND_NS {
-                if registry::processors(&mut link).is_err() {
-                    super::fail(b"registry (trial)");
+                if answers.is_multiple_of(2) {
+                    link.endpoint = lister;
+                    if registry::processors(&mut link).is_err() {
+                        super::fail(b"registry (trial)");
+                    }
+                } else {
+                    link.endpoint = cards;
+                    let taken = registry::take(&mut link, &claim, What::Registers);
+                    let pages = claim.registers / PAGE;
+                    let mapped = taken.ok().and_then(|handle| {
+                        let region = Region::map(handle, REGISTERS_VA, pages, ACCESS_READ).ok()?;
+                        Some((region, handle))
+                    });
+                    if !mapped.is_some_and(|(region, handle)| region.release(handle)) {
+                        super::fail(b"registers of another card (trial)");
+                    }
                 }
                 let answered = now();
-                longest = longest.max(answered.saturating_sub(last));
+                let gap = answered.saturating_sub(last);
+                longest = longest.max(gap);
+                if gap >= LONG_NS {
+                    if let Some(kept) = usize::try_from(long).ok().and_then(|at| gaps.get_mut(at)) {
+                        *kept = (last, answered);
+                    }
+                    long = long.saturating_add(1);
+                }
                 answers = answers.saturating_add(1);
                 last = answered;
+            }
+            for (from, to) in gaps.iter().take_while(|(_, to)| *to != 0) {
+                Line::new()
+                    .text(b"inventory: revocation trial: no answer from ")
+                    .decimal(from / 1_000)
+                    .text(b" to ")
+                    .decimal(to / 1_000)
+                    .text(b" us")
+                    .say();
             }
             Line::new()
                 .text(b"inventory: revocation trial: ")
@@ -226,7 +283,9 @@ mod trial {
                 .decimal(last / 1_000)
                 .text(b" us, ")
                 .decimal(longest / 1_000)
-                .text(b" us apart at most")
+                .text(b" us apart at most, ")
+                .decimal(long)
+                .text(b" long")
                 .say();
         }
     }
@@ -284,10 +343,17 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         .and_then(|grant| grant.handle)
         .map(u64::from);
     #[cfg(feature = "essai-revocation")]
-    trial::poll(
-        manager.unwrap_or_else(|| fail(b"no registry capability")),
-        &mut buffer,
-    );
+    {
+        // La seconde capacité `registry` : la classe d'une autre carte.
+        let cards = block
+            .find(|cap| matches!(cap, Cap::Registry(_, class) if *class != 0x0100_0000))
+            .and_then(|grant| grant.handle)
+            .map(u64::from);
+        match manager.zip(cards) {
+            Some((lister, cards)) => trial::poll(lister, cards, &mut buffer),
+            None => fail(b"no registry capability"),
+        }
+    }
     let functions = match manager {
         Some(endpoint) => {
             let mut link = ScreenLink {

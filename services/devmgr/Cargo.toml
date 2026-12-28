@@ -41,6 +41,12 @@ essai-reprise = ["dep:quartz-igd"]
 # une vraie carte Intel comprise, est refusée ; virtio-gpu garde son chemin
 # ordinaire, sans rien emprunter. Jamais livré.
 essai-revocation = ["essai-adoption", "essai-reprise"]
+# La même, dont le pilote peut tuer ce gestionnaire pendant un prêt : scénario
+# `igd-relance`, avec `quartz-igdd/essai-relance`. Jamais livré.
+essai-relance = ["essai-revocation"]
+# La même, qui retient une demande admise jusqu'à ce que la carte soit réclamée de
+# nouveau : scénarios `igd-reclamation` et `igd-emprunt`. Jamais livré.
+essai-engagement = ["essai-revocation"]
 
 [dependencies]
 basalte-acpi = { path = "../../target/basalte/lib/acpi" }

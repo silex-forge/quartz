@@ -693,9 +693,7 @@ fn fuzz_no_chip_right_gets_a_function_outside_its_list() {
                 // Aucune poignée jointe : jamais d'épingle.
                 Action::Pin { .. } => panic!("épingle sans poignée jointe"),
                 // Aucun OP_QUIESCE tiré.
-                Action::Quiesce { .. } | Action::Borrow { .. } | Action::Loan { .. } => {
-                    panic!("coupure non demandée")
-                }
+                Action::Quiesce { .. } => panic!("coupure non demandée"),
             };
             let function = functions[slot];
             if is_chip_right(caller) {

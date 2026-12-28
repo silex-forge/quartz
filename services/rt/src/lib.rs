@@ -292,6 +292,23 @@ impl Buffer {
         }
     }
 
+    /// Le tampon d'un fil lancé par le service lui-même.
+    ///
+    /// # Safety
+    ///
+    /// `messages` est l'adresse de la page de messages donnée à ce fil par
+    /// `thread_create`, projetée en lecture et écriture pour la vie du processus ;
+    /// ce fil est seul à s'en servir et n'en construit qu'un `Buffer`. Le bloc de
+    /// départ n'est pas à sa suite : [`Buffer::start_block`] n'est pas à appeler.
+    #[allow(unsafe_code)]
+    #[must_use]
+    pub const unsafe fn on_page(messages: u64) -> Self {
+        Self {
+            messages,
+            waited_ms: 0,
+        }
+    }
+
     /// Octet `offset` de la page à `page`, s'il est dans la page.
     fn address(page: u64, offset: u64) -> Option<*mut u8> {
         if offset >= PAGE {
@@ -571,10 +588,26 @@ pub trait Say {
     /// Écrit la ligne au journal, suivie d'un saut, toujours
     /// ([`Line::ended`]).
     fn say(self);
+
+    /// L'écrit d'un coup, sans rien partager avec les autres fils : [`say`] garde la
+    /// ligne en cours du fil initial, qu'un autre fil mêlerait à la sienne.
+    fn alone(self);
 }
 
 impl Say for Line {
     fn say(self) {
         emit(self.ended().bytes());
+    }
+
+    fn alone(self) {
+        let line = self.ended();
+        let log = LOG.load(Ordering::Relaxed);
+        if log == 0 {
+            let _ = debug_write(line.bytes());
+            return;
+        }
+        Journal::resume(&[], false).feed(line.bytes(), &mut |line| {
+            let _ = log_write(log, line);
+        });
     }
 }

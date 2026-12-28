@@ -448,14 +448,21 @@ prennent par suites de pages, `quoi` 5, rang de 0 à 6 (`DISPLAY_RUNS` : pages
 droits lire et projeter seulement. Un gestionnaire **d'essai** peut l'ouvrir en
 écriture (`Registry::open`) pour un droit par puce ; alors, et seulement alors :
 
-| `quoi` | Rang | Ce qui est confié (lire, écrire, projeter) |
+| `quoi` | Rang | Ce qui est confié |
 |---|---|---|
-| 7 | 0 | les pixels de deux images, effacés, en mémoire volée ; 512 Mio au plus, écriture combinée (0.45.0) |
+| 8 | 0 | la porte de l'écran, un point d'appel (appeler seulement ; ni doubler, ni passer) (0.48.0) |
 
 La table d'adresses ne se prête plus (`quoi` 6 retiré en 0.45.0) : le gestionnaire la
 lit, y pose les entrées des deux images et les en retire. Quatre demandes portent sur
-l'écran, toutes avec l'empreinte de ce que le pilote a compris de l'écran et de la mémoire
-volée, et de la place des images qui s'en déduit (`takeover::decision`) :
+l'écran. **Elles ne se font qu'à sa porte** (0.48.0 ; le registre des cartes les refuse, état 1),
+où un fil à part du gestionnaire répond : l'écran ne fait attendre que son pilote. La poignée
+porte le numéro de la réclamation ; seule la première depuis le démarrage est servie. La carte
+réclamée de nouveau, la réclamation est accordée sans attendre que l'écran soit rendu ; toute
+demande envoyée après cette réponse, à une porte ancienne ou neuve, est refusée. Une demande déjà
+engagée à l'ancienne porte l'est aussi, sauf si le fil a relu le compte des réclamations avant que
+celle-ci n'y soit : elle a réussi avant la réclamation, même si sa réponse arrive après, et ce
+qu'elle a prêté est repris au tour suivant. Elle ne donne jamais rien au nouveau demandeur. Les
+quatre viennent avec l'empreinte de ce que le pilote a compris de l'écran et de la mémoire volée, et de la place des images qui s'en déduit (`takeover::decision`) :
 
 | Demande | Mots | Réponse |
 |---|---|---|
@@ -933,7 +940,9 @@ autrement que le pilote. Le témoin, programme d'essai, n'a pas `log`.
 | accélération : session, blobs dans la fenêtre, budget, offre et reprise, moteur mort, lent ou hostile (0.40.0) | `crates/quartz-wire/tests/accel.rs`, `crates/quartz-virtio-gpu/tests/{accel,stage}.rs` ; `… gpu-venus`, `gpu-bonjour`, `gpu-rendu-mort`, `gpu-lent`, `gpu-relance` (carte Venus, sautés sans elle), `gpu-opale*` (avec Opale) |
 | accélération : blob repris au moteur de rendu avant que sa plage resserve ; projection gardée = faute de page ; vingt sessions de 95 Mio, chaque page écrite et relue, dans une fenêtre de 256 ; blob repris à un fil qui y écrit sans relâche, arrêté par une faute de page ; reprise tardive ou refusée jamais dite faite (0.41.0) | `crates/quartz-wire/tests/accel.rs`, `crates/quartz-virtio-gpu/tests/recall.rs` ; `… gpu-reprise` (quatre processeurs), et son contre-essai `gpu-sans-reprise` (pilote qui ne reprend rien) |
 | accélération : témoin de vie que son auteur peut reprendre refusé au bonjour ; disparu quand même, il vaut une mort (0.41.0) | `… gpu-reprise` ; `gpu-temoin` (les deux construits avec `essai-temoin`) |
-| fin d'un prêt d'images : mémoire de la carte VGA reprise à un pilote qui y écrit sans cesse : faute de page, puis mort après la reprise ; effacée, relue en entier, et vue à zéro de QEMU ; un tiers servi pendant l'effacement ; écran et table feints (0.47.0) | `… igd-revocation`, avec et sans IOMMU, sans KVM (manifeste du même nom ; `essai-revocation` de `quartz-devmgr`, `quartz-igdd` et `quartz-inventory`) |
+| fin d'un prêt d'images : mémoire de la carte VGA reprise à un pilote qui y écrit sans cesse : faute de page, puis mort après la reprise ; effacée, relue en entier, et vue à zéro de QEMU ; écran et table feints (0.47.0) ; pilote hostile, qui projette les images 129 fois et demande sans pause : un tiers servi pendant ses demandes, la reprise et l'effacement (0.48.0) | `… igd-revocation`, avec et sans IOMMU, sans KVM (manifeste du même nom ; `essai-revocation` de `quartz-devmgr`, `quartz-igdd` et `quartz-inventory`) |
+| carte réclamée pendant un prêt, une demande engagée : accordée sans attendre la reprise, demande engagée et deux portes refusées (0.48.0) | `… igd-reclamation`, et `igd-emprunt` quand la demande est l'emprunt (même manifeste ; `quartz-devmgr/essai-engagement`, et `quartz-igdd/essai-reclamation` ou `essai-emprunt`) |
+| gestionnaire mort pendant un prêt, puis relancé : la mémoire, encore pleine, n'est pas reprêtée (0.48.0) | `… igd-relance` (même manifeste ; `essai-relance` de `quartz-devmgr` et `quartz-igdd`) |
 | cette construction ne prête que la mémoire de la carte VGA de QEMU : une vraie carte Intel refusée, une mémoire trop petite aussi (0.47.0) | `crates/quartz-pci/tests/leurre.rs` ; `… igd-revocation-refus` |
 | sans carte virtio-gpu, pilote en vie, « aucune capacité » au témoin | `… gpu-absente` |
 | curseur matériel : la forme que QEMU tient hors de l'image (vue par VNC) est, pixel à pixel, celle du témoin ; déplacé par la souris PS/2, gardé dans l'image ; capture de la carte sans trace du curseur | `… gpu-curseur` (0.31.0), sous KVM et sans KVM |

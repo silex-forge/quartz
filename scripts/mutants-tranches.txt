@@ -52,6 +52,7 @@ tranche 5 1680 1800
 tranche 6 1680 1800
 tranche 7 1680 1800
 tranche 8 1680 1800
+tranche 9 1680 1800
 
 # 0.44.0 : quartz-igd passe de la tranche 3 à la sienne (92 mutants,
 # 366 s de compilation et d'essais ici, 550 comptés) ; la tranche 1 gagne 14 mutants de registry.rs, 150 s comptés.
@@ -68,15 +69,20 @@ tranche 8 1680 1800
 # 0.47.0 : tranche 3, 1 374 s à 143 mutants, dont 59 de loan.rs, sans ident.rs, passé à
 # la 7 (26 mutants, 183 s) ; tranche 8, 1 417 s à 106 ; passes entières. La 7 est comptée :
 # 1 143 + 183 ; la 5 aussi, 1 198 + 9 pour les 7 de decoy.rs (quartz-pci).
+# 0.48.0 : tranche 1, 1 301 s à 131 mutants, passe entière (mesure de la CI gardée).
+# La 6, comptée depuis la 0.46.0, a pris 1 584 s ici (94 %) et 1 607 s sur la CI de 7aa288f
+# (89 %) ; la 5, avec gate.rs en plus, 1 649 s. Leurs crates et fichiers se jouent donc en
+# trois tranches, la 9 en plus ; passes entières des trois ci-dessous.
 # À relire au prochain run de la CI.
 mesure 1 1328
 mesure 2 1232
 mesure 3 1374
 mesure 4 1324
-mesure 5 1207
-mesure 6 1375
+mesure 5 1127
+mesure 6 1015
 mesure 7 1326
 mesure 8 1417
+mesure 9 937
 
 1 quartz-wire src/registry.rs src/input.rs
 2 quartz-iwlwifi src/init.rs src/pnvm.rs src/nvm.rs src/hcmd.rs
@@ -84,20 +90,21 @@ mesure 8 1417
 3 quartz-iwlwifi src/boot.rs src/ucode.rs
 3 quartz-igd src/takeover/loan.rs
 4 quartz-rtw89
-5 quartz-ps2
-5 quartz-pci
 5 quartz-virtio-gpu
-5 quartz-virtio-blk
-5 quartz-virtio-input
-5 quartz-virtio-net
-5 quartz-nvme
-5 quartz-xhci
-5 quartz-usb
-5 quartz-fb
-5 quartz-80211
-6 quartz-wire src/accel.rs src/chips.rs src/block.rs
-6 quartz-igd src/gate.rs src/plan.rs src/regs.rs
+5 quartz-wire src/chips.rs src/block.rs
+6 quartz-wire src/accel.rs
 7 quartz-wire src/delay.rs src/discreet.rs src/frames.rs src/gpu.rs src/inventory.rs src/journal.rs src/lib.rs src/line.rs src/screen.rs src/wifi.rs
 7 quartz-virtio
 7 quartz-iwlwifi src/ident.rs
 8 quartz-igd src/takeover.rs src/takeover/eye.rs src/takeover/hour.rs src/takeover/layout.rs src/takeover/swap.rs src/takeover/tenure.rs
+9 quartz-ps2
+9 quartz-pci
+9 quartz-virtio-blk
+9 quartz-virtio-input
+9 quartz-virtio-net
+9 quartz-nvme
+9 quartz-xhci
+9 quartz-usb
+9 quartz-fb
+9 quartz-80211
+9 quartz-igd src/gate.rs src/plan.rs src/regs.rs

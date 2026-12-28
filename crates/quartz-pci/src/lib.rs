@@ -27,6 +27,12 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+/// Marque lue dans l'image de démarrage : `essai-leurre` prend la carte VGA de
+/// QEMU pour une carte Intel, aucun binaire qui l'active n'est livrable.
+#[cfg(feature = "essai-leurre")]
+#[used]
+static TEST_BUILD: [u8; 43] = *b"QUARTZ-TEST-BUILD: quartz-pci essai-leurre\n";
+
 #[cfg(feature = "essai-leurre")]
 pub mod decoy;
 

@@ -1,6 +1,6 @@
 # Intégration continue de Quartz : les mêmes étapes que ./check.sh, en quatre
-# travaux parallèles (scénarios de la carte graphique sous QEMU ; vérifications sur la chaîne stable ; mutants, en sept
-# tranches ; Miri sur la chaîne nocturne figée, en onze tranches).
+# travaux parallèles (scénarios de la carte graphique sous QEMU ; vérifications sur la chaîne stable ; mutants, en neuf
+# tranches ; Miri sur la chaîne nocturne figée, en quatorze tranches).
 name: ci
 
 # Pas de déclencheur sur les tags : un tag ne se pose que sur un SHA déjà
@@ -61,9 +61,9 @@ jobs:
         run: ./check.sh --gpu-only
 
   mutants:
-    name: mutants (tranche ${{ matrix.shard }}/8)
+    name: mutants (tranche ${{ matrix.shard }}/9)
     runs-on: ubuntu-latest
-    # Huit tranches en parallèle, celles de scripts/mutants-tranches.txt,
+    # Neuf tranches en parallèle, celles de scripts/mutants-tranches.txt,
     # découpées par durée mesurée (crates entières, ou fichiers d'une
     # crate) et jouées par check.sh (MUTANTS_SHARD), qui refuse une table
     # dont le nombre de tranches n'est pas celui de cette matrice. Chaque
@@ -74,7 +74,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]
     steps:
       - uses: actions/checkout@v4
       - name: Chaîne de rust-toolchain.toml
@@ -84,7 +84,7 @@ jobs:
       - name: ./check.sh --mutants-only
         env:
           CARGO_BUILD_JOBS: "4"
-          MUTANTS_SHARD: "${{ matrix.shard }}/8"
+          MUTANTS_SHARD: "${{ matrix.shard }}/9"
         run: ./check.sh --mutants-only
 
   miri:

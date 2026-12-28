@@ -3,6 +3,70 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.48.0 — 2026-12-28 · « Marquées, toutes »
+
+Rien de livré ne change ; `PAGES_PROVEN_FREE` reste faux.
+
+- **`quartz-pci/essai-leurre` porte une marque d'essai** (`QUARTZ-TEST-BUILD: quartz-pci
+  essai-leurre`) : demandée seule, elle donnait un `quartz-devmgr` sans marque, que
+  l'assemblage aurait accepté. Tous les services lient `quartz-pci` : avec elle, tous la portent.
+- **La porte lit les fonctionnalités dans les `Cargo.toml`** (`marques-essai.py`) : une nouvelle
+  fonctionnalité sans marque est une faute, dans un service comme dans une bibliothèque, ou si
+  son nom n'est pas de ceux que la livraison refuse (`essai-*`, `simulation`) ; celles que cargo
+  tire d'une dépendance facultative comptent aussi. Seule exception, nommée :
+  `quartz-nvmed/ecriture`, livrable.
+- **Les programmes jugent, pas les sources** : la porte construit chaque fonctionnalité d'essai
+  seule, de service comme de bibliothèque, et cherche sa marque dans tous les services qui la
+  lient, directement ou non. Une marque en commentaire, sous une autre condition ou dans un
+  module jamais compilé est donc une faute. Trois fonctionnalités des pilotes Wi-Fi restent sans
+  marque, connues et dites.
+- **Demandées ensemble, elles sont toutes marquées** : dans les 18 combinaisons des scénarios
+  (`check.sh`) et dans toute image d'essai (`services.sh`), chaque programme porte la marque de
+  chaque fonctionnalité que cargo a activée pour lui, demandée ou entraînée. Une combinaison que
+  ni l'un ni l'autre ne construit n'est pas jugée.
+- **La construction livrée refuse toute fonctionnalité de Basalte**, dont `test-hooks`, qui n'a
+  pas de marque ici : un service qui l'aurait demandée passait.
+- **Un fil à part prête l'écran** (sujet sensible : gestionnaire de périphériques ; construction
+  d'essai `essai-reprise` seulement). Un pilote hostile, en répétant ses demandes ou en faisant
+  durer la reprise de ses images, faisait attendre tous les autres pilotes. Le fil a son propre
+  point d'appel, la porte de l'écran (`What::Screen`, 8), que prend le pilote de la carte ;
+  `OP_BORROW`, `OP_SHOW`, `OP_RENEW` et `OP_RETURN` n'existent plus que là. Le fil principal lui
+  dit seulement que la carte est réclamée de nouveau, et ne l'attend jamais. Changement de
+  comportement : cette réclamation est accordée avant que l'écran soit rendu ; rien n'est alors
+  prêté au nouveau pilote, comme avant. Une demande envoyée ensuite est refusée ; une demande
+  déjà engagée l'est aussi, sauf si elle a passé son dernier contrôle avant la réclamation, et ce
+  qu'elle prêtait est alors repris aussitôt.
+- **La construction `essai-revocation` ne prête plus rien après une relance du gestionnaire** :
+  il pouvait mourir avant d'avoir effacé les images, et son successeur les reprêtait pleines. Le
+  chemin Intel le refusait déjà. Si le noyau refuse le fil de l'écran, le gestionnaire rend ce
+  qu'il avait obtenu et ne réessaie plus à chaque réclamation, ce qui usait son quota.
+- **Prouvé sous QEMU**, par le vrai noyau, l'écran et la table feints ; chacun rouge avant :
+  - `igd-revocation` : le pilote projette 129 fois 63 Mio, puis demande sans pause pendant trois
+    secondes, chaque demande durant 100 ms. Un tiers, qui interroge le gestionnaire et lui
+    reprend sans cesse les registres d'une autre carte, attendait 100 ms pendant ces demandes et
+    245 ms pendant la reprise ; il attend 1 à 7 ms pendant les demandes, et 20 ms au plus
+    pendant la reprise comme pendant l'effacement, 40 ms sur un seul cœur (deux tranches).
+    La reprise et l'effacement sont jugés à part. Le pilote meurt en touchant à la dernière de ses
+    projections, après qu'une faute de page a arrêté son fil dans la première ;
+  - `igd-reclamation` et `igd-emprunt` : la carte réclamée pendant qu'une demande, montrer une
+    image ou emprunter, est admise et pas encore jugée une dernière fois. Le gestionnaire
+    d'essai (`essai-engagement`) la retient et en écrit le témoin ; le pilote ne réclame qu'après
+    l'avoir lu. Accordé en 0,8 à 1,8 ms, la demande étant encore retenue 100 ms : la
+    réclamation n'attend ni elle, ni la reprise qui la suit. Cette demande, puis les deux
+    portes, refusent ;
+  - `igd-relance` : le gestionnaire tué pendant le prêt ; la mémoire, encore pleine vue de QEMU,
+    n'est pas reprêtée. Seul `quartz-devmgr/essai-relance` obéit à cet ordre, et seulement
+    pendant un prêt : ailleurs, un pilote ne peut pas interrompre ainsi l'effacement.
+- `quartz-rt` : `Say::alone` écrit une ligne sans rien partager avec les autres fils, et
+  `Buffer::on_page` sert à un fil lancé par le service.
+- Mutants de la CI en neuf tranches : la 6 touchait son plafond (1 584 s sur 1 680 ici) ; les 5, 6
+  et 9 prennent 1 127, 1 015 et 937 s. Aucun plafond relevé, aucun mutant retiré.
+- **Non prouvé** : tout ce qui touche un vrai écran, une vraie table ou une mémoire sans cache ;
+  un échec de reprise, d'effacement ou d'horloge ; plusieurs fils du pilote qui écrivent. Une
+  réclamation qui tombe entre le dernier contrôle et la réponse n'est établie que par lecture : la
+  réponse part, et ce qu'elle prêtait est repris au tour suivant. Le refus du fil par le noyau n'a été joué qu'à la main. La pile du fil n'est que calculée (4 832 octets sur
+  64 Kio), jamais mesurée en marche sur le chemin d'une vraie carte.
+
 ## 0.47.0 — 2026-12-28 · « Reprises pour de bon »
 
 Sujet sensible (mémoire reprise à un pilote vivant). Rien de livré ne change :

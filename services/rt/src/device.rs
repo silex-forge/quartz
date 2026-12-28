@@ -334,7 +334,7 @@ impl Region {
                     .text(b"rt: mapping not removed (")
                     .text(crate::kernel_why(error))
                     .text(b"), its memory kept")
-                    .say();
+                    .alone();
                 false
             }
         }

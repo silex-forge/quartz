@@ -206,6 +206,12 @@ fn claim(link: &mut ScreenLink<'_>) -> Option<(Claim, Card)> {
         };
         *slot = Some((region, handle));
     }
+    // L'écran se demande à sa porte ; sans elle, le registre des cartes refuse
+    // tout ce qui suit.
+    #[cfg(any(feature = "essai-reprise", feature = "essai-revocation"))]
+    if let Ok(door) = registry::take(link, &claim, registry::What::Screen) {
+        link.endpoint = door;
+    }
     Some((claim, card))
 }
 
@@ -391,7 +397,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             feature = "essai-revocation",
             not(any(feature = "essai-ecriture", feature = "essai-reprise"))
         ))]
-        revocation::run(&mut link, &claim);
+        revocation::run(&mut link, manager, &claim);
     }
     #[cfg(feature = "essai-bascule")]
     takeover::refuse(&mut link, endpoint, None);

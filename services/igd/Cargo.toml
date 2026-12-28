@@ -34,6 +34,15 @@ essai-bascule = ["essai-reprise"]
 # écrit sans cesse, jusqu'à la faute de page. Demande
 # `quartz-devmgr/essai-revocation`. Jamais livré.
 essai-revocation = []
+# Le même pilote, qui réclame la carte de nouveau pendant le prêt, une demande
+# engagée : scénario `igd-reclamation`. Demande `quartz-devmgr/essai-engagement`.
+# Jamais livré.
+essai-reclamation = ["essai-revocation"]
+# Le même, la demande engagée étant l'emprunt : scénario `igd-emprunt`. Jamais livré.
+essai-emprunt = ["essai-revocation"]
+# Le même, qui fait mourir le gestionnaire pendant le prêt : scénario
+# `igd-relance`. Demande `quartz-devmgr/essai-relance`. Jamais livré.
+essai-relance = ["essai-revocation"]
 
 [dependencies]
 basalte-manifest = { path = "../../target/basalte/lib/manifest" }

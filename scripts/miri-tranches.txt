@@ -74,7 +74,6 @@ tranche 6 570 1080
 tranche 7 570 1080
 7 quartz-fb
 7 quartz-ps2
-7 quartz-virtio-input
 7 quartz-virtio-net
 7 quartz-banc
 7 quartz-essai
@@ -135,6 +134,9 @@ tranche 11 570 1080
 # (86 %), d'où deux tranches : ici le prêt joué, 254 s (45 %), 285 s en 0.47.0 ; le reste en tranche 14.
 tranche 12 570 1080
 12 quartz-igd bascule pret reprise
+# 0.48.0 : la tranche 7 a pris 608 s ici, au-delà de son plafond local, aucun essai en
+# défaut ; quartz-virtio-input en sort : 479 s (84 %), et 417 s (73 %) pour celle-ci.
+12 quartz-virtio-input
 
 # tests/accel.rs de quartz-wire seul (0.44.1) : la CI de a5709f5 (run
 # 52167143455) a joué la tranche 7 en 1 265 s, au-delà de son plafond, aucun

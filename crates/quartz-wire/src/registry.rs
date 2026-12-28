@@ -49,10 +49,12 @@
 //! utiles ([`DISPLAY_RUNS`]), en lecture ([`What::DisplayRegisters`]).
 //! L'écrire demande que le gestionnaire l'ait ouverte ([`Registry::open`]),
 //! ce qu'aucun gestionnaire livré ne fait : alors seulement se prennent, au
-//! seul droit par puce, les pixels de deux images, dans la mémoire que le
+//! seul droit par puce, la **porte de son écran** ([`What::Screen`]), où un fil à
+//! part prête les pixels de deux images, dans la mémoire que le
 //! micrologiciel a prise à la mémoire vive, la **mémoire volée**
 //! ([`OP_BORROW`]) ; et le gestionnaire écrit pour lui l'adresse de celle qu'il
 //! veut montrer ([`OP_SHOW`]), puis de celle du micrologiciel ([`OP_RETURN`]).
+//! Les autres pilotes n'attendent pas ce fil.
 //! Ni la table d'adresses de la carte ni une page de registres en écriture ne
 //! se prennent : qui les tient choisit ce que l'écran lit.
 //!
@@ -70,6 +72,9 @@
 //! | emprunter | [`OP_BORROW`], adresse, décision, 0 | état, octets, 0, 0 et **une poignée** |
 //! | montrer | [`OP_SHOW`], adresse, décision, rang | état, 0, 0, 0 |
 //! | garder, rendre | [`OP_RENEW`], [`OP_RETURN`], adresse, décision, 0 | état, 0, 0, 0 |
+//!
+//! Les trois dernières lignes ne se demandent qu'à la porte de l'écran
+//! ([`asked`]) ; le registre les refuse.
 //!
 //! « Réclamer » désigne la fonction de rang `rang` parmi celles de la
 //! classe du demandeur ; le gestionnaire la met en service et la lui
@@ -353,6 +358,10 @@ pub enum What {
     /// `rang` dans [`DISPLAY_RUNS`] (lecture, projection) : voir
     /// [`take_display`].
     DisplayRegisters = 5,
+    /// La porte de l'écran d'une carte allumée que le gestionnaire a ouverte : un
+    /// point d'appel, le seul à répondre à [`OP_BORROW`], [`OP_SHOW`],
+    /// [`OP_RENEW`] et [`OP_RETURN`]. Un fil à part le sert.
+    Screen = 8,
 }
 
 impl What {
@@ -363,6 +372,7 @@ impl What {
             3 => Self::Interrupt,
             4 => Self::HostWindow,
             5 => Self::DisplayRegisters,
+            8 => Self::Screen,
             _ => return None,
         })
     }
@@ -590,8 +600,8 @@ struct Entry {
     window: u64,
     /// Une carte d'affichage allumée, adoptée telle quelle.
     lit: bool,
-    /// Octets de mémoire volée ; 0 : la carte n'est pas ouverte.
-    stolen: u64,
+    /// La porte de son écran peut être prise.
+    open: bool,
 }
 
 impl Entry {
@@ -602,6 +612,7 @@ impl Entry {
         match what {
             What::Registers => !self.lit,
             What::DisplayRegisters => self.lit,
+            What::Screen => self.open,
             What::Dma | What::Interrupt | What::HostWindow => true,
         }
     }
@@ -627,6 +638,51 @@ pub enum Want {
     Renew,
     /// Rendre l'écran, ou savoir s'il l'est.
     Return,
+}
+
+/// Ce que demande un appel à la porte de l'écran ([`What::Screen`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    /// Prêter les deux images, si la porte du gestionnaire l'admet au titre de
+    /// `decision` : répondre [`granted`] avec la poignée, ou [`status`]
+    /// ([`STATUS_DEVICE`], [`STATUS_OWED`]).
+    Borrow {
+        /// L'empreinte de ce que le pilote a compris.
+        decision: u64,
+    },
+    /// Faire `want` du prêt, puis répondre `[STATUS_OK, 0, 0, 0]`, ou [`status`]
+    /// ([`STATUS_DEVICE`]).
+    Loan {
+        /// L'empreinte présentée.
+        decision: u64,
+        /// Ce qui est demandé.
+        want: Want,
+    },
+}
+
+/// Lit `call`, reçu à la porte de l'écran de la carte à `address`, dont la
+/// poignée étiquetée `door` est la seule servie.
+///
+/// # Errors
+///
+/// Les mots du refus.
+pub fn asked(call: &Call, door: u64, address: u16) -> Result<Asked, Words> {
+    if call.label != LABEL || call.bytes != 0 || call.handles != 0 {
+        return Err(status(STATUS_BAD_REQUEST));
+    }
+    let [op, at, decision, rank] = call.words;
+    if call.caller != door || at != u64::from(address) {
+        return Err(status(STATUS_DENIED));
+    }
+    let want = match (op, rank) {
+        (OP_BORROW, 0) => return Ok(Asked::Borrow { decision }),
+        (OP_SHOW, 0) => Want::Show(0),
+        (OP_SHOW, 1) => Want::Show(1),
+        (OP_RENEW, 0) => Want::Renew,
+        (OP_RETURN, 0) => Want::Return,
+        _ => return Err(status(STATUS_BAD_REQUEST)),
+    };
+    Ok(Asked::Loan { decision, want })
 }
 
 /// Ce que le service doit faire d'un appel.
@@ -670,25 +726,6 @@ pub enum Action {
         slot: usize,
         /// Adresse PCI de la fonction.
         address: u16,
-    },
-    /// Prêter les deux images de la carte de la place `slot`, si la porte du
-    /// gestionnaire l'admet au titre de `decision` : répondre [`granted`] avec
-    /// la poignée, ou [`status`] ([`STATUS_DEVICE`], [`STATUS_OWED`]).
-    Borrow {
-        /// La place.
-        slot: usize,
-        /// L'empreinte de ce que le pilote a compris.
-        decision: u64,
-    },
-    /// Faire `want` du prêt de la place `slot`, puis répondre
-    /// `[STATUS_OK, 0, 0, 0]`, ou [`status`] ([`STATUS_DEVICE`]).
-    Loan {
-        /// La place.
-        slot: usize,
-        /// L'empreinte présentée.
-        decision: u64,
-        /// Ce qui est demandé.
-        want: Want,
     },
     /// Épingler la mémoire jointe pour la fonction de la place `slot`,
     /// l'ouvrir à elle seule (IOMMU) et la garder au rang `rank` (celle
@@ -770,7 +807,7 @@ impl Registry {
                     layout: None,
                     window: 0,
                     lit: false,
-                    stolen: 0,
+                    open: false,
                 });
                 true
             }
@@ -880,31 +917,6 @@ impl Registry {
                     address: entry.function.address,
                 },
             },
-            [
-                op @ (OP_BORROW | OP_SHOW | OP_RENEW | OP_RETURN),
-                address,
-                decision,
-                rank,
-            ] => {
-                let want = match (op, rank) {
-                    (OP_BORROW, 0) => None,
-                    (OP_SHOW, 0) => Some(Want::Show(0)),
-                    (OP_SHOW, 1) => Some(Want::Show(1)),
-                    (OP_RENEW, 0) => Some(Want::Renew),
-                    (OP_RETURN, 0) => Some(Want::Return),
-                    _ => return refuse(STATUS_BAD_REQUEST),
-                };
-                match (self.held(right, address), want) {
-                    (None, _) => refuse(STATUS_DENIED),
-                    (Some((_, entry)), _) if entry.stolen == 0 => refuse(STATUS_NONE),
-                    (Some((slot, _)), None) => Action::Borrow { slot, decision },
-                    (Some((slot, _)), Some(want)) => Action::Loan {
-                        slot,
-                        decision,
-                        want,
-                    },
-                }
-            }
             [OP_PIN, address, rank, 0] => {
                 let Some(rank) = usize::try_from(rank).ok().filter(|_| rank < PINS) else {
                     return refuse(STATUS_BAD_REQUEST);
@@ -1029,7 +1041,7 @@ impl Registry {
         entry.ready = false;
         entry.window = 0;
         entry.lit = false;
-        entry.stolen = 0;
+        entry.open = false;
         Action::Claim {
             slot,
             address: entry.function.address,
@@ -1119,25 +1131,22 @@ impl Registry {
         }
     }
 
-    /// Ouvre la carte adoptée de la case `slot`, dont les deux images font
-    /// `bytes` octets : elles pourront être **demandées** ([`OP_BORROW`]). Ce qui est confié, le gestionnaire en
+    /// Ouvre la carte adoptée de la case `slot` : la porte de son écran pourra
+    /// être prise ([`What::Screen`]). Ce qui est prêté, le fil de l'écran en
     /// décide à chaque demande (`quartz_igd::Gate`). `false`, rien n'est ouvert :
     /// fonction qui n'est pas adoptée, pas une carte intégrée d'Intel, tenue
-    /// par un autre droit qu'un droit par puce ; mémoire vide, qui n'est pas
-    /// faite de pages entières ou de plus de [`STOLEN_MAX`]. Une nouvelle
-    /// réclamation la referme.
-    pub fn open(&mut self, slot: usize, bytes: u64) -> bool {
-        let sound = bytes != 0 && bytes.is_multiple_of(PAGE) && bytes <= STOLEN_MAX;
+    /// par un autre droit qu'un droit par puce. Une nouvelle réclamation la
+    /// referme.
+    pub fn open(&mut self, slot: usize) -> bool {
         match self.entries.get_mut(slot) {
             Some(Some(entry))
-                if sound
-                    && entry.ready
+                if entry.ready
                     && entry.lit
                     && is_chip_right(entry.owner)
                     && entry.function.class == CLASS_VGA
                     && entry.function.vendor == STOLEN_VENDOR =>
             {
-                entry.stolen = bytes;
+                entry.open = true;
                 true
             }
             _ => false,
@@ -1249,7 +1258,7 @@ pub fn take<L: Link>(link: &mut L, claim: &Claim, what: What) -> Result<u64, Err
         What::Dma => claim.dma_pages.saturating_mul(PAGE),
         // La première suite.
         What::DisplayRegisters => return take_display(link, claim, 0),
-        What::Interrupt => 0,
+        What::Interrupt | What::Screen => 0,
         // Leur taille n'est pas connue d'avance : jugée à part.
         What::HostWindow => return take_window(link, claim).map(|granted| granted.handle),
     };

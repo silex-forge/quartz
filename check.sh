@@ -137,8 +137,7 @@ services() {
     # Les manifestes du dépôt relus comme `init` les lira (droits, entrées).
     CARGO_TARGET_DIR="$PWD/target/services" cargo test --manifest-path services/Cargo.toml \
         --locked -p quartz-image
-    local features
-    for features in "" quartz-ps2d/essai-mort quartz-xhcid/essai-mort \
+    local features combinations=("" quartz-ps2d/essai-mort quartz-xhcid/essai-mort \
         quartz-nvmed/essai-mort quartz-nvmed/ecriture quartz-witness/ecriture \
         quartz-witness/partition quartz-witness/reseau quartz-witness/gpu quartz-gpud/essai-mort \
         "quartz-witness/gpu quartz-gpud/essai-reveils" \
@@ -150,6 +149,9 @@ services() {
         "quartz-devmgr/essai-adoption quartz-devmgr/essai-reprise quartz-igdd/essai-reprise" \
         "quartz-devmgr/essai-reprise quartz-igdd/essai-reprise" \
         "quartz-devmgr/essai-revocation quartz-igdd/essai-revocation quartz-inventory/essai-revocation" \
+        "quartz-devmgr/essai-engagement quartz-igdd/essai-reclamation quartz-inventory/essai-revocation" \
+        "quartz-devmgr/essai-engagement quartz-igdd/essai-emprunt quartz-inventory/essai-revocation" \
+        "quartz-devmgr/essai-relance quartz-igdd/essai-relance quartz-inventory/essai-revocation" \
         "quartz-devmgr/essai-reprise quartz-igdd/essai-bascule" \
         "quartz-devmgr/essai-mort quartz-witness/sans-gestionnaire" \
         "quartz-devmgr/essai-tables quartz-witness/gpu" \
@@ -157,18 +159,41 @@ services() {
         "quartz-witness/gpu quartz-render/essai-reprise quartz-gpud/essai-sans-reprise" \
         "quartz-witness/gpu quartz-render/essai-temoin quartz-gpud/essai-temoin" \
         "quartz-witness/gpu quartz-gpud/essai-lent quartz-render/essai-lent" \
-        quartz-gpud/essai-sans-barriere quartz-gpud/essai-echange; do
+        quartz-gpud/essai-sans-barriere quartz-gpud/essai-echange)
+    for features in "${combinations[@]}"; do
         CARGO_TARGET_DIR="$PWD/target/services" cargo clippy --manifest-path services/Cargo.toml \
             --locked -p quartz-rt -p quartz-ps2d -p quartz-fbd -p quartz-inventory \
             -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-netd -p quartz-gpud -p quartz-igdd -p quartz-diskd -p quartz-partd -p quartz-witness -p quartz-victim -p quartz-render -p quartz-wifid -p quartz-iwld \
             --target x86_64-unknown-none --features "$features" -- -D warnings
     done
-    # `simulation`, que seuls les essais de quartz-igd demandent : chaque service
-    # qui peut la lier en porte la marque, et la construction livrée le refuserait.
-    CARGO_TARGET_DIR="$PWD/target/services" cargo build --manifest-path services/Cargo.toml \
-        --locked --release --target x86_64-unknown-none -p quartz-igdd -p quartz-devmgr \
-        --features quartz-devmgr/essai-reprise,quartz-igd/simulation --message-format=json >target/services/simulee.json
-    python3 -I scripts/marques-essai.py simulee <target/services/simulee.json
+    # Chaque fonctionnalité d'essai, seule, et chaque programme d'essai : tous les
+    # services qui la lient en portent la marque, et la construction livrée les
+    # refuserait. Jugé sur les programmes, pas sur les sources.
+    local name feature packages combined=0 begun=$SECONDS
+    python3 -I scripts/marques-essai.py constructions >target/services/constructions.txt
+    while read -r name feature features packages; do
+        [[ "$features" == - ]] && features=""
+        # shellcheck disable=SC2086 # les paquets sont des mots séparés
+        CARGO_TARGET_DIR="$PWD/target/services" cargo build -q --manifest-path services/Cargo.toml \
+            --locked --release --target x86_64-unknown-none -p ${packages// / -p } \
+            --features "$features" --message-format=json >target/services/construite.json </dev/null
+        # shellcheck disable=SC2086
+        python3 -I scripts/marques-essai.py construite "$name" "$feature" $packages \
+            <target/services/construite.json || fail "$name/$feature : marque absente d'un programme"
+    done <target/services/constructions.txt
+    # Demandées ensemble, comme les scénarios les demandent : chaque programme porte la
+    # marque de tout ce que cargo active pour lui.
+    for features in "${combinations[@]}"; do
+        [[ "$features" == *" "* ]] || continue
+        CARGO_TARGET_DIR="$PWD/target/services" cargo build -q --manifest-path services/Cargo.toml \
+            --locked --release --target x86_64-unknown-none --workspace --exclude quartz-image \
+            --features "$features" --message-format=json >target/services/construite.json
+        # shellcheck disable=SC2086 # un argument par fonctionnalité
+        python3 -I scripts/marques-essai.py binaire $features <target/services/construite.json ||
+            fail "« $features » : marque absente d'un programme"
+        combined=$((combined + 1))
+    done
+    echo "marques : $(wc -l <target/services/constructions.txt) constructions et $combined combinaisons jugées, $((SECONDS - begun)) s"
     # La construction livrée : ni fonctionnalité d'essai (dont celle qui écrit
     # les bases physiques au journal, `essai-adresses`), ni marque.
     CARGO_TARGET_DIR="$PWD/target/services" cargo build --manifest-path services/Cargo.toml \

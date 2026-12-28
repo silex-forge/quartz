@@ -61,12 +61,12 @@ sep=$'\x1f'
 CARGO_ENCODED_RUSTFLAGS="-C${sep}relocation-model=pie${sep}-C${sep}link-arg=-zseparate-loadable-segments" \
     cargo build --manifest-path services/Cargo.toml --locked --release \
     --target x86_64-unknown-none -p quartz-ps2d -p quartz-fbd -p quartz-inventory -p quartz-devmgr -p quartz-xhcid -p quartz-nvmed -p quartz-netd -p quartz-gpud -p quartz-igdd -p quartz-wifid -p quartz-iwld -p quartz-diskd -p quartz-partd -p quartz-witness -p quartz-victim -p quartz-render \
-    ${features:+--features "$features"}
+    ${features:+--features "$features"} \
+    --message-format=json-render-diagnostics >"$CARGO_TARGET_DIR/construite.json"
 
 # Les constructions d'essai portent leur marque jusque dans le binaire.
 # shellcheck disable=SC2086 # un argument par fonctionnalité
-python3 -I scripts/marques-essai.py binaire \
-    "$CARGO_TARGET_DIR/x86_64-unknown-none/release" ${features//,/ }
+python3 -I scripts/marques-essai.py binaire ${features//,/ } <"$CARGO_TARGET_DIR/construite.json"
 
 work="target/essai/$name"
 mkdir -p "$work"

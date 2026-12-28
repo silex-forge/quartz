@@ -9,7 +9,8 @@
 //!
 //! Le pilote réclame de nouveau, ou deux secondes passent sans nouvelle de lui :
 //! ce gestionnaire commence à remontrer l'image du micrologiciel et à rendre la
-//! table, sans lui ([`wake`]). Il ne regarde l'heure qu'entre deux demandes.
+//! table, sans lui ([`wake`]). Il ne regarde l'heure qu'entre deux demandes de ce
+//! pilote.
 //!
 //! À la fin du prêt, les deux images sont reprises au pilote par le noyau, puis
 //! effacées ici, avant que la table ne soit rendue.
@@ -22,16 +23,20 @@
 //! carte Intel. La construction `essai-revocation` prête et écrit, mais seulement
 //! la mémoire de la carte VGA de QEMU ([`revocation`]).
 //!
-//! Pendant qu'il s'en occupe, le gestionnaire ne répond à personne d'autre :
-//! 500 ms pour compter les rafraîchissements, puis l'effacement et la pose ; un
-//! rafraîchissement par image montrée, un budget de 250 ms sinon, et
-//! autant par essai de rendre ; puis la reprise des images, dont le pilote
-//! choisit la durée dans son quota. Leur effacement, lui, rend la main entre deux
-//! tranches. Dette D11.
+//! Tout cela fait attendre : 500 ms pour compter les rafraîchissements, puis
+//! l'effacement et la pose ; un rafraîchissement par image montrée, un budget de
+//! 250 ms sinon, et autant par essai de rendre ; puis la reprise des images, dont le
+//! pilote choisit la durée dans son quota. Un fil à part s'en charge ([`desk`]) : les
+//! autres clients du gestionnaire sont servis pendant ce temps.
 #![cfg_attr(feature = "essai-revocation", allow(dead_code))] // l'écran y est feint
 
+// L'entrée du fil et sa page de messages.
+#[allow(unsafe_code)]
+mod desk;
 #[cfg(feature = "essai-revocation")]
-pub mod revocation;
+mod revocation;
+
+pub use desk::Desk;
 
 use core::sync::atomic::AtomicU64;
 
@@ -45,11 +50,9 @@ use quartz_igd::{
 };
 use quartz_pci::Address;
 use quartz_rt::device::{Functions, PAGE, Region, drain};
-use quartz_rt::{Line, Say, pause, place, rights, say};
+use quartz_rt::{Line, Say, pause, place, rights};
 use quartz_wire::delay::REST_YIELDS;
 use quartz_wire::registry::{DISPLAY_PLANE, DISPLAY_RUNS, STATUS_DEVICE, STATUS_OWED, Want};
-
-use crate::Device;
 
 /// Marque lue dans l'image de démarrage : cette construction n'est pas
 /// livrable.
@@ -65,6 +68,15 @@ const IMAGES_VA: u64 = 351 << 30;
 
 /// La table d'adresses d'avant.
 static KEPT: Kept = [const { AtomicU64::new(0) }; size_of::<Kept>() / 8];
+
+/// La carte dont l'écran se prête.
+#[derive(Debug, Clone, Copy)]
+pub struct Card {
+    /// Sa place sur le bus : bus, puis périphérique et fonction.
+    pub address: u16,
+    /// Première page et pages de la mémoire de ses registres.
+    pub registers: (u64, u64),
+}
 
 /// Une mémoire de la carte, dérivée et projetée ici.
 struct Held {
@@ -114,8 +126,8 @@ struct Board {
 }
 
 impl Board {
-    fn new(root: u64, device: &Device) -> Self {
-        let (first, pages) = device.registers;
+    fn new(root: u64, card: &Card) -> Self {
+        let (first, pages) = card.registers;
         let runs = DISPLAY_RUNS.map(|(run, count)| {
             let offset = u32::from(run) << 12;
             let lent = Lent {
@@ -127,7 +139,7 @@ impl Board {
         });
         Self {
             root,
-            address: device.address,
+            address: card.address,
             runs,
             table: None,
             plane: None,
@@ -148,10 +160,10 @@ impl Board {
 
     /// Projette de quoi écrire : la page du plan, la table, les images. Faux
     /// si le noyau en refuse une.
-    fn map_writing(&mut self, device: &Device, gate: &Gate) -> bool {
+    fn map_writing(&mut self, card: &Card, gate: &Gate) -> bool {
         let access = ACCESS_READ | ACCESS_WRITE;
         let (place, images, pipe) = (gate.stolen(), gate.images(), gate.pipe());
-        let (first, pages) = device.registers;
+        let (first, pages) = card.registers;
         let offset = (u32::from(DISPLAY_PLANE) << 12).saturating_add((pipe as u32) << 12);
         let plane = register_page(first, pages, offset)
             .and_then(|page| page.checked_mul(PAGE))
@@ -285,51 +297,39 @@ impl Surface for Board {
     }
 }
 
+/// Ce que [`find`] rend.
+type Found = Opened;
+
 /// Ce qu'une carte adoptée laisse demander.
 #[derive(Debug, Clone, Copy)]
 pub struct Opened {
     gate: Gate,
 }
 
-impl Opened {
-    /// Octets des deux images.
-    pub const fn bytes(&self) -> u64 {
-        self.gate.images().bytes
-    }
-}
-
 /// Un écran pris, et de quoi le rendre sans le pilote.
 pub struct Screen {
-    slot: usize,
     board: Board,
     tenure: Tenure<'static>,
 }
 
 /// Le noyau dit-il, à cet instant, que toutes les requêtes DMA de la carte à
 /// `address` sont traduites ?
-fn confined(address: u16, functions: Option<&Functions>) -> bool {
+fn confined(address: u16, functions: &Functions) -> bool {
     let [bus, low] = address.to_be_bytes();
-    functions
-        .zip(Address::new(bus, low >> 3, low & 7))
-        .is_some_and(|(functions, at)| functions.confined(at))
+    Address::new(bus, low >> 3, low & 7).is_some_and(|at| functions.confined(at))
 }
 
 /// La porte de `device`, si la carte peut être ouverte ; sinon la raison au
 /// journal. Rien n'est écrit.
-pub fn find(
-    root: u64,
-    device: &Device,
-    functions: Option<&Functions>,
-    first: Option<First>,
-) -> Option<Opened> {
-    let line = || place(Line::new().text(b"devmgr: "), device.address);
-    let judged = if confined(device.address, functions) {
-        let mut board = Board::new(root, device);
+pub fn find(root: u64, card: &Card, functions: &mut Functions, restarts: u64) -> Option<Opened> {
+    let line = || place(Line::new().text(b"devmgr: "), card.address);
+    let judged = if confined(card.address, functions) {
+        let mut board = Board::new(root, card);
         let judged = stolen(&mut board).map_err(Abstain::why).and_then(|place| {
             if !board.map_table(&place, ACCESS_READ) {
                 return Err(b"address table refused by the kernel" as &[u8]);
             }
-            Gate::find(&mut board, &place, first)
+            Gate::find(&mut board, &place, First::new(restarts))
                 .map(|gate| Opened { gate })
                 .map_err(Abstain::why)
         });
@@ -347,7 +347,7 @@ pub fn find(
                 } else {
                     b" judged, trial build: every write refused (stolen memory pages not proven free)"
                 })
-                .say();
+                .alone();
             Some(opened)
         }
         Err(why) => {
@@ -355,7 +355,7 @@ pub fn find(
                 .text(b" not opened for writing (")
                 .text(why)
                 .text(b")")
-                .say();
+                .alone();
             None
         }
     }
@@ -368,8 +368,8 @@ impl Journal for Board {
             .text(b" ")
             .text(what);
         match why {
-            Some(why) => line.text(b" (").text(why).text(b")").say(),
-            None => line.say(),
+            Some(why) => line.text(b" (").text(why).text(b")").alone(),
+            None => line.alone(),
         }
     }
 }
@@ -378,22 +378,21 @@ impl Journal for Board {
 /// poignée, les droits que le pilote en garde et la taille. Une seule fois.
 pub fn lend(
     root: u64,
-    slot: usize,
-    device: &Device,
+    card: &Card,
+    opened: Opened,
     decision: u64,
-    functions: Option<&Functions>,
+    functions: &Functions,
     screen: &mut Option<Screen>,
 ) -> Result<(u64, Rights, u64), u64> {
     let refused = |why: &'static [u8]| {
-        place(Line::new().text(b"devmgr: "), device.address)
+        place(Line::new().text(b"devmgr: "), card.address)
             .text(b" images not lent (")
             .text(why)
             .text(b")")
-            .say();
+            .alone();
         Err(STATUS_DEVICE)
     };
-    let opened = device.opened.ok_or(STATUS_DEVICE)?;
-    let allowed = || confined(device.address, functions);
+    let allowed = || confined(card.address, functions);
     if screen.is_some() {
         return refused(b"lent before");
     }
@@ -406,8 +405,8 @@ pub fn lend(
     if decision != opened.gate.decision() {
         return refused(b"the driver did not understand the same screen or memory");
     }
-    let mut board = Board::new(root, device);
-    if !board.map_writing(device, &opened.gate) {
+    let mut board = Board::new(root, card);
+    if !board.map_writing(card, &opened.gate) {
         board.release();
         return refused(b"display memory refused by the kernel");
     }
@@ -416,36 +415,23 @@ pub fn lend(
         return refused(b"closed");
     };
     let images = opened.gate.images();
-    let taken = screen.insert(Screen {
-        slot,
-        board,
-        tenure,
-    });
+    let taken = screen.insert(Screen { board, tenure });
     if let Err(doubt) = ready {
         taken.settled();
         return refused(doubt.why()).or(Err(taken.refusal()));
     }
     let kept = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
     let Some(handle) = taken.board.share(images, kept) else {
-        taken.gone(slot);
+        taken.gone();
         return refused(b"refused by the kernel").or(Err(taken.refusal()));
     };
-    say(b"devmgr: two images lent, erased\n");
+    Line::new().text(b"devmgr: two images lent, erased").alone();
     Ok((handle, kept, images.bytes))
 }
 
 impl Screen {
-    /// Le pilote de la place `slot` demande `want` au titre de `decision`.
-    pub fn ask(
-        &mut self,
-        slot: usize,
-        functions: Option<&Functions>,
-        decision: u64,
-        want: Want,
-    ) -> bool {
-        if slot != self.slot {
-            return false;
-        }
+    /// Le pilote demande `want` au titre de `decision`.
+    pub fn ask(&mut self, functions: &Functions, decision: u64, want: Want) -> bool {
         let address = self.board.address;
         let allowed = || confined(address, functions);
         let granted = self.tenure.ask(&mut self.board, decision, want, allowed);
@@ -453,13 +439,11 @@ impl Screen {
         granted
     }
 
-    /// Le pilote de la place `slot` n'est plus là : la carte est réclamée de
-    /// nouveau, ou les images n'ont pas pu lui être remises.
-    pub fn gone(&mut self, slot: usize) {
-        if slot == self.slot {
-            self.tenure.gone(&mut self.board);
-            self.settled();
-        }
+    /// Le pilote n'est plus là : la carte est réclamée de nouveau, ou les images
+    /// n'ont pas pu lui être remises.
+    pub fn gone(&mut self) {
+        self.tenure.gone(&mut self.board);
+        self.settled();
     }
 
     /// Ce que dit un emprunt refusé alors que ce prêt existe.

@@ -12,10 +12,10 @@
 
 use quartz_wire::chips::Chips;
 use quartz_wire::registry::{
-    Action, Claim, DISPLAY_PLANE, DISPLAY_RUNS, Error, Function, Granted, Interrupt, LABEL, Link,
-    OP_BORROW, OP_CLAIM, OP_RENEW, OP_RETURN, OP_SHOW, OP_TAKE, Registry, STATUS_BAD_REQUEST,
-    STATUS_DENIED, STATUS_NONE, STATUS_OK, STOLEN_MAX, Want, What, ask, borrow, granted, status,
-    take, take_display,
+    Action, Asked, Claim, DISPLAY_PLANE, DISPLAY_RUNS, Error, Function, Granted, Interrupt, LABEL,
+    Link, OP_BORROW, OP_CLAIM, OP_RENEW, OP_RETURN, OP_SHOW, OP_TAKE, Registry, STATUS_BAD_REQUEST,
+    STATUS_DENIED, STATUS_NONE, STATUS_OK, STOLEN_MAX, Want, What, ask, asked, borrow, granted,
+    status, take, take_display,
 };
 use quartz_wire::{Call, Words};
 
@@ -113,8 +113,6 @@ fn les_registres_d_une_carte_allumee_se_prennent_page_par_page() {
             BAD
         );
     }
-    // Rien ne s'écrit tant que le gestionnaire n'a pas ouvert la carte.
-    assert_eq!(loan_of(&mut registry, CHIP, OP_BORROW, 0), NONE);
     // Une nouvelle réclamation l'oublie.
     in_service(&mut registry, CHIP);
     assert_eq!(
@@ -140,43 +138,51 @@ fn les_suites_de_pages_sont_courtes_et_disjointes() {
     assert!(DISPLAY_RUNS.contains(&(DISPLAY_PLANE, 4)));
 }
 
-fn loan_of(registry: &mut Registry, caller: u64, op: u64, rank: u64) -> Action {
-    registry.decide(&call(caller, [op, CARD, DECISION, rank]))
+const DOOR: u64 = 1 << 63 | 1;
+
+fn loan_of(caller: u64, words: Words) -> Result<Asked, Words> {
+    asked(&call(caller, words), DOOR, 0x0010)
 }
 
 /// Emprunter, montrer, garder et rendre sont quatre demandes : aucune ne peut
 /// se lire comme une autre, et aucune ne porte d'adresse graphique.
 #[test]
-fn une_carte_ouverte_prete_deux_images_et_en_montre_une() {
-    const DENIED: Action = Action::Reply(status(STATUS_DENIED));
-    let slot = 0;
-    let loan = |want| Action::Loan {
-        slot,
-        decision: DECISION,
-        want,
-    };
-    let borrow = Action::Borrow {
-        slot,
-        decision: DECISION,
-    };
+fn l_ecran_prete_deux_images_et_en_montre_une() {
+    let decision = DECISION;
+    let loan = |want| Asked::Loan { decision, want };
     let good = [
-        (OP_BORROW, 0, borrow),
+        (OP_BORROW, 0, Asked::Borrow { decision }),
         (OP_SHOW, 0, loan(Want::Show(0))),
         (OP_SHOW, 1, loan(Want::Show(1))),
         (OP_RENEW, 0, loan(Want::Renew)),
         (OP_RETURN, 0, loan(Want::Return)),
     ];
-    let mut registry = adopted();
-    for (op, rank, _) in good {
-        assert_eq!(loan_of(&mut registry, CHIP, op, rank), NONE);
-    }
-    assert!(registry.open(0, 104 * MIB));
     for (op, rank, action) in good {
-        assert_eq!(loan_of(&mut registry, CHIP, op, rank), action);
-        // Un autre droit n'en voit rien.
-        for other in [CLASS, 0x03_80_00] {
-            assert_eq!(loan_of(&mut registry, other, op, rank), DENIED);
+        let words = [op, CARD, DECISION, rank];
+        assert_eq!(loan_of(DOOR, words), Ok(action));
+        // Une réclamation d'avant ou d'après, un droit du manifeste, une autre
+        // carte : non.
+        for other in [DOOR + 1, DOOR - 1, 1, CHIP, CLASS] {
+            assert_eq!(loan_of(other, words), Err(status(STATUS_DENIED)));
         }
+        let elsewhere = [op, CARD + 1, DECISION, rank];
+        assert_eq!(loan_of(DOOR, elsewhere), Err(status(STATUS_DENIED)));
+        // Ni octets, ni poignée, ni un autre protocole.
+        let sound = call(DOOR, words);
+        for wrong in [
+            Call { bytes: 1, ..sound },
+            Call {
+                handles: 1,
+                ..sound
+            },
+            Call { label: 0, ..sound },
+        ] {
+            assert_eq!(asked(&wrong, DOOR, 0x0010), Err(status(STATUS_BAD_REQUEST)));
+        }
+        // Le registre des cartes ne les connaît plus.
+        let mut registry = adopted();
+        assert!(registry.open(0));
+        assert_eq!(registry.decide(&call(CHIP, words)), BAD);
     }
     for (op, rank) in [
         (OP_BORROW, 1),
@@ -186,20 +192,38 @@ fn une_carte_ouverte_prete_deux_images_et_en_montre_une() {
         (OP_RENEW, 1),
         (OP_RETURN, 1),
         (OP_RETURN, u64::MAX),
+        (OP_TAKE, 0),
     ] {
-        assert_eq!(loan_of(&mut registry, CHIP, op, rank), BAD, "{op} {rank}");
+        let refused = loan_of(DOOR, [op, CARD, DECISION, rank]);
+        assert_eq!(refused, Err(status(STATUS_BAD_REQUEST)), "{op} {rank}");
+    }
+}
+
+/// La porte de l'écran ne se prend que d'une carte ouverte, par qui la tient.
+#[test]
+fn la_porte_de_l_ecran_se_prend_d_une_carte_ouverte() {
+    const DENIED: Action = Action::Reply(status(STATUS_DENIED));
+    assert_eq!(What::Screen as u64, 8);
+    let mut registry = adopted();
+    assert_eq!(take_of(&mut registry, CHIP, What::Screen, 0), NONE);
+    assert!(registry.open(0));
+    let taken = take_of(&mut registry, CHIP, What::Screen, 0);
+    assert_eq!(taken, given(What::Screen, 0));
+    assert_eq!(take_of(&mut registry, CHIP, What::Screen, 1), BAD);
+    for other in [CLASS, 0x03_80_00] {
+        assert_eq!(take_of(&mut registry, other, What::Screen, 0), DENIED);
     }
     // La table d'adresses, 6 jusqu'à la 0.44, et les images, 7, ne se prennent
-    // pas par « prendre ».
+    // pas.
     for (what, rank) in [(6, 0), (6, 1), (7, 0), (7, 1)] {
         let taken = registry.decide(&call(CHIP, [OP_TAKE, CARD, what, rank]));
         assert_eq!(taken, BAD);
     }
     // Une nouvelle réclamation la referme.
     in_service(&mut registry, CHIP);
-    for (op, rank, _) in good {
-        assert_eq!(loan_of(&mut registry, CHIP, op, rank), NONE);
-    }
+    assert_eq!(take_of(&mut registry, CHIP, What::Screen, 0), NONE);
+    registry.adopted(0);
+    assert_eq!(take_of(&mut registry, CHIP, What::Screen, 0), NONE);
 }
 
 #[test]
@@ -230,26 +254,23 @@ fn une_carte_n_est_ouverte_que_pour_qui_peut_la_tenir() {
     let mut registry = machine(0x8086, VGA, false);
     in_service(&mut registry, CLASS);
     registry.adopted(0);
-    assert!(!registry.open(0, 104 * MIB));
+    assert!(!registry.open(0));
     // Un autre fabricant, une autre classe d'affichage : non.
     for (vendor, class, caller) in [(0x1234, VGA, CHIP), (0x8086, 0x03_80_00, 0x0203_8000)] {
         let mut registry = machine(vendor, class, true);
         in_service(&mut registry, caller);
         registry.adopted(0);
-        assert!(!registry.open(0, 104 * MIB), "{vendor:x} {class:x}");
+        assert!(!registry.open(0), "{vendor:x} {class:x}");
     }
     // Pas adoptée, pas en service, une case qui n'existe pas : non.
     let mut registry = machine(0x8086, VGA, true);
     registry.adopted(0);
-    assert!(!registry.open(0, 104 * MIB));
+    assert!(!registry.open(0));
     in_service(&mut registry, CHIP);
-    assert!(!registry.open(0, 104 * MIB));
+    assert!(!registry.open(0));
     registry.adopted(0);
-    assert!(!registry.open(1, 104 * MIB));
-    for bytes in [0, 4095, STOLEN_MAX + 4096] {
-        assert!(!registry.open(0, bytes), "{bytes}");
-    }
-    assert!(registry.open(0, STOLEN_MAX));
+    assert!(!registry.open(1));
+    assert!(registry.open(0));
 }
 
 const CLAIM: Claim = Claim {
@@ -295,7 +316,9 @@ impl Link for Manager {
 #[test]
 fn le_client_ne_croit_que_la_taille_attendue() {
     type Take = fn(&mut Manager) -> Result<u64, Error<()>>;
-    let cases: [(Take, u64, [u64; 2]); 3] = [
+    let cases: [(Take, u64, [u64; 2]); 4] = [
+        // Un point d'appel n'a pas de taille.
+        (|m| take(m, &CLAIM, What::Screen), 0, [8, 0]),
         (|m| take_display(m, &CLAIM, 0), 3 * 4096, [5, 0]),
         (|m| take_display(m, &CLAIM, 3), 4 * 4096, [5, 3]),
         (
@@ -309,7 +332,8 @@ fn le_client_ne_croit_que_la_taille_attendue() {
         assert_eq!(take(&mut link), Ok(9));
         assert_eq!(link.asked, [[OP_TAKE, CARD, what, rank]]);
         // Le gestionnaire ou le noyau disent autre chose : fermée.
-        for (said, held) in [(bytes, 2 * bytes), (2 * bytes, bytes), (0, 0)] {
+        let more = bytes + 4096;
+        for (said, held) in [(bytes, more), (more, bytes), (more, more)] {
             let mut link = Manager::new(granted(said), Some(held));
             assert_eq!(take(&mut link), Err(Error::Malformed));
             assert_eq!(link.closed, [9]);
@@ -338,7 +362,7 @@ fn le_client_ne_croit_que_la_taille_attendue() {
 #[test]
 fn aucune_page_de_registres_ne_se_prend_en_ecriture() {
     let mut registry = adopted();
-    assert!(registry.open(0, 104 * MIB));
+    assert!(registry.open(0));
     for what in 0..32 {
         for rank in 0..8 {
             let action = registry.decide(&call(CHIP, [OP_TAKE, CARD, what, rank]));
@@ -348,7 +372,11 @@ fn aucune_page_de_registres_ne_se_prend_en_ecriture() {
             assert!(
                 matches!(
                     what,
-                    What::Dma | What::Interrupt | What::HostWindow | What::DisplayRegisters
+                    What::Dma
+                        | What::Interrupt
+                        | What::HostWindow
+                        | What::DisplayRegisters
+                        | What::Screen
                 ),
                 "{what:?}"
             );

@@ -15,18 +15,19 @@
 
 use basalte_sys::{
     ACCESS_READ, ACCESS_WRITE, CACHE_UNCACHED, CACHE_WRITE_COMBINING, Rights, clock_now,
+    process_exit,
 };
 use quartz_igd::Clock;
 use quartz_igd::takeover::{
-    Doubt, Event, Loan, Memory, Order, RETRY_NS, State, Want, granted, wipe,
+    Doubt, Event, First, Loan, Memory, Order, RETRY_NS, State, Want, granted, wipe,
 };
 use quartz_pci::{Address, decoy};
 use quartz_rt::device::{Functions, PAGE};
-use quartz_rt::{Line, Say, say};
-use quartz_wire::registry::STATUS_DEVICE;
+use quartz_rt::{Line, Say};
+use quartz_wire::registry::{DISPLAY_RUNS, STATUS_DEVICE};
 
-use super::{Board, Held, IMAGES_VA, Lent, TABLE_VA};
-use crate::Device;
+use super::desk::claimed_again;
+use super::{Board, Card, Held, IMAGES_VA, Lent, TABLE_VA};
 
 /// Marque lue dans l'image de démarrage : cette construction n'est pas
 /// livrable.
@@ -41,22 +42,55 @@ const QUARTER: u64 = LENT / 4;
 /// loin de l'image que l'écran montre.
 const PLACE: u64 = 64 << 20;
 
+#[cfg(feature = "essai-relance")]
+#[used]
+static TEST_KILL: [u8; 40] = *b"QUARTZ-TEST-BUILD: devmgr essai-relance\n";
+#[cfg(feature = "essai-engagement")]
+#[used]
+static TEST_HELD: [u8; 43] = *b"QUARTZ-TEST-BUILD: devmgr essai-engagement\n";
+
+/// La décision par laquelle le pilote du scénario `igd-relance` fait mourir ce
+/// gestionnaire (`essai-relance`).
+const KILL: u64 = u64::MAX;
+/// La décision d'un emprunt à retenir (`essai-engagement`).
+const HELD: u64 = 2;
+/// Une demande retenue l'est au plus ce temps : le pilote n'a pas réclamé la carte.
+const HELD_NS: u64 = 1_000_000_000;
+/// Le témoin d'une demande retenue, au début de la dernière suite de pages que tout
+/// pilote de la carte lit : l'heure, et la même brouillée par ce mot. La console
+/// écrit au même endroit : il est réécrit sans cesse.
+const WITNESS: u64 = 0x656e_6761_6765_6421;
+
+/// Ce que dure une demande sur cet écran feint : un rafraîchissement qui tarde,
+/// bien au-delà des 16 ms d'ordinaire et dans le budget de 250 ms du vrai.
+const REFRESH_NS: u64 = 100_000_000;
+
 /// Les registres de la page de contrôle de la carte VGA de QEMU.
 const DISPI_ID: u64 = 0x500;
 const DISPI_BLOCKS: u64 = 0x514;
 
-/// Ce qui se prête de `device` ; rien si ce n'est pas la carte VGA de QEMU, ou
-/// si sa mémoire ne va pas jusque-là.
-pub fn find(root: u64, device: &Device, functions: &mut Functions) -> Option<Lent> {
-    let found = room(root, device, functions);
+/// Ce que [`find`] rend.
+pub use quartz_igd::Lent as Found;
+
+/// Ce qui se prête de `card` ; rien si ce n'est pas la carte VGA de QEMU, si sa
+/// mémoire ne va pas jusque-là, ou si ce gestionnaire a été relancé : le précédent a
+/// pu mourir avant d'effacer ce qu'il prêtait, et rien ne l'efface avant un prêt.
+pub fn find(root: u64, card: &Card, functions: &mut Functions, restarts: u64) -> Option<Lent> {
+    if First::new(restarts).is_none() {
+        tell(
+            b"devmgr: revocation trial: REFUSED, device manager restarted, memory content unknown",
+        );
+        return None;
+    }
+    let found = room(root, card, functions);
     if found.is_none() {
-        say(b"devmgr: revocation trial: REFUSED, not enough memory of QEMU's VGA card\n");
+        tell(b"devmgr: revocation trial: REFUSED, not enough memory of QEMU's VGA card");
     }
     found
 }
 
-fn room(root: u64, device: &Device, functions: &mut Functions) -> Option<Lent> {
-    let [bus, low] = device.address.to_be_bytes();
+fn room(root: u64, card: &Card, functions: &mut Functions) -> Option<Lent> {
+    let [bus, low] = card.address.to_be_bytes();
     let control = decoy::control(functions, Address::new(bus, low >> 3, low & 7)?);
     functions.release();
     let page = Lent {
@@ -67,13 +101,12 @@ fn room(root: u64, device: &Device, functions: &mut Functions) -> Option<Lent> {
     let id = page.region.read16(DISPI_ID);
     let blocks = page.region.read16(DISPI_BLOCKS);
     page.release();
-    let base = device.registers.0.checked_mul(PAGE)?.checked_add(PLACE)?;
+    let base = card.registers.0.checked_mul(PAGE)?.checked_add(PLACE)?;
     decoy::holds(id, blocks, PLACE + LENT).then_some(Lent { base, bytes: LENT })
 }
 
 /// Un prêt sans écran.
 pub struct Screen {
-    slot: usize,
     board: Board,
     loan: Loan,
     words: u64,
@@ -89,10 +122,6 @@ struct Wiping {
     spent: u64,
     /// Les premiers mots, un quart au moins, et leur durée.
     quarter: Option<(u64, u64)>,
-    /// La plus longue absence du gestionnaire, du début d'un passage à sa fin :
-    /// la reprise des images et les lignes du journal y comptent, sauf celle qui
-    /// la dit.
-    longest: u64,
     /// L'heure de la première tranche et celle de la fin de la dernière.
     during: (u64, u64),
 }
@@ -100,74 +129,103 @@ struct Wiping {
 /// Prête la mémoire de `device` : la poignée, ses droits et sa taille.
 pub fn lend(
     root: u64,
-    slot: usize,
-    device: &Device,
+    card: &Card,
+    images: Lent,
     decision: u64,
-    _: Option<&Functions>,
+    _: &Functions,
     screen: &mut Option<Screen>,
 ) -> Result<(u64, Rights, u64), u64> {
-    let images = device.lent.ok_or(STATUS_DEVICE)?;
     if screen.is_some() {
         return Err(STATUS_DEVICE);
     }
-    let mut board = Board::new(root, device);
+    let mut board = Board::new(root, card);
     let access = ACCESS_READ | ACCESS_WRITE;
     board.images =
         Held::map(root, images, IMAGES_VA, access, CACHE_WRITE_COMBINING).map(|held| (held, 0));
     let kept = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
     let shared = board.images.is_some().then(|| board.share(images, kept));
-    say(b"devmgr: revocation trial, screen and address table feigned\n");
+    tell(b"devmgr: revocation trial, screen and address table feigned");
     let Some(handle) = shared.flatten() else {
-        say(b"devmgr: FAILED revocation trial, memory refused by the kernel\n");
+        tell(b"devmgr: FAILED revocation trial, memory refused by the kernel");
         return Err(STATUS_DEVICE);
     };
     let words = images.bytes / 8;
     let taken = screen.insert(Screen {
-        slot,
         board,
         loan: Loan::new(decision, words),
         words,
         wiping: Wiping::default(),
     });
     taken.run(Event::Posed);
+    if cfg!(feature = "essai-engagement") {
+        // La place de la table, que cette carte n'a pas.
+        let page = DISPLAY_RUNS
+            .last()
+            .and_then(|&(run, _)| card.registers.0.checked_add(u64::from(run)))
+            .and_then(|page| page.checked_mul(PAGE))
+            .map(|base| Lent { base, bytes: PAGE });
+        taken.board.table =
+            page.and_then(|page| Held::map(root, page, TABLE_VA, access, CACHE_UNCACHED));
+        if decision == HELD {
+            taken.hold();
+        }
+    }
     Ok((handle, kept, images.bytes))
 }
 
 impl Screen {
-    /// Le pilote de la place `slot` demande `want`.
-    pub fn ask(&mut self, slot: usize, _: Option<&Functions>, decision: u64, want: Want) -> bool {
-        slot == self.slot && self.run(Event::Ask { decision, want })
-    }
-
-    /// Le pilote de la place `slot` n'est plus là.
-    pub fn gone(&mut self, slot: usize) {
-        if slot == self.slot {
-            self.run(Event::Gone);
+    /// Le pilote demande `want`.
+    pub fn ask(&mut self, _: &Functions, decision: u64, want: Want) -> bool {
+        let lent = matches!(self.loan.state(), State::Posed { .. } | State::Shown { .. });
+        if cfg!(feature = "essai-relance") && decision == KILL && lent {
+            tell(b"devmgr: revocation trial: killed by the scenario, memory still lent");
+            process_exit(crate::EXIT_KERNEL)
         }
+        let granted = self.run(Event::Ask { decision, want });
+        if cfg!(feature = "essai-engagement") && granted && want == Want::Show(1) {
+            self.hold();
+        }
+        granted
     }
 
-    /// [`Self::pass`], chronométré : personne d'autre n'est servi pendant ce
-    /// temps.
-    fn run(&mut self, event: Event) -> bool {
-        let steps = self.wiping.steps;
-        let ((granted, over), spent) = timed(|| {
-            let granted = self.pass(event);
-            let over = self.loan.deadline().is_none() && self.board.images.is_some();
-            if over {
-                self.tell();
-                self.board.release();
+    /// Retient la demande admise, pas encore jugée une dernière fois, jusqu'à ce que
+    /// la carte soit réclamée de nouveau, et [`REFRESH_NS`] de plus : la réponse à la
+    /// réclamation doit arriver avant. Le témoin le dit au pilote.
+    fn hold(&mut self) {
+        let now = || clock_now(0).unwrap_or(0);
+        let (start, mut end) = (now(), 0);
+        while !claimed_again() && end < start.saturating_add(HELD_NS) {
+            if let Some(page) = &self.board.table {
+                page.region.write64(0, start);
+                page.region.write64(8, start ^ WITNESS);
             }
-            (granted, over)
-        });
-        if self.wiping.steps != steps {
-            self.wiping.longest = self.wiping.longest.max(spent);
+            self.board.pause(1_000_000);
+            end = now();
         }
-        if over {
-            Line::new()
-                .text(b"devmgr: revocation trial: away ")
-                .decimal(self.wiping.longest)
-                .text(b" us at most")
-                .say();
+        self.board.pause(REFRESH_NS);
+        Line::new()
+            .text(if claimed_again() {
+                b"devmgr: revocation trial: request held from " as &[u8]
+            } else {
+                b"devmgr: revocation trial: FAILED, card not claimed again, request held from "
+            })
+            .decimal(start / 1_000)
+            .text(b" to ")
+            .decimal(now() / 1_000)
+            .text(b" us")
+            .alone();
+    }
+
+    /// Le pilote n'est plus là.
+    pub fn gone(&mut self) {
+        self.run(Event::Gone);
+    }
+
+    fn run(&mut self, event: Event) -> bool {
+        let granted = self.pass(event);
+        if self.loan.deadline().is_none() && self.board.images.is_some() {
+            self.tell();
+            self.board.release();
         }
         granted
     }
@@ -178,8 +236,9 @@ impl Screen {
             let step = self.loan.on(event, self.board.now());
             event = match step.order {
                 Order::Done => break,
-                Order::Check { .. } => Event::Checked(Err(Doubt::Refused)),
-                Order::Show(_) => Event::Taken(Err(Doubt::Refused)),
+                Order::Check { next: None, .. } => Event::Checked(self.refreshed()),
+                Order::Check { .. } => Event::Checked(Ok(())),
+                Order::Show(_) => Event::Taken(self.refreshed()),
                 Order::Home { wait, .. } => {
                     if wait {
                         self.board.pause(RETRY_NS);
@@ -187,13 +246,20 @@ impl Screen {
                     Event::Scanned(Ok(()))
                 }
                 Order::Revoke => {
-                    let (done, spent) = timed(|| self.board.revoke());
-                    say(if done {
-                        b"devmgr: revocation trial: memory taken back in " as &[u8]
-                    } else {
-                        b"devmgr: revocation trial: FAILED, memory NOT taken back in "
-                    });
-                    Line::new().decimal(spent).text(b" us").say();
+                    let (done, (began, end)) = timed(|| self.board.revoke());
+                    Line::new()
+                        .text(if done {
+                            b"devmgr: revocation trial: memory taken back in " as &[u8]
+                        } else {
+                            b"devmgr: revocation trial: FAILED, memory NOT taken back in "
+                        })
+                        .decimal(end.saturating_sub(began))
+                        .text(b" us, from ")
+                        .decimal(began)
+                        .text(b" to ")
+                        .decimal(end)
+                        .text(b" us")
+                        .alone();
                     Event::Revoked(done)
                 }
                 Order::Erase { from, count } => {
@@ -208,19 +274,24 @@ impl Screen {
         granted(kind, self.loan.state())
     }
 
+    /// L'attente d'un rafraîchissement, feinte.
+    fn refreshed(&mut self) -> Result<(), Doubt> {
+        let waited = self.board.pause(REFRESH_NS);
+        if waited { Ok(()) } else { Err(Doubt::Clock) }
+    }
+
     /// Efface et relit `count` mots à partir du mot `from`. Rend combien sont à
     /// zéro.
     fn erase(&mut self, from: u64, count: u64) -> u64 {
         let (board, wiping) = (&mut self.board, &mut self.wiping);
-        let began = clock_now(0).unwrap_or(0);
-        let (zeros, spent) = timed(|| wipe(board, from.saturating_mul(8), count));
+        let (zeros, (began, end)) = timed(|| wipe(board, from.saturating_mul(8), count));
         if from == 0 {
             wiping.during.0 = began;
         }
-        wiping.during.1 = clock_now(0).unwrap_or(0);
+        wiping.during.1 = end;
         wiping.zeros = wiping.zeros.saturating_add(zeros);
         wiping.steps = wiping.steps.saturating_add(1);
-        wiping.spent = wiping.spent.saturating_add(spent);
+        wiping.spent = wiping.spent.saturating_add(end.saturating_sub(began));
         let done = from.saturating_add(count);
         if done >= QUARTER / 8 && wiping.quarter.is_none() {
             wiping.quarter = Some((done, wiping.spent));
@@ -244,30 +315,34 @@ impl Screen {
             .text(b" in ")
             .decimal(spent)
             .text(b" us")
-            .say();
+            .alone();
         Line::new()
             .text(b"devmgr: revocation trial: steps ")
             .decimal(wiping.steps)
             .text(b", from ")
-            .decimal(wiping.during.0 / 1_000)
+            .decimal(wiping.during.0)
             .text(b" to ")
-            .decimal(wiping.during.1 / 1_000)
+            .decimal(wiping.during.1)
             .text(b" us")
-            .say();
-        say(if self.loan.state() == State::Returned {
-            b"devmgr: revocation trial: loan over, memory taken back and erased\n" as &[u8]
+            .alone();
+        tell(if self.loan.state() == State::Returned {
+            b"devmgr: revocation trial: loan over, memory taken back and erased" as &[u8]
         } else {
-            b"devmgr: revocation trial: FAILED, loan abandoned\n"
+            b"devmgr: revocation trial: FAILED, loan abandoned"
         });
     }
 }
 
-/// Ce que rend `work`, et sa durée en microsecondes.
-fn timed<T>(work: impl FnOnce() -> T) -> (T, u64) {
+fn tell(text: &'static [u8]) {
+    Line::new().text(text).alone();
+}
+
+/// Ce que rend `work`, et les heures, en microsecondes, d'avant et d'après.
+fn timed<T>(work: impl FnOnce() -> T) -> (T, (u64, u64)) {
     let start = clock_now(0).unwrap_or(0);
     let done = work();
     let end = clock_now(0).unwrap_or(0);
-    (done, end.saturating_sub(start) / 1_000)
+    (done, (start / 1_000, end / 1_000))
 }
 
 /// Finit le prêt à son heure. Rend celle où revenir au plus tard.

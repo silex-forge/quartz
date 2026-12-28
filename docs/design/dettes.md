@@ -156,26 +156,22 @@ Ce qui reste, **bloquant avant tout branchement au bureau** :
   surveille le compositeur est à décider ;
 - **l'image du micrologiciel est celle d'avant** : le compositeur doit la recomposer entière
   avant d'accepter une saisie (demande à l'assemblage) ;
-- **le gestionnaire occupé ne répond à aucun autre pilote** : 500 ms pour compter les
-  rafraîchissements, puis l'effacement et la pose ; à chaque image, la relecture de ses
-  entrées de table et de ses gardes (plusieurs milliers de lectures sans cache), puis
-  l'attente que la carte la prenne, un rafraîchissement d'ordinaire, sinon un **budget** de 250 ms,
-  comme à chaque essai de rendre ; à la fin du prêt, la reprise des images, dont **un pilote
-  hostile choisit la durée** dans son quota (4 096 projections au plus, sans échéance ni
-  abandon), puis leur effacement, **dont chaque mot est relu sans cache** : 44 à 55 ms
-  en 3840 × 2160 sous QEMU et KVM, qui garde le cache, 521 ms sans KVM (793 au pire) ; sur une vraie carte,
-  des secondes peut-être, jamais mesuré. **Depuis la 0.47.0 il rend la main toutes les
-  256 Kio** (254 tranches), et un autre client est servi entre deux : son attente la plus longue
-  y est de 7 à 9 ms, 25 ms sans KVM, surtout la reprise, qui reste un seul appel, et la tranche qui la
-  suit. Un mot qui ne garde pas le zéro coûte dix effacements entiers au plus, un par essai,
-  l'écran déjà rendu mais le retour refusé jusqu'au dernier. Si le premier essai de retour échoue, cette reprise a lieu la
-  dernière image encore affichée, et retarde d'autant les essais suivants. Le budget se juge
-  entre deux regards : une suspension ou des lectures lentes s'y ajoutent. Durées jamais mesurées sur une vraie carte. **Un pilote hostile peut
-  l'occuper en continu**, en répétant `OP_RENEW` ou en alternant `OP_SHOW` 0 et 1 : chaque accord
-  attend un rafraîchissement. Un bureau honnête et animé fait presque de même. Une cadence
-  minimale n'y suffirait pas ; piste, à prévoir avant le bureau : un fil à part, comme celui de `quartz-gpud`
-  pour la même révocation. La forme en est arrêtée (un second point d'appel, que ce fil est seul
-  à recevoir), rien n'en est codé : il faut d'abord un journal et un tampon de messages par fil.
+- **prêter l'écran fait attendre, mais plus les autres pilotes** (0.48.0, construction d'essai) :
+  500 ms pour compter les rafraîchissements, l'effacement et la pose ; à chaque image, des
+  milliers de lectures sans cache puis un rafraîchissement, ou un **budget** de 250 ms ; à la fin,
+  la reprise des images, dont **un pilote hostile choisit la durée** dans son quota (4 096
+  projections au plus, sans échéance ni abandon), puis leur effacement relu en entier. Un fil à
+  part du gestionnaire s'en charge, à son propre point d'appel ; les demandes d'écran n'existent
+  plus ailleurs. Sous QEMU, le pilote projetant 129 fois les images et demandant sans pause, un
+  tiers attend 1 à 7 ms pendant des demandes de 100 ms, et 20 ms au plus pendant 250 à 360 ms de
+  reprise comme pendant 53 à 61 ms d'effacement ; sur un seul cœur, 40 ms, deux tranches de
+  processeur. Avant : 100 et 245 ms. **Ce qui reste** : ce fil prend sa part des processeurs ;
+  rien ne borne la durée d'une reprise, pendant laquelle le retour de l'écran, s'il a échoué une
+  fois, attend ; un pilote qui réclame sa carte sans cesse occupe toujours le fil principal, comme
+  tout pilote ; la pile du fil, 64 Kio pour 4 832 octets calculés sur le désassemblage, est à
+  mesurer en marche avant d'ouvrir le verrou ; un mot qui ne garde pas le zéro coûte dix effacements entiers au plus. Aucune de
+  ces durées n'est mesurée sur une vraie carte, où une relecture sans cache peut prendre des
+  secondes.
 
 ## D12 — Le pilote dessine ce qu'il veut dans ses deux images
 

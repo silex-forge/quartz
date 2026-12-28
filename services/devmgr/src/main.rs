@@ -42,12 +42,8 @@ use basalte_sys::{
     interrupt_msi_message, memory_derive, memory_pin, memory_pin_page, message_info, process_exit,
     receive, reply,
 };
-#[cfg(all(feature = "essai-reprise", not(feature = "essai-revocation")))]
-use opening as lending;
-#[cfg(feature = "essai-revocation")]
-use opening::revocation as lending;
-#[cfg(all(feature = "essai-reprise", not(feature = "essai-revocation")))]
-use quartz_igd::takeover::First;
+#[cfg(feature = "essai-reprise")]
+use opening::Desk;
 use quartz_pci::{
     ADOPTED_BYTES, Address, Bar, BarKind, Charge, ConfigAccess, Function, Identity, Permit,
     Refusal, inspect, scan,
@@ -194,13 +190,6 @@ struct Device {
     /// d'affichage adoptée telle quelle, dont rien ne s'écrit et dont les
     /// registres ne se prêtent qu'en lecture.
     permit: Option<Permit>,
-    /// Ce qu'une carte adoptée, ouverte par cette construction d'essai,
-    /// laisse demander.
-    #[cfg(feature = "essai-reprise")]
-    opened: Option<opening::Opened>,
-    /// La mémoire de la carte VGA de QEMU que cette construction d'essai prête.
-    #[cfg(feature = "essai-revocation")]
-    lent: Option<quartz_igd::Lent>,
 }
 
 impl Device {
@@ -496,10 +485,6 @@ fn take_lit(address: u16, base: u64) -> Option<Charged> {
         pins: [None; PIN_SLOTS],
         window: None,
         permit: None,
-        #[cfg(feature = "essai-reprise")]
-        opened: None,
-        #[cfg(feature = "essai-revocation")]
-        lent: None,
     };
     Some((device, Interrupt::Polled, None))
 }
@@ -556,10 +541,6 @@ fn bring_up(
     let interrupt = interrupt(roots, &mut config, &function);
     let device = Device {
         permit: Some(permit),
-        #[cfg(feature = "essai-reprise")]
-        opened: None,
-        #[cfg(feature = "essai-revocation")]
-        lent: None,
         registers: (bar.address / PAGE, pages),
         address,
         interrupt: interrupt.map(|(irq, _)| irq),
@@ -811,10 +792,14 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
     let acpi = handle(Cap::Acpi, b"no acpi capability");
     let arena_pages = handle_info(roots.arena, 0).map_or(0, |info| info.bytes / PAGE);
 
-    #[cfg(all(feature = "essai-reprise", not(feature = "essai-revocation")))]
-    let mut first = First::new(basalte_manifest::StartWord::decode(word).restarts);
     #[cfg(feature = "essai-reprise")]
-    let mut screen: Option<lending::Screen> = None;
+    let restarts = basalte_manifest::StartWord::decode(word).restarts;
+    // Le fil qui prête l'écran, dès qu'une carte s'y prête.
+    #[cfg(feature = "essai-reprise")]
+    let mut desk: Option<Desk> = None;
+    // Une seule tentative : un refus du noyau n'est pas réessayé à chaque réclamation.
+    #[cfg(feature = "essai-reprise")]
+    let mut desk_tried = false;
     let mut registry = Registry::new(u32::try_from(arena_pages).unwrap_or(u32::MAX));
     // La table des droits par puce, par la seule entrée de l'image que le
     // manifeste donne (`boot-entry:chip_rights`), lue une fois. Absente,
@@ -921,18 +906,8 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         // Une poignée au plus est acceptée par message : la mémoire prêtée
         // à « épingler ».
         buffer.accept(1);
-        // Un écran pris se rend à son heure, que son pilote vive ou non.
-        #[cfg(feature = "essai-reprise")]
-        let deadline = lending::wake(&mut screen);
-        #[cfg(not(feature = "essai-reprise"))]
-        let deadline = None::<u64>;
-        // Pour le noyau, `u64::MAX` veut dire « jamais ».
-        let deadline = deadline.map_or(u64::MAX, |at| at.min(u64::MAX - 1));
-        let message = match receive(endpoint, deadline) {
-            Ok(message) => message,
-            #[cfg(feature = "essai-reprise")]
-            Err(basalte_sys::Error::TimedOut | basalte_sys::Error::WouldBlock) => continue,
-            Err(_) => fail(b"receive"),
+        let Ok(message) = receive(endpoint, u64::MAX) else {
+            fail(b"receive")
         };
         let call = Call::from_info(message.label, message.info, message.words);
         // La mémoire jointe à « épingler » ; à toute autre demande, une
@@ -952,8 +927,8 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             }
             Action::Claim { slot, address } => {
                 #[cfg(feature = "essai-reprise")]
-                if let Some(screen) = screen.as_mut() {
-                    screen.gone(slot);
+                if let Some(desk) = &desk {
+                    desk.claimed(slot);
                 }
                 // Sortie de sa place : si la mise en service échoue, rien de
                 // ce qu'elle tenait n'est rendu deux fois.
@@ -1004,23 +979,15 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                         // Une carte allumée ne prête que quelques pages.
                         if device.permit.is_none() {
                             registry.adopted(slot);
-                            #[cfg(feature = "essai-revocation")]
-                            if let Some((kept, functions)) = kept.as_mut().zip(functions.as_mut()) {
-                                kept.lent = lending::find(roots.device, kept, functions)
-                                    .filter(|lent| registry.open(slot, lent.bytes));
-                            }
-                            #[cfg(all(
-                                feature = "essai-reprise",
-                                not(feature = "essai-revocation")
-                            ))]
-                            if let Some(kept) = kept.as_mut() {
-                                kept.opened = opening::find(
-                                    roots.device,
-                                    kept,
-                                    functions.as_ref(),
-                                    first.take(),
-                                )
-                                .filter(|opened| registry.open(slot, opened.bytes()));
+                            #[cfg(feature = "essai-reprise")]
+                            if registry.open(slot) && !core::mem::replace(&mut desk_tried, true) {
+                                desk = functions.as_ref().and_then(|functions| {
+                                    let card = opening::Card {
+                                        address,
+                                        registers: device.registers,
+                                    };
+                                    Desk::start(roots.device, slot, card, functions, restarts)
+                                });
                             }
                         }
                         // La fenêtre de l'hôte : gardée seulement si le
@@ -1048,44 +1015,6 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                     _ => registry.failed(slot),
                 };
                 let _ = answer(0, words);
-            }
-            #[cfg(feature = "essai-reprise")]
-            Action::Borrow { slot, decision } => {
-                let device = devices.get(slot).and_then(Option::as_ref);
-                let lent = device.ok_or(STATUS_DEVICE).and_then(|device| {
-                    let functions = functions.as_ref();
-                    lending::lend(roots.device, slot, device, decision, functions, &mut screen)
-                });
-                match lent {
-                    // La table est déjà posée : si personne ne s'en servira,
-                    // rendue sans attendre l'échéance.
-                    Ok((handle, kept, bytes)) => {
-                        if !give(&mut buffer, handle, kept, granted(bytes))
-                            && let Some(screen) = screen.as_mut()
-                        {
-                            screen.gone(slot);
-                        }
-                    }
-                    Err(refused) => {
-                        let _ = answer(0, status(refused));
-                    }
-                }
-            }
-            #[cfg(feature = "essai-reprise")]
-            Action::Loan {
-                slot,
-                decision,
-                want,
-            } => {
-                let granted = screen
-                    .as_mut()
-                    .is_some_and(|screen| screen.ask(slot, functions.as_ref(), decision, want));
-                let _ = answer(0, status(if granted { STATUS_OK } else { STATUS_DEVICE }));
-            }
-            // Jamais demandé : ce gestionnaire n'ouvre aucune carte.
-            #[cfg(not(feature = "essai-reprise"))]
-            Action::Borrow { .. } | Action::Loan { .. } => {
-                let _ = answer(0, status(STATUS_DEVICE));
             }
             Action::Quiesce { slot, address } => {
                 // La maîtrise du bus coupée (bit 2 du registre de
@@ -1215,6 +1144,13 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                     (What::Interrupt, Some(device)) => {
                         device.interrupt.take().map(|irq| (irq, Rights::RECEIVE, 0))
                     }
+                    // La porte de son écran : appeler, rien d'autre, et ne pas
+                    // la passer.
+                    #[cfg(feature = "essai-reprise")]
+                    (What::Screen, Some(_)) => desk
+                        .as_ref()
+                        .and_then(|desk| desk.door(slot))
+                        .map(|door| (door, Rights::SEND, 0)),
                     // Ni registres en bloc ni mémoire DMA pour une carte
                     // allumée ; rien d'elle ne s'écrit.
                     (_, Some(_) | None) => None,

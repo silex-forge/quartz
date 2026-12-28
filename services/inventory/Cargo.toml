@@ -16,7 +16,7 @@ bench = false
 
 [features]
 # Pour le scénario `igd-revocation` seulement : interroge sans cesse le
-# gestionnaire et dit sa réponse la plus lente. Jamais livré.
+# gestionnaire, lui reprend les registres d'une autre carte, et dit ses attentes. Jamais livré.
 essai-revocation = []
 
 [dependencies]
