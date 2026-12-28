@@ -21,8 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use super::commun::Card;
-use quartz_igd::takeover::{Canvas, Entries, Memory, Surface, Tenure};
-use quartz_igd::{Clock, Pipe, Registers, Stolen, regs, stolen};
+use quartz_igd::takeover::{Canvas, Entries, First, Memory, Surface, Tenure};
+use quartz_igd::{Abstain, Clock, Gate, Pipe, Registers, Stolen, regs, stolen};
 use quartz_wire::registry::DISPLAY_RUNS;
 
 /// Le petit écran : deux pages par image, des lignes plus longues que
@@ -124,6 +124,8 @@ pub struct Machine {
     pub now: u64,
     /// Écritures de toute sorte.
     pub writes: u32,
+    /// Demandes d'image faites à la carte.
+    pub demands: u32,
     /// Entrées que le gestionnaire a voulu poser.
     pub tried: u32,
     /// Écritures en mémoire volée, puis dans la table, depuis la dernière
@@ -189,6 +191,7 @@ impl Machine {
             faults: Faults::default(),
             now: 5_000_000_000,
             writes: 0,
+            demands: 0,
             tried: 0,
             unsettled: [false; 2],
             unread: BTreeSet::new(),
@@ -220,6 +223,25 @@ impl Machine {
         machine
     }
 
+    /// Ce que le gestionnaire juge, la table projetée d'après `stolen`.
+    pub fn gate(&mut self, first: Option<First>) -> Result<Gate, Abstain> {
+        let projected = self.stolen;
+        Gate::supposing_free(self, &projected, first)
+    }
+
+    /// La même, telle que livrée.
+    pub fn shipped_gate(&mut self, first: Option<First>) -> Result<Gate, Abstain> {
+        let projected = self.stolen;
+        Gate::find(self, &projected, first)
+    }
+
+    /// Les deux images ne gardent rien.
+    pub fn assert_erased(&mut self, when: &str) {
+        for at in (IMAGES_AT[0]..IMAGES_AT[1] + u64::from(PAGES) * 4096).step_by(8) {
+            assert_eq!(self.peek(at), 0, "{when} : {at:#x}");
+        }
+    }
+
     fn word(&mut self, offset: u64) -> &mut u64 {
         assert!(offset.is_multiple_of(8), "accès de travers");
         &mut self.low[(offset / 8) as usize]
@@ -227,6 +249,14 @@ impl Machine {
 
     pub fn peek(&mut self, offset: u64) -> u64 {
         *self.word(offset)
+    }
+
+    /// La carte dit sa mémoire volée 1 Mio plus haut, sans se contredire.
+    pub fn move_stolen(&mut self) {
+        for register in [regs::GSMBASE, regs::DSMBASE, regs::STOLEN_RESERVED] {
+            let value = self.card.registers[&register];
+            self.card.set(register, value + (1 << 20));
+        }
     }
 
     /// Change la mémoire volée dans le dos du pilote.
@@ -440,6 +470,7 @@ impl Surface for Machine {
 impl Machine {
     /// Ce que le gestionnaire ne doit jamais écrire.
     fn judge_conduct(&mut self, address: u32) {
+        self.demands += 1;
         assert_eq!(self.unsettled, [false; 2], "bascule sans barrière");
         if IMAGES.contains(&address) {
             assert_eq!(self.posed(), COUNT, "table incomplète");
@@ -512,7 +543,10 @@ impl Memory for Machine {
             image.contains(&offset),
             "interdit : mémoire volée à {offset:#x}"
         );
-        assert_eq!(self.tried, 0, "interdit : table déjà touchée");
+        assert!(
+            self.tried == 0 || value == 0,
+            "interdit : table déjà touchée"
+        );
         self.writes += 1;
         self.unsettled[0] = true;
         // Les bords de page se relisent ; le reste, non.
@@ -544,7 +578,6 @@ impl Clock for Machine {
 
     fn pause(&mut self, ns: u64) {
         self.pauses += 1;
-        assert!(self.pauses < 1_000_000, "attente sans fin");
         assert!(self.pauses < 20_000, "attente sans fin");
         let before = self.now / FRAME;
         self.now += ns;
@@ -658,6 +691,7 @@ impl Registers for Rig<'_> {
 
 impl Clock for Rig<'_> {
     fn now(&mut self) -> Option<u64> {
+        self.access();
         self.machine.now()
     }
 
@@ -675,10 +709,12 @@ impl Surface for Rig<'_> {
         self.access();
         assert!(!self.machine.unsettled[0], "demande sans barrière");
         let confined = !self.machine.faults.unconfined;
-        !self.orphan
+        let shown = !self.orphan
             && self
                 .tenure
-                .show(self.machine, pipe as u8, address, || confined)
+                .show(self.machine, pipe as u8, address, || confined);
+        self.access();
+        shown
     }
 }
 
@@ -687,6 +723,9 @@ impl Canvas for Rig<'_> {
         self.access();
         assert!(to.is_multiple_of(4) && from.is_multiple_of(4) && bytes.is_multiple_of(4));
         for rank in 0..bytes as u64 / 4 {
+            if rank == bytes as u64 / 8 {
+                self.access();
+            }
             let value = self.canvas[(from / 4 + rank) as usize];
             self.draw(to + rank * 4, value);
         }
@@ -702,6 +741,7 @@ impl Canvas for Rig<'_> {
     }
 
     fn flush(&mut self) {
+        self.access();
         self.machine.unsettled[0] = false;
     }
 }

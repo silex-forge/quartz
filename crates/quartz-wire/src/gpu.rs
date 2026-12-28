@@ -123,6 +123,11 @@ pub const STATUS_NO_BLOB: u64 = 7;
 /// Le moteur de rendu a repris cette image pour la réécrire : l'écran n'a pas
 /// changé, montrer la suivante. Ne pas revenir à l'image de balayage.
 pub const STATUS_BLOB_TAKEN: u64 = 8;
+/// **Écran perdu** : la carte montre encore une image du pilote, effacée, et non
+/// l'écran du micrologiciel. Rien de ce que le compositeur dessinerait ne se
+/// voit : il verrouille et ne prend aucune saisie. À redemander par
+/// [`OP_HELLO`] : une autre réponse dit que l'écran du micrologiciel est revenu.
+pub const STATUS_LOST: u64 = 9;
 
 /// Rectangles d'un message, au plus.
 pub const RECTS_PER_CALL: usize = 3;
@@ -235,6 +240,7 @@ pub struct Server {
     generation: u64,
     /// Génération de l'image que tient le détenteur.
     held: Option<u64>,
+    lost: bool,
 }
 
 /// Mots d'un refus.
@@ -254,6 +260,7 @@ impl Server {
             holder: None,
             generation: 1,
             held: None,
+            lost: false,
         }
     }
 
@@ -285,6 +292,12 @@ impl Server {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    /// L'écran est perdu, ou ne l'est plus : perdu, toute demande bien formée
+    /// ou non reçoit [`STATUS_LOST`].
+    pub const fn set_lost(&mut self, lost: bool) {
+        self.lost = lost;
+    }
+
     /// Le détenteur est mort : la place est libre.
     pub const fn forget(&mut self) {
         self.holder = None;
@@ -307,6 +320,9 @@ impl Server {
     /// Décide d'un appel.
     pub fn decide(&mut self, call: &Call) -> Action {
         let refuse = |code| Action::Reply(status(code));
+        if self.lost {
+            return refuse(STATUS_LOST);
+        }
         if call.label != LABEL || call.bytes != 0 || call.handles != 0 {
             return refuse(STATUS_BAD_REQUEST);
         }

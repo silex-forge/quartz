@@ -19,7 +19,7 @@ servent qu'aux essais portent `QUARTZ-TEST-BUILD: <service>` sans
 condition.
 
 La construction livrée (sans fonctionnalité demandée) : cargo lui-même dit
-celles qu'il a activées, aucune n'est `essai-*`, dans aucune crate ; et aucun
+celles qu'il a activées, aucune n'est `essai-*` ni `simulation`, dans aucune crate ; et aucun
 binaire ne porte de marque. Chaque service doit y être."""
 import json
 import pathlib
@@ -93,7 +93,7 @@ def faults(messages: str, services: set[str]) -> list[str]:
             continue
         name = message["target"]["name"]
         bad += [f"{name} construit avec « {feature} »" for feature in message["features"]
-                if feature.startswith("essai-")]
+                if feature.startswith("essai-") or feature == "simulation"]
         if message.get("executable") and name in services:
             seen.add(name)
             if b"QUARTZ-TEST-BUILD" in pathlib.Path(message["executable"]).read_bytes():
@@ -136,6 +136,8 @@ def trial() -> int:
         assert built(b"service") == []
         assert built(b"service", "ecriture") == []
         assert len(built(b"service", "essai-adresses")) == 1
+        # Ce que seule la carte simulée des essais emploie.
+        assert len(built(b"service", "simulation", name="quartz_igd")) == 2
         assert len(built(b"..QUARTZ-TEST-BUILD: igd essai-adresses\n")) == 1
         # Absent de la construction, ou une bibliothèque en mode d'essai.
         assert len(built(b"service", name="autre")) == 1

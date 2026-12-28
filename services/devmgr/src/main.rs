@@ -1192,7 +1192,18 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 };
                 match derived {
                     Some((handle, kept, bytes)) => {
-                        let _ = give(&mut buffer, handle, kept, granted(bytes));
+                        let gone = !give(&mut buffer, handle, kept, granted(bytes));
+                        // La table est déjà posée, et personne ne s'en
+                        // servira : rendue sans attendre l'échéance.
+                        #[cfg(feature = "essai-reprise")]
+                        if let Some(screen) = screen
+                            .as_mut()
+                            .filter(|_| gone && what == What::StolenMemory)
+                        {
+                            screen.leave();
+                        }
+                        #[cfg(not(feature = "essai-reprise"))]
+                        let _ = gone;
                     }
                     None => {
                         let _ = answer(0, status(STATUS_DEVICE));

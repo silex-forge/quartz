@@ -20,7 +20,7 @@ use commun::{Card, DATA};
 use machine::{COUNT, FIRST, Faults, IMAGES, Machine, PAGES, Picture, Rig};
 use quartz_essai::campaign;
 use quartz_igd::takeover::{
-    Doubt, First, Kept, Layout, Stuck, Swap, Tenure, Undone, home, judge, pixel,
+    Doubt, First, Kept, Layout, RETRY_NS, Stuck, Swap, Tenure, Undone, home, judge, pixel,
 };
 use quartz_igd::{Abstain, Clock, ENTRIES_MAX, Gate, Stolen, regs, survey};
 
@@ -41,7 +41,7 @@ type Said = (Result<(), Doubt>, Result<Undone, Stuck>);
 /// gardée `HOLD`, retour. `then` a de quoi réessayer.
 fn show<T>(machine: &mut Machine, then: impl FnOnce(Rig<'_>, Said) -> T) -> T {
     let survey = survey(machine);
-    let gate = Gate::supposing_free(machine, First::new(0)).unwrap();
+    let gate = machine.gate(First::new(0)).unwrap();
     let mut swap = Swap::new(machine, &survey).unwrap();
     let kept = kept();
     run(machine, &gate, &mut swap, &kept, then)
@@ -100,9 +100,14 @@ fn l_image_fixe_est_vue_entiere_puis_tout_est_rendu() {
         machine.seen,
         [Picture::Firmware, Picture::Bars, Picture::Firmware]
     );
-    // L'effacement, les entrées, la bascule ; le retour, les entrées.
-    assert_eq!(machine.writes, BLANK_WORDS + COUNT + 1 + 1 + COUNT);
+    // L'effacement, les entrées, la bascule ; le retour, les entrées,
+    // l'effacement.
+    assert_eq!(
+        machine.writes,
+        BLANK_WORDS + COUNT + 1 + 1 + COUNT + 2 * PAGES * 512
+    );
     machine.assert_given_back("fin");
+    machine.assert_erased("fin");
 }
 
 #[test]
@@ -392,7 +397,7 @@ fn un_balayage_interrompu_n_est_pas_une_image_montree() {
                 ..
             } = rig;
             machine.faults = Faults::default();
-            machine.pause(16_000_000);
+            machine.pause(RETRY_NS);
             if given.is_err() {
                 assert_eq!(tenure.leave(machine), GIVEN, "{what}");
             }
@@ -421,14 +426,16 @@ fn sans_balayage_vu_la_table_reste_a_chaque_essai() {
         assert_eq!(shown, Err(Doubt::Scan));
         assert_eq!(given, Err(Stuck::Unconfirmed));
         for _ in 0..3 {
+            machine.pause(RETRY_NS);
             assert_eq!(tenure.leave(machine), Err(Stuck::Unconfirmed));
             assert_eq!(machine.posed(), COUNT, "la table reste");
         }
         machine.faults.countless = false;
+        machine.pause(RETRY_NS);
         assert_eq!(tenure.leave(machine), GIVEN);
         // Rendu, plus rien ne s'écrit.
         let writes = machine.writes;
-        assert_eq!(tenure.leave(machine), Ok(Undone::Nothing));
+        assert_eq!(tenure.leave(machine), GIVEN);
         assert_eq!(machine.writes, writes);
     });
     machine.assert_given_back("compteur revenu");
@@ -452,6 +459,7 @@ fn un_retour_sans_reponse_se_redemande() {
             } = rig;
             assert_eq!(given, Err(Stuck::Unconfirmed));
             assert_eq!(machine.posed(), COUNT);
+            machine.pause(RETRY_NS);
             assert_eq!(tenure.leave(machine), GIVEN);
         });
         machine.assert_given_back("redemandé");
@@ -509,6 +517,7 @@ fn un_retour_qui_resiste_se_dit_et_se_reprend() {
             assert_eq!(machine.picture(), Picture::Firmware);
             assert_eq!(machine.posed(), 1);
             machine.faults = Faults::default();
+            machine.pause(RETRY_NS);
             assert_eq!(tenure.leave(machine), GIVEN);
         });
         machine.assert_given_back("entrée revenue");
@@ -557,6 +566,7 @@ fn un_etat_inconnu_au_retour_n_ecrit_rien() {
             } = rig;
             assert_eq!(given, Err(Stuck::Unconfirmed));
             machine.faults = Faults::default();
+            machine.pause(RETRY_NS);
             change(machine);
             let writes = machine.writes;
             assert_eq!(tenure.leave(machine), Err(stuck), "cas {rank}");
@@ -602,7 +612,7 @@ fn move_pipe(machine: &mut Machine) {
 #[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
 fn un_ecran_qui_change_avant_la_pose_n_est_pas_touche() {
     let opened = |machine: &mut Machine| {
-        let gate = Gate::supposing_free(machine, First::new(0)).unwrap();
+        let gate = machine.gate(First::new(0)).unwrap();
         let first = machine.reads.len();
         let change = core::mem::take(&mut machine.faults.shown);
         if let Some((register, value)) = change {
@@ -665,7 +675,7 @@ fn une_horloge_en_panne_ne_dure_pas_sans_fin() {
     for rank in 0..3 {
         let mut machine = Machine::new();
         let survey = survey(&mut machine);
-        let gate = Gate::supposing_free(&mut machine, First::new(0)).unwrap();
+        let gate = machine.gate(First::new(0)).unwrap();
         let mut swap = Swap::new(&mut machine, &survey).unwrap();
         machine.faults = Faults {
             clockless: rank == 0,
@@ -674,14 +684,9 @@ fn une_horloge_en_panne_ne_dure_pas_sans_fin() {
             ..Faults::default()
         };
         let (shown, given) = run(&mut machine, &gate, &mut swap, &kept(), |_, said| said);
-        // Sans heure, le gestionnaire ne saurait pas quand reprendre l'écran :
-        // il ne montre rien.
-        let expected = if rank == 0 {
-            Err(Doubt::Refused)
-        } else {
-            Ok(())
-        };
-        assert_eq!((shown, given), (expected, GIVEN), "panne {rank}");
+        // Sans heure qui avance, le balayage ne se suit pas : le pilote
+        // quitte l'écran, tout de suite ou à son premier signe de vie.
+        assert_eq!((shown, given), (Err(Doubt::Scan), GIVEN), "panne {rank}");
         machine.assert_given_back("horloge en panne");
     }
 }
@@ -692,7 +697,7 @@ fn une_horloge_en_panne_ne_dure_pas_sans_fin() {
 fn une_attente_vaine_finit_sans_horloge() {
     let mut machine = Machine::new();
     let survey = survey(&mut machine);
-    let gate = Gate::supposing_free(&mut machine, First::new(0)).unwrap();
+    let gate = machine.gate(First::new(0)).unwrap();
     let mut swap = Swap::new(&mut machine, &survey).unwrap();
     machine.faults = Faults {
         stopped: true,
@@ -808,7 +813,7 @@ fn fuzz_une_carte_hostile_ne_fait_rien_ecrire_de_travers() {
     let table = kept();
     let mut start = Machine::new();
     let survey = survey(&mut start);
-    let gate = Gate::supposing_free(&mut start, First::new(0)).unwrap();
+    let gate = start.gate(First::new(0)).unwrap();
     let swap = Swap::new(&mut start, &survey).unwrap();
     campaign("igd-reprise", |source| {
         // Un parcours entier coûte des millisecondes : un cas sur huit.

@@ -4,7 +4,7 @@
 //! carte simulée des essais emploie la même.
 
 use crate::takeover::{Doubt, Entries, First, Judged, Kept, Memory, Tenure, judge};
-use crate::{Abstain, Clock, PAGE, Plan, Registers};
+use crate::{Abstain, Clock, PAGE, Pipe, Plan, Registers, Stolen};
 
 /// Les pages de mémoire volée où une image se dessinerait sont-elles
 /// prouvées libres de tout autre usage ? Tant que non, la porte refuse toute
@@ -48,6 +48,9 @@ pub struct Gate {
 
 impl Gate {
     /// Juge la carte, écran du micrologiciel allumé, sans rien écrire.
+    /// `projected` : la mémoire volée d'après laquelle `board` lit la table.
+    /// Si la carte en dit une autre au moment de juger, rien ne s'ouvre.
+    ///
     /// `first` : ce que le premier processus du gestionnaire a, et une seule
     /// fois. Relancé, ou à une seconde réclamation, il prendrait notre image
     /// pour celle du micrologiciel.
@@ -58,9 +61,10 @@ impl Gate {
     /// ne sont pas ce que l'on comprend.
     pub fn find(
         board: &mut (impl Registers + Entries),
+        projected: &Stolen,
         first: Option<First>,
     ) -> Result<Self, Abstain> {
-        Self::judged(board, first, PAGES_PROVEN_FREE)
+        Self::judged(board, projected, first, PAGES_PROVEN_FREE)
     }
 
     /// La même, pages supposées libres : pour la carte simulée.
@@ -71,18 +75,23 @@ impl Gate {
     #[cfg(feature = "simulation")]
     pub fn supposing_free(
         board: &mut (impl Registers + Entries),
+        projected: &Stolen,
         first: Option<First>,
     ) -> Result<Self, Abstain> {
-        Self::judged(board, first, true)
+        Self::judged(board, projected, first, true)
     }
 
     fn judged(
         board: &mut (impl Registers + Entries),
+        projected: &Stolen,
         first: Option<First>,
         writes: bool,
     ) -> Result<Self, Abstain> {
         let First { .. } = first.ok_or(Abstain::Again)?;
         let judged = judge(board)?;
+        if judged.layout.stolen() != *projected {
+            return Err(Abstain::Changed);
+        }
         // Entières dans la table : la carte ne lit rien au-delà.
         let Plan { images, pages, .. } = judged.layout.plan;
         let whole = |surface: u32| {
@@ -101,6 +110,18 @@ impl Gate {
     #[must_use]
     pub const fn writes(&self) -> bool {
         self.writes
+    }
+
+    /// La mémoire volée jugée : la seule à projeter pour [`Self::open`].
+    #[must_use]
+    pub const fn stolen(&self) -> Stolen {
+        self.judged.layout.stolen()
+    }
+
+    /// Le tuyau dont l'adresse s'écrirait.
+    #[must_use]
+    pub const fn pipe(&self) -> Pipe {
+        self.judged.firmware.pipe
     }
 
     /// Les deux images : la seule mémoire qu'un pilote reçoive. Ni la table,

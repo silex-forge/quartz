@@ -4,8 +4,8 @@
 
 use quartz_fb::{Damage, Geometry, RawFormat, RawMode, RawRect};
 
-use super::eye::{CONFIRM_FRAMES, Eye};
-use super::{Doubt, Surface};
+use super::eye::{CONFIRM_FRAMES, Eye, Pulse};
+use super::{ALIVE, Doubt, Surface};
 use crate::screen::look;
 use crate::{Abstain, Clock, Firmware, Outcome, PAGE, Plan, Registers, examine};
 
@@ -34,6 +34,8 @@ pub struct Swap {
     behind: [Damage; 2],
     /// L'image à l'écran ; `None` : celle du micrologiciel.
     on: Option<usize>,
+    /// Le balayage, suivi depuis le premier regard.
+    pulse: Option<Pulse>,
     left: bool,
 }
 
@@ -69,6 +71,7 @@ impl Swap {
             plan,
             behind: [all; 2],
             on: None,
+            pulse: None,
             left: false,
         })
     }
@@ -148,7 +151,8 @@ impl Swap {
         if !board.show(self.eye.firmware.pipe, image) {
             return Err(Doubt::Refused);
         }
-        // La première : deux balayages entiers avant d'y croire.
+        // La première : des balayages entiers avant d'y croire. Ensuite,
+        // l'adresse prise suffit, et le compteur se juge au regard suivant.
         let frames = if self.on.is_none() { CONFIRM_FRAMES } else { 0 };
         self.eye.confirm(board, image, true, frames)?;
         self.on = Some(rank);
@@ -159,9 +163,13 @@ impl Swap {
     }
 
     /// L'écran montre bien ce que l'on y a laissé, et rien n'est en chemin.
-    fn at_rest(&self, board: &mut impl Registers) -> Result<(), Doubt> {
-        let seen = look(board, &self.eye.firmware);
+    /// Le balayage n'a pas cessé depuis le regard d'avant.
+    fn at_rest(&mut self, board: &mut (impl Registers + Clock)) -> Result<(), Doubt> {
+        let (seen, sound) = Pulse::look(&mut self.pulse, board, &self.eye.firmware);
         self.eye.trust(&seen)?;
+        if !sound {
+            return Err(Doubt::Scan);
+        }
         let expected = self.showing();
         ((seen.armed, seen.live) == (expected, expected))
             .then_some(())
@@ -193,20 +201,24 @@ impl Swap {
         })
     }
 
-    /// Dit au gestionnaire que ce pilote vit et que son image est bien à
-    /// l'écran. À appeler au moins toutes les [`RENEW_NS`]. Rien à dire tant
-    /// qu'aucune image n'a été montrée.
+    /// Dit au gestionnaire que ce pilote vit et que son image, s'il en a
+    /// montré une, est bien à l'écran. À appeler au moins toutes les
+    /// [`RENEW_NS`] dès que les images sont prêtées.
     ///
     /// # Errors
     ///
     /// [`Doubt`] : l'écran est quitté pour de bon ([`Self::leave`]).
-    pub fn renew(&mut self, board: &mut (impl Registers + Surface + Canvas)) -> Result<(), Doubt> {
-        if self.on.is_none() || self.left {
-            return Ok(());
+    pub fn renew(
+        &mut self,
+        board: &mut (impl Registers + Surface + Canvas + Clock),
+    ) -> Result<(), Doubt> {
+        if self.left {
+            return Err(Doubt::Refused);
         }
+        let wanted = self.on.map_or(ALIVE, |_| self.showing());
         let known = self.at_rest(board).and_then(|()| {
             board
-                .show(self.eye.firmware.pipe, self.showing())
+                .show(self.eye.firmware.pipe, wanted)
                 .then_some(())
                 .ok_or(Doubt::Refused)
         });
@@ -217,7 +229,8 @@ impl Swap {
 
     /// Rend l'écran, une fois pour toutes. Faux : le gestionnaire ne le
     /// confirme pas ; il réessaiera s'il vit, et s'il est mort, nos images,
-    /// effacées, ne montrent plus rien qui trompe.
+    /// effacées, ne montrent plus rien qui trompe : l'écran est **perdu**,
+    /// noir, et non rendu ([`Self::returned`]).
     pub fn leave(&mut self, board: &mut (impl Surface + Canvas)) -> bool {
         self.left = true;
         let Firmware { pipe, surface, .. } = self.eye.firmware;
@@ -227,6 +240,16 @@ impl Swap {
             board.flush();
         }
         given
+    }
+}
+
+impl Swap {
+    /// L'écran est-il celui du micrologiciel ? Sinon, ce qui se dessine dans
+    /// son image ne se voit pas : personne ne doit y accepter de saisie.
+    pub fn returned(&self, card: &mut impl Registers) -> bool {
+        let Firmware { surface, .. } = self.eye.firmware;
+        let seen = look(card, &self.eye.firmware);
+        seen.intact && (seen.armed, seen.live) == (surface, surface)
     }
 }
 

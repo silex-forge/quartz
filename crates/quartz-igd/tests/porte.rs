@@ -9,7 +9,7 @@ mod machine;
 use commun::DATA;
 use machine::{HOME_AT, IMAGES, IMAGES_AT, Machine, PAGES};
 use quartz_igd::takeover::{First, Kept};
-use quartz_igd::{Abstain, ENTRIES_MAX, Gate, examine, register_page, regs};
+use quartz_igd::{Abstain, ENTRIES_MAX, TABLE_BYTES, examine, register_page, regs};
 use std::sync::atomic::AtomicU64;
 
 fn kept() -> Box<Kept> {
@@ -22,7 +22,7 @@ fn kept() -> Box<Kept> {
 #[test]
 fn tant_que_les_pages_ne_sont_pas_prouvees_libres_rien_ne_s_ecrit() {
     let mut machine = Machine::new();
-    let gate = Gate::find(&mut machine, First::new(0)).unwrap();
+    let gate = machine.shipped_gate(First::new(0)).unwrap();
     assert!(!gate.writes());
     assert!(gate.open(&mut machine, || true, &kept()).is_none());
     assert_eq!(machine.writes, 0);
@@ -31,10 +31,25 @@ fn tant_que_les_pages_ne_sont_pas_prouvees_libres_rien_ne_s_ecrit() {
 #[test]
 fn sans_confinement_rien_ne_s_ouvre() {
     let mut machine = Machine::new();
-    let gate = Gate::supposing_free(&mut machine, First::new(0)).unwrap();
+    let gate = machine.gate(First::new(0)).unwrap();
     assert!(gate.writes());
     assert!(gate.open(&mut machine, || false, &kept()).is_none());
     assert_eq!(machine.writes, 0);
+}
+
+/// La table est projetée d'après une première lecture ; si la carte en dit une
+/// autre au moment de juger, ce qui serait jugé n'est pas ce qui est projeté.
+/// Des entrées en mémoire de la carte ne disent rien de cet écart.
+#[test]
+fn une_table_projetee_d_apres_une_autre_place_ferme_la_porte() {
+    let mut machine = Machine::new();
+    machine.home = [0, 1].map(|page| {
+        let at = TABLE_BYTES + HOME_AT + page * 4096;
+        at | regs::PTE_LOCAL | regs::PTE_PRESENT
+    });
+    assert!(machine.gate(First::new(0)).is_ok());
+    machine.move_stolen();
+    assert_eq!(machine.gate(First::new(0)), Err(Abstain::Changed));
 }
 
 /// Le pilote ne reçoit que les pixels de ses deux images : ni celle du
@@ -42,9 +57,7 @@ fn sans_confinement_rien_ne_s_ouvre() {
 #[test]
 fn seules_les_deux_images_se_pretent() {
     let mut machine = Machine::new();
-    let lent = Gate::supposing_free(&mut machine, First::new(0))
-        .unwrap()
-        .images();
+    let lent = machine.gate(First::new(0)).unwrap().images();
     assert_eq!(lent.base, DATA + IMAGES_AT[0]);
     assert_eq!(lent.bytes, 2 * u64::from(PAGES) * 4096);
     assert_eq!(lent.base, DATA + HOME_AT + u64::from(PAGES) * 4096);
@@ -56,7 +69,7 @@ fn seules_les_deux_images_se_pretent() {
 fn une_image_qui_sort_de_la_table_ferme_la_porte() {
     let mut machine = Machine::new();
     move_to(&mut machine, 0xFFFF_F000);
-    let found = Gate::supposing_free(&mut machine, First::new(0));
+    let found = machine.gate(First::new(0));
     assert_eq!(found.err(), Some(Abstain::HomeUnknown));
 }
 
@@ -75,9 +88,9 @@ fn un_gestionnaire_relance_n_ouvre_pas() {
     assert!(examine(&mut machine).is_ok());
     assert!(First::new(0).is_some());
     for restarts in [1, 5, 0xFFFF, u64::MAX] {
-        let found = Gate::supposing_free(&mut machine, First::new(restarts));
+        let found = machine.gate(First::new(restarts));
         assert_eq!(found, Err(Abstain::Again));
-        let found = Gate::find(&mut machine, First::new(restarts));
+        let found = machine.shipped_gate(First::new(restarts));
         assert_eq!(found, Err(Abstain::Again));
     }
 }

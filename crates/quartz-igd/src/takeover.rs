@@ -13,10 +13,12 @@
 //! **Retour** : remontrer l'image du micrologiciel, la voir balayée, et alors
 //! seulement remettre les entrées d'après la copie.
 //!
-//! **Une image montrée l'est pour deux secondes** ([`TENURE_NS`]), que chaque
-//! demande du pilote renouvelle. Mort, figé ou muet, il ne renouvelle plus, et
-//! le gestionnaire rend l'écran. Celui-ci mort, le pilote efface ses deux
-//! images.
+//! **Le prêt court pour deux secondes** ([`TENURE_NS`]) dès la table posée, et
+//! chaque demande du pilote le renouvelle. Mort, figé ou muet, il ne renouvelle
+//! plus : passé ce délai, le gestionnaire **commence** à rendre l'écran et la
+//! table, puis efface les deux images. Il lui faut pour cela vivre, avoir une
+//! horloge qui avance, et finir ce qu'il fait. Lui mort, le pilote efface ses
+//! deux images : l'écran est perdu, noir, jusqu'au redémarrage.
 //!
 //! **Une reprise par démarrage.** Rien ne prouve à un gestionnaire relancé que
 //! ce qu'il trouve à l'écran est l'image du micrologiciel : il n'écrit rien
@@ -37,12 +39,14 @@ mod tenure;
 pub use eye::CONFIRM_NS;
 pub use layout::{Home, Layout, home};
 pub use swap::{Canvas, RENEW_NS, Swap, pixel};
-pub use tenure::{RETRY_NS, TENURE_NS, TRIES, Tenure};
+pub use tenure::{ALIVE, RETRY_NS, TENURE_NS, TRIES, Tenure};
 
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::screen::{look, observe};
-use crate::{Abstain, Clock, ENTRIES_MAX, Firmware, PAGE, Pipe, Registers, examine, stolen};
+use crate::{
+    Abstain, Clock, ENTRIES_MAX, Firmware, GUARD_PAGES, PAGE, Pipe, Registers, examine, stolen,
+};
 use eye::{CONFIRM_FRAMES, Eye};
 
 /// Lire la table d'adresses.
@@ -171,7 +175,8 @@ pub enum Undone {
 pub enum Stuck {
     /// L'écran n'est pas dans un état que l'on comprend.
     Screen(Abstain),
-    /// L'écran a d'autres réglages, ou un autre tuyau.
+    /// L'écran a d'autres réglages, ou un autre tuyau, ou la mémoire volée une
+    /// autre place.
     Settings,
     /// L'image du micrologiciel n'est plus entière dans la table : la
     /// montrer donnerait un écran quelconque.
@@ -192,7 +197,9 @@ impl Stuck {
     pub const fn why(self) -> &'static [u8] {
         match self {
             Self::Screen(why) => why.why(),
-            Self::Settings => b"screen settings changed since the takeover, nothing written",
+            Self::Settings => {
+                b"screen or stolen memory settings changed since the takeover, nothing written"
+            }
             Self::Home => b"firmware image no longer whole in the address table",
             Self::Foreign => b"screen changed by another",
             Self::Unconfirmed => b"firmware image asked for, NOT confirmed",
@@ -213,13 +220,32 @@ struct Attempt<'k> {
 }
 
 impl Judged {
-    /// L'écran et l'image du micrologiciel sont-ils encore ceux qui ont été
-    /// jugés ?
+    /// L'écran, la place de la mémoire volée et l'image du micrologiciel
+    /// sont-ils encore ceux qui ont été jugés ?
     pub(crate) fn holds(&self, board: &mut (impl Registers + Entries)) -> bool {
-        examine(board) == Ok(self.firmware)
+        // L'écran après la place : ses adresses sont les derniers registres lus
+        // avant ce qui s'écrirait.
+        self.stays(board)
+            && examine(board) == Ok(self.firmware)
             && home(&self.firmware, &self.layout.stolen(), |index| {
                 board.entry(index)
             }) == Ok(self.layout.home)
+    }
+
+    /// La carte dit-elle toujours la mémoire volée au même endroit ? Sinon la
+    /// table projetée n'est peut-être plus la sienne.
+    fn stays(&self, board: &mut impl Registers) -> bool {
+        stolen(board) == Ok(self.layout.stolen())
+    }
+
+    /// Met les deux images à zéro.
+    fn erase(&self, board: &mut impl Memory) {
+        let start = self.layout.image(0);
+        let end = start.saturating_add(self.layout.lent());
+        for at in (start..end).step_by(8) {
+            board.store(at, 0);
+        }
+        board.settle();
     }
 
     const fn eye(&self) -> Eye {
@@ -276,10 +302,7 @@ impl Judged {
         if !edges().all(|at| board.load(at) == !at) {
             return Err(Doubt::Memory);
         }
-        for at in (start..end).step_by(8) {
-            board.store(at, 0);
-        }
-        board.settle();
+        self.erase(board);
         edges()
             .all(|at| board.load(at) == 0)
             .then_some(())
@@ -344,13 +367,46 @@ impl<'k> Attempt<'k> {
                 .any(|(image, asked)| asked && address == image)
     }
 
+    /// La table mène-t-elle toujours notre image de rang `rank`, et ses
+    /// gardes, aux pages prêtées ? Ce que la carte garderait de traductions
+    /// anciennes ne se lit pas ici.
+    #[allow(clippy::cast_possible_truncation)] // 168
+    fn mapped(&self, board: &mut (impl Registers + Entries), rank: usize) -> bool {
+        let layout = self.judged.layout;
+        let Some(&image) = layout.plan.images.get(rank) else {
+            return false;
+        };
+        let around = GUARD_PAGES as u32;
+        let start = (image >> 12).saturating_sub(layout.plan.first);
+        let end = start.saturating_add(layout.plan.pages);
+        let mut ranks = start.saturating_sub(around)..end.saturating_add(around);
+        self.judged.stays(board)
+            && ranks.all(|rank| layout.entry(rank) == Some(board.entry(layout.index(rank))))
+    }
+
+    /// Rien de nous n'a été demandé, et l'écran est celui du micrologiciel.
+    fn untouched(&self, board: &mut impl Registers) -> bool {
+        let firmware = self.judged.firmware;
+        let seen = look(board, &firmware);
+        self.asked == [false; 2]
+            && self.judged.eye().trust(&seen).is_ok()
+            && (seen.armed, seen.live) == (firmware.surface, firmware.surface)
+    }
+
     /// Demande notre image de rang `rank`, et n'attend pas de la voir. Refusé
     /// tant que la demande d'avant n'est pas prise par la carte.
-    fn show(&mut self, board: &mut (impl Registers + Surface), rank: usize) -> Result<(), Doubt> {
+    fn show(
+        &mut self,
+        board: &mut (impl Registers + Surface + Entries),
+        rank: usize,
+    ) -> Result<(), Doubt> {
         let Judged {
             firmware, layout, ..
         } = self.judged;
         let image = layout.plan.images.get(rank).ok_or(Doubt::Refused)?;
+        if !self.mapped(board, rank) {
+            return Err(Doubt::Table);
+        }
         let seen = look(board, &firmware);
         self.judged.eye().trust(&seen)?;
         if seen.armed != seen.live {
@@ -371,16 +427,18 @@ impl<'k> Attempt<'k> {
 
     /// Notre image de rang `rank` est-elle à l'écran, sans rien
     /// d'inattendu ?
-    fn shows(&self, board: &mut impl Registers, rank: usize) -> bool {
+    fn shows(&self, board: &mut (impl Registers + Entries), rank: usize) -> bool {
         let image = self.judged.layout.plan.images.get(rank).copied();
         let seen = look(board, &self.judged.firmware);
         self.judged.eye().trust(&seen).is_ok()
             && self.asked.get(rank) == Some(&true)
             && (Some(seen.armed), Some(seen.live)) == (image, image)
+            && self.mapped(board, rank)
     }
 
     /// Rend l'écran, puis la table. Tant que l'image du micrologiciel n'a
-    /// pas été **vue balayée**, à cet essai ou à un autre, la table reste.
+    /// pas été **vue balayée**, à cet essai ou à un autre, la table reste. À ne
+    /// plus appeler une fois tout rendu ([`Tenure::leave`] y veille).
     ///
     /// # Errors
     ///
@@ -395,8 +453,10 @@ impl<'k> Attempt<'k> {
         let Judged {
             firmware, layout, ..
         } = self.judged;
+        // Avant l'écran, dont les adresses doivent être lues en dernier.
+        let stays = self.judged.stays(board);
         let (now, live) = observe(board).map_err(Stuck::Screen)?;
-        if now.pipe != firmware.pipe || now.kept != firmware.kept {
+        if now.pipe != firmware.pipe || now.kept != firmware.kept || !stays {
             return Err(Stuck::Settings);
         }
         if !self.known(now.surface) || !self.known(live) {
@@ -441,7 +501,6 @@ impl<'k> Attempt<'k> {
         if !seen.intact || (seen.armed, seen.live) != (firmware.surface, firmware.surface) {
             return Err(Stuck::Foreign);
         }
-        self.posed = 0;
         Ok(Undone::Everything)
     }
 }

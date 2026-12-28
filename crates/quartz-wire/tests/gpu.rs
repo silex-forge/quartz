@@ -19,9 +19,9 @@ use quartz_fb::RawRect;
 use quartz_wire::gpu::{
     Action, CAP_CURSOR, CAP_SCANOUT, Error, Granted, LABEL, Link, OP_ACQUIRE, OP_CURSOR_HIDE,
     OP_CURSOR_IMAGE, OP_CURSOR_MOVE, OP_CURSOR_SET, OP_DAMAGE, OP_HELLO, OP_PRESENT, OP_SHOW_BLOB,
-    Presented, Rects, STATUS_BAD_REQUEST, STATUS_BUSY, STATUS_DEVICE, STATUS_NOT_HELD, STATUS_OK,
-    STATUS_STALE, Server, acquire, cursor_hide, cursor_image, cursor_move, cursor_set, hello,
-    pack_rect, present, show_blob, unpack_rect,
+    Presented, Rects, STATUS_BAD_REQUEST, STATUS_BUSY, STATUS_DEVICE, STATUS_LOST, STATUS_NOT_HELD,
+    STATUS_OK, STATUS_STALE, Server, acquire, cursor_hide, cursor_image, cursor_move, cursor_set,
+    hello, pack_rect, present, show_blob, unpack_rect,
 };
 use quartz_wire::{Call, Words};
 
@@ -104,6 +104,21 @@ fn the_first_caller_holds_the_image_and_nobody_else() {
 fn a_restarted_driver_starts_another_generation() {
     let server = Server::new(Some((1360, 768)), CAPS).starting_at(123_456);
     assert_eq!(server.generation(), 123_456);
+}
+
+/// Un écran perdu se dit à toute demande, « bonjour » compris : le compositeur
+/// ne doit pas le prendre pour une carte absente et se croire visible.
+#[test]
+fn a_lost_screen_is_said_to_every_request() {
+    let mut server = held();
+    server.set_lost(true);
+    for op in 1..=9 {
+        let refused = Action::Reply([STATUS_LOST, 0, 0, 0]);
+        assert_eq!(server.decide(&call(BUREAU, [op, 0, 0, 0])), refused, "{op}");
+    }
+    server.set_lost(false);
+    let hello = server.decide(&call(BUREAU, [OP_HELLO, 0, 0, 0]));
+    assert!(matches!(hello, Action::Reply([STATUS_OK, ..])));
 }
 
 #[test]

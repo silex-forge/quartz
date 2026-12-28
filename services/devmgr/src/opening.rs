@@ -7,8 +7,12 @@
 //! l'ordre des écritures sont dans `quartz_igd` ([`Gate`], [`Tenure`]),
 //! essayés sur l'hôte ; ce module n'y met que les appels au noyau.
 //!
-//! Le pilote se tait deux secondes, meurt ou réclame de nouveau : l'image du
-//! micrologiciel est remontrée et la table rendue, sans lui ([`wake`]).
+//! Le pilote réclame de nouveau, ou deux secondes passent sans nouvelle de lui :
+//! ce gestionnaire commence à remontrer l'image du micrologiciel et à rendre la
+//! table, sans lui ([`wake`]). Il ne regarde l'heure qu'entre deux demandes.
+//!
+//! Tout ce qu'il faut pour rendre reste projeté tant que l'écran est pris : le
+//! noyau ne peut plus le refuser au moment de s'en servir.
 //!
 //! Tant que `quartz_igd::PAGES_PROVEN_FREE` est faux, seule la table
 //! d'adresses est lue, par ce gestionnaire, et rien n'est écrit ni prêté.
@@ -38,7 +42,7 @@ use crate::Device;
 #[used]
 static TEST_BUILD: [u8; 40] = *b"QUARTZ-TEST-BUILD: devmgr essai-reprise\n";
 
-/// La page du plan, le temps d'écrire son adresse.
+/// La page du plan, en écriture.
 const PLANE_VA: u64 = 348 << 30;
 /// Les registres lus, chaque suite à son décalage.
 const REGISTERS_VA: u64 = 349 << 30;
@@ -82,12 +86,12 @@ impl Held {
 /// tout à un, et rien ne s'y écrit.
 struct Board {
     root: u64,
-    /// Première page des registres, et leur nombre.
-    registers: (u64, u64),
     runs: [Option<Held>; DISPLAY_RUNS.len()],
     table: Option<Held>,
-    /// Les deux images, le temps de les effacer, et leur décalage dans la
-    /// mémoire volée.
+    /// La page qui porte l'adresse de l'image, et son tuyau.
+    plane: Option<(Held, Pipe)>,
+    /// Les deux images, pour les effacer, et leur décalage dans la mémoire
+    /// volée.
     images: Option<(Held, u64)>,
 }
 
@@ -105,9 +109,9 @@ impl Board {
         });
         Self {
             root,
-            registers: device.registers,
             runs,
             table: None,
+            plane: None,
             images: None,
         }
     }
@@ -122,16 +126,33 @@ impl Board {
         self.table.is_some()
     }
 
-    fn release(self) {
-        let Self {
-            runs,
-            table,
-            images,
-            ..
-        } = self;
-        let images = images.map(|(held, _)| held);
-        runs.into_iter()
-            .chain([table, images])
+    /// Projette de quoi écrire : la page du plan, la table, les images. Faux
+    /// si le noyau en refuse une.
+    fn map_writing(&mut self, device: &Device, gate: &Gate) -> bool {
+        let access = ACCESS_READ | ACCESS_WRITE;
+        let (place, images, pipe) = (gate.stolen(), gate.images(), gate.pipe());
+        let (first, pages) = device.registers;
+        let offset = (u32::from(DISPLAY_PLANE) << 12).saturating_add((pipe as u32) << 12);
+        let plane = register_page(first, pages, offset)
+            .and_then(|page| page.checked_mul(PAGE))
+            .map(|base| Lent { base, bytes: PAGE });
+        self.plane = plane
+            .and_then(|plane| Held::map(self.root, plane, PLANE_VA, access, CACHE_UNCACHED))
+            .map(|held| (held, pipe));
+        let held = Held::map(self.root, images, IMAGES_VA, access, CACHE_WRITE_COMBINING);
+        self.images = held.zip(images.base.checked_sub(place.data));
+        self.plane.is_some() && self.images.is_some() && self.map_table(&place, access)
+    }
+
+    /// Retire toutes les projections. Ensuite, tout se lit tout à un et rien
+    /// ne s'écrit.
+    fn release(&mut self) {
+        let images = self.images.take().map(|(held, _)| held);
+        let plane = self.plane.take().map(|(held, _)| held);
+        self.runs
+            .iter_mut()
+            .map(Option::take)
+            .chain([self.table.take(), images, plane])
             .flatten()
             .for_each(Held::release);
     }
@@ -199,29 +220,15 @@ impl Memory for Board {
 }
 
 impl Surface for Board {
-    /// Écrit l'adresse de l'image par une page projetée le temps de cette
-    /// écriture, et la relit.
+    /// Écrit l'adresse de l'image dans le plan du tuyau jugé, et la relit.
     fn show(&mut self, pipe: Pipe, address: u32) -> bool {
         drain();
-        let (first, pages) = self.registers;
-        let plane = (u32::from(DISPLAY_PLANE) << 12).saturating_add((pipe as u32) << 12);
-        let lent = register_page(first, pages, plane).and_then(|page| {
-            Some(Lent {
-                base: page.checked_mul(PAGE)?,
-                bytes: PAGE,
-            })
-        });
-        let access = ACCESS_READ | ACCESS_WRITE;
-        let held =
-            lent.and_then(|lent| Held::map(self.root, lent, PLANE_VA, access, CACHE_UNCACHED));
-        let Some(held) = held else {
+        let Some((plane, _)) = self.plane.as_ref().filter(|(_, of)| *of == pipe) else {
             return false;
         };
         let within = u64::from(regs::PLANE_SURF & 0xFFF);
-        held.region.write32(within, address);
-        let armed = held.region.read32(within);
-        held.release();
-        armed == address
+        plane.region.write32(within, address);
+        plane.region.read32(within) == address
     }
 }
 
@@ -229,7 +236,6 @@ impl Surface for Board {
 #[derive(Debug, Clone, Copy)]
 pub struct Opened {
     gate: Gate,
-    place: Stolen,
 }
 
 impl Opened {
@@ -271,8 +277,8 @@ pub fn find(
             if !board.map_table(&place, ACCESS_READ) {
                 return Err(b"address table refused by the kernel" as &[u8]);
             }
-            Gate::find(&mut board, first)
-                .map(|gate| Opened { gate, place })
+            Gate::find(&mut board, &place, first)
+                .map(|gate| Opened { gate })
                 .map_err(Abstain::why)
         });
         board.release();
@@ -307,7 +313,12 @@ pub fn find(
 fn told(address: u16, given: Result<Undone, Stuck>, end: bool) {
     let line = place(Line::new().text(b"devmgr: "), address);
     match (given, end) {
-        (Ok(_), _) => line.text(b" screen and address table given back").say(),
+        (Ok(Undone::Everything), _) => line
+            .text(b" screen and address table given back, images erased")
+            .say(),
+        (Ok(Undone::Nothing), _) => line
+            .text(b" screen and address table never taken, nothing to give back")
+            .say(),
         (Err(stuck), false) => line
             .text(b" screen not given back yet (")
             .text(stuck.why())
@@ -349,12 +360,8 @@ pub fn lend(
     if !allowed() {
         return refused(b"its DMA is not confined");
     }
-    let images = opened.gate.images();
-    let access = ACCESS_READ | ACCESS_WRITE;
     let mut board = Board::new(root, device);
-    let held = Held::map(root, images, IMAGES_VA, access, CACHE_WRITE_COMBINING);
-    board.images = held.zip(images.base.checked_sub(opened.place.data));
-    if board.images.is_none() || !board.map_table(&opened.place, access) {
+    if !board.map_writing(device, &opened.gate) {
         board.release();
         return refused(b"display memory refused by the kernel");
     }
@@ -362,10 +369,7 @@ pub fn lend(
         board.release();
         return refused(b"closed");
     };
-    // Effacées : le gestionnaire n'a plus à y toucher.
-    if let Some((images, _)) = board.images.take() {
-        images.release();
-    }
+    let images = opened.gate.images();
     let taken = screen.insert(Screen {
         slot,
         address: device.address,
@@ -409,14 +413,24 @@ impl Screen {
             });
         if let Some(given) = self.tenure.given().filter(|_| before.is_none()) {
             told(address, given, false);
+            self.settled();
         }
         shown
     }
 
-    /// Rend l'écran maintenant ; [`wake`] réessaie s'il le faut.
-    fn leave(&mut self) {
+    /// Rend l'écran maintenant ; [`wake`] réessaie s'il le faut. Aussi quand
+    /// les images n'ont pas pu être remises au pilote.
+    pub fn leave(&mut self) {
         let given = self.tenure.leave(&mut self.board);
         told(self.address, given, false);
+        self.settled();
+    }
+
+    /// Tout est rendu, ou abandonné : plus rien ne sera lu ni écrit.
+    fn settled(&mut self) {
+        if self.tenure.deadline().is_none() {
+            self.board.release();
+        }
     }
 
     /// La carte de la place `slot` est réclamée de nouveau : son pilote
@@ -438,12 +452,13 @@ pub fn wake(screen: &mut Option<Screen>) -> u64 {
     let ended = screen.tenure.tick(&mut screen.board);
     let given = screen.tenure.given();
     if before.is_none() && given.is_some() {
-        say(b"devmgr: display driver silent for 2 s, screen taken back\n");
+        say(b"devmgr: no sign from the display driver for 2 s, taking the screen back\n");
     }
     match (ended, given) {
         (Some(given), _) => told(screen.address, given, true),
         (None, Some(given)) if before.is_none() => told(screen.address, given, false),
         _ => {}
     }
+    screen.settled();
     screen.tenure.deadline().unwrap_or(u64::MAX)
 }

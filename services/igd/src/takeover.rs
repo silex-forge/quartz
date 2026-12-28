@@ -2,8 +2,8 @@
 //! construction livrée n'a pas ce module.
 //!
 //! Ce pilote ne reçoit que les pixels de ses deux images : le gestionnaire
-//! tient la table d'adresses et l'adresse montrée, et rend l'écran sans lui
-//! s'il se tait deux secondes. L'enchaînement et ses vérifications sont dans
+//! tient la table d'adresses et l'adresse montrée, et commence à rendre l'écran
+//! sans lui s'il se tait deux secondes. L'enchaînement et ses vérifications sont dans
 //! `quartz_igd::takeover`, où ils s'essaient ; ce module n'y met que les
 //! appels au noyau et le journal.
 //!
@@ -34,7 +34,6 @@ const WRITTEN: u64 = ACCESS_READ | ACCESS_WRITE;
 struct Held {
     region: Region,
     /// Gardée ouverte tant qu'elle est projetée ; doublée pour le compositeur.
-    #[cfg_attr(not(feature = "essai-bascule"), allow(dead_code))]
     handle: u64,
 }
 
@@ -47,6 +46,10 @@ impl Held {
                 None
             }
         }
+    }
+
+    fn release(self) {
+        self.region.release(self.handle);
     }
 }
 
@@ -110,55 +113,90 @@ fn line(what: &'static [u8], why: &'static [u8]) {
         .say();
 }
 
-/// Prend de quoi basculer ; `None`, la raison au journal : ce pilote n'a rien
-/// écrit.
+/// Pourquoi il n'y a rien à basculer, et ce qui a pu être touché.
+enum Refusal {
+    /// Rien n'a été demandé au gestionnaire : rien n'est écrit.
+    Untried(&'static [u8]),
+    /// Le gestionnaire a refusé les images ; ce qu'il a fait, il le dit.
+    Refused,
+    /// Les images sont prêtées, la table posée : à rendre.
+    Useless(&'static [u8]),
+}
+
+/// L'image du compositeur et les nôtres ; au premier refus, ce qui était pris
+/// est rendu.
+fn take(
+    link: &mut ScreenLink<'_>,
+    claim: &Claim,
+    card: &mut Card,
+    survey: &Survey,
+) -> Result<(Swap, Held, Held), Refusal> {
+    let swap = Swap::new(card, survey).map_err(|why| Refusal::Untried(why.why()))?;
+    // Avant de rien demander : le quota peut manquer.
+    let canvas = memory_create(swap.canvas() / PAGE)
+        .ok()
+        .and_then(|handle| Held::map(handle, CANVAS_VA, swap.canvas()))
+        .ok_or(Refusal::Untried(b"no memory for the image (quota?)"))?;
+    let images = match registry::take_stolen(link, claim) {
+        Ok(images) if images.bytes == swap.images() => {
+            Held::map(images.handle, IMAGES_VA, images.bytes)
+                .ok_or(Refusal::Useless(b"images not mapped (quota?)"))
+        }
+        Ok(images) => {
+            let _ = handle_close(images.handle);
+            Err(Refusal::Useless(b"images of an unexpected size"))
+        }
+        Err(_) => Err(Refusal::Refused),
+    };
+    match images {
+        Ok(images) => Ok((swap, canvas, images)),
+        Err(refusal) => {
+            canvas.release();
+            if matches!(refusal, Refusal::Useless(_)) {
+                let screen = swap.firmware();
+                let _ = registry::show(link, claim, screen.pipe as u8, screen.surface);
+            }
+            Err(refusal)
+        }
+    }
+}
+
+/// Prend de quoi basculer ; sinon la raison au journal, et tout ce que ce
+/// pilote tenait est rendu, registres compris.
 fn start<'l, 'b>(
     link: &'l mut ScreenLink<'b>,
     claim: Claim,
     mut card: Card,
     survey: &Survey,
 ) -> Result<(Board<'l, 'b>, Swap), &'l mut ScreenLink<'b>> {
-    let ready = Swap::new(&mut card, survey)
-        .map_err(quartz_igd::Abstain::why)
-        .and_then(|swap| {
-            // Avant de rien demander : le quota peut manquer.
-            let canvas = memory_create(swap.canvas() / PAGE)
-                .ok()
-                .and_then(|handle| Held::map(handle, CANVAS_VA, swap.canvas()))
-                .ok_or(b"no memory for the image (quota?)" as &[u8])?;
-            let images = registry::take_stolen(link, &claim)
-                .map_err(|_| b"images refused by the device manager" as &[u8])?;
-            if images.bytes != swap.images() {
-                let _ = handle_close(images.handle);
-                return Err(b"images of an unexpected size");
-            }
-            let images = Held::map(images.handle, IMAGES_VA, images.bytes)
-                .ok_or(b"images not mapped (quota?)" as &[u8])?;
-            Ok((swap, canvas, images))
-        });
-    match ready {
+    let refusal = match take(link, &claim, &mut card, survey) {
         Ok((swap, canvas, images)) => {
             if swap.troubled() {
                 say(
                     b"igd: takeover: the card already reported faults before us, these are ignored\n",
                 );
             }
-            Ok((
-                Board {
-                    link,
-                    claim,
-                    card,
-                    images,
-                    canvas,
-                },
-                swap,
-            ))
+            let board = Board {
+                link,
+                claim,
+                card,
+                images,
+                canvas,
+            };
+            return Ok((board, swap));
         }
-        Err(why) => {
-            line(b"not tried, nothing written", why);
-            Err(link)
-        }
+        Err(refusal) => refusal,
+    };
+    card.release();
+    match refusal {
+        Refusal::Untried(why) => line(b"not tried, nothing written", why),
+        Refusal::Refused => line(
+            b"no image shown",
+            b"images refused by the device manager, which says what it wrote",
+        ),
+        Refusal::Useless(why) => line(b"no image shown, screen left to the device manager", why),
     }
+    Err(link)
 }
 
 /// L'écran est quitté. Ce qui est rendu, le gestionnaire le dit.
@@ -287,23 +325,28 @@ mod desktop {
         survey: &Survey,
     ) -> ! {
         match start(link, claim, card, survey) {
-            Ok((mut board, swap)) => {
+            Ok((board, swap)) => {
                 say(b"igd: takeover: serving the compositor, two images\n");
-                serve(endpoint, &mut board, swap)
+                serve(endpoint, board, swap)
             }
-            Err(link) => refuse(link, endpoint),
+            Err(link) => refuse(link, endpoint, None),
         }
     }
 
-    /// Pas d'écran à offrir, et le dire à qui demande : le compositeur reste
-    /// sur le tampon du micrologiciel.
-    pub fn refuse(link: &mut ScreenLink<'_>, endpoint: u64) -> ! {
+    /// Pas d'écran à offrir, et le dire à qui demande. Tant que `lost` montre
+    /// nos images effacées et non l'écran du micrologiciel, l'écran est perdu
+    /// ([`gpu::STATUS_LOST`]) : le compositeur ne doit rien y croire visible.
+    pub fn refuse(link: &mut ScreenLink<'_>, endpoint: u64, mut lost: Option<(Card, Swap)>) -> ! {
         let mut server = Server::new(None, 0);
         loop {
             link.buffer.accept(0);
             let Ok(message) = receive(endpoint, u64::MAX) else {
                 process_exit(EXIT_KERNEL)
             };
+            if let Some((card, _)) = lost.take_if(|(card, swap)| swap.returned(card)) {
+                card.release();
+            }
+            server.set_lost(lost.is_some());
             let call = Call::from_info(message.label, message.info, message.words);
             let words = match server.decide(&call) {
                 Action::Reply(words) => words,
@@ -313,7 +356,22 @@ mod desktop {
         }
     }
 
-    fn serve(endpoint: u64, board: &mut Board<'_, '_>, mut swap: Swap) -> ! {
+    /// L'écran est quitté : rend l'image du compositeur et les nôtres, garde
+    /// de quoi voir l'écran revenir.
+    fn quitted(board: Board<'_, '_>, swap: Swap, endpoint: u64) -> ! {
+        let Board {
+            link,
+            card,
+            images,
+            canvas,
+            ..
+        } = board;
+        images.release();
+        canvas.release();
+        refuse(link, endpoint, Some((card, swap)))
+    }
+
+    fn serve(endpoint: u64, mut board: Board<'_, '_>, mut swap: Swap) -> ! {
         let now = || clock_now(0).unwrap_or(0);
         let mode = (swap.firmware().width, swap.firmware().height);
         // Une génération tirée de l'horloge : le compositeur voit un pilote
@@ -322,9 +380,9 @@ mod desktop {
         let mut due = now().saturating_add(RENEW_NS);
         loop {
             if now() >= due {
-                if let Err(doubt) = swap.renew(board) {
+                if let Err(doubt) = swap.renew(&mut board) {
                     quit(doubt);
-                    refuse(board.link, endpoint)
+                    quitted(board, swap, endpoint)
                 }
                 due = now().saturating_add(RENEW_NS);
             }
@@ -347,16 +405,20 @@ mod desktop {
                 }
                 Action::Present(rects) => {
                     rects.iter().flatten().for_each(|rect| swap.add(*rect));
-                    match swap.present(board) {
+                    match swap.present(&mut board) {
                         Ok((count, pixels)) => {
                             due = now().saturating_add(RENEW_NS);
                             Some(Server::presented(count, pixels))
                         }
                         Err(doubt) => {
                             quit(doubt);
-                            let words = gpu::status(gpu::STATUS_DEVICE);
+                            let words = gpu::status(if swap.returned(&mut board) {
+                                gpu::STATUS_DEVICE
+                            } else {
+                                gpu::STATUS_LOST
+                            });
                             let _ = reply(message_info(0, 0, gpu::LABEL, false), words);
-                            refuse(board.link, endpoint)
+                            quitted(board, swap, endpoint)
                         }
                     }
                 }

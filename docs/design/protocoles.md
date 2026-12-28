@@ -455,14 +455,17 @@ droits lire et projeter seulement. Un gestionnaire **d'essai** peut l'ouvrir en
 La table d'adresses ne se prête plus (`quoi` 6 retiré en 0.45.0) : le gestionnaire la
 lit, y pose les entrées des deux images et les en retire. Le prêt et « montrer » passent
 par `quartz_igd::Gate` et `Tenure` : refusés (état 5) tant que `PAGES_PROVEN_FREE` est
-faux, ou si le noyau ne dit plus le DMA de la carte traduit. « Montrer » fait écrire par
-le gestionnaire l'adresse du plan principal, sur le seul tuyau qu'il a vu allumé, et pour
-trois images seulement : les deux prêtées, si l'écran est resté celui que le gestionnaire
-connaît, et celle du micrologiciel, qui rend tout pour de bon. **Une image du pilote est
-tenue deux secondes** (`TENURE_NS`) : le pilote redemande celle qui est à l'écran pour dire
-qu'il vit (`RENEW_NS`, 500 ms), sans qu'aucun registre soit écrit. Passé ce délai, ou si la
-carte est réclamée de nouveau, le gestionnaire remontre l'image du micrologiciel puis rend
-la table, dix essais au plus.
+faux, si le noyau ne dit plus le DMA de la carte traduit, ou si la place de la mémoire volée
+ou les entrées de l'image demandée ont changé. « Montrer » fait écrire par le gestionnaire
+l'adresse du plan principal, sur le seul tuyau qu'il a vu allumé, et pour trois images
+seulement : les deux prêtées, si l'écran est resté celui que le gestionnaire connaît, et
+celle du micrologiciel, qui rend tout pour de bon. **Le prêt court pour deux secondes**
+(`TENURE_NS`) : le pilote redemande l'image qui est à l'écran pour dire qu'il vit
+(`RENEW_NS`, 500 ms) ; avant sa première image, il demande `0xFFFF_F000` (`ALIVE`), qui ne
+montre rien. Aucun registre n'est alors écrit. Passé ce délai, ou si la carte est réclamée
+de nouveau, ou si les images n'ont pas pu être remises, le gestionnaire commence à
+remontrer l'image du micrologiciel, puis rend la table et efface les deux images : dix
+essais au plus, quoi que le pilote redemande.
 Une carte ne s'ouvre qu'une fois, par un gestionnaire
 qui n'a pas été relancé. La page de ce registre ne se prête pas : elle porte aussi le
 transcodeur et des moteurs qui exécutent une liste d'écritures lue en mémoire. Un refus
@@ -790,6 +793,12 @@ Un appel qui échoue sur le lien, ou que le pilote refuse en
 revient au tampon du micrologiciel (`quartz_wire::screen`) et continue d'y
 composer ; le pilote relancé offre une autre génération, que le
 compositeur reprend (`… gpu-mort`).
+
+**Écran perdu** (`STATUS_LOST`, 9, 0.45.0 ; `quartz-igdd` d'essai seulement) : la carte
+montre une image effacée du pilote, et non le tampon du micrologiciel. Revenir à ce tampon ne
+se verrait pas : le compositeur **verrouille et ne prend aucune saisie**, puis redemande
+`OP_HELLO` ; toute autre réponse dit que l'écran du micrologiciel est revenu. Toute demande
+reçoit cet état tant qu'il dure.
 
 Seul le détenteur présente et touche au curseur (`STATUS_NOT_HELD` sinon) ;
 tout autre qui veut l'image reçoit `STATUS_BUSY` ; le détenteur relancé la

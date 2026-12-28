@@ -8,22 +8,28 @@ tête. Chaque commit est une version.
 Sujet sensible (écrire dans une carte allumée ; qui décide de ce que l'écran montre).
 **Construction d'essai seulement, et toute écriture y reste fermée**
 (`PAGES_PROVEN_FREE` faux) ; le service livré reste le passage à blanc. Rien n'a été
-essayé sur une vraie carte : la bascule est prouvée sur une carte simulée, et seule
-l'abstention est jouée sous QEMU.
+essayé sur une vraie carte : la bascule est vérifiée dans les scénarios d'une carte
+simulée, et seule l'abstention est jouée sous QEMU.
 
 - **Le pilote bascule deux images** (`quartz_igd::takeover::Swap`) : il copie les zones
   abîmées dans l'image cachée, la fait montrer, et attend que la carte la balaie avant
-  de toucher à l'autre. La reprise d'une image fixe de la 0.44.0 est remplacée.
+  de toucher à l'autre. Le compteur de rafraîchissements est suivi d'une image à la
+  suivante : arrêté, l'écran est quitté. La reprise d'une image fixe de la 0.44.0 est remplacée.
 - **La table d'adresses reste au gestionnaire** (dette D12) : il la lit, y pose les
   entrées et les retire. Le pilote ne reçoit que les pixels de ses deux images, effacés.
-  `What::StolenTable` disparaît du registre.
-- **Un pilote mort, figé ou muet ne laisse plus son image** (dette D11) : deux secondes
-  sans nouvelle, et le gestionnaire remontre l'image du micrologiciel puis rend la
-  table (`Tenure`), dix essais au plus. Restent dits en dette : gestionnaire et pilote
-  morts tous deux, et un pilote compromis vivant, qui dessine ce qu'il veut.
+  `What::StolenTable` disparaît du registre. Il ne juge que la mémoire qu'il projette, et
+  relit les entrées de l'image demandée avant chaque présentation.
+- **Un pilote mort, figé ou muet ne laisse plus son image** (dette D11) : dès la
+  table posée, deux secondes sans nouvelle et le gestionnaire commence à remontrer
+  l'image du micrologiciel, puis rend la table et efface les images (`Tenure`), dix essais
+  au plus. Restent dits en dette : gestionnaire mort, panique du noyau invisible,
+  compositeur mort, et un pilote compromis vivant, qui dessine ce qu'il veut.
+- **`STATUS_LOST`, « écran perdu »** : si l'écran du micrologiciel n'est pas revenu, le
+  pilote le dit à toute demande, au lieu de laisser croire au compositeur qu'on le voit.
 - **`essai-bascule`** : `quartz-igdd` sert les images du compositeur par le protocole de
   la carte graphique, sans curseur matériel. Compilée seulement, aucun scénario ne
   l'exécute. `essai-reprise` montre une barre qui traverse une mire, dix secondes.
+- La construction livrée refuse aussi la fonctionnalité `simulation`.
 - `rt::device::Region::copy` : d'une mémoire projetée à une autre, sans tampon.
 
 ## 0.44.1 — 2026-12-27 · « Miri en treize tranches »

@@ -11,8 +11,11 @@ use crate::{Clock, Firmware, Registers};
 const LOOK_NS: u64 = 1_000_000;
 /// Temps laissé à la carte pour prendre une adresse : 250 ms.
 pub const CONFIRM_NS: u64 = 250_000_000;
-/// Rafraîchissements entiers à regarder avant de croire une image montrée.
-pub(super) const CONFIRM_FRAMES: u32 = 2;
+/// Pas du compteur à voir avant de croire une image montrée : le premier a pu
+/// commencer avant que la carte ne prenne l'adresse, les deux suivants sont des
+/// balayages entiers. Vrai si la carte prend l'adresse et compte au même
+/// instant, ce que rien ici ne mesure.
+pub(super) const CONFIRM_FRAMES: u32 = 3;
 
 /// Une attente, finie même si l'horloge ne répond pas, s'arrête ou rampe.
 pub(super) struct Watch {
@@ -46,6 +49,7 @@ impl Watch {
 }
 
 /// Le balayage, suivi d'un regard à l'autre par le compteur de la carte.
+#[derive(Debug, Clone, Copy)]
 pub(super) struct Beat {
     /// Le compteur au premier regard où l'image était balayée.
     since: u32,
@@ -68,19 +72,55 @@ impl Beat {
         self.frame.wrapping_sub(self.since)
     }
 
-    /// Le compteur vaut `frame`, `passed` nanosecondes après le regard
-    /// d'avant. Faux : il a reculé, bondi, ou n'avance plus.
-    fn goes_on(&mut self, frame: u32, passed: u64) -> bool {
+    /// Le compteur vaut `frame`, entre `least` et `most` nanosecondes après
+    /// le regard d'avant. Faux : il a reculé, bondi, ou n'avance pas assez.
+    fn goes_on(&mut self, frame: u32, least: u64, most: u64) -> bool {
         // Un recul fait ici un nombre immense.
         let step = u64::from(frame.wrapping_sub(self.frame));
-        self.still = self.still.saturating_add(passed);
-        let sound = self.still <= SLOWEST_NS.saturating_mul(2)
-            && step <= (passed / FASTEST_NS).saturating_add(1);
+        self.still = self.still.saturating_add(least);
+        let sound = self.still <= SLOWEST_NS.saturating_mul(2).saturating_mul(step.max(1))
+            && step <= (most / FASTEST_NS).saturating_add(1);
         if step != 0 {
             self.frame = frame;
             self.still = 0;
         }
         sound
+    }
+}
+
+/// Le même suivi, d'une demande du pilote à l'autre, aussi longtemps qu'il
+/// tient l'écran.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Pulse {
+    beat: Beat,
+    /// L'heure juste avant et juste après le dernier regard : entre deux
+    /// regards, le pilote a pu être suspendu.
+    looked: (u64, u64),
+}
+
+impl Pulse {
+    /// Regarde l'écran, et dit si le compteur a avancé comme le temps passé
+    /// depuis `last`. Sans horloge, rien ne se suit : faux.
+    pub fn look(
+        last: &mut Option<Self>,
+        board: &mut (impl Registers + Clock),
+        firmware: &Firmware,
+    ) -> (Seen, bool) {
+        let before = board.now();
+        let seen = look(board, firmware);
+        let Some(looked) = before.zip(board.now()) else {
+            return (seen, false);
+        };
+        let mut sound = true;
+        let mut beat = Beat::new(seen.frame);
+        if let Some(last) = last {
+            let least = looked.0.saturating_sub(last.looked.1);
+            let most = looked.1.saturating_sub(last.looked.0);
+            sound = last.beat.goes_on(seen.frame, least, most);
+            beat = last.beat;
+        }
+        *last = Some(Self { beat, looked });
+        (seen, sound)
     }
 }
 
@@ -132,7 +172,7 @@ impl Eye {
                 None => (seen.live == address).then(|| Beat::new(seen.frame)),
                 Some(_) if seen.live != address => return Err(Doubt::Changed),
                 Some(mut beat) => {
-                    if !beat.goes_on(seen.frame, passed) {
+                    if !beat.goes_on(seen.frame, passed, passed) {
                         return Err(Doubt::Scan);
                     }
                     Some(beat)
@@ -148,16 +188,28 @@ impl Eye {
 
 #[cfg(test)]
 mod tests {
-    use super::{Beat, SLOWEST_NS};
+    use super::{Beat, FASTEST_NS, SLOWEST_NS};
 
     /// Un balayage régulier l'est aussi longtemps qu'on le regarde ; arrêté,
     /// il ne l'est plus.
     #[test]
     fn seul_un_compteur_arrete_finit_par_douter() {
         let mut beat = Beat::new(u32::MAX);
-        assert!((0..100).all(|frame| beat.goes_on(frame, SLOWEST_NS)));
-        assert!(beat.goes_on(99, SLOWEST_NS));
-        assert!(beat.goes_on(99, SLOWEST_NS));
-        assert!(!beat.goes_on(99, SLOWEST_NS));
+        let mut look = |frame, ns| beat.goes_on(frame, ns, ns);
+        assert!((0..100).all(|frame| look(frame, SLOWEST_NS)));
+        assert!(look(99, SLOWEST_NS));
+        assert!(look(99, SLOWEST_NS));
+        assert!(!look(99, SLOWEST_NS));
+    }
+
+    /// Entre deux regards éloignés, le compteur avance d'autant, ni moins ni
+    /// plus ; un pilote suspendu entre l'heure et le regard ne s'y trompe pas.
+    #[test]
+    fn des_regards_espaces_comptent_les_rafraichissements() {
+        let mut beat = Beat::new(0);
+        assert!(beat.goes_on(5, 10 * SLOWEST_NS, 10 * SLOWEST_NS));
+        assert!(!beat.goes_on(9, 10 * SLOWEST_NS, 10 * SLOWEST_NS));
+        assert!(beat.goes_on(39, FASTEST_NS, 30 * FASTEST_NS));
+        assert!(!beat.goes_on(71, FASTEST_NS, 30 * FASTEST_NS));
     }
 }

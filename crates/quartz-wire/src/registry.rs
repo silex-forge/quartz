@@ -145,9 +145,9 @@ pub const OP_QUIESCE: u64 = 6;
 /// écrit ce seul registre : sa page en porte d'autres, dont des moteurs qui
 /// exécutent une liste d'écritures lue en mémoire.
 ///
-/// Une image du pilote n'est montrée que pour deux secondes, que chaque
-/// demande renouvelle, même celle de l'image déjà à l'écran. Passé ce temps,
-/// ou si le pilote le demande, le gestionnaire remontre l'image du
+/// Le prêt ne court que pour deux secondes, que chaque demande accordée
+/// renouvelle, même celle de l'image déjà à l'écran. Passé ce temps, ou si le
+/// pilote le demande, le gestionnaire commence à remontrer l'image du
 /// micrologiciel, et n'en montrera plus d'autre jusqu'au redémarrage.
 pub const OP_SHOW: u64 = 7;
 /// Mémoires qu'un pilote fait épingler pour une fonction, au plus : une

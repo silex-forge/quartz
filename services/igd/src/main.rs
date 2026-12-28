@@ -386,7 +386,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         card.release();
     }
     #[cfg(feature = "essai-bascule")]
-    takeover::refuse(&mut link, endpoint);
+    takeover::refuse(&mut link, endpoint, None);
     // Une fin normale : `init` ne relance pas.
     #[cfg(not(feature = "essai-bascule"))]
     process_exit(0)
