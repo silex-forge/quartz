@@ -431,6 +431,10 @@ impl Machine {
         assert_eq!((self.armed(), self.live()), (HOME, HOME), "{when}");
         assert_eq!(self.picture(), Picture::Firmware, "{when}");
         assert!(self.table == self.before, "{when} : table");
+        if self.tried > 0 {
+            assert!(self.revoked, "{when} : le pilote atteint encore les images");
+            self.assert_erased(when);
+        }
         assert_eq!(self.unsettled, [false; 2], "{when} : barrière");
     }
 }
@@ -474,13 +478,13 @@ impl Registers for Machine {
         }
         let due = |at: &mut (usize, u64)| at.0 == self.reads.len();
         if let Some((_, ns)) = self.faults.stall.take_if(due) {
-            self.pause(ns);
+            self.pass(ns);
         }
         if offset == regs::PLANE_SURFLIVE
             && self.live() != self.armed()
             && let Some(ns) = self.faults.nap.take()
         {
-            self.pause(ns);
+            self.pass(ns);
         }
         if self.known.insert(offset) {
             assert!(exists(offset), "registre inconnu : {offset:#x}");
@@ -602,11 +606,12 @@ impl Memory for Machine {
         if self.tried > 0 {
             assert!(self.revoked, "interdit : le pilote y écrit peut-être");
             assert_eq!(value, 0, "interdit : images reprises, pas effacées");
+            assert!(self.writes < 100_000, "effacement sans fin");
         }
         self.writes += 1;
         self.unsettled[0] = true;
-        // Les bords de page se relisent ; le reste, non.
-        if [0, 4088].contains(&(offset % 4096)) {
+        // À la fin du prêt, tout se relit ; avant, les bords de page.
+        if self.tried > 0 || [0, 4088].contains(&(offset % 4096)) {
             self.unread.insert(offset);
         }
         let lost = |(from, to): (u64, u64)| (from..to).contains(&offset);
@@ -645,7 +650,17 @@ impl Clock for Machine {
         (!self.faults.clockless && !gap).then_some(now)
     }
 
-    fn pause(&mut self, ns: u64) {
+    /// Lit l'heure avant et après, comme la vraie attente.
+    fn pause(&mut self, ns: u64) -> bool {
+        let start = self.now();
+        self.pass(ns);
+        self.now().is_some() && start.is_some()
+    }
+}
+
+impl Machine {
+    /// Le temps passe, sans que personne ne lise l'heure.
+    fn pass(&mut self, ns: u64) {
         self.pauses += 1;
         assert!(self.pauses < 20_000, "attente sans fin");
         let before = self.now / self.period;
@@ -666,7 +681,7 @@ pub struct Rig<'a> {
     pub decision: u64,
     /// La mémoire du compositeur, à lignes serrées.
     pub canvas: Vec<u32>,
-    /// Le gestionnaire ne répond plus.
+    /// Le gestionnaire, figé, ne répond plus ; mort : [`Rig::bury`].
     pub orphan: bool,
     /// Demandes faites au gestionnaire.
     pub demanded: u32,
@@ -748,6 +763,13 @@ impl<'a> Rig<'a> {
         }
     }
 
+    /// Le gestionnaire meurt : il ne répond plus, et le noyau reprend au pilote
+    /// ce qu'il lui prêtait.
+    pub fn bury(&mut self) {
+        self.orphan = true;
+        self.machine.revoked = true;
+    }
+
     /// Compte un geste ; le pilote meurt avant celui de son rang.
     fn access(&mut self) {
         if self.death == Some(self.accesses) {
@@ -809,12 +831,13 @@ impl Clock for Rig<'_> {
         self.machine.now()
     }
 
-    fn pause(&mut self, ns: u64) {
+    fn pause(&mut self, ns: u64) -> bool {
         self.access();
-        self.machine.pause(ns);
+        let done = self.machine.pause(ns);
         if !self.orphan {
             self.tenure.tick(self.machine);
         }
+        done
     }
 }
 

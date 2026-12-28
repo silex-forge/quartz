@@ -124,18 +124,24 @@ Ce qui reste, **bloquant avant tout branchement au bureau** :
 - **gestionnaire mort : écran perdu.** Le noyau reprend alors les deux images au pilote, mais
   personne ne les efface plus : la carte balaie toujours la dernière, donc **l'écran est figé
   sur elle pendant que le bureau et le clavier continuent** (jusqu'à la 0.45.0, le pilote
-  l'effaçait et l'écran était noir). S'il copiait à cet instant, le pilote meurt, et plus
-  personne ne répond « écran perdu » ; sinon il répond `STATUS_LOST` jusqu'à ce que le gestionnaire confirme
-  le retour, donc pour toujours s'il est mort ou si ses dix essais ont échoué ; verrouiller et
-  refuser toute saisie revient au compositeur (demande à l'assemblage). Un gestionnaire
+  l'effaçait et l'écran était noir). **D'ordinaire le pilote meurt aussi, à la prochaine image
+  présentée** : il regarde la carte, où rien n'a changé, puis copie dans une page reprise, avant
+  d'interroger le gestionnaire. Plus personne ne répond alors « écran perdu ». Il ne le dit que
+  si son signe de vie (500 ms) tombe avant cette image. Interroger le gestionnaire avant de
+  copier réduirait la fenêtre sans la fermer. Le compositeur ne sait pas distinguer cette mort
+  d'une autre : après une première image, un `igd` mort est un écran perdu jusqu'au
+  redémarrage, et `fb` ne s'y voit peut-être pas (demande à l'assemblage). Un gestionnaire
   relancé n'ouvre plus la carte (`First`) ;
+- **gestionnaire figé, ou retour abandonné** : le pilote répond `STATUS_LOST`, pour toujours si
+  les dix essais ont échoué ; verrouiller et refuser toute saisie revient au compositeur
+  (demande à l'assemblage) ;
 - **« écran perdu » n'est dit qu'à qui demande** : si le bureau est immobile, le pilote
   quitte l'écran à son propre signe de vie, et personne n'est prévenu. Une première touche
   pourrait être remise à une application que personne ne voit. Le compositeur doit
   interroger `igd` régulièrement, bureau immobile compris (demande à l'assemblage) ;
 - **un pilote en retard meurt** : suspendu plus de deux secondes au milieu d'une copie, il
   reprend sur des pages qui ne sont plus à lui, et la faute de page le tue avant qu'il ait
-  pu dire « écran perdu ». L'écran, lui, est rendu ;
+  pu dire « écran perdu ». L'écran, lui, est d'ordinaire rendu ;
 - **pilote mort, gestionnaire vivant** : le compositeur ne l'apprend aussi qu'à son appel
   suivant ; jusque-là, et tant que le retour n'est pas fini, ce qu'il dessine dans `fb` ne se
   voit pas, et plus personne ne répond « écran perdu » ;
@@ -156,7 +162,9 @@ Ce qui reste, **bloquant avant tout branchement au bureau** :
   l'attente que la carte la prenne, un rafraîchissement d'ordinaire, sinon un **budget** de 250 ms,
   comme à chaque essai de rendre ; à la fin du prêt, la reprise des images, dont **un pilote
   hostile choisit la durée** dans son quota (4 096 projections au plus, sans échéance ni
-  abandon), puis leur effacement, relu aux bords des pages. Le budget se juge
+  abandon), puis leur effacement, **dont chaque mot est relu sans cache** : des secondes peut-être
+  en 3840 × 2160, jamais mesuré. Si le premier essai de retour échoue, cette reprise a lieu la
+  dernière image encore affichée, et retarde d'autant les essais suivants. Le budget se juge
   entre deux regards : une suspension ou des lectures lentes s'y ajoutent. Durées jamais mesurées sur une vraie carte. **Un pilote hostile peut
   l'occuper en continu**, en répétant `OP_RENEW` ou en alternant `OP_SHOW` 0 et 1 : chaque accord
   attend un rafraîchissement. Un bureau honnête et animé fait presque de même. Une cadence
@@ -178,29 +186,35 @@ que la carte lit vraiment : une traduction ancienne qu'elle garderait ne se voit
 
 Les images sont prêtées effacées. **À la fin du prêt, elles sont reprises au pilote, puis
 effacées, par le gestionnaire** (0.46.0, sur carte simulée ; le noyau, lui, n'y est que
-représenté). Le pilote les tient d'une dérivée que le gestionnaire peut révoquer
+représenté : avant la vraie carte, il faut jouer sous QEMU une révocation sur la mémoire
+d'un périphérique ordinaire, qui n'est pas écrite). Le pilote les tient d'une dérivée que le gestionnaire peut révoquer
 (`memory_revoke`) ; il n'a ni la poignée de l'auteur, ni de quoi dériver ou prêter la
-sienne. Dès le premier essai de retour, réussi ou non, le noyau la reprend : plus aucun
-processeur ne lit ni n'écrit par elle. L'image du micrologiciel vue balayée et la mémoire
-volée relue à sa place, les deux images sont mises à zéro ; la table n'est rendue, et le
+sienne. Dès le premier essai de retour, réussi ou non, la reprise est demandée au noyau, et
+redemandée à chaque essai s'il la refuse ; faite, plus aucun processeur ne lit ni n'écrit par
+elle. L'image du micrologiciel vue balayée et la mémoire
+volée relue à sa place, les deux images sont mises à zéro **et relues en entier** ; au premier
+mot qui reste, l'essai est manqué. La table n'est rendue, et le
 retour dit confirmé, qu'ensuite. Aucun effacement n'a lieu avant la reprise : une copie
-interrompue du pilote pourrait le suivre. Au dernier essai manqué, elles s'effacent quand
+interrompue du pilote pourrait le suivre. Au dernier essai, l'écran pas revenu, elles s'effacent quand
 même : l'écran est perdu, ce qu'il montrait ne doit pas y rester.
 
-Il en reste quelque chose dans trois cas :
+Il en reste quelque chose dans quatre cas :
 
 - le noyau refuse de les reprendre jusqu'au dernier essai : rien n'est effacé, rien n'est dit
   rendu, rien n'est reprêté, et le journal dit `images NOT taken back` ;
 - la mémoire volée a changé de place, ou ne garde pas les zéros : `images NOT erased`. Ces
   pages sont peut-être à un autre, on n'y écrit plus ;
+- l'horloge reste muette et l'écran ne revient pas : aucun essai ne compte, donc aucun n'est
+  le dernier ; les images sont reprises, pas effacées ;
 - le gestionnaire meurt avant de l'avoir fait : le noyau reprend les images au pilote, leur
   contenu reste jusqu'au redémarrage au moins, et un autre système lancé ensuite pourrait
   encore l'y lire.
 
 Un pilote compromis **et vivant** peut toujours y imiter une invite ou
 l'écran de verrouillage, comme tout pilote d'écran. Il ne reçoit pas les touches : le
-danger est un complice qui les a, ou une saisie à l'aveugle. L'effacement est vérifié aux
-bords de chaque page, avant le prêt comme à sa fin, pas en son milieu.
+danger est un complice qui les a, ou une saisie à l'aveugle. Avant le prêt,
+l'effacement n'est vérifié qu'aux bords de chaque page : un mot qui y résisterait donnerait au
+pilote un reste du démarrage précédent.
 
 **Rien ne finit le prêt au verrouillage de la séance** : aucun service ne le dit au
 gestionnaire. Le compositeur doit faire rendre l'écran, ou y peindre le verrouillage dans les

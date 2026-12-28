@@ -88,9 +88,9 @@ jobs:
         run: ./check.sh --mutants-only
 
   miri:
-    name: Miri (tranche ${{ matrix.shard }}/13)
+    name: Miri (tranche ${{ matrix.shard }}/14)
     runs-on: ubuntu-latest
-    # Treize tranches en parallèle, celles de scripts/miri-tranches.txt,
+    # Quatorze tranches en parallèle, celles de scripts/miri-tranches.txt,
     # découpées par durée mesurée (crates entiers, ou cibles d'un crate) et
     # jouées par check.sh (MIRI_SHARD) ; check.sh refuse une table dont le
     # nombre de tranches n'est pas celui de cette matrice. Chaque tranche y
@@ -102,7 +102,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     steps:
       - uses: actions/checkout@v4
       - name: Chaîne nocturne et Miri
@@ -113,5 +113,5 @@ jobs:
       - name: ./check.sh --miri-only
         env:
           REQUIRE_MIRI: "1"
-          MIRI_SHARD: "${{ matrix.shard }}/13"
+          MIRI_SHARD: "${{ matrix.shard }}/14"
         run: ./check.sh --miri-only

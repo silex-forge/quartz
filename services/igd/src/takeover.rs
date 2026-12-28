@@ -76,8 +76,8 @@ impl Clock for Board<'_, '_> {
         self.card.now()
     }
 
-    fn pause(&mut self, ns: u64) {
-        self.card.pause(ns);
+    fn pause(&mut self, ns: u64) -> bool {
+        self.card.pause(ns)
     }
 }
 
@@ -217,6 +217,27 @@ fn start<'l, 'b>(
     Err((link, lost.map(|swap| (claim, swap))))
 }
 
+/// Quitte l'écran : retire toutes les projections de ce pilote, puis demande le
+/// retour. Avant, car le gestionnaire reprend les images, et y toucher ensuite
+/// tuerait ce pilote. Rend de quoi redemander, et si le retour est confirmé.
+fn leave<'l, 'b>(board: Board<'l, 'b>, swap: &mut Swap) -> (&'l mut ScreenLink<'b>, Claim, bool) {
+    let Board {
+        link,
+        claim,
+        card,
+        images,
+        canvas,
+    } = board;
+    images.release();
+    canvas.release();
+    card.release();
+    let given = swap.leave(&mut Manager {
+        link: &mut *link,
+        claim: &claim,
+    });
+    (link, claim, given)
+}
+
 /// L'écran est quitté. Ce qui est rendu, le gestionnaire le dit.
 fn quit(doubt: Doubt) {
     line(b"image not shown, or no longer", doubt.why());
@@ -224,7 +245,9 @@ fn quit(doubt: Doubt) {
 
 #[cfg(not(feature = "essai-bascule"))]
 mod trial {
-    use super::{Board, Clock, Doubt, Line, Say, ScreenLink, Survey, Swap, quit, say, start};
+    use super::{
+        Board, Clock, Doubt, Line, Say, ScreenLink, Survey, Swap, leave, quit, say, start,
+    };
     use crate::{Card, Claim};
     use basalte_sys::process_exit;
     use quartz_fb::RawRect;
@@ -285,7 +308,8 @@ mod trial {
                     .say(),
                 Err(doubt) => quit(doubt),
             }
-            say(if swap.leave(&mut board) {
+            let (_, _, given) = leave(board, &mut swap);
+            say(if given {
                 b"igd: takeover: screen given back\n" as &[u8]
             } else {
                 b"igd: takeover: screen NOT given back\n"
@@ -300,7 +324,7 @@ pub use trial::run;
 
 #[cfg(feature = "essai-bascule")]
 mod desktop {
-    use super::{Board, Manager, ScreenLink, Survey, Swap, quit, say, start};
+    use super::{Board, Manager, ScreenLink, Survey, Swap, leave, quit, say, start};
     use crate::{Card, Claim, EXIT_KERNEL};
     use basalte_sys::{
         Error, Message, Rights, handle_close, handle_duplicate, message_info, process_exit,
@@ -388,22 +412,7 @@ mod desktop {
         if let Ok(message) = receive(endpoint, 0) {
             answer(&message, true);
         }
-        let Board {
-            link,
-            claim,
-            card,
-            images,
-            canvas,
-        } = board;
-        // Avant de rien rendre : le gestionnaire les reprend, et y toucher
-        // ensuite tuerait ce pilote.
-        images.release();
-        let given = swap.leave(&mut Manager {
-            link: &mut *link,
-            claim: &claim,
-        });
-        canvas.release();
-        card.release();
+        let (link, claim, given) = leave(board, &mut swap);
         refuse(link, endpoint, (!given).then_some((claim, swap)))
     }
 

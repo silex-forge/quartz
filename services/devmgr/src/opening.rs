@@ -203,13 +203,15 @@ impl Clock for Board {
         clock_now(0).ok()
     }
 
-    fn pause(&mut self, ns: u64) {
+    fn pause(&mut self, ns: u64) -> bool {
         // Sans horloge, rien ne se mesure : au moins, les autres passent.
-        if pause(ns).is_err() {
+        let done = pause(ns).is_ok();
+        if !done {
             for _ in 0..REST_YIELDS {
                 thread_yield();
             }
         }
+        done
     }
 }
 
@@ -453,7 +455,6 @@ impl Screen {
         }
     }
 
-    /// Tout est rendu, ou abandonné : plus rien ne sera lu ni écrit.
     /// Ce que dit un emprunt refusé alors que ce prêt existe.
     const fn refusal(&self) -> u64 {
         match self.tenure.state() {
@@ -462,6 +463,7 @@ impl Screen {
         }
     }
 
+    /// Tout est rendu, ou abandonné : plus rien ne sera lu ni écrit.
     fn settled(&mut self) {
         if self.tenure.deadline().is_none() {
             self.board.release();

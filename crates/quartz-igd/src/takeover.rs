@@ -277,16 +277,19 @@ impl Judged {
         stolen(board) == Ok(self.layout.stolen())
     }
 
-    /// Met les deux images à zéro ; vrai si les bords de chaque page le
-    /// relisent.
-    fn erase(&self, board: &mut impl Memory) -> bool {
+    /// Chaque mot des deux images.
+    fn words(&self) -> impl Iterator<Item = u64> + use<> {
         let start = self.layout.image(0);
         let end = start.saturating_add(self.layout.lent());
-        for at in (start..end).step_by(8) {
+        (start..end).step_by(8)
+    }
+
+    /// Met les deux images à zéro.
+    fn erase(&self, board: &mut impl Memory) {
+        for at in self.words() {
             board.store(at, 0);
         }
         board.settle();
-        self.edges().all(|at| board.load(at) == 0)
     }
 
     /// Le premier et le dernier mot de chaque page des deux images.
@@ -356,7 +359,11 @@ impl Judged {
         if !self.edges().all(|at| board.load(at) == !at) {
             return Err(Doubt::Memory);
         }
-        self.erase(board).then_some(()).ok_or(Doubt::Memory)
+        self.erase(board);
+        self.edges()
+            .all(|at| board.load(at) == 0)
+            .then_some(())
+            .ok_or(Doubt::Memory)
     }
 }
 
@@ -535,10 +542,18 @@ impl<'k> Attempt<'k> {
 
     /// Efface les deux images, une fois reprises au pilote, si la mémoire volée
     /// est toujours au même endroit : sinon ces pages sont peut-être à un autre.
+    /// Rend combien de mots se relisent à zéro : tous se relisent, sans cache.
     /// Lire la carte pour le savoir fait aussi arriver ce que le pilote avait
     /// écrit ; rien de lui ne passe après les zéros.
-    fn erase(&self, board: &mut (impl Registers + Memory)) -> bool {
-        self.judged.stays(board) && self.judged.erase(board)
+    fn erase(&self, board: &mut (impl Registers + Memory)) -> u64 {
+        if !self.judged.stays(board) {
+            return 0;
+        }
+        self.judged.erase(board);
+        self.judged
+            .words()
+            .map(|at| u64::from(board.load(at) == 0))
+            .sum()
     }
 
     /// Rend la table, une fois l'image du micrologiciel vue balayée et les

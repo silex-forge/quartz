@@ -17,8 +17,9 @@ pub(crate) const SLOWEST_NS: u64 = 50_000_000;
 pub trait Clock {
     /// Nanosecondes ; `None` si elle ne répond pas.
     fn now(&mut self) -> Option<u64>;
-    /// Attend `ns` nanosecondes, ou rend la main plus tôt.
-    fn pause(&mut self, ns: u64);
+    /// Attend `ns` nanosecondes. Faux : une heure a manqué à l'attente, qui a pu
+    /// rendre la main plus tôt.
+    fn pause(&mut self, ns: u64) -> bool;
 }
 
 /// Ce que le balayage a avancé.
@@ -92,7 +93,9 @@ pub(crate) fn watch(
     // L'heure de part et d'autre de chaque lecture : suspendu entre les deux,
     // on ne compte pas des rafraîchissements d'un autre temps.
     let (before, first, started) = (card.now()?, card.read(counter), card.now()?);
-    card.pause(WATCH_NS);
+    if !card.pause(WATCH_NS) {
+        return None;
+    }
     let (ended, last, after) = (card.now()?, card.read(counter), card.now()?);
     let (least, ns) = (ended.checked_sub(started)?, after.checked_sub(before)?);
     // Un compteur qui recule fait ici un nombre immense, refusé plus bas ;

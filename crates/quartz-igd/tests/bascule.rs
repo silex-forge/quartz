@@ -691,11 +691,11 @@ fn une_heure_manquee_n_accorde_rien() {
             let gate = machine.gate(First::new(0)).unwrap();
             let opened = gate.open(machine, gate.decision(), || true, &kept);
             let (mut tenure, ready) = opened.unwrap();
-            let began = machine.asked_time;
             let Some(want) = want else {
-                return (ready.is_ok(), tenure.state(), began);
+                return (ready.is_ok(), tenure.state(), 0);
             };
             machine.pause(FRAME);
+            let began = machine.asked_time;
             let granted = tenure.ask(machine, gate.decision(), want, || true);
             (granted, tenure.state(), began)
         };
@@ -830,28 +830,81 @@ fn le_pilote_sans_heure_perd_l_ecran() {
 }
 
 /// I4 : un doute se rend sans interroger de nouveau le gestionnaire :
-/// le service répond d'abord.
+/// le service répond d'abord. Si le gestionnaire est mort et non figé, seul le
+/// signe de vie l'apprend au pilote : une image présentée avant lui le tue, et
+/// personne ne dit l'écran perdu (dette D11).
 #[test]
 #[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
 fn un_doute_se_dit_avant_de_quitter() {
-    for renewed in [false, true] {
+    for (renewed, dead) in [(false, false), (true, false), (false, true), (true, true)] {
         opened(&mut Machine::new(), |rig, swap| {
             present(rig, swap, 5).unwrap();
+            if dead {
+                rig.bury();
+            }
             rig.orphan = true;
             rig.demanded = 0;
-            let failed = if renewed {
-                swap.renew(rig).is_err()
-            } else {
-                swap.present(rig).is_err()
-            };
-            assert!(failed && !swap.returned());
-            assert_eq!(rig.demanded, 1);
+            swap.add_all();
+            let failed = rig.play(|rig| {
+                if renewed {
+                    swap.renew(rig).is_err()
+                } else {
+                    swap.present(rig).is_err()
+                }
+            });
+            // Sans gestionnaire, personne n'efface la dernière image.
             assert_eq!(rig.machine.picture(), Picture::Solid(5));
+            if dead && !renewed {
+                assert_eq!((failed, rig.demanded), (None, 0));
+                return;
+            }
+            assert!(failed == Some(true) && !swap.returned());
+            assert_eq!(rig.demanded, 1);
             assert!(!swap.leave(rig));
             assert_eq!(rig.demanded, 2);
-            // Sans gestionnaire, personne ne l'efface.
             assert_eq!(rig.machine.picture(), Picture::Solid(5));
         });
+    }
+}
+
+/// Le dixième essai de rendre, manqué par l'écran, par le noyau ou par une
+/// mémoire qui ne s'efface pas : une heure manquée à n'importe quelle question,
+/// attentes comprises, et il ne compte pas. L'heure revenue, il finit le prêt.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn une_heure_manquee_ne_compte_pas_l_essai() {
+    let breaks: [fn(&mut Machine); 3] = [
+        |machine| machine.card.set(regs::PLANE_STRIDE, 5),
+        |machine| machine.faults.unrevoked = u32::MAX,
+        |machine| machine.faults.lost = Some((IMAGES_AT[0] + 8, IMAGES_AT[0] + 16)),
+    ];
+    for (rank, change) in breaks.into_iter().enumerate() {
+        let play = |gap: Option<u32>| {
+            opened(&mut Machine::new(), |rig, swap| {
+                present(rig, swap, 1).unwrap();
+                change(rig.machine);
+                for _ in 1..TRIES {
+                    assert!(!rig.want(Want::Return));
+                    rig.machine.pause(RETRY_NS);
+                }
+                let began = rig.machine.asked_time;
+                rig.machine.faults.gap = gap.map(|gap| began + gap);
+                assert!(!rig.want(Want::Return));
+                let (state, asked) = (rig.tenure.state(), rig.machine.asked_time - began);
+                rig.machine.pause(RETRY_NS);
+                assert!(!rig.want(Want::Return));
+                let end = rig.tenure.state();
+                assert!(matches!(end, State::Lost(_)), "{rank} {gap:?} : {end:?}");
+                (state, asked)
+            })
+        };
+        let (state, questions) = play(None);
+        assert!(matches!(state, State::Lost(_)), "{rank} : {state:?}");
+        for gap in 0..questions {
+            let (state, _) = play(Some(gap));
+            let kept = matches!(state, State::Returning { debt, .. } if debt.tries == TRIES - 1);
+            assert!(kept, "cas {rank}, question {gap} : {state:?}");
+        }
     }
 }
 
@@ -1041,22 +1094,25 @@ fn sans_reprise_rien_n_est_rendu_ni_efface() {
     }
 }
 
-/// Une mémoire qui ne s'efface pas : l'écran est rendu, pas la table, et la fin
-/// dit ce qui reste.
+/// Un seul mot qui ne s'efface pas, où qu'il soit : l'écran est rendu, pas la
+/// table, et la fin dit ce qui reste.
 #[test]
 #[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
 fn des_images_qui_ne_s_effacent_pas_se_disent() {
-    let mut machine = Machine::new();
-    opened(&mut machine, |rig, swap| {
-        present(rig, swap, 8).unwrap();
-        rig.machine.faults.lost = Some((IMAGES_AT[0], IMAGES_AT[0] + 8));
-        assert!(!swap.leave(rig));
-        assert_eq!(rig.last(), Report::Stuck(Stuck::Dirty));
-        rig.wait(u64::from(TRIES) * (RETRY_NS + 2 * CONFIRM_NS));
-        assert_eq!(rig.last(), Report::Lost(Stuck::Dirty, Pages::Revoked));
-        assert_eq!(rig.machine.picture(), Picture::Firmware);
-        assert_eq!(rig.machine.posed(), machine::COUNT);
-    });
+    let words = [0, 8, 2048, 3840, 0x1008].map(|at| IMAGES_AT[0] + at);
+    for at in words {
+        let mut machine = Machine::new();
+        opened(&mut machine, |rig, swap| {
+            present(rig, swap, 8).unwrap();
+            rig.machine.faults.lost = Some((at, at + 8));
+            assert!(!swap.leave(rig), "{at:#x}");
+            assert_eq!(rig.last(), Report::Stuck(Stuck::Dirty));
+            rig.wait(u64::from(TRIES) * (RETRY_NS + 2 * CONFIRM_NS));
+            assert_eq!(rig.last(), Report::Lost(Stuck::Dirty, Pages::Revoked));
+            assert_eq!(rig.machine.picture(), Picture::Firmware);
+            assert_eq!(rig.machine.posed(), machine::COUNT);
+        });
+    }
 }
 
 /// L'adresse est revenue, le balayage n'est pas vu : l'écran reste perdu pour
@@ -1231,7 +1287,8 @@ fn toute_frequence_acceptee_se_confirme() {
 
 /// Un pilote hostile demande n'importe quoi, n'importe quand : la machine
 /// refuse toute écriture déplacée, l'écran ne montre que l'image du
-/// micrologiciel ou celles qui lui sont prêtées, et tout finit rendu.
+/// micrologiciel ou celles qui lui sont prêtées, et tout finit rendu. Une fois
+/// sur trois, un mot de ses images ne s'efface plus : jamais « rendu » alors.
 #[test]
 #[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
 fn fuzz_un_pilote_hostile_n_obtient_que_ses_images() {
@@ -1243,10 +1300,16 @@ fn fuzz_un_pilote_hostile_n_obtient_que_ses_images() {
             return;
         }
         let mut machine = start.clone();
+        let broken = source.below(3) == 0;
+        let words = u64::from(PAGES) * 2 * 512;
+        let word = IMAGES_AT[0] + 8 * source.below(words);
         let decision = gate.decision();
         let opened = gate.open(&mut machine, decision, || true, &kept);
         let (mut tenure, ready) = opened.unwrap();
         assert_eq!(ready, Ok(()));
+        // Ce que le pilote y a dessiné.
+        machine.poke(word, 5);
+        machine.faults.lost = broken.then_some((word, word + 8));
         for _ in 0..source.below(40) {
             let want = match source.below(8) {
                 0 => Want::Return,
@@ -1267,8 +1330,11 @@ fn fuzz_un_pilote_hostile_n_obtient_que_ses_images() {
         }
         machine.pause(TENURE_NS);
         tenure.tick(&mut machine);
-        assert_eq!(tenure.deadline(), None);
+        assert_eq!(tenure.state() == State::Returned, !broken);
         assert_eq!(machine.picture(), Picture::Firmware);
+        if !broken {
+            machine.assert_given_back("pilote hostile");
+        }
     });
 }
 

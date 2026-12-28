@@ -16,6 +16,8 @@ use quartz_igd::takeover::{
 };
 
 const MINE: u64 = 0xD0_1234;
+/// Les deux images, en mots.
+const WORDS: u64 = 6;
 const NOW: u64 = 5_000_000_000;
 const DOUBT: Doubt = Doubt::Table;
 const STUCK: Stuck = Stuck::Foreign;
@@ -56,8 +58,8 @@ const EVENTS: [Event; 25] = [
     Event::Scanned(Err(STUCK)),
     Event::Revoked(true),
     Event::Revoked(false),
-    Event::Erased(true),
-    Event::Erased(false),
+    Event::Erased(WORDS),
+    Event::Erased(WORDS - 1),
     Event::Restored(Ok(())),
     Event::Restored(Err(STUCK)),
 ];
@@ -103,11 +105,6 @@ const fn kept(on: Option<usize>) -> State {
 fn failed(owed: Debt, why: Stuck, now: Option<u64>) -> After {
     let tries = owed.tries + u32::from(now.is_some());
     if tries == TRIES {
-        // Reprises et pas effacées : elles le sont avant d'abandonner.
-        if owed.pages == Pages::Revoked {
-            let (debt, home) = (Debt { tries, ..owed }, Err(why));
-            return (State::Erasing { debt, home }, Order::Erase, None);
-        }
         return lost(why, owed.pages);
     }
     let state = State::Returning {
@@ -128,6 +125,10 @@ fn cleared(owed: Debt, home: Result<(), Stuck>, now: Option<u64>) -> After {
     let (debt, pages) = (owed, owed.pages);
     match (pages, home) {
         (Pages::Lent, _) => (State::Revoking { debt, home }, Order::Revoke, None),
+        // Le dernier essai, s'il compte, efface encore ce que l'écran garde.
+        (Pages::Revoked, Err(_)) if owed.tries == TRIES - 1 && now.is_some() => {
+            (State::Erasing { debt, home }, Order::Erase, None)
+        }
         (_, Err(why)) => failed(owed, why, now),
         (Pages::Revoked, _) => (State::Erasing { debt, home }, Order::Erase, None),
         (Pages::Erased, _) => (State::Scanned(debt), Order::Restore, None),
@@ -270,10 +271,10 @@ fn expected(state: State, event: Event, now: Option<u64>) -> After {
             _ => failed(owed, home.err().unwrap_or(Stuck::Lent), now),
         },
         State::Erasing { debt: owed, home } => match (event, home) {
-            (Event::Erased(true), Ok(())) => cleared(at(owed, Pages::Erased), home, now),
-            (Event::Erased(true), Err(why)) => lost(why, Pages::Erased),
+            (Event::Erased(WORDS), Ok(())) => cleared(at(owed, Pages::Erased), home, now),
+            (Event::Erased(WORDS), Err(why)) => failed(at(owed, Pages::Erased), why, now),
             (_, Ok(())) => failed(owed, Stuck::Dirty, now),
-            (_, Err(why)) => lost(why, owed.pages),
+            (_, Err(why)) => failed(owed, why, now),
         },
         State::Scanned(owed) => match event {
             Event::Restored(Ok(())) => (State::Returned, DONE, Some(Report::Returned)),
@@ -289,7 +290,7 @@ fn chaque_etat_face_a_chaque_evenement() {
     for state in states() {
         for event in EVENTS {
             for now in [Some(NOW), None] {
-                let mut loan = Loan::in_state(MINE, state);
+                let mut loan = Loan::in_state(MINE, WORDS, state);
                 let Step { order, report } = loan.on(event, now);
                 let after = (loan.state(), order, report);
                 let wanted = expected(state, event, now);
@@ -321,7 +322,7 @@ fn chaque_demande_a_un_seul_etat_ou_etre_accordee() {
         for (kind, fits) in fits {
             assert_eq!(granted(kind, state), fits, "{kind:?} {state:?}");
         }
-        let loan = Loan::in_state(MINE, state);
+        let loan = Loan::in_state(MINE, WORDS, state);
         assert_eq!(loan.kind(Event::Posed), Kind::Borrow);
         assert_eq!(loan.kind(ask(Want::Show(1))), Kind::Show(1));
         assert_eq!(loan.kind(ask(Want::Return)), Kind::Return);
@@ -344,10 +345,14 @@ fn l_heure_de_revenir_suit_l_etat() {
             State::Returning { at, .. } => Some(at.unwrap_or(0)),
             _ => None,
         };
-        assert_eq!(Loan::in_state(MINE, state).deadline(), due, "{state:?}");
+        assert_eq!(
+            Loan::in_state(MINE, WORDS, state).deadline(),
+            due,
+            "{state:?}"
+        );
     }
     let posed = |now| {
-        let mut loan = Loan::new(MINE);
+        let mut loan = Loan::new(MINE, WORDS);
         loan.on(Event::Posed, Some(now));
         loan
     };
@@ -412,13 +417,16 @@ const fn tries_of(state: State) -> u32 {
 fn fuzz_une_reponse_favorable_dit_ce_qui_vient_d_etre_prouve() {
     let mut told = [0_u32; 9];
     campaign("igd-pret", |source| {
-        let mut loan = Loan::new(MINE);
+        let mut loan = Loan::new(MINE, WORDS);
         let mut now = 0;
         let (mut counted, mut ends, mut stuck) = (Vec::new(), 0, 0);
         let mut confirmed = false;
         let mut pages = Pages::Lent;
-        // Un noyau qui refuse toujours, une mémoire qui ne garde rien.
-        let (deaf, dirty) = (source.below(4) == 0, source.below(4) == 0);
+        // Ce que le pilote a dessiné, et qui reste.
+        let mut pixels = [true; WORDS as usize];
+        // Un noyau qui refuse toujours, un mot qui ne s'efface jamais.
+        let deaf = source.below(4) == 0;
+        let broken = (source.below(4) == 0).then(|| source.index(pixels.len()));
         for turn in 0..source.below(60) {
             let first = if turn == 0 {
                 [Event::Posed, Event::Posed, Event::Posed, Event::Unposed][source.index(4)]
@@ -444,10 +452,9 @@ fn fuzz_une_reponse_favorable_dit_ce_qui_vient_d_etre_prouve() {
                 let Step { order, report } = loan.on(event, clock);
                 let after = loan.state();
                 let what = format!("{before:?} {event:?} {clock:?} {after:?}");
-                // Un essai de plus de compté : il a commencé et fini à l'heure.
-                // Le dernier compte avant d'effacer, pas après.
-                let last = matches!(before, State::Erasing { home: Err(_), .. });
-                let lost = age(before) != 3 && matches!(after, State::Lost(_)) && !last;
+                // Un essai de plus de compté : il a commencé et fini à l'heure,
+                // effacement compris.
+                let lost = age(before) != 3 && matches!(after, State::Lost(_));
                 if tries_of(after) > tries_of(before) || lost {
                     assert!(clock.is_some(), "{what}");
                     counted.push(began);
@@ -485,11 +492,16 @@ fn fuzz_une_reponse_favorable_dit_ce_qui_vient_d_etre_prouve() {
                     }
                     Order::Erase => {
                         assert_eq!(pages, Pages::Revoked, "{what}");
-                        let done = !dirty && good;
-                        if done {
+                        // Un seul mot, n'importe lequel, peut résister.
+                        let lost = broken.or((!good).then(|| source.index(pixels.len())));
+                        for (at, pixel) in pixels.iter_mut().enumerate() {
+                            *pixel &= lost == Some(at);
+                        }
+                        let zeros = pixels.iter().filter(|&&pixel| !pixel).count() as u64;
+                        if zeros == WORDS {
                             pages = Pages::Erased;
                         }
-                        Event::Erased(done)
+                        Event::Erased(zeros)
                     }
                     Order::Restore => {
                         assert_eq!(pages, Pages::Erased, "{what}");
@@ -510,7 +522,7 @@ fn fuzz_une_reponse_favorable_dit_ce_qui_vient_d_etre_prouve() {
                 .any(|event| matches!(event, Event::Revoked(_)));
             assert!(!tried || asked || pages != Pages::Lent, "{proof:?}");
             match end {
-                State::Returned => assert_eq!(pages, Pages::Erased, "{proof:?}"),
+                State::Returned => assert_eq!(pixels, [false; WORDS as usize], "{proof:?}"),
                 State::Lost(left) => assert_eq!(pages, left, "{proof:?}"),
                 _ => {}
             }

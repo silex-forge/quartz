@@ -97,8 +97,8 @@ impl Clock for Card {
         clock_now(0).ok()
     }
 
-    fn pause(&mut self, ns: u64) {
-        let _ = pause(ns);
+    fn pause(&mut self, ns: u64) -> bool {
+        pause(ns).is_ok()
     }
 }
 

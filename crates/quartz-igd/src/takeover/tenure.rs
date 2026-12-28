@@ -35,7 +35,7 @@ impl<'k> Tenure<'k> {
             Err(_) if attempt.posed == 0 => Event::Untouched,
             Err(_) => Event::Unposed,
         };
-        let loan = Loan::new(judged.decision());
+        let loan = Loan::new(judged.decision(), judged.layout.lent() / 8);
         let mut tenure = Self { attempt, loan };
         let held = tenure.run(board, || false, event);
         // Posée, mais sans heure : à rendre déjà.

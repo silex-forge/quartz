@@ -14,24 +14,33 @@ noyau n'est que représenté : la révocation de ces pages n'a jamais été jou�
   (dette D12), quelle qu'en soit la cause : retour demandé, demande refusée, silence, mort.
   Le pilote les tient d'une dérivée révocable dont le gestionnaire garde la poignée
   (`memory_revoke`, Basalte 0.38.0). La table n'est rendue, et le retour dit confirmé,
-  qu'ensuite. Un pilote mort ne laisse plus d'image derrière lui.
+  qu'ensuite, **chaque mot des deux images relu à zéro**. Restent pleines : celles que le noyau
+  refuse de reprendre, celles d'une mémoire déplacée ou qui ne garde pas les zéros, ou un
+  gestionnaire mort, ou une horloge muette devant un écran qui ne revient pas (dette D12).
 - **L'ordre est dans la machine du prêt** (`takeover::Loan`) : deux états, `Revoking` et
   `Erasing`, et les images ne vont que de `Pages::Lent` à `Revoked`, puis `Erased`. Elles se
-  reprennent dès le premier essai de retour, réussi ou non ; elles ne s'effacent que l'image
-  du micrologiciel vue balayée, ou au dernier essai manqué. Une reprise refusée compte comme
-  un essai manqué.
+  redemandent au noyau dès le premier essai de retour, réussi ou non ; elles ne s'effacent que
+  l'image du micrologiciel vue balayée, ou au dernier essai si elle ne revient pas. Une reprise
+  refusée ou un effacement incomplet compte comme un essai manqué.
+- **Une heure manquée pendant une attente compte aussi** : `Clock::pause` le dit, et la
+  demande la retient (`hour.rs`) ; jusque-là, une lecture perdue par l'attente elle-même
+  passait inaperçue. Un essai de rendre, effacement compris, ne compte alors pas.
 - **`State::Lost` et le journal disent ce qui reste** : images effacées, non effacées, ou
   non reprises.
 - **Le pilote n'efface plus rien** : il retire sa projection avant de demander le retour.
-  S'il écrit encore après la fin du prêt, une faute de page le tue. Conséquence, le
-  gestionnaire mort, l'écran reste figé sur la dernière image au lieu de devenir noir
-  (dette D11).
-- L'effacement se relit aux bords de chaque page, à la fin du prêt comme avant.
+  S'il y écrit encore une fois la reprise faite, une faute de page le tue. Conséquence, le
+  gestionnaire mort, l'écran reste figé sur la dernière image au lieu de devenir noir, et le
+  pilote meurt d'ordinaire à l'image suivante sans dire l'écran perdu (dette D11).
 - **La fonctionnalité `simulation` de `quartz-igd` porte une marque d'essai**
-  (`QUARTZ-TEST-BUILD: quartz-igd simulation`) : la bibliothèque la met dans tout binaire
-  qui l'active, et l'assemblage peut le refuser sans interroger cargo. La porte construit
-  `quartz-igdd` avec elle et vérifie que la construction livrée le refuserait
-  (`marques-essai.py simulee`).
+  (`QUARTZ-TEST-BUILD: quartz-igd simulation`), que l'assemblage peut refuser sans interroger
+  cargo. Rust ne promet pas qu'elle arrive dans tout binaire : la porte construit avec elle
+  chaque service qui peut lier la bibliothèque (`quartz-igdd`, `quartz-devmgr`) et vérifie
+  qu'il la porte et serait refusé (`marques-essai.py simulee`). Un binaire qui activerait la
+  fonctionnalité sans rien nommer de la bibliothèque ne la lie pas : il n'a ni la marque, ni
+  rien de la simulation.
+- **`quartz-igd` a deux tranches de Miri** (quatorze en tout) : 493 s d'un tenant, 254 s et
+  233 s ensuite. Trois de ses fichiers passent à la tranche 6 des mutants, la 8 approchant de
+  son plafond. Aucun plafond n'est relevé.
 
 ## 0.45.0 — 2026-12-28 · « Deux images, un seul état du prêt »
 

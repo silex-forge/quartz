@@ -12,18 +12,19 @@
 //! | [`State::Asked`] : image commandée, à voir prise | vue : `Shown` ; sinon : `Returning` |
 //! | [`State::Returning`] : retour dû à cette heure | l'heure passée : `Watching` |
 //! | [`State::Watching`] : balayage du micrologiciel à confirmer | confirmé ou non : `Revoking` d'abord ; reprises : `Erasing`, ou `Scanned` déjà effacées ; non confirmé : `Returning`, ou la fin au dernier essai |
-//! | [`State::Revoking`] : images à reprendre au pilote | reprises : la suite de `Watching` ; refusé : `Returning`, ou la fin |
-//! | [`State::Erasing`] : images reprises, à effacer | effacées : `Scanned` ; sinon `Returning`, ou la fin ; au dernier essai : `Lost` |
+//! | [`State::Revoking`] : images à reprendre au pilote | reprises : la suite de `Watching` ; refusé : `Returning`, ou `Lost` au dernier essai |
+//! | [`State::Erasing`] : images reprises, à effacer | écran revenu et chaque mot relu à zéro : `Scanned` ; sinon l'essai est manqué : `Returning`, ou `Lost` au dernier |
 //! | [`State::Scanned`] : balayage confirmé, images effacées, table à rendre | rendue : `Returned` ; sinon `Returning`, ou la fin |
 //! | [`State::Returned`] : balayage confirmé, images effacées, table rendue | rien |
 //! | [`State::Lost`] : abandonné, on ne sait pas ce que l'écran montre | rien |
 //!
 //! « La fin » : `Lost`, en passant par `Erasing` si les images sont reprises et
-//! pas encore effacées.
+//! pas encore effacées. L'essai ne compte qu'ensuite : une heure manquée pendant
+//! l'effacement, et il reste à refaire.
 //!
 //! **Les images ne survivent pas au prêt** ([`Pages`]) : reprises dès le premier
 //! essai de retour, réussi ou non, effacées une fois reprises, et la table n'est
-//! rendue qu'après. Un noyau qui refuse de les reprendre mène à
+//! rendue qu'après, chaque mot relu. Un noyau qui refuse de les reprendre mène à
 //! `Lost(Pages::Lent)`, jamais à `Returned`.
 //!
 //! **Une demande n'est accordée que par l'état où elle finit** ([`granted`]) :
@@ -54,7 +55,7 @@ pub enum Pages {
     Lent,
     /// Plus aucun processeur ne les atteint pour lui ; leur contenu reste.
     Revoked,
-    /// Reprises, puis effacées.
+    /// Reprises, puis effacées, chaque mot relu.
     Erased,
 }
 
@@ -170,8 +171,9 @@ pub enum Event {
     Scanned(Result<(), Stuck>),
     /// Issue de [`Order::Revoke`] : le noyau l'a-t-il fait ?
     Revoked(bool),
-    /// Issue de [`Order::Erase`] : l'effacement se relit-il ?
-    Erased(bool),
+    /// Issue de [`Order::Erase`] : combien de mots des deux images se relisent
+    /// à zéro. Le prêt juge si c'est tous.
+    Erased(u64),
     /// Issue de [`Order::Restore`].
     Restored(Result<(), Stuck>),
 }
@@ -201,7 +203,7 @@ pub enum Order {
     },
     /// Reprendre au pilote tout accès aux deux images.
     Revoke,
-    /// Mettre les deux images à zéro.
+    /// Mettre les deux images à zéro, et en relire chaque mot.
     Erase,
     /// Rendre la table d'avant.
     Restore,
@@ -332,6 +334,8 @@ pub fn decision(firmware: &Firmware, stolen: &Stolen, plan: &Plan) -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Loan {
     decision: u64,
+    /// Mots de 64 bits des deux images.
+    words: u64,
     state: State,
 }
 
@@ -371,12 +375,19 @@ fn after(now: Option<u64>, ns: u64) -> Option<u64> {
     now?.checked_add(ns)
 }
 
+/// Les essais manqués, celui-ci compris s'il compte : il a commencé et fini à
+/// une heure connue.
+fn tried(debt: Debt, now: Option<u64>) -> u32 {
+    debt.tries.saturating_add(u32::from(now.is_some()))
+}
+
 impl Loan {
-    /// Rien n'est encore posé.
+    /// Rien n'est encore posé ; les deux images font `words` mots.
     #[must_use]
-    pub const fn new(decision: u64) -> Self {
+    pub const fn new(decision: u64, words: u64) -> Self {
         Self {
             decision,
+            words,
             state: State::Free,
         }
     }
@@ -384,8 +395,12 @@ impl Loan {
     /// Un prêt dans cet état, pour les essais.
     #[cfg(feature = "simulation")]
     #[must_use]
-    pub const fn in_state(decision: u64, state: State) -> Self {
-        Self { decision, state }
+    pub const fn in_state(decision: u64, words: u64, state: State) -> Self {
+        Self {
+            decision,
+            words,
+            state,
+        }
     }
 
     /// Où il en est.
@@ -479,15 +494,14 @@ impl Loan {
             }
             State::Erasing { debt, home } => {
                 let pages = match event {
-                    Event::Erased(true) => Pages::Erased,
+                    Event::Erased(zeros) if zeros == self.words => Pages::Erased,
                     _ => debt.pages,
                 };
+                let debt = Debt { pages, ..debt };
                 match home {
-                    Err(why) => self.lose(pages, why),
-                    Ok(()) if pages == Pages::Erased => {
-                        self.clear(Debt { pages, ..debt }, home, now)
-                    }
-                    Ok(()) => self.fail(debt, Stuck::Dirty, now),
+                    Err(why) => self.retry(debt, why, now),
+                    Ok(()) if pages == Pages::Erased => self.clear(debt, home, now),
+                    Ok(()) => self.retry(debt, Stuck::Dirty, now),
                 }
             }
             State::Scanned(debt) => match event {
@@ -585,20 +599,24 @@ impl Loan {
         order(next)
     }
 
-    /// Un essai de rendre a échoué. Il ne compte que si l'heure est connue.
-    /// Le dernier efface encore des images reprises : l'écran est perdu, ce
-    /// qu'il montrait ne doit pas y rester.
+    /// Un essai de rendre a échoué. S'il compte et que c'est le dernier, il
+    /// efface encore des images reprises : l'écran est perdu, ce qu'il montrait
+    /// ne doit pas y rester.
     fn fail(&mut self, debt: Debt, why: Stuck, now: Option<u64>) -> Step {
-        let tries = debt.tries.saturating_add(u32::from(now.is_some()));
+        if debt.pages != Pages::Revoked || tried(debt, now) < TRIES {
+            return self.retry(debt, why, now);
+        }
+        let home = Err(why);
+        self.state = State::Erasing { debt, home };
+        order(Order::Erase)
+    }
+
+    /// Le retour s'essaiera de nouveau, ou c'est la fin.
+    fn retry(&mut self, debt: Debt, why: Stuck, now: Option<u64>) -> Step {
+        let tries = tried(debt, now);
         if tries >= TRIES {
-            if debt.pages != Pages::Revoked {
-                return self.lose(debt.pages, why);
-            }
-            self.state = State::Erasing {
-                debt: Debt { tries, ..debt },
-                home: Err(why),
-            };
-            return order(Order::Erase);
+            self.state = State::Lost(debt.pages);
+            return done(Some(Report::Lost(why, debt.pages)));
         }
         self.state = State::Returning {
             debt: Debt {
@@ -609,10 +627,5 @@ impl Loan {
             at: after(now, RETRY_NS),
         };
         done((!debt.told).then_some(Report::Stuck(why)))
-    }
-
-    const fn lose(&mut self, pages: Pages, why: Stuck) -> Step {
-        self.state = State::Lost(pages);
-        done(Some(Report::Lost(why, pages)))
     }
 }

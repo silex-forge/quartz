@@ -466,7 +466,7 @@ volée, et de la place des images qui s'en déduit (`takeover::decision`) :
 
 Emprunter donne les pixels des deux images, effacés (lire, écrire, projeter). La poignée est révocable (0.46.0) : elle se projette avec
 `ACCESS_REVOCABLE`, et le pilote retire sa projection avant de demander « rendre » ; y toucher
-une fois le prêt fini le tue. C'est refusé
+après la reprise par le noyau le tue. C'est refusé
 (état 5 ; 6, `STATUS_OWED`, si la table a déjà été touchée : « rendre » est alors à demander)
 tant que `PAGES_PROVEN_FREE` est faux, si la décision n'est pas celle du
 gestionnaire, si le noyau ne dit pas le DMA de la carte traduit, si l'écran ne se
@@ -480,10 +480,10 @@ renouvelle ; un pilote sans image nouvelle garde l'écran par `OP_RENEW` (`RENEW
 qui n'écrit aucun registre. Passé ce délai, sur une demande refusée par cette machine, si la
 carte est réclamée de nouveau, ou si les images n'ont pas pu être remises, le gestionnaire
 commence à rendre : remontrer l'image du micrologiciel si l'une des nôtres a pu l'être, la
-voir balayée **dans tous les cas**, reprendre les deux images au pilote (`memory_revoke`, dès
-le premier essai, réussi ou non) et les effacer, puis rendre la table ; dix essais comptés au plus, à 200 ms
+voir balayée **dans tous les cas**, reprendre les deux images au pilote (`memory_revoke`, tenté dès
+le premier essai, réussi ou non), les effacer et relire chaque mot, puis rendre la table ; dix essais comptés au plus, à 200 ms
 au moins l'un de l'autre, quoi que le pilote redemande (sans horloge, ils ne sont pas comptés, et cet écart n'est pas garanti : dette D11).
-Le dernier manqué, il efface encore les images reprises (dette D12 : ce qui peut en rester). « Rendre » n'est accordé qu'une fois tout cela fait ; abandonné, il est refusé pour
+Si l'écran n'est pas revenu au dernier, il efface quand même les images, si elles sont reprises (dette D12 : ce qui peut en rester). « Rendre » n'est accordé qu'une fois tout cela fait ; abandonné, il est refusé pour
 toujours. « Montrer » l'est quand le gestionnaire a vu la carte prendre l'image et son compteur
 avancer (un rafraîchissement d'attente, sinon un budget de 250 ms) ; « garder », si le compteur a
 avancé depuis le dernier accord, attendu de même. Ni l'une ni l'autre, ni un emprunt, si

@@ -60,17 +60,20 @@ tranche 8 1680 1800
 # pour les 38 de screen.rs, stolen.rs et survey.rs, passés là pour la marge : comptée 960 (la
 # part d'avant, d'après la CI) + 424 ; tranche 7, 1 143 s à 178 ; tranche 1, 1 247 s à 129
 # (mesure de la CI gardée, plus longue).
-# 0.46.0 : tranche 8, 1 357 s à 121 mutants ; tranche 3, 1 238 s à 150, dont 40 de
-# loan.rs ; passes entières, mêmes cœurs.
+# 0.46.0 : passes entières, mêmes cœurs : tranche 8, 1 622 s à 124 mutants ; tranche 3,
+# 1 349 s à 152, dont 42 de loan.rs ; tranche 2, 1 232 s à 137. La 8 touchait son plafond :
+# gate.rs, plan.rs et regs.rs (18 mutants, 238 s de cette passe) passent à la 6, la plus
+# courte. Les 6 et 8 sont donc comptées, pas rejouées : 1 137 + 238, et 1 622 - 238 - 9
+# (un mutant remplacé).
 # À relire au prochain run de la CI.
 mesure 1 1328
-mesure 2 1384
-mesure 3 1238
+mesure 2 1232
+mesure 3 1349
 mesure 4 1324
 mesure 5 1198
-mesure 6 1137
+mesure 6 1375
 mesure 7 1143
-mesure 8 1357
+mesure 8 1375
 
 1 quartz-wire src/registry.rs src/input.rs
 2 quartz-iwlwifi src/init.rs src/pnvm.rs src/nvm.rs src/hcmd.rs
@@ -90,6 +93,7 @@ mesure 8 1357
 5 quartz-fb
 5 quartz-80211
 6 quartz-wire src/accel.rs src/chips.rs src/block.rs
+6 quartz-igd src/gate.rs src/plan.rs src/regs.rs
 7 quartz-wire src/delay.rs src/discreet.rs src/frames.rs src/gpu.rs src/inventory.rs src/journal.rs src/lib.rs src/line.rs src/screen.rs src/wifi.rs
 7 quartz-virtio
-8 quartz-igd src/gate.rs src/plan.rs src/regs.rs src/takeover.rs src/takeover/eye.rs src/takeover/hour.rs src/takeover/layout.rs src/takeover/swap.rs src/takeover/tenure.rs
+8 quartz-igd src/takeover.rs src/takeover/eye.rs src/takeover/hour.rs src/takeover/layout.rs src/takeover/swap.rs src/takeover/tenure.rs

@@ -37,8 +37,11 @@ impl<B: Clock> Clock for Hour<'_, B> {
         now
     }
 
-    fn pause(&mut self, ns: u64) {
-        self.board.pause(ns);
+    /// Attendre lit l'heure aussi.
+    fn pause(&mut self, ns: u64) -> bool {
+        let done = self.board.pause(ns);
+        self.missed |= !done;
+        done
     }
 }
 

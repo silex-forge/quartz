@@ -10,9 +10,10 @@ la porter sans que rien ne le voie.
     marques-essai.py livree             la construction livrée : l'entrée est
                                         ce que dit `cargo build
                                         --message-format=json` des services
-    marques-essai.py simulee            la même entrée, pour `quartz-igdd` construit
-                                        exprès avec `simulation` : elle doit
-                                        être refusée comme livrée
+    marques-essai.py simulee            la même entrée, pour les services construits
+                                        exprès avec `simulation` : tous ceux qui
+                                        dépendent de `quartz-igd` doivent y être,
+                                        et être refusés
     marques-essai.py essai              l'essai de ce script
 
 Dans les sources : chaque fonctionnalité `essai-*` d'un service a, dans ses
@@ -20,12 +21,17 @@ fichiers, un `static` gardé (`#[used]`) dont le texte est
 `QUARTZ-TEST-BUILD: <service> <fonctionnalité>` ; les programmes qui ne
 servent qu'aux essais portent `QUARTZ-TEST-BUILD: <service>` sans
 condition. La fonctionnalité `simulation` d'une bibliothèque, que seuls ses
-essais demandent, porte `QUARTZ-TEST-BUILD: <crate> simulation` : la
-bibliothèque la met dans tout binaire qui l'active.
+essais demandent, porte `QUARTZ-TEST-BUILD: <crate> simulation`. Rust ne promet
+pas que le `static` d'une bibliothèque arrive dans tout binaire : `simulee` le
+vérifie pour chacun de ceux du dépôt qui peuvent la lier. Reste sans marque un
+binaire qui activerait la fonctionnalité sans rien nommer de la bibliothèque : il
+ne la lie pas, donc n'a rien d'elle ; seul cargo (`livree`) le voit.
 
 La construction livrée (sans fonctionnalité demandée) : cargo lui-même dit
 celles qu'il a activées, aucune n'est `essai-*` ni `simulation`, dans aucune crate ; et aucun
 binaire ne porte de marque. Chaque service doit y être."""
+import contextlib
+import io
 import json
 import pathlib
 import re
@@ -117,18 +123,26 @@ def faults(messages: str, services: set[str]) -> list[str]:
     return bad + [f"{name} n'est pas dans la construction" for name in sorted(services - seen)]
 
 
-def simulated(messages: str) -> int:
-    """`quartz-igdd` construit avec `simulation` : refusé, et par sa marque aussi,
-    seule trace pour qui n'a que le binaire."""
+def users(manifests: dict[str, str]) -> set[str]:
+    """Les paquets qui peuvent lier `quartz-igd`, donc activer `simulation`."""
+    return {package for package, manifest in manifests.items() if package != "quartz-igd"
+            and re.search(r"^quartz-igd\b", manifest.partition("[dependencies]")[2], re.M)}
+
+
+def simulated(messages: str, wanted: set[str]) -> int:
+    """Chaque programme de `wanted`, construit avec `simulation`, en porte la marque,
+    et est refusé pour elle : seule trace pour qui n'a que le binaire."""
     text = b"QUARTZ-TEST-BUILD: quartz-igd simulation\n"
-    programs = [message["executable"] for message in map(json.loads, messages.splitlines())
-                if message.get("executable") and message["target"]["name"] == "quartz-igdd"]
-    held = programs and all(text in pathlib.Path(path).read_bytes() for path in programs)
-    refused = faults(messages, {"quartz-igdd"})
-    if held and "quartz-igdd porte une marque d'essai" in refused:
-        return 0
-    print("construction avec « simulation » : pas refusée par sa marque", file=sys.stderr)
-    return 1
+    held = {message["target"]["name"] for message in map(json.loads, messages.splitlines())
+            if message.get("executable")
+            and text in pathlib.Path(message["executable"]).read_bytes()}
+    refused = faults(messages, wanted)
+    bad = [name for name in sorted(wanted)
+           if name not in held or f"{name} porte une marque d'essai" not in refused]
+    for name in bad:
+        print(f"construction avec « simulation » : {name} absent, ou sans la marque",
+              file=sys.stderr)
+    return 1 if bad or not wanted else 0
 
 
 def delivered(messages: str) -> int:
@@ -161,6 +175,8 @@ def trial() -> int:
     assert unmarked("quartz-igd", library, "") == ["quartz-igd simulation"]
     assert unmarked("quartz-fb", library, mark) == ["quartz-fb simulation"]
     assert unmarked("quartz-fb", "[features]\n", "") == []
+    uses = '[package]\n[dependencies]\nquartz-igd = { path = "x", optional = true }\n'
+    assert users({"a": uses, "quartz-igd": uses, "b": "[dependencies]\nquartz-igdx = 1\n"}) == {"a"}
     with tempfile.TemporaryDirectory() as folder:
         program = pathlib.Path(folder) / "igdd"
 
@@ -176,6 +192,13 @@ def trial() -> int:
         assert len(built(b"service", "simulation", name="quartz_igd")) == 2
         assert len(built(b"..QUARTZ-TEST-BUILD: igd essai-adresses\n")) == 1
         assert len(built(b"..QUARTZ-TEST-BUILD: quartz-igd simulation\n")) == 1
+        message = json.dumps({"reason": "compiler-artifact", "target": {"name": "quartz-igdd"},
+                              "features": [], "executable": str(program)})
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert simulated(message, {"quartz-igdd"}) == 0
+            assert simulated(message, {"quartz-igdd", "quartz-devmgr"}) == 1
+            program.write_bytes(b"QUARTZ-TEST-BUILD: igd essai-reprise\n")
+            assert simulated(message, {"quartz-igdd"}) == 1
         # Absent de la construction, ou une bibliothèque en mode d'essai.
         assert len(built(b"service", name="autre")) == 1
         assert len(built(b"service", "essai-x", name="quartz_rt")) == 2
@@ -192,7 +215,11 @@ if __name__ == "__main__":
         case ["livree"]:
             raise SystemExit(delivered(sys.stdin.read()))
         case ["simulee"]:
-            raise SystemExit(simulated(sys.stdin.read()))
+            packages = {}
+            for path in [*ROOT.glob("services/*/Cargo.toml"), *ROOT.glob("crates/*/Cargo.toml")]:
+                manifest = path.read_text()
+                packages[re.search(r'^name = "([\w-]+)"', manifest, re.M)[1]] = manifest
+            raise SystemExit(simulated(sys.stdin.read(), users(packages)))
         case ["binaire", folder, *asked]:
             raise SystemExit(binaries(folder, asked))
         case _:

@@ -131,9 +131,10 @@ tranche 11 570 1080
 # quartz-igd à part (0.44.0) : la carte simulée de la reprise, dont l'image et
 # la table sont relues mot à mot.
 # 0.45.0 : 451 s ici, cœurs 0-3 (79 % du plafond local), dont 174 s pour le seul
-# parcours entier joué sous Miri (tests/bascule.rs, `un_cycle_court_se_rend`). 0.46.0 : 466 s (82 %).
+# parcours entier joué sous Miri (tests/bascule.rs, `un_cycle_court_se_rend`). 0.46.0 : 493 s
+# (86 %), d'où deux tranches : ici le prêt joué, 254 s (45 %) ; le reste en tranche 14.
 tranche 12 570 1080
-12 quartz-igd
+12 quartz-igd bascule pret reprise
 
 # tests/accel.rs de quartz-wire seul (0.44.1) : la CI de a5709f5 (run
 # 52167143455) a joué la tranche 7 en 1 265 s, au-delà de son plafond, aucun
@@ -145,3 +146,7 @@ tranche 12 570 1080
 # à celle-ci, tant que les essais du fichier ne sont pas séparés en deux.
 tranche 13 900 1080
 13 quartz-wire accel
+
+# Le reste de quartz-igd (0.46.0), 233 s ici (41 %).
+tranche 14 570 1080
+14 quartz-igd lib doc examen fil plan porte releve

@@ -68,11 +68,13 @@ fn un_balayage_fige_ou_sans_horloge_est_une_abstention() {
     assert_eq!(outcome.refreshed.unwrap().frames, 0);
     assert_eq!(outcome.verdict, Err(Abstain::Still));
 
-    let mut card = Card::new();
-    card.timeless = true;
-    let outcome = survey(&mut card);
-    assert_eq!(outcome.refreshed, None);
-    assert_eq!(outcome.verdict, Err(Abstain::Clock));
+    for (timeless, refused) in [(true, false), (false, true)] {
+        let mut card = Card::new();
+        (card.timeless, card.refused) = (timeless, refused);
+        let outcome = survey(&mut card);
+        assert_eq!(outcome.refreshed, None);
+        assert_eq!(outcome.verdict, Err(Abstain::Clock));
+    }
 }
 
 /// Un compteur qui recule, qui bondit, qui se traîne, ou une attente

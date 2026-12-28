@@ -163,7 +163,7 @@ Ce qui **n'existe pas** :
 ./check.sh                # tout
 ./check.sh --no-miri      # sans Miri
 ./check.sh --miri-only    # Miri seul
-MIRI_SHARD=2/13 ./check.sh --miri-only    # une tranche de Miri (scripts/miri-tranches.txt, sous son plafond local ; CI=1 : celui de la CI)
+MIRI_SHARD=2/14 ./check.sh --miri-only    # une tranche de Miri (scripts/miri-tranches.txt, sous son plafond local ; CI=1 : celui de la CI)
 ./check.sh --mutants-only # mutants seuls
 MUTANTS_SHARD=3/8 ./check.sh --mutants-only   # une tranche des mutants (scripts/mutants-tranches.txt)
 MUTANTS=0 ./check.sh --no-miri   # pour itérer vite

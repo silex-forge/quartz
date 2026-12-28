@@ -49,6 +49,7 @@ impl Watch {
         if self.now >= self.end {
             return false;
         }
+        // Une heure manquée se retrouve à la question suivante (`hour.rs`).
         clock.pause(LOOK_NS);
         // Une horloge arrêtée n'allonge pas l'attente.
         self.now = self.now.saturating_add(LOOK_NS);
