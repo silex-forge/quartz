@@ -109,12 +109,14 @@ projections réelles (`Region`) n'y sont pas.
 posée, deux secondes sans nouvelle du pilote et le gestionnaire **commence** à remontrer
 l'image du micrologiciel et à rendre la table. Toute demande **admise par le protocole** et
 refusée par la machine du prêt (`takeover::Loan`) le finit de même, sans attendre ; une
-demande mal formée, ou d'un autre droit, est refusée avant elle et n'y change rien. Ce délai est un seuil, pas une borne : le gestionnaire ne regarde l'heure qu'entre deux demandes, la carte a
-250 ms pour confirmer, et chacun des dix essais est à 200 ms au moins du précédent. Il
+demande mal formée, ou d'un autre droit, est refusée avant elle et n'y change rien. Ce délai est un
+seuil, pas une borne : le gestionnaire ne regarde l'heure qu'entre deux demandes et entre les
+étapes de l'une d'elles, la carte a un budget de 250 ms pour confirmer, et chacun des dix
+essais est à 200 ms au moins du précédent. Il
 suppose un gestionnaire vivant et une horloge qui avance : arrêtée sur une valeur, elle
 suspend l'échéance (le pilote, lui, quitte alors l'écran au premier compteur incohérent).
-Muette, elle finit le prêt à la première demande ou au premier passage ; chaque essai de
-rendre attend alors, sans compter dans les dix, et le gestionnaire essaie tant qu'elle se
+Muette, fût-ce pour une seule lecture, elle finit le prêt à la demande ou au passage en
+cours ; chaque essai de rendre attend alors, sans compter dans les dix, et le gestionnaire essaie tant qu'elle se
 tait. Cette attente n'est qu'une suite de cessions du cœur, faute de rien pour mesurer 200 ms.
 
 Ce qui reste, **bloquant avant tout branchement au bureau** :
@@ -138,10 +140,6 @@ Ce qui reste, **bloquant avant tout branchement au bureau** :
   machine, et plus personne ne répond « écran perdu » ;
 - **retour confirmé, puis écran changé par un autre** : la confirmation est acquise, le
   pilote ne regarde plus l'écran qu'il a quitté ;
-- **emprunt refusé par le gestionnaire lui-même après la pose** (horloge muette, poignée
-  refusée par le noyau) : sa réponse ne dit pas si la table a été touchée, et le pilote n'offre
-  simplement pas d'écran, sans dire « écran perdu ». Aucune adresse n'a changé, mais le balayage
-  a pu s'arrêter ; le gestionnaire essaie de le confirmer et le dit au journal ;
 - **une panique du noyau serait invisible** : il la peint dans l'image du micrologiciel,
   que la carte ne balaie pas tant qu'une image du pilote est montrée. L'écran reste figé sur
   le bureau. Déduit du code de Basalte, jamais essayé ; demande à Basalte ;
@@ -152,10 +150,12 @@ Ce qui reste, **bloquant avant tout branchement au bureau** :
 - **le gestionnaire occupé ne répond à aucun autre pilote** : 500 ms pour compter les
   rafraîchissements, puis l'effacement et la pose ; à chaque image, la relecture de ses
   entrées de table et de ses gardes (plusieurs milliers de lectures sans cache), puis
-  l'attente que la carte la prenne, un rafraîchissement d'ordinaire et 250 ms au plus ; autant
-  par essai de rendre. Durées jamais mesurées sur une vraie carte. **Un pilote hostile peut
-  répéter `OP_RENEW` sans limite** et l'occuper en continu : une cadence minimale est à
-  prévoir.
+  l'attente que la carte la prenne, un rafraîchissement d'ordinaire, sinon un **budget** de 250 ms,
+  comme à chaque essai de rendre : il se juge entre deux regards, une suspension ou des lectures
+  lentes s'y ajoutent. Durées jamais mesurées sur une vraie carte. **Un pilote hostile peut
+  l'occuper en continu**, en répétant `OP_RENEW` ou en alternant `OP_SHOW` 0 et 1 : chaque accord
+  attend un rafraîchissement. Un bureau honnête et animé fait presque de même. Une cadence
+  minimale n'y suffirait pas ; piste, à prévoir avant le bureau : un fil à part, comme en D12.
 
 ## D12 — Le pilote dessine ce qu'il veut dans ses deux images
 

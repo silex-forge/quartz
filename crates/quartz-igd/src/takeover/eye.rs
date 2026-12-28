@@ -9,14 +9,18 @@ use crate::{Clock, Firmware, Registers};
 
 /// Entre deux regards à la carte.
 const LOOK_NS: u64 = 1_000_000;
-/// Temps laissé à la carte pour prendre une adresse : 250 ms.
+/// Temps laissé à la carte pour prendre une adresse : 250 ms. Un budget
+/// d'attente, pas un plafond : il se juge entre deux regards, et une suspension
+/// ou des lectures lentes s'y ajoutent. Un dernier regard, même tardif, compte.
 pub const CONFIRM_NS: u64 = 250_000_000;
 /// Pas du compteur à voir avant de croire une image montrée, comptés d'un
 /// regard fait **après** celui qui a vu l'adresse prise : le premier finit un
 /// balayage déjà commencé, les deux suivants en sont des entiers.
 pub(super) const CONFIRM_FRAMES: u32 = 3;
 
-/// Un compteur immobile plus longtemps est arrêté : 100 ms.
+/// Un compteur immobile plus longtemps est arrêté : 100 ms, de la **fin** du
+/// dernier regard qui l'a vu changer au début du suivant. Le changement lui-même
+/// est plus ancien, de la durée de ce regard, suspension comprise.
 pub const STILL_NS: u64 = 2 * SLOWEST_NS;
 
 /// Une attente, finie même si l'horloge ne répond pas, s'arrête ou rampe.
@@ -140,9 +144,9 @@ impl Eye {
             .ok_or(Doubt::Scan)
     }
 
-    /// Attend que la carte prenne `address`, qui vient d'être demandée, et que
-    /// son compteur ait dépassé celui du regard d'avant la demande (`pulse`).
-    /// Un rafraîchissement donne les deux : rien de plus à attendre.
+    /// Attend que la carte balaie `address`, et que son compteur ait dépassé celui
+    /// du dernier regard (`pulse`). Après une adresse écrite, un rafraîchissement
+    /// donne les deux : rien de plus à attendre.
     pub fn taken(
         &self,
         board: &mut (impl Registers + Clock),

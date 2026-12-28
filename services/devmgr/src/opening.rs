@@ -19,7 +19,7 @@
 //!
 //! Pendant qu'il s'en occupe, le gestionnaire ne répond à personne d'autre :
 //! 500 ms pour compter les rafraîchissements, puis l'effacement et la pose ; un
-//! rafraîchissement par image montrée, 250 ms si la carte ne la prend pas, et
+//! rafraîchissement par image montrée, un budget de 250 ms sinon, et
 //! autant par essai de rendre. Dette D11.
 
 use core::sync::atomic::AtomicU64;
@@ -28,7 +28,7 @@ use basalte_sys::{
     ACCESS_READ, ACCESS_WRITE, CACHE_UNCACHED, CACHE_WRITE_COMBINING, Rights, clock_now,
     handle_close, memory_derive, thread_yield,
 };
-use quartz_igd::takeover::{Entries, First, Journal, Kept, Memory, Report, Surface, Tenure};
+use quartz_igd::takeover::{Entries, First, Journal, Kept, Memory, Report, State, Surface, Tenure};
 use quartz_igd::{
     Abstain, Clock, Gate, Lent, Pipe, Registers, Stolen, TABLE_BYTES, register_page, regs, stolen,
 };
@@ -36,7 +36,7 @@ use quartz_pci::Address;
 use quartz_rt::device::{Functions, PAGE, Region, drain};
 use quartz_rt::{Line, Say, pause, place, rights, say};
 use quartz_wire::delay::REST_YIELDS;
-use quartz_wire::registry::{DISPLAY_PLANE, DISPLAY_RUNS, Want};
+use quartz_wire::registry::{DISPLAY_PLANE, DISPLAY_RUNS, STATUS_DEVICE, STATUS_OWED, Want};
 
 use crate::Device;
 
@@ -340,16 +340,16 @@ pub fn lend(
     decision: u64,
     functions: Option<&Functions>,
     screen: &mut Option<Screen>,
-) -> Option<(u64, Rights, u64)> {
+) -> Result<(u64, Rights, u64), u64> {
     let refused = |why: &'static [u8]| {
         place(Line::new().text(b"devmgr: "), device.address)
             .text(b" images not lent (")
             .text(why)
             .text(b")")
             .say();
-        None
+        Err(STATUS_DEVICE)
     };
-    let opened = device.opened?;
+    let opened = device.opened.ok_or(STATUS_DEVICE)?;
     let allowed = || confined(device.address, functions);
     if screen.is_some() {
         return refused(b"lent before");
@@ -380,7 +380,7 @@ pub fn lend(
     });
     if let Err(doubt) = ready {
         taken.settled();
-        return refused(doubt.why());
+        return refused(doubt.why()).or(Err(taken.refusal()));
     }
     let kept = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
     let derived = memory_derive(
@@ -392,10 +392,10 @@ pub fn lend(
     );
     let Ok(handle) = derived else {
         taken.gone(slot);
-        return refused(b"refused by the kernel");
+        return refused(b"refused by the kernel").or(Err(taken.refusal()));
     };
     say(b"devmgr: two images lent, erased\n");
-    Some((handle, kept, images.bytes))
+    Ok((handle, kept, images.bytes))
 }
 
 impl Screen {
@@ -427,6 +427,14 @@ impl Screen {
     }
 
     /// Tout est rendu, ou abandonné : plus rien ne sera lu ni écrit.
+    /// Ce que dit un emprunt refusé alors que ce prêt existe.
+    const fn refusal(&self) -> u64 {
+        match self.tenure.state() {
+            State::Free => STATUS_DEVICE,
+            _ => STATUS_OWED,
+        }
+    }
+
     fn settled(&mut self) {
         if self.tenure.deadline().is_none() {
             self.board.release();
@@ -436,11 +444,9 @@ impl Screen {
 
 /// Reprend l'écran d'un pilote qui se tait, ou réessaie de le rendre. Rend
 /// l'heure où revenir au plus tard.
-pub fn wake(screen: &mut Option<Screen>) -> u64 {
-    let Some(screen) = screen else {
-        return u64::MAX;
-    };
+pub fn wake(screen: &mut Option<Screen>) -> Option<u64> {
+    let screen = screen.as_mut()?;
     screen.tenure.tick(&mut screen.board);
     screen.settled();
-    screen.tenure.deadline().unwrap_or(u64::MAX)
+    screen.tenure.deadline()
 }

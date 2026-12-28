@@ -23,7 +23,7 @@ use quartz_igd::{Clock, ENTRIES_MAX, Gate};
 use quartz_wire::chips::Chips;
 use quartz_wire::registry::{
     Action, Claim, Error, Function, Granted, Interrupt, LABEL, Link, OP_CLAIM, Registry,
-    STATUS_DEVICE, STATUS_NONE, STATUS_OK, ask, borrow, granted, status,
+    STATUS_DEVICE, STATUS_NONE, STATUS_OK, STATUS_OWED, ask, borrow, granted, status,
 };
 use quartz_wire::{Call, Words};
 
@@ -66,6 +66,8 @@ impl Link for Manager<'_> {
     fn call_for_handle(&mut self, _: u32, words: Words) -> Result<(Words, Option<Granted>), ()> {
         let refused = (status(STATUS_DEVICE), None);
         Ok(match self.decide(words) {
+            // La règle du service (`opening::lend`) : un seul prêt par démarrage.
+            Action::Borrow { .. } if self.tenure.is_some() => refused,
             Action::Borrow { slot: 0, decision } => {
                 let bytes = self.gate.images().bytes;
                 let kept = self.kept;
@@ -76,7 +78,8 @@ impl Link for Manager<'_> {
                 self.tenure = Some(tenure);
                 match ready {
                     Ok(()) => (granted(bytes), Some(Granted { handle: 9, bytes })),
-                    Err(_) => refused,
+                    Err(_) if self.state() == State::Free => refused,
+                    Err(_) => (status(STATUS_OWED), None),
                 }
             }
             Action::Loan {
@@ -149,6 +152,11 @@ fn du_pilote_a_la_carte_et_retour() {
     assert_eq!(lent.bytes, link.gate.images().bytes);
     assert!(matches!(link.state(), State::Posed { .. }));
 
+    // Un second emprunt est refusé sans toucher au premier.
+    let before = (link.state(), link.machine.writes);
+    assert_eq!(borrow(&mut link, &CLAIM, decision), refused);
+    assert_eq!((link.state(), link.machine.writes), before);
+
     let refused = Err(Error::Refused(STATUS_DEVICE));
     for rank in [0, 1] {
         assert_eq!(ask(&mut link, &CLAIM, decision, Want::Show(rank)), Ok(()));
@@ -163,6 +171,18 @@ fn du_pilote_a_la_carte_et_retour() {
         assert_eq!(ask(&mut link, &CLAIM, decision, want), refused);
     }
     assert_eq!(ask(&mut link, &CLAIM, decision, Want::Return), Ok(()));
+
+    // Une entrée dérangée pendant la pose : refusé, mais un retour est dû, et
+    // le pilote sait qu'il doit le demander.
+    let mut link = manager(&kept, true);
+    link.machine.faults.shaken = Some((1, 2));
+    let owed = borrow(&mut link, &CLAIM, decision);
+    assert_eq!(owed, Err(Error::Refused(STATUS_OWED)));
+    // Refusé avant la première entrée : rien n'est dû.
+    let mut link = manager(&kept, true);
+    link.machine.period = 62_000_000;
+    let untouched = borrow(&mut link, &CLAIM, decision);
+    assert_eq!(untouched, Err(Error::Refused(STATUS_DEVICE)));
 
     // Une image que la carte ne prend pas : refusée, puis l'écran se rend.
     let mut link = manager(&kept, true);

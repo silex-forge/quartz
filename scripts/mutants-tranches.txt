@@ -55,24 +55,24 @@ tranche 8 1680 1800
 
 # 0.44.0 : quartz-igd passe de la tranche 3 à la sienne (92 mutants,
 # 366 s de compilation et d'essais ici, 550 comptés) ; la tranche 1 gagne 14 mutants de registry.rs, 150 s comptés.
-# 0.45.0 : passes entières chronométrées ici, cœurs 0-3 : tranche 8, 1 277 s à 122
-# mutants ; tranche 3, 1 104 s à 140, dont 30 de loan.rs ; tranche 2, 979 s à 124, dont 26
-# de stolen.rs et survey.rs, passés là pour la marge : comptée 1 140, la part d'avant étant plus
-# lente sur la CI (960) ; tranche 7, 1 143 s à 178 ; tranche 1, 1 247 s à 129 (mesure de la
-# CI gardée, plus longue).
+# 0.45.0 : passes entières chronométrées ici, cœurs 0-3 : tranche 8, 1 289 s à 118
+# mutants ; tranche 3, 1 103 s à 139, dont 29 de loan.rs ; tranche 2, 1 127 s à 136, dont 424 s
+# pour les 38 de screen.rs, stolen.rs et survey.rs, passés là pour la marge : comptée 960 (la
+# part d'avant, d'après la CI) + 424 ; tranche 7, 1 143 s à 178 ; tranche 1, 1 247 s à 129
+# (mesure de la CI gardée, plus longue).
 # À relire au prochain run de la CI.
 mesure 1 1328
-mesure 2 1140
-mesure 3 1104
+mesure 2 1384
+mesure 3 1103
 mesure 4 1324
 mesure 5 1198
 mesure 6 1137
 mesure 7 1143
-mesure 8 1277
+mesure 8 1289
 
 1 quartz-wire src/registry.rs src/input.rs
 2 quartz-iwlwifi src/init.rs src/pnvm.rs src/nvm.rs src/hcmd.rs
-2 quartz-igd src/stolen.rs src/survey.rs
+2 quartz-igd src/screen.rs src/stolen.rs src/survey.rs
 3 quartz-iwlwifi src/boot.rs src/ucode.rs src/ident.rs
 3 quartz-igd src/takeover/loan.rs
 4 quartz-rtw89
@@ -90,4 +90,4 @@ mesure 8 1277
 6 quartz-wire src/accel.rs src/chips.rs src/block.rs
 7 quartz-wire src/delay.rs src/discreet.rs src/frames.rs src/gpu.rs src/inventory.rs src/journal.rs src/lib.rs src/line.rs src/screen.rs src/wifi.rs
 7 quartz-virtio
-8 quartz-igd src/gate.rs src/plan.rs src/regs.rs src/screen.rs src/takeover.rs src/takeover/eye.rs src/takeover/layout.rs src/takeover/swap.rs src/takeover/tenure.rs
+8 quartz-igd src/gate.rs src/plan.rs src/regs.rs src/takeover.rs src/takeover/eye.rs src/takeover/hour.rs src/takeover/layout.rs src/takeover/swap.rs src/takeover/tenure.rs

@@ -20,7 +20,8 @@
 //! une restitution réussie en chemin n'en accorde aucune autre que « rendre ».
 //!
 //! **Sans heure, rien ne se prête** ([`Loan::on`], en tête) : le prêt finit, et
-//! son retour s'essaie sans compter, faute de savoir espacer les essais.
+//! son retour s'essaie sans compter, faute de savoir espacer les essais. Une
+//! heure manquée pendant une demande manque jusqu'à sa fin (`hour.rs`).
 //!
 //! Tout ce qui n'est pas dans cette table est un refus, et un refus finit le
 //! prêt.
@@ -41,7 +42,7 @@ pub const RETRY_NS: u64 = 200_000_000;
 pub struct Debt {
     /// Une des nôtres a pu être montrée.
     pub shown: bool,
-    /// Essais comptés, celui en cours compris.
+    /// Essais manqués et comptés.
     pub tries: u32,
     /// Un premier échec est déjà dit.
     pub told: bool,
@@ -292,10 +293,9 @@ fn late(due: u64, now: Option<u64>) -> bool {
     now.is_none_or(|now| now >= due)
 }
 
-/// `ns` après `now` ; `None` : pas d'heure, ou plus d'heure à venir (la
-/// dernière veut dire « jamais » pour qui attend).
+/// `ns` après `now` ; `None` : pas d'heure, ou plus d'heure à venir.
 fn after(now: Option<u64>, ns: u64) -> Option<u64> {
-    now?.checked_add(ns).filter(|&at| at != u64::MAX)
+    now?.checked_add(ns)
 }
 
 impl Loan {
@@ -390,14 +390,8 @@ impl Loan {
                     return done(None);
                 }
                 // Sans l'une des deux heures, rien ne dit que l'essai d'avant
-                // est assez loin : on attend, et celui-ci ne compte pas.
-                self.watch(
-                    Debt {
-                        tries: debt.tries.saturating_add(u32::from(spaced)),
-                        ..debt
-                    },
-                    !spaced,
-                )
+                // est assez loin : on attend.
+                self.watch(debt, !spaced)
             }
             State::Watching(debt) => match event {
                 Event::Scanned(Ok(())) => {
@@ -484,7 +478,7 @@ impl Loan {
     fn home(&mut self, shown: bool, report: Option<Report>) -> Step {
         let debt = Debt {
             shown,
-            tries: 1,
+            tries: 0,
             told: false,
         };
         let step = self.watch(debt, false);
@@ -497,14 +491,19 @@ impl Loan {
         order(Order::Home { shown, wait })
     }
 
-    /// Un essai de rendre a échoué.
+    /// Un essai de rendre a échoué. Il ne compte que si l'heure est connue.
     fn fail(&mut self, debt: Debt, why: Stuck, now: Option<u64>) -> Step {
-        if debt.tries >= TRIES {
+        let tries = debt.tries.saturating_add(u32::from(now.is_some()));
+        if tries >= TRIES {
             self.state = State::Lost;
             return done(Some(Report::Lost(why)));
         }
         self.state = State::Returning {
-            debt: Debt { told: true, ..debt },
+            debt: Debt {
+                tries,
+                told: true,
+                ..debt
+            },
             at: after(now, RETRY_NS),
         };
         done((!debt.told).then_some(Report::Stuck(why)))

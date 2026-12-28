@@ -14,8 +14,8 @@ simulée, et seule l'abstention est jouée sous QEMU.
 - **Le pilote bascule deux images** (`quartz_igd::takeover::Swap`) : il copie les zones
   abîmées dans l'image cachée, la fait montrer, et attend que la carte en prenne
   l'adresse avant de toucher à l'autre. Le compteur de rafraîchissements est suivi d'une image à la
-  suivante : l'écran est quitté au premier regard fait plus de 100 ms après le dernier pas
-  vu. La reprise d'une image fixe de la 0.44.0 est remplacée.
+  suivante : inchangé plus de 100 ms, de la fin du dernier regard qui l'a vu avancer au
+  début du suivant, l'écran est quitté. La reprise d'une image fixe de la 0.44.0 est remplacée.
 - **La table d'adresses reste au gestionnaire** (dette D12) : il la lit, y pose les
   entrées et les retire. Le pilote ne reçoit que les pixels de ses deux images, effacés.
   `What::StolenTable` disparaît du registre. Il ne juge que la mémoire qu'il projette, et
@@ -26,7 +26,7 @@ simulée, et seule l'abstention est jouée sous QEMU.
   confirmé, rendu, perdu. **Une demande n'est accordée que par l'état où elle finit**
   (`granted`) : un écran rendu en chemin n'accorde rien d'autre que « rendre ». « Montrée »
   veut dire que le gestionnaire a vu la carte prendre l'image et son compteur avancer ;
-  « gardée », que le compteur avance encore. L'échéance court aussi pendant la demande. Ce qu'elle n'admet pas est un refus, et un refus finit le prêt. « Rendu » demande
+  « gardée », que ce compteur a avancé depuis le dernier accord. L'échéance court aussi pendant la demande. Ce qu'elle n'admet pas est un refus, et un refus finit le prêt. « Rendu » demande
   que l'image du micrologiciel ait été **vue balayée**, même si aucune autre n'a été
   montrée, puis la table rendue. Chaque état est essayé face à chaque événement, et des
   suites au hasard vérifient ses invariants.
@@ -34,7 +34,9 @@ simulée, et seule l'abstention est jouée sous QEMU.
   sont quatre demandes distinctes (`OP_BORROW`, `OP_SHOW`, `OP_RENEW`, `OP_RETURN`), qui
   portent toutes l'empreinte de ce que le pilote a compris de l'écran et de la mémoire
   volée. Différente de celle du gestionnaire, elle ne donne ni image ni retour confirmé.
-- **Sans horloge, rien ne se prête** : le prêt finit et le pilote dit l'écran perdu ; les
+- **Sans horloge, rien ne se prête** : une seule lecture de l'heure manquée pendant une
+  demande la refuse et finit le prêt ; le pilote dit l'écran perdu, et revoit l'heure et son
+  prêt après chaque appel reçu, avant d'y répondre. Les
   essais de rendre s'attendent alors l'un l'autre sans être comptés. Le journal dit
   `no clock`, et non plus un pilote muet.
 - **Devant un pilote mort, figé ou muet, le gestionnaire commence à reprendre l'écran**
@@ -45,8 +47,9 @@ simulée, et seule l'abstention est jouée sous QEMU.
   compositeur mort, et un pilote compromis vivant, qui dessine ce qu'il veut.
 - **`STATUS_LOST`, « écran perdu »** : tant que le gestionnaire n'a pas confirmé le retour
   de l'écran du micrologiciel, le pilote le dit à toute demande, au lieu de laisser croire
-  au compositeur qu'on le voit, y compris quand les images prêtées n'ont pas pu lui servir au
-  démarrage. Il répond avant d'interroger de nouveau le gestionnaire. Seul qui interroge le
+  au compositeur qu'on le voit, y compris quand un emprunt est refusé après avoir touché la
+  table (`STATUS_OWED`) ou que les images prêtées n'ont pas pu lui servir. En service, il répond
+  avant d'interroger de nouveau le gestionnaire ; au démarrage, il l'interroge une fois d'abord. Seul qui interroge le
   pilote l'apprend.
 - **Un écran à moins de vingt rafraîchissements par seconde n'est plus repris** (dix
   jusqu'ici) : sa confirmation ne tiendrait pas dans les 250 ms données à la carte. Le

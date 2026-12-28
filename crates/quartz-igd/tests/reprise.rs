@@ -711,7 +711,8 @@ fn une_horloge_en_panne_ne_dure_pas_sans_fin() {
             ..Faults::default()
         };
         let (shown, given) = run(&mut machine, &gate, &mut swap, &kept(), |_, said| said);
-        let refused = (Err(Doubt::Rate), Report::Untouched);
+        let why = if rank == 0 { Doubt::Clock } else { Doubt::Rate };
+        let refused = (Err(why), Report::Untouched);
         assert_eq!((shown, given), refused, "panne {rank}");
         assert_eq!(machine.writes, 0);
     }

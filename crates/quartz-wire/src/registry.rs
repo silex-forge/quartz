@@ -158,13 +158,15 @@ pub const OP_QUIESCE: u64 = 6;
 pub const OP_BORROW: u64 = 7;
 /// Demande : montrer celle des deux images dont le rang est `mots[3]`.
 /// L'accord dit que le gestionnaire a vu la carte la prendre et son compteur
-/// avancer : un rafraîchissement d'attente d'ordinaire, 250 ms au plus. Le
+/// avancer : un rafraîchissement d'attente d'ordinaire, sinon un budget de
+/// 250 ms, qu'une suspension peut allonger. Le
 /// gestionnaire seul sait à quelle adresse, et écrit ce seul registre : sa page
 /// en porte d'autres, dont des moteurs qui exécutent une liste d'écritures lue
 /// en mémoire.
 pub const OP_SHOW: u64 = 8;
-/// Demande : garder ce qui est à l'écran ; le pilote vit. Accordée seulement
-/// si le balayage avance.
+/// Demande : garder ce qui est à l'écran ; le pilote vit. Accordée seulement si
+/// le compteur a avancé depuis le dernier accord ; sinon attendu, comme pour
+/// montrer.
 pub const OP_RENEW: u64 = 9;
 /// Demande : rendre l'écran. L'accord dit une seule chose : l'image du
 /// micrologiciel a été vue balayée, et la table d'adresses est rendue. À
@@ -265,6 +267,9 @@ pub const STATUS_DENIED: u64 = 3;
 pub const STATUS_BUSY: u64 = 4;
 /// État : la fonction n'a pas pu être mise en service.
 pub const STATUS_DEVICE: u64 = 5;
+/// État : images refusées, mais la table d'adresses a été touchée : l'écran
+/// n'est pas tenu pour rendu avant l'accord de [`OP_RETURN`] (0.45.0).
+pub const STATUS_OWED: u64 = 6;
 
 /// Fonctions qu'un registre connaît, au plus.
 pub const FUNCTIONS: usize = 64;
@@ -668,7 +673,7 @@ pub enum Action {
     },
     /// Prêter les deux images de la carte de la place `slot`, si la porte du
     /// gestionnaire l'admet au titre de `decision` : répondre [`granted`] avec
-    /// la poignée, ou [`status`] ([`STATUS_DEVICE`]).
+    /// la poignée, ou [`status`] ([`STATUS_DEVICE`], [`STATUS_OWED`]).
     Borrow {
         /// La place.
         slot: usize,
@@ -1352,7 +1357,8 @@ pub fn take_window<L: Link>(link: &mut L, claim: &Claim) -> Result<Granted, Erro
 ///
 /// # Errors
 ///
-/// [`Error`] ([`STATUS_NONE`] : pas d'image à confier ; [`STATUS_DEVICE`] : le
+/// [`Error`] ([`STATUS_NONE`] : pas d'image à confier ; [`STATUS_OWED`] : un
+/// retour est à demander ; [`STATUS_DEVICE`] : le
 /// gestionnaire n'a pas compris la même chose, ou refuse) ; une
 /// poignée qui n'est pas celle attendue est fermée.
 pub fn borrow<L: Link>(

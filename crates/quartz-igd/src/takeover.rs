@@ -38,6 +38,7 @@
 //! se juge à l'œil, pas aux registres.
 
 mod eye;
+mod hour;
 mod layout;
 mod loan;
 mod swap;
@@ -439,7 +440,14 @@ impl<'k> Attempt<'k> {
             return Err(Doubt::Table);
         }
         // L'écran en dernier, au plus près de ce qui s'en déduit.
-        let seen = self.judged.eye().glance(board, &mut self.pulse)?;
+        let eye = self.judged.eye();
+        if next.is_none() {
+            // Garder : le compteur a passé celui du dernier accord, ou on
+            // l'attend. Ce que la carte montrait alors n'y suffit pas.
+            let address = self.address(on).ok_or(Doubt::Refused)?;
+            return eye.taken(board, address, &mut self.pulse);
+        }
+        let seen = eye.glance(board, &mut self.pulse)?;
         if seen.armed != seen.live {
             return Err(Doubt::NotTaken);
         }
@@ -449,8 +457,8 @@ impl<'k> Attempt<'k> {
     }
 
     /// Demande notre image de rang `rank`, et la voit prise par la carte, dont
-    /// le compteur avance : un rafraîchissement d'ordinaire, [`CONFIRM_NS`] au
-    /// plus.
+    /// le compteur avance : un rafraîchissement d'ordinaire ; sinon le budget
+    /// d'attente [`CONFIRM_NS`].
     fn show(
         &mut self,
         board: &mut (impl Registers + Surface + Clock),

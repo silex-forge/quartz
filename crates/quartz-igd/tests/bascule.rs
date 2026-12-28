@@ -23,6 +23,8 @@ use quartz_igd::takeover::{
     TENURE_NS, TRIES, Want,
 };
 use quartz_igd::{Clock, ENTRIES_MAX, regs, survey};
+use quartz_wire::Call;
+use quartz_wire::gpu::{self, Action, Server};
 
 const FRAME: u64 = 16_000_000;
 
@@ -539,13 +541,15 @@ fn une_entree_changee_pendant_le_pret_ferme_l_image() {
     }
 }
 
-/// Le compteur s'arrête, les adresses suivent encore. La première image
-/// demandée ensuite est refusée, sans jamais être dite montrée ; un bureau
-/// immobile perd l'écran au premier regard fait plus de [`STILL_NS`] après le
-/// dernier pas **vu**, donc au second signe de vie au plus tard.
+/// Le compteur s'arrête, les adresses suivent encore. La première demande
+/// faite ensuite, image ou signe de vie, est refusée : par le pilote s'il a
+/// regardé plus de [`STILL_NS`] après le dernier regard qui a vu un pas, sinon
+/// par le gestionnaire, qui attend un pas de plus que son dernier accord.
+/// Mesuré avant que l'écran ne soit quitté.
 #[test]
 #[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
 fn un_compteur_arrete_apres_des_bascules_se_voit() {
+    let mut told = [0; 2];
     for still in [false, true] {
         for stop in 20..30 {
             let mut machine = Machine::with(Faults {
@@ -554,49 +558,115 @@ fn un_compteur_arrete_apres_des_bascules_se_voit() {
             });
             opened(&mut machine, |rig, swap| {
                 let counter = regs::PIPE_FRMCOUNT;
-                let mut over = 0;
-                let mut color = 0;
-                let end = loop {
-                    color += 1;
+                for turn in 0.. {
                     let before = rig.machine.card.registers[&counter];
-                    let done = if still && color > 5 {
+                    let done = if still && turn > 5 {
                         rig.pause(RENEW_NS);
-                        renew(rig, swap)
+                        swap.renew(rig)
                     } else {
-                        present(rig, swap, color).map(|_| ())
+                        swap.add_all();
+                        swap.present(rig).map(|_| ())
                     };
-                    // Pas un pas de toute cette demande : arrêté avant elle.
-                    over += u32::from(before == rig.machine.card.registers[&counter]);
-                    if done.is_err() {
-                        break done;
+                    let stopped = before == rig.machine.card.registers[&counter];
+                    let Err(doubt) = done else {
+                        assert!(!stopped, "{still} {stop} : accordé sans un pas");
+                        continue;
+                    };
+                    let reports = &rig.machine.reports;
+                    match doubt {
+                        Doubt::Scan => assert_eq!(*reports, [], "{still} {stop}"),
+                        Doubt::Refused => {
+                            assert_eq!(*reports, [Report::Ended(Doubt::Scan)], "{still} {stop}");
+                        }
+                        other => panic!("{still} {stop} : {other:?}"),
                     }
-                    assert!(over < 1 + u32::from(still), "{still} {stop}");
-                };
-                assert_eq!(end, Err(Doubt::Scan), "{still} {stop}");
-                assert!(over <= 1 + u32::from(still), "{still} {stop} : {over}");
+                    told[usize::from(doubt == Doubt::Scan)] += 1;
+                    break;
+                }
+            });
+        }
+    }
+    assert!(told.iter().all(|&count| count > 0), "{told:?}");
+}
+
+/// N2 : garder veut un pas du compteur depuis le dernier accord. Balayage
+/// arrêté, la première demande est refusée, si tôt qu'elle vienne ; sinon, le
+/// gestionnaire attend ce pas.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn garder_exige_un_pas_depuis_le_dernier_accord() {
+    for shown in [false, true] {
+        for wait in [0, 20_000_000, 50_000_000, STILL_NS - 1_000_000] {
+            opened(&mut Machine::new(), |rig, swap| {
+                if shown {
+                    present(rig, swap, 1).unwrap();
+                }
+                let counter = regs::PIPE_FRMCOUNT;
+                assert!(rig.want(Want::Renew));
+                for _ in 0..3 {
+                    let granted = rig.machine.card.registers[&counter];
+                    assert!(rig.want(Want::Renew));
+                    assert!(rig.machine.card.registers[&counter] > granted);
+                }
+                rig.machine.faults.frozen = true;
+                rig.machine.pause(wait);
+                assert!(!rig.want(Want::Renew), "{shown} {wait}");
+                assert_eq!(rig.last(), Report::Ended(Doubt::Scan));
             });
         }
     }
 }
 
-/// Un pilote qui garde l'écran sans cesse ne cache pas un balayage arrêté : le
-/// gestionnaire le voit lui-même, dans la même limite.
+/// N1, côté pilote : une heure manquée à n'importe quelle question d'une
+/// présentation, la sienne ou celle du gestionnaire, lui fait perdre l'écran.
+/// Seule autre issue : la question d'un passage du gestionnaire, une fois la
+/// demande accordée ; il finit alors le prêt, et le pilote le voit ensuite.
 #[test]
 #[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
-fn garder_exige_un_balayage_qui_avance() {
-    for shown in [false, true] {
+fn une_heure_manquee_ne_presente_rien() {
+    let play = |gap: Option<u32>| {
         opened(&mut Machine::new(), |rig, swap| {
-            if shown {
-                present(rig, swap, 1).unwrap();
-            }
-            rig.machine.faults.frozen = true;
-            let start = rig.machine.now;
-            while rig.want(Want::Renew) {
-                rig.machine.pause(1_000_000);
-            }
-            assert_eq!(rig.last(), Report::Ended(Doubt::Scan));
-            let spent = rig.machine.now - start;
-            assert!(spent <= STILL_NS + FRAME, "{shown} : {spent}");
+            let began = rig.machine.asked_time;
+            rig.machine.faults.gap = gap.map(|gap| began + gap);
+            swap.add_all();
+            let done = swap.present(rig);
+            let ended = matches!(rig.tenure.state(), State::Returning { .. });
+            let kept = done.is_ok() && !(ended && swap.present(rig).is_err());
+            (kept, rig.machine.asked_time - began)
+        })
+    };
+    let (shown, questions) = play(None);
+    assert!(shown);
+    for gap in 0..questions {
+        assert!(!play(Some(gap)).0, "question {gap}");
+    }
+}
+
+/// N4 : suspendu en attendant un appel, le pilote a pu perdre l'écran ou
+/// l'heure : il ne décide de rien avant de l'avoir revu.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn un_appel_recu_apres_une_suspension_ne_promet_rien() {
+    let hello = Call {
+        caller: 1,
+        label: gpu::LABEL,
+        bytes: 0,
+        handles: 0,
+        words: [gpu::OP_HELLO, 0, 0, 0],
+    };
+    let sleep: fn(&mut Rig<'_>) = |rig| rig.wait(3 * TENURE_NS);
+    let deaf: fn(&mut Rig<'_>) = |rig| rig.machine.faults.clockless = true;
+    for (lose, why) in [(sleep, Doubt::Refused), (deaf, Doubt::Clock)] {
+        opened(&mut Machine::new(), |rig, swap| {
+            let mut server = Server::new(Some((1, 1)), 0);
+            present(rig, swap, 1).unwrap();
+            let said = swap.decide(rig, &mut server, &hello);
+            assert!(matches!(said, Ok(Action::Reply([gpu::STATUS_OK, ..]))));
+            swap.tend(rig).unwrap();
+            lose(rig);
+            let said = swap.decide(rig, &mut server, &hello);
+            let doubt = said.expect_err("écran offert");
+            assert!(doubt == why || doubt == Doubt::Changed, "{doubt:?}");
         });
     }
 }
@@ -651,28 +721,39 @@ fn une_heure_manquee_n_accorde_rien() {
             let gate = machine.gate(First::new(0)).unwrap();
             let opened = gate.open(machine, gate.decision(), || true, &kept);
             let (mut tenure, ready) = opened.unwrap();
+            let began = machine.asked_time;
             let Some(want) = want else {
-                return (ready.is_ok(), tenure.state());
+                return (ready.is_ok(), tenure.state(), began);
             };
             machine.pause(FRAME);
             let granted = tenure.ask(machine, gate.decision(), want, || true);
-            (granted, tenure.state())
+            (granted, tenure.state(), began)
         };
         let mut clean = Machine::new();
-        assert!(play(&mut clean).0);
+        let (granted, _, began) = play(&mut clean);
+        assert!(granted);
         let mut refused = 0;
         for gap in 0..clean.asked_time {
             let mut machine = Machine::with(Faults {
                 gap: Some(gap),
                 ..Faults::default()
             });
-            let (granted, state) = play(&mut machine);
+            let (granted, state, _) = play(&mut machine);
             let fits = match want {
                 None | Some(Want::Renew) => matches!(state, State::Posed { .. }),
                 Some(Want::Show(_)) => matches!(state, State::Shown { rank: 0, .. }),
                 Some(Want::Return) => state == State::Returned,
             };
             assert_eq!(granted, fits, "{want:?}, question {gap} : {state:?}");
+            // Pendant cette demande, aucun accord que « rendre » n'y survit.
+            let during = gap >= began || want.is_none();
+            assert!(
+                !granted || !during || want == Some(Want::Return),
+                "{want:?} {gap}"
+            );
+            if let State::Returning { debt, .. } = state {
+                assert!(!during || debt.tries == 0, "{want:?} {gap} : {debt:?}");
+            }
             refused += u32::from(!granted);
         }
         assert!(refused > 0, "{want:?}");

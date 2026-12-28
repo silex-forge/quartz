@@ -3,8 +3,11 @@
 //! bascule vue.
 
 use quartz_fb::{Damage, Geometry, RawFormat, RawMode, RawRect};
+use quartz_wire::Call;
+use quartz_wire::gpu::{Action, Server};
 
 use super::eye::{CONFIRM_FRAMES, Eye, Pulse};
+use super::hour::Hour;
 use super::{Doubt, Want, decision};
 use crate::screen::look;
 use crate::{Abstain, Clock, Firmware, Outcome, PAGE, Plan, Registers, Stolen, examine, stolen};
@@ -161,7 +164,8 @@ impl Swap {
         &mut self,
         board: &mut (impl Registers + Lender + Canvas + Clock),
     ) -> Result<(u64, u64), Doubt> {
-        let done = self.flip(board);
+        // L'heure se relit en dernier : manquée plus tôt, elle y manque encore.
+        let done = self.flip(&mut Hour::new(board));
         self.judge(done)
     }
 
@@ -273,9 +277,8 @@ impl Swap {
     }
 
     /// Donne signe de vie si c'est l'heure, et rend celle du suivant : à appeler
-    /// au plus tard alors, dès que les images sont prêtées, et avant de répondre
-    /// à qui que ce soit. **Sans heure, l'écran est perdu** : le pilote ne
-    /// saurait plus que le prêt a fini.
+    /// au plus tard alors, et dès que les images sont prêtées. **Sans heure,
+    /// l'écran est perdu** : le pilote ne saurait plus que le prêt a fini.
     ///
     /// # Errors
     ///
@@ -286,6 +289,23 @@ impl Swap {
             self.renew(board)?;
         }
         Ok(self.due)
+    }
+
+    /// Ce que `server` décide de `call`, l'heure et le prêt revus **depuis** que
+    /// l'appel est arrivé : on a pu être suspendu en l'attendant, et ne plus
+    /// rien montrer.
+    ///
+    /// # Errors
+    ///
+    /// [`Doubt`], comme [`Self::present`].
+    pub fn decide(
+        &mut self,
+        board: &mut (impl Registers + Lender + Clock),
+        server: &mut Server,
+        call: &Call,
+    ) -> Result<Action, Doubt> {
+        self.tend(board)?;
+        Ok(server.decide(call))
     }
 
     /// L'écran est-il encore à ce pilote ?

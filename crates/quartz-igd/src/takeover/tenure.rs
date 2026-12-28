@@ -1,6 +1,7 @@
 //! Côté gestionnaire : ce que le prêt ([`Loan`]) ordonne, fait sur la carte.
 //! Rien ne se décide ici.
 
+use super::hour::Hour;
 use super::{
     Attempt, Doubt, Event, Journal, Judged, Kept, Loan, Memory, Order, RETRY_NS, State, Surface,
     Want, granted,
@@ -25,8 +26,10 @@ impl<'k> Tenure<'k> {
         board: &mut (impl Registers + Surface + Memory + Clock + Journal),
         kept: &'k Kept,
     ) -> (Self, Result<(), Doubt>) {
+        let board = &mut Hour::new(board);
         let paced = watch(board, &judged.firmware).is_some_and(|(_, pace)| pace.is_ok());
         let (attempt, ready) = judged.take(board, kept, paced);
+        let ready = board.judge(ready);
         let event = match ready {
             Ok(()) => Event::Posed,
             Err(_) if attempt.posed == 0 => Event::Untouched,
@@ -84,6 +87,9 @@ impl<'k> Tenure<'k> {
         confined: impl Fn() -> bool,
         mut event: Event,
     ) -> bool {
+        // Une heure manquée par une étape l'est pour toutes les suivantes, et
+        // pour la machine : jamais un accord, ni un essai compté.
+        let board = &mut Hour::new(board);
         let kind = self.loan.kind(event);
         loop {
             let step = self.loan.on(event, board.now());

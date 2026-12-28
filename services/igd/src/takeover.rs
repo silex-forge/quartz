@@ -132,7 +132,7 @@ enum Refusal {
     Untried(&'static [u8]),
     /// Le gestionnaire a refusé les images ; ce qu'il a fait, il le dit.
     Refused,
-    /// Les images sont prêtées, ou le sont peut-être : à rendre.
+    /// Les images sont prêtées, ou l'ont peut-être été : à rendre.
     Useless(&'static [u8]),
 }
 
@@ -161,6 +161,9 @@ fn take(
             let _ = handle_close(images.handle);
             Err(Refusal::Useless(b"images of an unexpected size"))
         }
+        Err(registry::Error::Refused(registry::STATUS_OWED)) => Err(Refusal::Useless(
+            b"refused once the address table was touched",
+        )),
         Err(registry::Error::Refused(_)) => Err(Refusal::Refused),
         // Muet, ou incompris : il a pu prêter.
         Err(_) => Err(Refusal::Useless(b"no believable answer to the request")),
@@ -406,22 +409,32 @@ mod desktop {
     fn serve(endpoint: u64, mut board: Board<'_, '_>, mut swap: Swap) -> ! {
         let mode = (swap.firmware().width, swap.firmware().height);
         // Une génération tirée de l'horloge : le compositeur voit un pilote
-        // relancé. Sans heure, le premier `tend` quitte l'écran.
-        let born = board.now().unwrap_or(1).max(1);
-        let mut server = Server::new(Some(mode), CAP_SCANOUT).starting_at(born);
+        // relancé.
+        let Some(born) = board.now() else {
+            quit_for_good(board, swap, endpoint, Doubt::Clock)
+        };
+        let mut server = Server::new(Some(mode), CAP_SCANOUT).starting_at(born.max(1));
         loop {
             let due = match swap.tend(&mut board) {
                 Ok(due) => due,
                 Err(doubt) => quit_for_good(board, swap, endpoint, doubt),
             };
             board.link.buffer.accept(0);
-            let message = match receive(endpoint, due) {
+            // Pour le noyau, `u64::MAX` veut dire « jamais ».
+            let message = match receive(endpoint, due.min(u64::MAX - 1)) {
                 Ok(message) => message,
                 Err(Error::TimedOut | Error::WouldBlock) => continue,
                 Err(_) => process_exit(EXIT_KERNEL),
             };
             let call = Call::from_info(message.label, message.info, message.words);
-            let words = match server.decide(&call) {
+            let action = match swap.decide(&mut board, &mut server, &call) {
+                Ok(action) => action,
+                Err(doubt) => {
+                    answer(&message, true);
+                    quit_for_good(board, swap, endpoint, doubt)
+                }
+            };
+            let words = match action {
                 Action::Reply(words) => Some(words),
                 Action::GrantScanout(words) => {
                     swap.add_all();

@@ -923,7 +923,9 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         #[cfg(feature = "essai-reprise")]
         let deadline = opening::wake(&mut screen);
         #[cfg(not(feature = "essai-reprise"))]
-        let deadline = u64::MAX;
+        let deadline = None::<u64>;
+        // Pour le noyau, `u64::MAX` veut dire « jamais ».
+        let deadline = deadline.map_or(u64::MAX, |at| at.min(u64::MAX - 1));
         let message = match receive(endpoint, deadline) {
             Ok(message) => message,
             #[cfg(feature = "essai-reprise")]
@@ -1040,22 +1042,22 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
             #[cfg(feature = "essai-reprise")]
             Action::Borrow { slot, decision } => {
                 let device = devices.get(slot).and_then(Option::as_ref);
-                let lent = device.and_then(|device| {
+                let lent = device.ok_or(STATUS_DEVICE).and_then(|device| {
                     let functions = functions.as_ref();
                     opening::lend(roots.device, slot, device, decision, functions, &mut screen)
                 });
                 match lent {
                     // La table est déjà posée : si personne ne s'en servira,
                     // rendue sans attendre l'échéance.
-                    Some((handle, kept, bytes)) => {
+                    Ok((handle, kept, bytes)) => {
                         if !give(&mut buffer, handle, kept, granted(bytes))
                             && let Some(screen) = screen.as_mut()
                         {
                             screen.gone(slot);
                         }
                     }
-                    None => {
-                        let _ = answer(0, status(STATUS_DEVICE));
+                    Err(refused) => {
+                        let _ = answer(0, status(refused));
                     }
                 }
             }
