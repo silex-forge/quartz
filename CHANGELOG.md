@@ -3,6 +3,25 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.49.1 — 2026-12-29 · « Deux façons de le tracer »
+
+Outillage seulement ; aucun service ne change. **La 0.49.0 n'a pas été étiquetée** : son nouveau
+travail de CI était rouge au premier scénario, `igd-absente`. Cette version la remplace.
+
+- **La trace de QEMU se lit dans ses deux formes.** Quatre scénarios (`igd-absente`, `igd-leurre`,
+  `igd-adoption`, `igd-reprise`) y cherchent ce que dit le port série, pour dater les écritures
+  dans la configuration de la carte. L'évènement `serial_write` y a changé de texte entre QEMU 10.2.1
+  (celui de la CI) et 11.0 ; seule la forme nouvelle était lue. Le service, lui, marchait.
+  Les deux formes sont essayées au chargement du script.
+- **Un scénario rouge dit de quoi le comprendre** : version de QEMU, KVM ou non, fin du journal et de
+  la trace.
+- **Prouvé** : le rouge de la CI reproduit à l'identique avec QEMU 8.2.2, puis les quatorze scénarios
+  verts avec lui et le micrologiciel de la CI (OVMF 2025.11), comme avec QEMU 11.1. QEMU 10.2.1
+  lui-même n'est joué que par la CI.
+- **Limite trouvée** : avec l'OVMF 2024.02 d'Ubuntu 24.04, quel que soit QEMU, le noyau ne prouve pas
+  ses échéances fines sur les cœurs secondaires, et les scénarios à quatre cœurs échouent en le
+  disant. Rien n'est contourné.
+
 ## 0.49.0 — 2026-12-29 · « Seize fois, deux secondes »
 
 Une borne livrée, sur les réclamations ; le reste est en construction d'essai.

@@ -61,7 +61,8 @@ for scenario in "${wanted[@]}"; do
     rm -rf "${work:?}/$scenario"
     if ! timeout 300 python3 -I scripts/essai-pilotes.py "target/essai/$manifest/esp" \
         "$work/$scenario" "$scenario" >"$work/$scenario.log" 2>&1; then
-        tail -n 40 "$work/$scenario.log" >&2
+        # De quoi comprendre sans la machine : QEMU, KVM, journal, trace (`Machine.explain`).
+        tail -n 120 "$work/$scenario.log" >&2
         echo "$scenario : ROUGE" >&2
         exit 1
     fi

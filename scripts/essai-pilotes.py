@@ -318,18 +318,35 @@ class Machine:
         width, height = (int(part) for part in size.split())
         return width, height, pixels
 
+    def explain(self, failure: BaseException) -> None:
+        """Ce qu'il faut pour comprendre un échec sur une machine où l'on n'est pas : QEMU, KVM,
+        la fin du journal, sauf si la faute la porte déjà, et celle de la trace de QEMU."""
+        version = subprocess.run(["qemu-system-x86_64", "--version"], capture_output=True, text=True)
+        print(f"--- {(version.stdout.splitlines() or ['QEMU muet'])[0]}, {'avec' if self.kvm else 'sans'} KVM")
+        if "--- journal" not in str(failure):
+            print("--- journal (fin)", *self.log().splitlines()[-40:], sep="\n")
+        trace = self.serial.with_name("qemu.trace")
+        if trace.exists():
+            print("--- trace de QEMU (fin)", *trace.read_text(errors="replace").splitlines()[-10:], sep="\n")
+        sys.stdout.flush()
+
     def close(self) -> None:
         self.qemu.kill()
         self.qemu.wait()
-        failing = sys.exc_info()[0] is not None
+        failure = sys.exc_info()[1]
+        failing = failure is not None
         said, wrong = deadlines(self.log(), self.able)
         print(said)
+        if failing:
+            self.explain(failure)
         # Tout scénario, réussi ou non, juge aussi le journal entier.
         if lines := indiscreet(self.log()):
             raise SystemExit("journal indiscret (adresse entière ou numéro de série) :\n" + "\n".join(lines))
         # Une faute déjà trouvée n'est pas cachée par celle-ci.
         if wrong and not failing:
-            raise SystemExit(f"cette machine peut les tenir, le noyau non ; {said}")
+            failure = SystemExit(f"cette machine peut les tenir, le noyau non ; {said}")
+            self.explain(failure)
+            raise failure
 
 
 def key(code: str, down: bool) -> dict:
@@ -1160,12 +1177,15 @@ def check_network_refused(esp: pathlib.Path, work: pathlib.Path) -> int:
 def config_writes(trace: str, card: str, start: str) -> tuple[int, int]:
     """Écritures dans l'espace de configuration de la fonction `card`
     (`00:01.0`), avant et après que le port série a émis `start`. La trace
-    de QEMU porte les deux dans l'ordre où elles ont eu lieu."""
+    de QEMU porte les deux dans l'ordre où elles ont eu lieu. Il y écrit un octet du
+    port série « write addr 0x00 val 0x64 » (lu dans ses sources de la 8.0 à la 10.2.1,
+    vu sur la 8.2.2), puis « [0x00] <- 0x64 » (depuis la 11.0)."""
     before = after = 0
     said, started = "", False
     for line in trace.splitlines():
         if "serial_write " in line and not started:
-            port = re.search(r"\[(0x[0-9a-f]+)\] <- (0x[0-9a-f]+)", line)
+            port = re.search(r"serial_write (?:\[|write addr )(0x[0-9a-f]+)(?:\] <-| val) (0x[0-9a-f]+)$",
+                             line)
             if port and int(port[1], 16) == 0:
                 said = (said + chr(int(port[2], 16)))[-len(start):]
                 started = said == start
@@ -1174,6 +1194,12 @@ def config_writes(trace: str, card: str, start: str) -> tuple[int, int]:
     if not started:
         raise SystemExit(f"trace de QEMU : « {start} » n'y est pas")
     return before, after
+
+
+for written in ("serial_write write addr 0x{:02x} val 0x{:02x}", "serial_write [0x{:02x}] <- 0x{:02x}"):
+    wrote = "pci_cfg_write VGA 00:01.0 @0x4 <- 0x7"
+    ok = "\n".join([wrote, written.format(1, 0x6b), *(written.format(0, ord(c)) for c in "ok"), wrote, wrote])
+    assert config_writes(ok, "00:01.0", "ok") == (1, 2), written
 
 
 def check_intel_display(esp: pathlib.Path, work: pathlib.Path, name: str) -> int:
