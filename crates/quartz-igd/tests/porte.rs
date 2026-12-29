@@ -70,6 +70,28 @@ fn seule_la_place_relevee_s_ouvre() {
     }
 }
 
+/// La taille de la mémoire volée que la place annonce, et que le journal répète, est
+/// celle que la carte décrit et où les images sont placées : 96 Mio, moins les 8 que la
+/// carte se réserve et la marge de 16, sur une autre carte que celle des autres essais.
+#[test]
+fn la_place_annonce_la_memoire_volee_de_la_carte() {
+    let mut machine = Machine::new();
+    assert_eq!(gate_place(&mut machine).stolen, 104 << 20);
+    machine.card.set(regs::GGC, 3 << 8 | 0xC0);
+    machine
+        .card
+        .set(regs::STOLEN_RESERVED, 0x6600_0000 | 3 << 7 | 1);
+    machine.stolen = stolen(&mut machine).unwrap();
+    assert_eq!(gate_place(&mut machine).stolen, 72 << 20);
+}
+
+fn gate_place(machine: &mut Machine) -> Measured {
+    let gate = machine.shipped_gate(First::new(0)).unwrap();
+    let place = gate.place(0x7D55);
+    assert_eq!(place.stolen, gate.stolen().bytes);
+    place
+}
+
 #[test]
 fn sans_confinement_rien_ne_s_ouvre() {
     let mut machine = Machine::new();

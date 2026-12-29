@@ -3,6 +3,10 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.51.1 — 2026-12-29 · « La bonne taille, au bon moment »
+
+- Essais seulement, aucun code changé : la taille de mémoire volée que la place annonce est vérifiée sur une seconde carte simulée (72 Mio au lieu de 104), et une image demandée pendant la répétition à blanc ne se lit prise qu'au rafraîchissement suivant de la carte ; deux mutants de la tranche 9 y survivaient.
+
 ## 0.51.0 — 2026-12-29 · « Répétition générale »
 
 **Sujet sensible** : gestionnaire de périphériques, carte d'affichage allumée. Aucune construction n'écrit

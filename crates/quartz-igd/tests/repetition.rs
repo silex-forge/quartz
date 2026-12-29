@@ -248,6 +248,9 @@ fn seul_le_tuyau_juge_se_demande_et_la_carte_garde_le_dernier_mot() {
     assert!(!stage.show(Pipe::B, IMAGES[0]));
     assert_eq!(stage.read(regs::PLANE_SURF), HOME);
     assert!(stage.show(Pipe::A, IMAGES[0]));
+    // Le compteur de la carte n'a pas bougé : l'image n'est pas encore prise.
+    assert_eq!(stage.read(regs::PLANE_SURF), IMAGES[0]);
+    assert_eq!(stage.read(regs::PLANE_SURFLIVE), HOME);
     stage.card.machine.pass(16_000_000);
     assert_eq!(stage.read(regs::PLANE_SURFLIVE), IMAGES[0]);
     stage.card.machine.card.set(regs::PLANE_SURFLIVE, 0x7000);
