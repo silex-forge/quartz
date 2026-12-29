@@ -3,6 +3,15 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.48.1 — 2026-12-29 · « Le dossier d'abord »
+
+Outillage seulement ; aucun service ne change. **La 0.48.0 n'a jamais été étiquetée** : sa CI était
+rouge. Cette version la remplace.
+
+- **`scripts/services.sh` crée `target/services`** avant d'y écrire ce que dit cargo. Dans un clone
+  où Basalte est construit et aucun service ne l'a encore été, le travail « scénarios QEMU de la
+  carte graphique » de la CI s'arrêtait là.
+
 ## 0.48.0 — 2026-12-28 · « Marquées, toutes »
 
 Rien de livré ne change ; `PAGES_PROVEN_FREE` reste faux.

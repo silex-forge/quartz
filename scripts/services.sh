@@ -54,6 +54,8 @@ manifest="services/manifests/$name.silex"
 
 scripts/basalte.sh
 export CARGO_TARGET_DIR="$PWD/target/services"
+# Cargo le créerait, mais le shell y ouvre `construite.json` avant de le lancer.
+mkdir -p "$CARGO_TARGET_DIR"
 
 # Les services : exécutables indépendants de la position, chaque segment
 # au début d'une page, comme Basalte construit les siens.
