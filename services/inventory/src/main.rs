@@ -192,8 +192,8 @@ mod trial {
     static TEST_BUILD: [u8; 46] = *b"QUARTZ-TEST-BUILD: inventory essai-revocation\n";
 
     const SECOND_NS: u64 = 1_000_000_000;
-    /// Plus que le remplissage, le harcèlement, le prêt et l'effacement, même sans KVM.
-    const SECONDS: u32 = 24;
+    /// Plus que le plus long des scénarios, même sans KVM.
+    const SECONDS: u32 = 140;
 
     /// Un temps sans réponse plus long qu'une tranche de processeur est dit, avec
     /// ses bornes.

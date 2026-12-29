@@ -9,8 +9,19 @@
 
 use quartz_wire::delay::{
     Cadence, Clock, Error, Idle, PAUSE_MAX_NS, REST_NS, REST_YIELDS, Rested, SLEEP_FROM_NS,
-    SPIN_MAX_NS, STALLED_WAKES, pause, rest,
+    SPIN_MAX_NS, STALLED_WAKES, deadline, pause, rest,
 };
+
+#[test]
+fn a_deadline_is_never_the_one_that_means_never() {
+    const NEVER: u64 = u64::MAX;
+    assert_eq!(deadline(Some(5), 7), 12);
+    assert_eq!(deadline(None, 7), 0);
+    assert_eq!(deadline(Some(NEVER - 8), 7), NEVER - 1);
+    for now in [NEVER - 7, NEVER - 6, NEVER] {
+        assert_eq!(deadline(Some(now), 7), NEVER - 1);
+    }
+}
 
 /// L'horloge de Basalte, réduite à ce qui compte : `spin_delay` refuse
 /// au-delà de 2 ms sans attendre, un sommeil peut finir tôt.

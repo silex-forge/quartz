@@ -426,8 +426,23 @@ recevoir seul : lier et acquitter). États de refus : 1 requête mal formée,
 3 refusé (étiquette qui n'est pas un droit, classe qui n'est pas celle du
 droit, fonction que l'appelant n'a pas réclamée, liste demandée par un
 pilote), 4 arène épuisée ou taille
-différente de celle de la première réclamation, 5 le matériel n'a pas pu
-être confié.
+différente de celle de la première réclamation, ou fonction réclamée trop souvent, 5 le
+matériel n'a pas pu être confié.
+
+**Une fonction ne se réclame que seize fois, à un même droit, par fenêtre de 10 s** (0.49.0,
+`CLAIMS_MAX`, `CLAIMS_NS`). Réclamer remet la carte en service sur le fil qui répond à tous, et
+écrit une ligne au journal. Au-delà, l'état 4, **sans rien changer** : le détenteur garde sa
+fonction telle qu'elle est, et n'a rien coûté de plus qu'une question. Le compte est celui de la
+fonction et du droit : qui tient plusieurs fonctions a seize réclamations pour chacune, et deux
+droits par puce qui nomment la même puce, seul cas où deux droits voient une même fonction, ne
+s'épuisent pas l'un l'autre. Quatre droits au plus sont comptés en même temps (`TALLIES`) ; un
+cinquième est refusé jusqu'à la fin d'une fenêtre. Une mise en service qui échoue compte aussi ;
+un refus, non. La fenêtre s'ouvre à la première réclamation servie, elle ne glisse pas : au plus
+trente-deux de suite, à cheval sur deux. Sans horloge, elle ne finit pas. Un pilote réclame une
+fois par démarrage, et les manifestes de ce dépôt n'en permettent pas plus de cinq en 30 s : aucun
+n'approche la borne. Un manifeste où plus de quatre droits nommeraient la même puce y perdrait :
+le cinquième serait refusé sans avoir rien réclamé. Les autres demandes, prendre, couper la maîtrise du bus, épingler, ne sont ni
+bornées ni mesurées (dette D11).
 
 En réclamant, le gestionnaire valide le décodage de la mémoire et la
 maîtrise du bus de la fonction, coupe sa ligne héritée, crée un vecteur et
@@ -504,6 +519,23 @@ ou une réponse perdue ne prouve pas que rien n'a été écrit.
 
 Sinon, l'état 2. Une nouvelle réclamation referme tout, mais ne reprend pas les
 poignées déjà confiées.
+
+**Une reprise est attendue deux secondes** (0.49.0, `RECALL_NS`). `memory_revoke` ne
+s'abandonne pas : le noyau défait les projections du pilote par passes jusqu'à la dernière, et
+leur nombre est à la main du pilote, dans son quota. L'appel se fait donc sur un troisième fil,
+qui ne fait que cela ; celui de l'écran attend sa fin, deux secondes au plus. S'il la voit, la
+suite est celle d'avant. Sinon l'essai est manqué, comme si le noyau avait refusé : rien n'est
+effacé, la table n'est pas rendue, rien n'est reprêté. L'essai suivant remontre d'abord l'image
+du micrologiciel, puis attend **la même reprise**, jamais une seconde. Au dixième, le prêt est
+abandonné (`Lost(Pages::Lent)`) et le journal le dit : c'est une dette, collante jusqu'au
+redémarrage. La reprise peut finir plus tard ; personne n'en tire plus rien, et les images ne
+sont pas effacées. Jusque-là, l'ancien détenteur garde les projections que le noyau n'a pas encore
+défaites, sans pouvoir en faire d'autres. **À corriger avant d'ouvrir le verrou** (dette D11). La poignée d'une reprise en cours n'est jamais rendue.
+
+Le fil de l'écran, donc le retour du micrologiciel, n'est jamais retenu plus de deux secondes par
+une reprise. L'ensemble l'est par dix essais : 20 s d'attente, 2 s d'écart, et dix budgets de
+la carte. Sans horloge, rien ne mesure ces deux secondes : la reprise n'est pas attendue, elle est
+seulement regardée à chaque essai.
 
 ```rust
 let claim = registry::claim(&mut link, 0x0C_03_30, 0, PAGES)?;   // Ok(None) : aucun
@@ -943,6 +975,10 @@ autrement que le pilote. Le témoin, programme d'essai, n'a pas `log`.
 | fin d'un prêt d'images : mémoire de la carte VGA reprise à un pilote qui y écrit sans cesse : faute de page, puis mort après la reprise ; effacée, relue en entier, et vue à zéro de QEMU ; écran et table feints (0.47.0) ; pilote hostile, qui projette les images 129 fois et demande sans pause : un tiers servi pendant ses demandes, la reprise et l'effacement (0.48.0) | `… igd-revocation`, avec et sans IOMMU, sans KVM (manifeste du même nom ; `essai-revocation` de `quartz-devmgr`, `quartz-igdd` et `quartz-inventory`) |
 | carte réclamée pendant un prêt, une demande engagée : accordée sans attendre la reprise, demande engagée et deux portes refusées (0.48.0) | `… igd-reclamation`, et `igd-emprunt` quand la demande est l'emprunt (même manifeste ; `quartz-devmgr/essai-engagement`, et `quartz-igdd/essai-reclamation` ou `essai-emprunt`) |
 | gestionnaire mort pendant un prêt, puis relancé : la mémoire, encore pleine, n'est pas reprêtée (0.48.0) | `… igd-relance` (même manifeste ; `essai-relance` de `quartz-devmgr` et `quartz-igdd`) |
+| fonction réclamée sans cesse : seize fois servie par fenêtre de 10 s, comptées sur trois fenêtres, puis refusée sans rien changer ; le pilote tient toujours sa carte, un tiers est servi (0.49.0) | `crates/quartz-wire/tests/{registre,puce}.rs` ; `… igd-insistance` (`quartz-igdd/essai-insistance`) |
+| reprise plus longue que le gestionnaire ne l'attend : 1 601 projections du pilote, attente bornée à 2 s, rejouée jusqu'à la fin, puis effacement (0.49.0) | `… igd-projections` (manifeste du même nom ; `quartz-igdd/essai-projections`) |
+| reprise qui ne finit jamais (injectée) : dix attentes, prêt abandonné ; mot qui reçoit autre chose que zéro (injecté) : dix effacements entiers, prêt abandonné, rien de reprêté (0.49.0) | `crates/quartz-igd/tests/passes.rs` (le compte des effacements) ; `… igd-enlisement` (`quartz-devmgr/essai-enlisement`), `… igd-tache` (`essai-tache` de `quartz-devmgr` et `quartz-igdd`) |
+| deux refus du noyau, provoqués : un double de trop de droits, la dérivée est fermée et le prêt se redemande, une fois ; une reprise sans le droit de reprendre, dont l'erreur suit le chemin ordinaire : essai manqué aussitôt, puis reprise faite (0.49.0) | `… igd-refus` (`essai-refus` de `quartz-devmgr` et `quartz-igdd`) |
 | cette construction ne prête que la mémoire de la carte VGA de QEMU : une vraie carte Intel refusée, une mémoire trop petite aussi (0.47.0) | `crates/quartz-pci/tests/leurre.rs` ; `… igd-revocation-refus` |
 | sans carte virtio-gpu, pilote en vie, « aucune capacité » au témoin | `… gpu-absente` |
 | curseur matériel : la forme que QEMU tient hors de l'image (vue par VNC) est, pixel à pixel, celle du témoin ; déplacé par la souris PS/2, gardé dans l'image ; capture de la carte sans trace du curseur | `… gpu-curseur` (0.31.0), sous KVM et sans KVM |

@@ -7,10 +7,15 @@
 //! reprise : refusé, le pilote sait qu'elle est faite. Il le dit, touche encore à la
 //! mémoire, par une autre projection, et doit en mourir.
 //!
-//! Trois variantes, chacune sa construction. `essai-reclamation` réclame la carte de
+//! Des variantes, chacune sa construction. `essai-reclamation` réclame la carte de
 //! nouveau pendant le prêt, une demande engagée à l'ancienne porte ([`reclaim`]) ;
 //! `essai-emprunt`, l'emprunt lui-même étant engagé.
 //! `essai-relance` fait mourir le gestionnaire, la mémoire encore pleine ([`kill`]).
+//! `essai-insistance` réclame la carte sans cesse et n'emprunte rien ([`insist`]) ;
+//! `essai-projections` projette la mémoire bien plus de fois : la reprise dure plus que
+//! le gestionnaire ne l'attend, et le refus ne dit alors plus qu'elle est faite ;
+//! `essai-refus` redemande un premier emprunt refusé ; `essai-tache` ne change que le
+//! nombre des projections, deux en tout, comme `essai-refus` : la reprise est courte.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -22,7 +27,8 @@ use basalte_sys::{
 use quartz_rt::device::{PAGE, Region};
 use quartz_rt::{Buffer, Line, Say, ScreenLink, pause, say};
 use quartz_wire::registry::{
-    self, Claim, DISPLAY_RUNS, LABEL, OP_BORROW, OP_SHOW, STATUS_DENIED, STATUS_DEVICE, Want, What,
+    self, Claim, DISPLAY_RUNS, LABEL, OP_BORROW, OP_SHOW, STATUS_BUSY, STATUS_DENIED,
+    STATUS_DEVICE, Want, What,
 };
 
 /// Marque lue dans l'image de démarrage : cette construction n'est pas
@@ -39,6 +45,18 @@ static TEST_BORROW: [u8; 37] = *b"QUARTZ-TEST-BUILD: igd essai-emprunt\n";
 #[cfg(feature = "essai-relance")]
 #[used]
 static TEST_KILL: [u8; 37] = *b"QUARTZ-TEST-BUILD: igd essai-relance\n";
+#[cfg(feature = "essai-insistance")]
+#[used]
+static TEST_INSIST: [u8; 40] = *b"QUARTZ-TEST-BUILD: igd essai-insistance\n";
+#[cfg(feature = "essai-refus")]
+#[used]
+static TEST_REFUSED: [u8; 35] = *b"QUARTZ-TEST-BUILD: igd essai-refus\n";
+#[cfg(feature = "essai-tache")]
+#[used]
+static TEST_STAIN: [u8; 35] = *b"QUARTZ-TEST-BUILD: igd essai-tache\n";
+#[cfg(feature = "essai-projections")]
+#[used]
+static TEST_MAPPINGS: [u8; 41] = *b"QUARTZ-TEST-BUILD: igd essai-projections\n";
 
 const IMAGES_VA: u64 = 377 << 30;
 const STACK_VA: u64 = 379 << 30;
@@ -48,13 +66,24 @@ const MESSAGES_VA: u64 = STACK_VA + 16 * PAGE;
 const PAGES: u64 = 4;
 /// Le vecteur de la faute de page.
 const PAGE_FAULT: u64 = 14;
-/// Projections de plus, chacune à sa place ; son quota les paie.
-const MORE: u64 = 128;
+/// Projections de plus, chacune à sa place ; son quota les paie. Une seule, celle que le
+/// pilote touche après la reprise, où le scénario compte des essais : elle ne doit pas
+/// en prendre.
+const MORE: u64 = if cfg!(feature = "essai-projections") {
+    1_600
+} else if cfg!(any(feature = "essai-refus", feature = "essai-tache")) {
+    1
+} else {
+    128
+};
 const MORE_VA: u64 = 380 << 30;
 /// De l'une à la suivante : plus que les 63 Mio prêtés.
 const STRIDE: u64 = 64 << 20;
 /// Combien de temps il harcèle le gestionnaire.
 const HARASSED_NS: u64 = 3_000_000_000;
+/// Combien de temps il réclame la carte sans cesse : la fin de la fenêtre du compte
+/// ouverte par sa réclamation de démarrage, une entière, et deux secondes d'une autre.
+const INSISTED_NS: u64 = 2 * registry::CLAIMS_NS + 2_000_000_000;
 /// Sans reprise d'ici là, il n'y en aura pas.
 const PATIENCE_NS: u64 = 60_000_000_000;
 
@@ -281,6 +310,83 @@ fn reclaim(link: &mut ScreenLink<'_>, manager: u64, claim: &Claim, asked: [u64; 
         .say();
 }
 
+/// L'heure d'avant la réclamation du démarrage, qui ouvre la première fenêtre.
+#[cfg(feature = "essai-insistance")]
+static CLAIMING: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "essai-insistance")]
+pub fn claiming() {
+    CLAIMING.store(now(), Ordering::Relaxed);
+}
+
+/// Dit entre quelles heures la réclamation du démarrage a été servie.
+#[cfg(feature = "essai-insistance")]
+pub fn claimed() {
+    Line::new()
+        .text(b"igd: revocation trial: first claimed from ")
+        .decimal(CLAIMING.load(Ordering::Relaxed) / 1_000)
+        .text(b" to ")
+        .decimal(now() / 1_000)
+        .text(b" us")
+        .say();
+}
+
+/// Une fenêtre du compte, pleine : combien de réclamations y ont été servies, l'heure du
+/// dernier refus d'avant et celle du premier d'après.
+fn window(claims: u64, before: u64, full: u64) {
+    Line::new()
+        .text(b"igd: revocation trial: window of ")
+        .decimal(claims)
+        .text(b" claims, open after ")
+        .decimal(before / 1_000)
+        .text(b" us, full at ")
+        .decimal(full / 1_000)
+        .text(b" us")
+        .say();
+}
+
+/// Réclame la carte sans cesse, puis vérifie qu'il la tient toujours.
+fn insist(link: &mut ScreenLink<'_>, manager: u64, claim: &Claim) -> ! {
+    link.endpoint = manager;
+    let start = now();
+    let (mut served, mut refused, mut end) = (0u64, 0u64, start);
+    // Servies depuis le dernier refus, dont l'heure encadre celle où une fenêtre s'ouvre.
+    let mut row = 0u64;
+    let mut opened = start;
+    while end.saturating_sub(start) < INSISTED_NS {
+        match registry::claim(link, 0x03_00_00, 0, 0) {
+            Ok(Some(_)) => {
+                served = served.saturating_add(1);
+                row = row.saturating_add(1);
+            }
+            Err(registry::Error::Refused(STATUS_BUSY)) => {
+                refused = refused.saturating_add(1);
+                if row != 0 {
+                    window(row, opened, now());
+                }
+                (row, opened) = (0, now());
+            }
+            _ => fail(b"claim neither served nor refused as too many"),
+        }
+        end = now();
+    }
+    if registry::take_display(link, claim, 0).is_err() {
+        fail(b"card no longer held after a claim refused")
+    }
+    Line::new()
+        .text(b"igd: revocation trial: card claimed without a pause from ")
+        .decimal(start / 1_000)
+        .text(b" to ")
+        .decimal(end / 1_000)
+        .text(b" us, ")
+        .decimal(served)
+        .text(b" served, ")
+        .decimal(refused)
+        .text(b" refused, still held")
+        .say();
+    process_exit(0)
+}
+
 /// Fait mourir le gestionnaire pendant le prêt, la mémoire pleine.
 fn kill(link: &mut ScreenLink<'_>, claim: &Claim) -> ! {
     say(b"igd: revocation trial: memory filled, killing the device manager\n");
@@ -292,12 +398,25 @@ fn kill(link: &mut ScreenLink<'_>, claim: &Claim) -> ! {
 
 /// Écrit jusqu'à en mourir.
 pub fn run(link: &mut ScreenLink<'_>, manager: u64, claim: &Claim) -> ! {
+    if cfg!(feature = "essai-insistance") {
+        insist(link, manager, claim)
+    }
     if cfg!(feature = "essai-emprunt") {
         reclaim(link, manager, claim, [OP_BORROW, HELD, 0]);
         // Rien à toucher : la poignée n'est jamais arrivée.
         process_exit(0)
     }
     let access = ACCESS_READ | ACCESS_WRITE | ACCESS_REVOCABLE;
+    if cfg!(feature = "essai-refus") {
+        match registry::borrow(link, claim, 1) {
+            Err(registry::Error::Refused(STATUS_DEVICE)) => {
+                say(b"igd: revocation trial: first loan refused, asking again\n");
+            }
+            // Relancé : plus rien ne se prête, ce qui se dit plus bas.
+            Err(registry::Error::Refused(_)) => {}
+            _ => fail(b"first loan not refused"),
+        }
+    }
     let lent = match registry::borrow(link, claim, 1) {
         Ok(lent) => lent,
         // Une autre carte, trop peu de mémoire, un pilote ou un gestionnaire relancé.
@@ -346,7 +465,12 @@ pub fn run(link: &mut ScreenLink<'_>, manager: u64, claim: &Claim) -> ! {
         _ => fail(b"page fault before the end of the loan"),
     }
     say(b"igd: revocation trial: page fault there, loan over, touching it again\n");
-    // Par une autre projection que le fil arrêté : elles sont toutes défaites.
+    // Par une autre projection que le fil arrêté : elles sont toutes défaites. Si la
+    // reprise dure plus que le gestionnaire ne l'attend, elles le seront.
+    let late = cfg!(any(feature = "essai-projections", feature = "essai-refus"));
+    while late && now() < end {
+        store(more(MORE - 1), 1);
+    }
     store(more(MORE - 1), 1);
     fail(b"memory still writable")
 }

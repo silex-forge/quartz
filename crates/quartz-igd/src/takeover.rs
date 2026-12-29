@@ -42,6 +42,7 @@
 //! de ce que l'affichage lit ([`crate::GUARD_PAGES`]), et une image fausse
 //! se juge à l'œil, pas aux registres.
 
+mod cover;
 mod eye;
 mod hour;
 mod layout;
@@ -49,6 +50,7 @@ mod loan;
 mod swap;
 mod tenure;
 
+pub use cover::Cover;
 pub use eye::{CONFIRM_NS, STILL_NS};
 pub use layout::{Home, Layout, home};
 pub use loan::{

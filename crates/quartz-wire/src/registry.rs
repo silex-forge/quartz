@@ -268,7 +268,8 @@ pub const STATUS_NONE: u64 = 2;
 /// État : le droit du demandeur ne permet pas cette demande, ou il ne
 /// tient pas cette fonction.
 pub const STATUS_DENIED: u64 = 3;
-/// État : arène DMA épuisée, ou part déjà fixée à une autre taille.
+/// État : arène DMA épuisée, part déjà fixée à une autre taille, ou fonction
+/// réclamée plus de [`CLAIMS_MAX`] fois en [`CLAIMS_NS`].
 pub const STATUS_BUSY: u64 = 4;
 /// État : la fonction n'a pas pu être mise en service.
 pub const STATUS_DEVICE: u64 = 5;
@@ -278,6 +279,14 @@ pub const STATUS_OWED: u64 = 6;
 
 /// Fonctions qu'un registre connaît, au plus.
 pub const FUNCTIONS: usize = 64;
+/// Réclamations d'une fonction servies au plus à un droit, par fenêtre de
+/// [`CLAIMS_NS`] ouverte par la première : chacune remet la carte en service, sur le fil qui répond à tous.
+pub const CLAIMS_MAX: u32 = 16;
+/// Droits dont les réclamations d'une même fonction se comptent en même temps ; un
+/// droit de plus est refusé jusqu'à ce que la fenêtre de l'un d'eux finisse.
+pub const TALLIES: usize = 4;
+/// La fenêtre de ce compte : 10 s.
+pub const CLAIMS_NS: u64 = 10_000_000_000;
 /// Tables ACPI qu'un registre nomme, au plus.
 pub const TABLES: usize = 64;
 /// Processeurs logiques qu'un registre annonce, au plus.
@@ -602,6 +611,32 @@ struct Entry {
     lit: bool,
     /// La porte de son écran peut être prise.
     open: bool,
+    /// Les réclamations servies, par droit. Rien ne les oublie avant la fin de leur
+    /// fenêtre.
+    tallies: [Tally; TALLIES],
+}
+
+/// Les réclamations d'une fonction servies à un droit dans sa fenêtre en cours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Tally {
+    /// L'étiquette du droit.
+    right: u32,
+    /// Leur nombre ; 0 : compte libre.
+    claims: u32,
+    /// L'heure de la première.
+    since: u64,
+}
+
+impl Tally {
+    const FREE: Self = Self {
+        right: 0,
+        claims: 0,
+        since: 0,
+    };
+
+    const fn live(&self, now: u64) -> bool {
+        self.claims != 0 && now.saturating_sub(self.since) < CLAIMS_NS
+    }
 }
 
 impl Entry {
@@ -752,6 +787,8 @@ pub struct Registry {
     table_count: usize,
     processors: Option<u32>,
     chips: Chips,
+    /// L'heure de la demande ; la dernière connue si l'horloge manque.
+    now: u64,
 }
 
 impl Registry {
@@ -767,7 +804,14 @@ impl Registry {
             table_count: 0,
             processors: None,
             chips: Chips::none(),
+            now: 0,
         }
+    }
+
+    /// Dit l'heure, en ns monotones, avant [`Registry::decide`]. `None`, ou une heure
+    /// qui recule : celle d'avant reste.
+    pub fn at(&mut self, now: Option<u64>) {
+        self.now = self.now.max(now.unwrap_or(0));
     }
 
     /// Retient la table des droits par puce, lue au démarrage du
@@ -808,6 +852,7 @@ impl Registry {
                     window: 0,
                     lit: false,
                     open: false,
+                    tallies: [Tally::FREE; TALLIES],
                 });
                 true
             }
@@ -1018,6 +1063,26 @@ impl Registry {
         if entry.claimed && entry.owner != right.label() {
             return refuse(STATUS_DENIED);
         }
+        // Trop souvent : refusée sans rien changer.
+        let (label, now) = (right.label(), self.now);
+        let tallies = &mut entry.tallies;
+        let at = tallies
+            .iter()
+            .position(|tally| tally.live(now) && tally.right == label)
+            .or_else(|| tallies.iter().position(|tally| !tally.live(now)));
+        let Some(tally) = at.and_then(|at| tallies.get_mut(at)) else {
+            return refuse(STATUS_BUSY);
+        };
+        if !tally.live(now) {
+            *tally = Tally {
+                right: label,
+                claims: 0,
+                since: now,
+            };
+        }
+        if tally.claims >= CLAIMS_MAX {
+            return refuse(STATUS_BUSY);
+        }
         if !entry.placed {
             // Première réclamation : une part neuve de l'arène, qui reste
             // à cette fonction, vide pour un pilote sans DMA.
@@ -1036,6 +1101,7 @@ impl Registry {
         } else if entry.pages != pages {
             return refuse(STATUS_BUSY);
         }
+        tally.claims = tally.claims.saturating_add(1);
         entry.claimed = true;
         entry.owner = right.label();
         entry.ready = false;

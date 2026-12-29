@@ -11,11 +11,11 @@
 
 use quartz_essai::campaign;
 use quartz_wire::registry::{
-    Action, Claim, DMA_PAGES_MAX, Error, FUNCTIONS, Function, Granted, Interrupt, LABEL, Lend,
-    Link, OP_CLAIM, OP_LIST, OP_PIN, OP_QUIESCE, OP_TAKE, PIN_PAGES_MAX, PIN_TABLES_MAX, PINS,
-    PROCESSORS_MAX, REGISTERS_MAX, RIGHT_LIST, Registry, STATUS_BAD_REQUEST, STATUS_BUSY,
-    STATUS_DENIED, STATUS_DEVICE, STATUS_NONE, STATUS_OK, TABLES, What, claim, granted, pin,
-    pin_fits, pin_tables, quiesce, status, take,
+    Action, CLAIMS_MAX, CLAIMS_NS, Claim, DMA_PAGES_MAX, Error, FUNCTIONS, Function, Granted,
+    Interrupt, LABEL, Lend, Link, OP_CLAIM, OP_LIST, OP_PIN, OP_QUIESCE, OP_TAKE, PIN_PAGES_MAX,
+    PIN_TABLES_MAX, PINS, PROCESSORS_MAX, REGISTERS_MAX, RIGHT_LIST, Registry, STATUS_BAD_REQUEST,
+    STATUS_BUSY, STATUS_DENIED, STATUS_DEVICE, STATUS_NONE, STATUS_OK, TABLES, What, claim,
+    granted, pin, pin_fits, pin_tables, quiesce, status, take,
 };
 use quartz_wire::{Call, Words};
 
@@ -592,6 +592,102 @@ fn a_function_that_fails_to_start_is_held_by_no_one() {
         status(STATUS_DEVICE)
     );
     assert_eq!(registry.owner(0x0018), None);
+}
+
+/// Réclame `count` fois la fonction de rang `index` ; combien sont servies.
+fn claims(registry: &mut Registry, caller: u64, class: u32, index: u64, count: u32) -> u32 {
+    let words = [OP_CLAIM, u64::from(class), index, 0];
+    let mut served = 0;
+    for _ in 0..count {
+        match registry.decide(&call(caller, words)) {
+            Action::Claim { .. } => served += 1,
+            other => assert_eq!(other, refused(STATUS_BUSY)),
+        }
+    }
+    served
+}
+
+#[test]
+fn a_function_claimed_without_end_is_served_a_bounded_number_of_times() {
+    let mut registry = machine();
+    // La fenêtre commence à la première réclamation, pas à un multiple.
+    let start = CLAIMS_NS / 2;
+    registry.at(Some(start));
+    assert_eq!(
+        claims(&mut registry, SERIAL, XHCI, 0, 4 * CLAIMS_MAX),
+        CLAIMS_MAX
+    );
+    // Les autres fonctions, du même droit ou d'un autre, ont leur compte.
+    assert_eq!(claims(&mut registry, SERIAL, XHCI, 1, 1), 1);
+    assert_eq!(claims(&mut registry, STORAGE, NVME, 0, 1), 1);
+    // Jusqu'à la fin de la fenêtre, pas avant.
+    registry.at(Some(start + CLAIMS_NS - 1));
+    assert_eq!(claims(&mut registry, SERIAL, XHCI, 0, 1), 0);
+    registry.at(Some(start + CLAIMS_NS));
+    assert_eq!(
+        claims(&mut registry, SERIAL, XHCI, 0, 4 * CLAIMS_MAX),
+        CLAIMS_MAX
+    );
+    // La fenêtre de l'autre fonction a commencé en même temps que la première, pas
+    // que celle-ci.
+    assert_eq!(
+        claims(&mut registry, SERIAL, XHCI, 1, 4 * CLAIMS_MAX),
+        CLAIMS_MAX
+    );
+}
+
+#[test]
+fn a_claim_too_many_changes_nothing_for_the_holder() {
+    let mut registry = machine();
+    claims(&mut registry, SERIAL, XHCI, 0, CLAIMS_MAX);
+    registry.claimed(0, Interrupt::Msi, 0x1000);
+    let take = call(SERIAL, [OP_TAKE, 0x18, What::Registers as u64, 0]);
+    let held = registry.decide(&take);
+    assert!(matches!(held, Action::Take { slot: 0, .. }));
+    assert_eq!(claims(&mut registry, SERIAL, XHCI, 0, 1), 0);
+    assert_eq!(registry.decide(&take), held);
+}
+
+#[test]
+fn without_a_clock_the_claims_of_a_function_do_not_come_back() {
+    let mut registry = machine();
+    registry.at(None);
+    assert_eq!(
+        claims(&mut registry, SERIAL, XHCI, 0, 2 * CLAIMS_MAX),
+        CLAIMS_MAX
+    );
+    // Une heure manquée ne rouvre rien, ni une heure qui recule.
+    registry.at(Some(5 * CLAIMS_NS));
+    assert_eq!(
+        claims(&mut registry, SERIAL, XHCI, 0, 2 * CLAIMS_MAX),
+        CLAIMS_MAX
+    );
+    for now in [None, Some(0), Some(6 * CLAIMS_NS - 1)] {
+        registry.at(now);
+        assert_eq!(claims(&mut registry, SERIAL, XHCI, 0, 1), 0);
+    }
+    // Une fenêtre commencée quand l'heure manque l'est à la dernière connue.
+    registry.at(None);
+    assert_eq!(
+        claims(&mut registry, SERIAL, XHCI, 1, 2 * CLAIMS_MAX),
+        CLAIMS_MAX
+    );
+    registry.at(Some(6 * CLAIMS_NS));
+    assert_eq!(claims(&mut registry, SERIAL, XHCI, 1, 1), 0);
+}
+
+#[test]
+fn a_function_that_never_starts_exhausts_its_claims_too() {
+    let mut registry = machine();
+    let words = [OP_CLAIM, u64::from(XHCI), 0, 0];
+    for _ in 0..CLAIMS_MAX {
+        assert!(matches!(
+            registry.decide(&call(SERIAL, words)),
+            Action::Claim { slot: 0, .. }
+        ));
+        registry.failed(0);
+    }
+    assert_eq!(registry.decide(&call(SERIAL, words)), refused(STATUS_BUSY));
 }
 
 #[test]

@@ -38,7 +38,7 @@ use basalte_acpi::PhysicalMemory;
 use basalte_acpi::enumerate::CopyView;
 use basalte_manifest::Cap;
 use basalte_sys::{
-    CACHE_UNCACHED, ObjectType, Rights, handle_close, handle_info, interrupt_create,
+    CACHE_UNCACHED, ObjectType, Rights, clock_now, handle_close, handle_info, interrupt_create,
     interrupt_msi_message, memory_derive, memory_pin, memory_pin_page, message_info, process_exit,
     receive, reply,
 };
@@ -915,6 +915,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         let mut lent = (call.handles > 0).then(|| buffer.received());
         #[cfg(feature = "essai-mort")]
         trial::die();
+        registry.at(clock_now(0).ok());
         let action = registry.decide(&call);
         if !matches!(action, Action::Pin { .. })
             && let Some(handle) = lent.take()
@@ -980,7 +981,11 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                         if device.permit.is_none() {
                             registry.adopted(slot);
                             #[cfg(feature = "essai-reprise")]
-                            if registry.open(slot) && !core::mem::replace(&mut desk_tried, true) {
+                            if !registry.open(slot) {
+                                place(Line::new().text(b"devmgr: "), address)
+                                    .text(b" not opened for writing (not an Intel display card)")
+                                    .say();
+                            } else if !core::mem::replace(&mut desk_tried, true) {
                                 desk = functions.as_ref().and_then(|functions| {
                                     let card = opening::Card {
                                         address,

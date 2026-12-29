@@ -172,7 +172,12 @@ fn claim(link: &mut ScreenLink<'_>) -> Option<(Claim, Card)> {
             .say();
         None
     };
-    let claim = match registry::claim(link, CLASS_VGA, 0, 0) {
+    #[cfg(feature = "essai-insistance")]
+    revocation::claiming();
+    let claimed = registry::claim(link, CLASS_VGA, 0, 0);
+    #[cfg(feature = "essai-insistance")]
+    revocation::claimed();
+    let claim = match claimed {
         Ok(Some(claim)) => claim,
         Ok(None) => {
             say(b"igd: no supported card\n");

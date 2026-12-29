@@ -3,6 +3,73 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.49.0 — 2026-12-29 · « Seize fois, deux secondes »
+
+Une borne livrée, sur les réclamations ; le reste est en construction d'essai.
+`PAGES_PROVEN_FREE` reste faux, aucune construction n'écrit dans une carte Intel.
+
+- **Une fonction ne se réclame que seize fois, à un même droit, par fenêtre de 10 s** ouverte à la
+  première réclamation (sujet sensible : gestionnaire de périphériques ; livré). Réclamer remet la carte en service, sur le fil qui répond à tous : un
+  pilote qui réclamait la sienne en boucle l'occupait à volonté. Au-delà, l'état 4, sans rien
+  changer : il garde sa carte. Deux droits qui nomment la même puce ont chacun leur compte
+  (deux fois seize, donc) ; quatre au plus en même temps, un cinquième droit est refusé jusqu'à la
+  fin d'une fenêtre. Un pilote honnête réclame une fois par démarrage. Sans horloge, la fenêtre ne finit pas.
+- **Une reprise des images est attendue deux secondes par essai, dix essais au plus** (construction
+  d'essai).
+  Le noyau ne l'abandonne pas, et le pilote en choisit la durée dans son quota : un troisième fil
+  fait l'appel, celui de l'écran attend, puis passe à l'essai suivant, qui remontre l'image du
+  micrologiciel et attend la même reprise. Après dix essais, le prêt est abandonné et la dette
+  dite : rien n'est effacé sous le pilote, rien n'est reprêté.
+- **Corrigé, construction d'essai** : un prêt que le noyau refuse à moitié rend ce qu'il avait
+  obtenu ; il gardait ses projections, et l'emprunt suivant échouait.
+- **La CI joue enfin l'écran Intel** : un travail à part (`./check.sh --igd-only`,
+  `scripts/igd.sh`) construit Basalte, passe format, lints et marques d'essai sur les programmes
+  bâtis, que la CI sautait faute de Basalte, puis les quatorze scénarios `igd-*`. Mesuré en clone
+  neuf : 288 s en tout, pour un plafond de 900 s. La porte locale
+  les joue aussi (`IGD=0` pour les sauter ; refusé avec
+  `REQUIRE_IGD=1`, et de même pour `GPU`).
+- **Corrigé : `igd-reprise` était rouge depuis la 0.48.0**, et personne ne le rejouait. La carte de
+  QEMU, qui n'est pas d'Intel, y est refusée plus tôt qu'avant, sans un mot : le gestionnaire le
+  dit maintenant (construction d'essai), et le scénario attend cette ligne. Ce scénario ne passe
+  donc plus par l'examen de la mémoire volée du gestionnaire, qu'aucun scénario ne joue.
+- **Prouvé sous QEMU**, par le vrai noyau, l'écran et la table feints ; `igd-insistance`,
+  `igd-projections` et `igd-refus` rouges avant :
+  - `igd-insistance` : la carte réclamée sans pause pendant 22 s. Exactement 15 réclamations
+    servies, puis 16, puis 16, la première fenêtre comptant aussi celle du démarrage, dont l'heure
+    est relevée ; chacune s'ouvre 10,0 s après la précédente ; environ 27 000 réponses par seconde au tiers. Sans la borne, sur 12 s,
+    93 025 servies et 13 305 réponses par seconde ;
+  - `igd-projections` : le pilote projette 1 601 fois les images. Avant, une seule attente de
+    4,6 s ; après, deux attentes abandonnées à 2,0 s et la fin vue à la troisième, un tiers
+    attendant 20 ms au plus (une tranche) ;
+  - `igd-enlisement` et `igd-tache`, pannes **injectées** : une reprise qui ne finit jamais, dix
+    attentes d'au moins et d'à peine plus de deux secondes ; un mot où le gestionnaire écrit autre
+    chose que zéro, et que QEMU y voit, dix effacements entiers, chaque tranche
+    une fois et dans l'ordre, ce seul mot manquant à chacun, et aucune attente expirée. Puis l'abandon ;
+  - `igd-refus`, deux refus **provoqués** mais vrais du noyau : un double demandé avec un droit de
+    trop, la dérivée est fermée, et l'emprunt accordé à la demande suivante ; une reprise demandée sans le
+    droit de reprendre, dont l'erreur suit le chemin ordinaire : essai manqué aussitôt, puis reprise
+    faite et mémoire effacée. Un seul cycle : que rien ne fuie au fil de nombreux refus n'est pas joué ;
+  - la pile du fil de l'écran, mesurée en marche : 2 472 octets sur 65 536 dans `igd-revocation`, 2 552 au
+    plus dans `igd-tache`, sans KVM.
+- **Avec l'IOMMU de QEMU**, les quatorze scénarios sont verts aussi (en local, pas dans la CI).
+- **Sans KVM**, les quatorze scénarios sont verts sur quatre cœurs. Les cinq nouveaux y ont leurs
+  seuils : 500 ms de retard admis à un tiers et à la fin d'une attente (241 et 139 ms vus sur deux
+  cœurs), contre 40 ms sous KVM. `igd-tache` et `igd-refus`, qui comptent des essais, ne projettent
+  la mémoire que deux fois : verts trois fois de suite sur deux cœurs. La reprise d'`igd-projections`
+  dure plus de 20 s en émulation pure : l'abandon au dixième essai n'est admis que là. Celle de 129
+  projections a dépassé 14 puis 18 s sur deux cœurs : `igd-revocation` y a rougi une fois sur quatre,
+  les treize autres scénarios non. Le travail de CI se sert de KVM s'il l'a, et s'en passe sinon.
+- Les neuf scénarios d'avant gardent leurs seuils ; ceux qui comparent deux captures de l'écran
+  attendent que le noyau ait fini d'y peindre ses dernières lignes, ce qui les rendait rouges une
+  fois sur quatre passes.
+- **Non prouvé** : rien sur une vraie carte ; la pile du chemin Intel, 4 832 octets, n'est que
+  calculée (l'écran feint n'y passe pas) ; la durée d'une reprise au quota entier, 4 096 projections.
+- **Bloquant avant d'ouvrir l'écriture** (dette D11) : un prêt abandonné n'est jamais effacé, même si
+  la reprise finit ensuite ; jusque-là, l'ancien détenteur garde les projections pas encore
+  défaites. **Reste ouvert** aussi, et livré : prendre, couper la maîtrise du bus et épingler
+  (`OP_TAKE`, `OP_QUIESCE`, `OP_PIN`) ne sont ni bornés ni mesurés, et un pilote hostile peut
+  encore occuper par eux le fil qui répond à tous.
+
 ## 0.48.1 — 2026-12-29 · « Le dossier d'abord »
 
 Outillage seulement ; aucun service ne change. **La 0.48.0 n'a jamais été étiquetée** : sa CI était

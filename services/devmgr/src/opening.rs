@@ -26,13 +26,17 @@
 //! Tout cela fait attendre : 500 ms pour compter les rafraîchissements, puis
 //! l'effacement et la pose ; un rafraîchissement par image montrée, un budget de
 //! 250 ms sinon, et autant par essai de rendre ; puis la reprise des images, dont le
-//! pilote choisit la durée dans son quota. Un fil à part s'en charge ([`desk`]) : les
+//! pilote choisit la durée dans son quota, attendue deux secondes au plus par essai
+//! ([`recall`]). Un fil à part s'en charge ([`desk`]) : les
 //! autres clients du gestionnaire sont servis pendant ce temps.
 #![cfg_attr(feature = "essai-revocation", allow(dead_code))] // l'écran y est feint
 
 // L'entrée du fil et sa page de messages.
 #[allow(unsafe_code)]
 mod desk;
+// L'entrée du fil.
+#[allow(unsafe_code)]
+mod recall;
 #[cfg(feature = "essai-revocation")]
 mod revocation;
 
@@ -41,8 +45,8 @@ pub use desk::Desk;
 use core::sync::atomic::AtomicU64;
 
 use basalte_sys::{
-    ACCESS_READ, ACCESS_WRITE, CACHE_UNCACHED, CACHE_WRITE_COMBINING, Error, Rights, clock_now,
-    handle_close, handle_duplicate, memory_derive, memory_revoke, thread_yield,
+    ACCESS_READ, ACCESS_WRITE, CACHE_UNCACHED, CACHE_WRITE_COMBINING, Rights, clock_now,
+    handle_close, handle_duplicate, memory_derive, thread_yield,
 };
 use quartz_igd::takeover::{Entries, First, Journal, Kept, Memory, Report, State, Surface, Tenure};
 use quartz_igd::{
@@ -179,14 +183,27 @@ impl Board {
     /// La mémoire des deux images pour le pilote : une dérivée que ce
     /// gestionnaire peut reprendre, et dont il garde la poignée ; le pilote en
     /// reçoit un double, à `kept` seulement. `None` : le noyau refuse, et ce qui
-    /// a été dérivé se reprend avec le reste.
+    /// a été dérivé, que personne d'autre n'a reçu, est rendu.
     fn share(&mut self, images: Lent, kept: Rights) -> Option<u64> {
         let given = rights(kept.union(Rights::TRANSFER));
         let own = rights(Rights::DUPLICATE.union(Rights::REVOKE)) | given;
         let (at, pages) = (images.base / PAGE, images.bytes / PAGE);
         let lent = memory_derive(self.root, at, pages, own, CACHE_WRITE_COMBINING).ok()?;
         self.lent = Some(lent);
-        handle_duplicate(lent, given, 0, 0).ok()
+        #[cfg(feature = "essai-refus")]
+        let given = given | revocation::too_much();
+        match handle_duplicate(lent, given, 0, 0) {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                self.lent = None;
+                let closed = handle_close(lent);
+                #[cfg(feature = "essai-refus")]
+                revocation::given_back(error, closed);
+                #[cfg(not(feature = "essai-refus"))]
+                let _ = (error, closed);
+                None
+            }
+        }
     }
 
     /// Retire toutes les projections. Ensuite, tout se lit tout à un et rien
@@ -262,6 +279,13 @@ impl Memory for Board {
         if let Some((images, start)) = &self.images
             && let Some(at) = offset.checked_sub(*start)
         {
+            // Un mot qui ne garde pas le zéro, au milieu : il reçoit autre chose.
+            #[cfg(feature = "essai-tache")]
+            let value = if at == images.region.bytes() / 2 {
+                1
+            } else {
+                value
+            };
             images.region.write64(at, value);
         }
     }
@@ -270,13 +294,10 @@ impl Memory for Board {
         drain();
     }
 
-    /// L'appel dure ce que durent les projections du pilote, bornées par son
-    /// quota ; ce gestionnaire attend. « Poignée morte » veut dire « déjà
-    /// repris » : c'est celle de l'auteur, que lui seul tient.
+    /// La reprise dure ce que durent les projections du pilote, bornées par son
+    /// quota seulement : faux si elle n'a pas fini à temps ([`recall`]).
     fn revoke(&mut self) -> bool {
-        let done = self
-            .lent
-            .is_none_or(|lent| matches!(memory_revoke(lent), Ok(()) | Err(Error::InvalidHandle)));
+        let done = self.lent.is_none_or(recall::recall);
         if done {
             self.lent = None;
         }

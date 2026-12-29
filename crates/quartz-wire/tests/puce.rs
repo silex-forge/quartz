@@ -15,8 +15,8 @@ use quartz_wire::chips::{
     CHIPS_MAX, Chip, Chips, Malformed, RIGHTS_MAX, TABLE_BYTES_MAX, is_chip_right,
 };
 use quartz_wire::registry::{
-    Action, Function, Interrupt, LABEL, OP_CLAIM, OP_TAKE, OP_VIRTIO, RIGHT_LIST, Registry,
-    STATUS_DENIED, STATUS_NONE, What, status,
+    Action, CLAIMS_MAX, CLAIMS_NS, Function, Interrupt, LABEL, OP_CLAIM, OP_TAKE, OP_VIRTIO,
+    RIGHT_LIST, Registry, STATUS_BUSY, STATUS_DENIED, STATUS_NONE, TALLIES, What, status,
 };
 use quartz_wire::{Call, Words};
 
@@ -266,6 +266,44 @@ fn two_chip_rights_listing_one_chip_never_share_it() {
         )),
         Action::Take { .. }
     ));
+}
+
+#[test]
+fn a_right_does_not_use_up_the_claims_of_another() {
+    // Cinq droits qui nomment la même puce. Une mise en service qui échoue rend la
+    // fonction, pas la réclamation : la carte n'est jamais tenue.
+    let table: String = (1..=TALLIES as u32 + 1)
+        .map(|n| format!("0x{n:02x}028000 = 10ec:b851\n"))
+        .collect();
+    let right = |n: usize| (n as u32) << 24 | WIRELESS;
+    let mut registry = Registry::new(1000);
+    assert!(registry.push(card(0x0030, WIRELESS, RTL8851BE)));
+    registry.restrict(Chips::parse(table.as_bytes()).unwrap());
+    registry.at(Some(CLAIMS_NS));
+    let served = |registry: &mut Registry, right| {
+        let mut served = 0;
+        for _ in 0..2 * CLAIMS_MAX {
+            match claim(registry, right, WIRELESS, 0) {
+                Action::Claim { slot, .. } => {
+                    registry.failed(slot);
+                    served += 1;
+                }
+                other => assert_eq!(other, refused(STATUS_BUSY)),
+            }
+        }
+        served
+    };
+    for n in 1..=TALLIES {
+        assert_eq!(served(&mut registry, right(n)), CLAIMS_MAX, "droit {n}");
+    }
+    // Revenir à un droit qui a déjà eu les siennes n'en rend aucune, et il n'y a pas de
+    // compte pour un droit de plus : refusé, la fonction reste bornée.
+    assert_eq!(served(&mut registry, right(1)), 0);
+    assert_eq!(served(&mut registry, right(TALLIES + 1)), 0);
+    // La fenêtre de chacun finie, un compte se reprend.
+    registry.at(Some(2 * CLAIMS_NS));
+    assert_eq!(served(&mut registry, right(TALLIES + 1)), CLAIMS_MAX);
+    assert_eq!(served(&mut registry, right(1)), CLAIMS_MAX);
 }
 
 #[test]

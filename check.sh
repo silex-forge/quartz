@@ -8,6 +8,8 @@
 #         ./check.sh --miri-only     (Miri seul)
 #         ./check.sh --mutants-only  (mutants seuls)
 #         ./check.sh --gpu-only      (scénarios QEMU de la carte graphique seuls)
+#         ./check.sh --igd-only      (services, leurs marques d'essai, scénarios QEMU de
+#                                     l'écran Intel seuls)
 #
 # MUTANTS=0 : saute les mutants (pour itérer vite ; l'intégration continue
 # les joue dans un travail à part).
@@ -15,6 +17,8 @@
 # GPU=0 : saute les scénarios de la carte graphique (`scripts/gpu.sh`) ;
 # ils demandent le clone de Basalte et QEMU, et sont sautés sans eux ;
 # REQUIRE_GPU=1 : échec s'ils manquent. GPU_VENUS : voir scripts/gpu.sh.
+# IGD=0, REQUIRE_IGD=1 : de même pour l'écran Intel (`scripts/igd.sh`) ;
+# REQUIRE_IGD=1 exige aussi les services.
 # REQUIRE_MIRI=1 : échec si la chaîne de Miri manque (au lieu de sauter).
 # MIRI_SHARD=k/n : Miri sur la tranche k de n seulement (scripts/miri-tranches.txt).
 # MUTANTS_SHARD=k/n : les mutants de la tranche k de n seulement (scripts/mutants-tranches.txt).
@@ -38,9 +42,9 @@ LIBRARIES=(quartz-ps2 quartz-pci quartz-virtio quartz-fb quartz-virtio-blk quart
 
 mode="${1:-all}"
 case "$mode" in
-    all | --no-miri | --miri-only | --mutants-only | --gpu-only) ;;
+    all | --no-miri | --miri-only | --mutants-only | --gpu-only | --igd-only) ;;
     *)
-        echo "usage : ./check.sh [--no-miri | --miri-only | --mutants-only | --gpu-only]" >&2
+        echo "usage : ./check.sh [--no-miri | --miri-only | --mutants-only | --gpu-only | --igd-only]" >&2
         exit 2
         ;;
 esac
@@ -126,6 +130,7 @@ $found"
 services() {
     step "services (format, clippy, manifestes)"
     if [[ ! -d target/basalte/.git ]]; then
+        [[ "${REQUIRE_IGD:-0}" == 1 ]] && fail "clone de Basalte absent (scripts/basalte.sh)"
         echo "clone de Basalte absent : étape sautée (scripts/basalte.sh d'abord)"
         return
     fi
@@ -152,6 +157,11 @@ services() {
         "quartz-devmgr/essai-engagement quartz-igdd/essai-reclamation quartz-inventory/essai-revocation" \
         "quartz-devmgr/essai-engagement quartz-igdd/essai-emprunt quartz-inventory/essai-revocation" \
         "quartz-devmgr/essai-relance quartz-igdd/essai-relance quartz-inventory/essai-revocation" \
+        "quartz-devmgr/essai-revocation quartz-igdd/essai-insistance quartz-inventory/essai-revocation" \
+        "quartz-devmgr/essai-revocation quartz-igdd/essai-projections quartz-inventory/essai-revocation" \
+        "quartz-devmgr/essai-enlisement quartz-igdd/essai-revocation quartz-inventory/essai-revocation" \
+        "quartz-devmgr/essai-tache quartz-igdd/essai-tache quartz-inventory/essai-revocation" \
+        "quartz-devmgr/essai-refus quartz-igdd/essai-refus quartz-inventory/essai-revocation" \
         "quartz-devmgr/essai-reprise quartz-igdd/essai-bascule" \
         "quartz-devmgr/essai-mort quartz-witness/sans-gestionnaire" \
         "quartz-devmgr/essai-tables quartz-witness/gpu" \
@@ -206,6 +216,7 @@ services() {
 # Les scénarios de la carte graphique, sous QEMU.
 gpu() {
     if [[ "${GPU:-1}" == 0 ]]; then
+        [[ "${REQUIRE_GPU:-0}" == 1 ]] && fail "GPU=0 et REQUIRE_GPU=1 se contredisent"
         step "scénarios de la carte graphique : sautés (GPU=0)"
         return
     fi
@@ -216,6 +227,22 @@ gpu() {
         return
     fi
     scripts/gpu.sh
+}
+
+# Les scénarios QEMU de l'écran Intel.
+igd() {
+    if [[ "${IGD:-1}" == 0 ]]; then
+        [[ "${REQUIRE_IGD:-0}" == 1 ]] && fail "IGD=0 et REQUIRE_IGD=1 se contredisent"
+        step "scénarios de l'écran Intel : sautés (IGD=0)"
+        return
+    fi
+    step "scénarios de l'écran Intel (scripts/igd.sh)"
+    if [[ ! -f target/basalte/target/quartz-out/rev ]] || ! command -v qemu-system-x86_64 >/dev/null; then
+        [[ "${REQUIRE_IGD:-0}" == 1 ]] && fail "Basalte (scripts/basalte.sh) ou QEMU absent"
+        echo "Basalte (scripts/basalte.sh) ou QEMU absent : étape sautée (REQUIRE_IGD=1 pour l'exiger)"
+        return
+    fi
+    scripts/igd.sh
 }
 
 miri() {
@@ -309,6 +336,13 @@ if [[ "$mode" == --gpu-only ]]; then
     exit 0
 fi
 
+if [[ "$mode" == --igd-only ]]; then
+    services
+    igd
+    printf '\nporte : verte (%s)\n' "$mode"
+    exit 0
+fi
+
 if [[ "$mode" != --miri-only ]]; then
     step "versions et documents"
     versions
@@ -328,6 +362,7 @@ if [[ "$mode" != --miri-only ]]; then
 
     services
     gpu
+    igd
 
     step "documentation (-D warnings)"
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked

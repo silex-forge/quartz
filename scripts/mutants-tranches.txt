@@ -70,19 +70,21 @@ tranche 9 1680 1800
 # la 7 (26 mutants, 183 s) ; tranche 8, 1 417 s à 106 ; passes entières. La 7 est comptée :
 # 1 143 + 183 ; la 5 aussi, 1 198 + 9 pour les 7 de decoy.rs (quartz-pci).
 # 0.48.0 : tranche 1, 1 301 s à 131 mutants, passe entière (mesure de la CI gardée).
+# 0.49.0 : tranche 1, 1 364 s à 138 mutants, passe entière ; la 9, avec
+# les 8 de cover.rs, 1 043 s à 235 ; la 7, 1 359 s à 206.
 # La 6, comptée depuis la 0.46.0, a pris 1 584 s ici (94 %) et 1 607 s sur la CI de 7aa288f
 # (89 %) ; la 5, avec gate.rs en plus, 1 649 s. Leurs crates et fichiers se jouent donc en
 # trois tranches, la 9 en plus ; passes entières des trois ci-dessous.
 # À relire au prochain run de la CI.
-mesure 1 1328
+mesure 1 1364
 mesure 2 1232
 mesure 3 1374
 mesure 4 1324
 mesure 5 1127
 mesure 6 1015
-mesure 7 1326
+mesure 7 1359
 mesure 8 1417
-mesure 9 937
+mesure 9 1043
 
 1 quartz-wire src/registry.rs src/input.rs
 2 quartz-iwlwifi src/init.rs src/pnvm.rs src/nvm.rs src/hcmd.rs
@@ -107,4 +109,4 @@ mesure 9 937
 9 quartz-usb
 9 quartz-fb
 9 quartz-80211
-9 quartz-igd src/gate.rs src/plan.rs src/regs.rs
+9 quartz-igd src/gate.rs src/plan.rs src/regs.rs src/takeover/cover.rs

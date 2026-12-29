@@ -13,16 +13,23 @@
 //! une vraie carte Intel comprise, n'est pas même adoptée ([`decoy`]) ; virtio-gpu
 //! se met en service comme d'ordinaire, sans rien pouvoir emprunter.
 
+#[cfg(feature = "essai-refus")]
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use basalte_sys::{
     ACCESS_READ, ACCESS_WRITE, CACHE_UNCACHED, CACHE_WRITE_COMBINING, Rights, clock_now,
     process_exit,
 };
+#[cfg(feature = "essai-refus")]
+use basalte_sys::{Error, handle_close, handle_duplicate};
 use quartz_igd::Clock;
 use quartz_igd::takeover::{
-    Doubt, Event, First, Loan, Memory, Order, RETRY_NS, State, Want, granted, wipe,
+    Cover, Doubt, Event, First, Loan, Memory, Order, RETRY_NS, State, Want, granted, wipe,
 };
 use quartz_pci::{Address, decoy};
 use quartz_rt::device::{Functions, PAGE};
+#[cfg(feature = "essai-refus")]
+use quartz_rt::rights;
 use quartz_rt::{Line, Say};
 use quartz_wire::registry::{DISPLAY_RUNS, STATUS_DEVICE};
 
@@ -48,6 +55,15 @@ static TEST_KILL: [u8; 40] = *b"QUARTZ-TEST-BUILD: devmgr essai-relance\n";
 #[cfg(feature = "essai-engagement")]
 #[used]
 static TEST_HELD: [u8; 43] = *b"QUARTZ-TEST-BUILD: devmgr essai-engagement\n";
+#[cfg(feature = "essai-tache")]
+#[used]
+static TEST_STAIN: [u8; 38] = *b"QUARTZ-TEST-BUILD: devmgr essai-tache\n";
+#[cfg(feature = "essai-refus")]
+#[used]
+static TEST_REFUSED: [u8; 38] = *b"QUARTZ-TEST-BUILD: devmgr essai-refus\n";
+#[cfg(feature = "essai-enlisement")]
+#[used]
+static TEST_BOGGED: [u8; 43] = *b"QUARTZ-TEST-BUILD: devmgr essai-enlisement\n";
 
 /// La décision par laquelle le pilote du scénario `igd-relance` fait mourir ce
 /// gestionnaire (`essai-relance`).
@@ -111,6 +127,7 @@ pub struct Screen {
     loan: Loan,
     words: u64,
     wiping: Wiping,
+    cover: Cover,
 }
 
 /// Un effacement en cours, tranche après tranche ; des microsecondes.
@@ -146,7 +163,8 @@ pub fn lend(
     let shared = board.images.is_some().then(|| board.share(images, kept));
     tell(b"devmgr: revocation trial, screen and address table feigned");
     let Some(handle) = shared.flatten() else {
-        tell(b"devmgr: FAILED revocation trial, memory refused by the kernel");
+        tell(b"devmgr: revocation trial: memory refused by the kernel");
+        board.release();
         return Err(STATUS_DEVICE);
     };
     let words = images.bytes / 8;
@@ -155,6 +173,7 @@ pub fn lend(
         loan: Loan::new(decision, words),
         words,
         wiping: Wiping::default(),
+        cover: Cover::new(words),
     });
     taken.run(Event::Posed);
     if cfg!(feature = "essai-engagement") {
@@ -251,7 +270,7 @@ impl Screen {
                         .text(if done {
                             b"devmgr: revocation trial: memory taken back in " as &[u8]
                         } else {
-                            b"devmgr: revocation trial: FAILED, memory NOT taken back in "
+                            b"devmgr: revocation trial: memory NOT taken back after "
                         })
                         .decimal(end.saturating_sub(began))
                         .text(b" us, from ")
@@ -263,7 +282,7 @@ impl Screen {
                     Event::Revoked(done)
                 }
                 Order::Erase { from, count } => {
-                    if from == 0 {
+                    if !self.cover.open() {
                         self.wiping = Wiping::default();
                     }
                     Event::Erased(self.erase(from, count))
@@ -285,17 +304,18 @@ impl Screen {
     fn erase(&mut self, from: u64, count: u64) -> u64 {
         let (board, wiping) = (&mut self.board, &mut self.wiping);
         let (zeros, (began, end)) = timed(|| wipe(board, from.saturating_mul(8), count));
-        if from == 0 {
+        let done = from.saturating_add(count);
+        if wiping.steps == 0 {
             wiping.during.0 = began;
         }
         wiping.during.1 = end;
         wiping.zeros = wiping.zeros.saturating_add(zeros);
         wiping.steps = wiping.steps.saturating_add(1);
         wiping.spent = wiping.spent.saturating_add(end.saturating_sub(began));
-        let done = from.saturating_add(count);
         if done >= QUARTER / 8 && wiping.quarter.is_none() {
             wiping.quarter = Some((done, wiping.spent));
         }
+        self.cover.slice(from, count, zeros);
         zeros
     }
 
@@ -325,10 +345,24 @@ impl Screen {
             .decimal(wiping.during.1)
             .text(b" us")
             .alone();
+        Line::new()
+            .text(b"devmgr: revocation trial: ")
+            .decimal(self.cover.whole)
+            .text(b" whole wipes, ")
+            .decimal(self.cover.missed)
+            .text(b" with one word not at zero, ")
+            .decimal(self.cover.irregular)
+            .text(b" irregular")
+            .alone();
+        Line::new()
+            .text(b"devmgr: revocation trial: screen thread stack, ")
+            .decimal(super::desk::depth::used().unwrap_or(u64::MAX))
+            .text(b" bytes used")
+            .alone();
         tell(if self.loan.state() == State::Returned {
             b"devmgr: revocation trial: loan over, memory taken back and erased" as &[u8]
         } else {
-            b"devmgr: revocation trial: FAILED, loan abandoned"
+            b"devmgr: revocation trial: loan ABANDONED, images owed"
         });
     }
 }
@@ -343,6 +377,57 @@ fn timed<T>(work: impl FnOnce() -> T) -> (T, (u64, u64)) {
     let done = work();
     let end = clock_now(0).unwrap_or(0);
     (done, (start / 1_000, end / 1_000))
+}
+
+/// Une reprise qui ne finit jamais (`essai-enlisement`) : le noyau n'est pas même
+/// appelé, et la mémoire reste au pilote.
+#[cfg(feature = "essai-enlisement")]
+pub fn bogged() {
+    tell(b"devmgr: revocation trial: recall bogged down, never to end");
+    loop {
+        let _ = quartz_rt::pause(1_000_000_000);
+    }
+}
+
+/// Au premier partage, un droit que la dérivée n'a pas : le noyau refuse le double.
+#[cfg(feature = "essai-refus")]
+pub fn too_much() -> u64 {
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    if ASKED.swap(true, Ordering::Relaxed) {
+        0
+    } else {
+        rights(Rights::DMA)
+    }
+}
+
+/// Ce double a été refusé : pour ses droits, et la dérivée est fermée ?
+#[cfg(feature = "essai-refus")]
+pub fn given_back(error: Error, closed: Result<(), Error>) {
+    tell(if error == Error::AccessDenied && closed.is_ok() {
+        b"devmgr: revocation trial: duplicate refused for its rights, derived handle closed"
+            as &[u8]
+    } else {
+        b"devmgr: FAILED revocation trial, duplicate not refused for its rights, or handle kept"
+    });
+}
+
+/// L'appel du noyau ; le premier, par un double sans le droit de reprendre, fermé
+/// ensuite. Ce que le noyau répond est rendu tel quel.
+#[cfg(feature = "essai-refus")]
+pub fn memory_revoke(lent: u64) -> Result<(), Error> {
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    if ASKED.swap(true, Ordering::Relaxed) {
+        return basalte_sys::memory_revoke(lent);
+    }
+    let weak = handle_duplicate(lent, rights(Rights::READ), 0, 0)?;
+    let answer = basalte_sys::memory_revoke(weak);
+    let closed = handle_close(weak);
+    tell(if answer == Err(Error::AccessDenied) && closed.is_ok() {
+        b"devmgr: revocation trial: recall refused by the kernel" as &[u8]
+    } else {
+        b"devmgr: FAILED revocation trial, recall not refused, or handle kept"
+    });
+    answer
 }
 
 /// Finit le prêt à son heure. Rend celle où revenir au plus tard.

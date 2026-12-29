@@ -1,7 +1,8 @@
 //! Le fil de l'écran, et la porte où il répond.
 //!
 //! Prêter l'écran fait attendre : un rafraîchissement par demande, et la reprise
-//! des images, dont le pilote choisit la durée dans son quota. Un fil à part s'en
+//! des images, dont le pilote choisit la durée dans son quota et qu'un autre fil
+//! attend du noyau ([`super::recall`]). Un fil à part s'en
 //! charge, à son propre point d'appel, pour qu'un pilote hostile n'occupe que lui :
 //! les autres clients du gestionnaire n'attendent pas l'écran, mais seulement leur
 //! part des processeurs.
@@ -88,6 +89,8 @@ impl Desk {
             notification_bind(bell, endpoint)?;
             let (_, messages) = taken.messages.insert(memory(MESSAGES_VA, 1)?);
             taken.stack = Some(memory(STACK_VA, STACK_PAGES)?);
+            #[cfg(feature = "essai-revocation")]
+            taken.stack.iter().for_each(depth::fill);
             let (first, pages) = card.registers;
             let address = u64::from(card.address);
             let given = [root, endpoint, config, address, first, pages, restarts];
@@ -154,8 +157,42 @@ impl Taken {
     }
 }
 
+/// La plus grande profondeur atteinte par la pile du fil, pour les essais : elle est
+/// remplie d'un motif avant le lancement, et ce qui n'est plus le motif a servi.
+#[cfg(feature = "essai-revocation")]
+pub mod depth {
+    use super::{ACCESS_READ, AtomicU64, Ordering, Region, STACK_PAGES};
+
+    const PATTERN: u64 = 0x7069_6C65_2076_6965;
+    /// Une seconde projection de la pile, en lecture.
+    const VIEW_VA: u64 = 356 << 30;
+    static HANDLE: AtomicU64 = AtomicU64::new(0);
+
+    pub fn fill((region, handle): &(Region, u64)) {
+        for at in (0..region.bytes()).step_by(8) {
+            region.write64(at, PATTERN);
+        }
+        HANDLE.store(*handle, Ordering::Release);
+    }
+
+    /// Octets qui ont servi, du sommet au mot changé le plus profond ; `None` : le
+    /// noyau refuse la projection.
+    pub fn used() -> Option<u64> {
+        let handle = HANDLE.load(Ordering::Acquire);
+        let view = Region::map(handle, VIEW_VA, STACK_PAGES, ACCESS_READ).ok()?;
+        let bytes = view.bytes();
+        let untouched = (0..bytes)
+            .step_by(8)
+            .take_while(|at| view.read64(*at) == PATTERN)
+            .count();
+        let _ = view.unmap();
+        let untouched = u64::try_from(untouched).ok()?.checked_mul(8)?;
+        bytes.checked_sub(untouched)
+    }
+}
+
 /// De la mémoire neuve, projetée à `va`, et sa poignée.
-fn memory(va: u64, pages: u64) -> Result<(Region, u64), Error> {
+pub fn memory(va: u64, pages: u64) -> Result<(Region, u64), Error> {
     let handle = memory_create(pages)?;
     match Region::map(handle, va, pages, ACCESS_READ | ACCESS_WRITE) {
         Ok(region) => Ok((region, handle)),
@@ -216,7 +253,12 @@ extern "C" fn screen_main(_: u64) -> ! {
         fail(b"screen thread, no configuration page")
     };
     let mut functions = Functions::new(root, ecam, CONFIG_VA);
-    let mut found = lending::find(root, &card, &mut functions, restarts);
+    let mut found = if super::recall::start() {
+        lending::find(root, &card, &mut functions, restarts)
+    } else {
+        tell(b"devmgr: FAILED recall thread refused by the kernel, nothing lent");
+        None
+    };
     functions.release();
     let mut screen = None;
     loop {

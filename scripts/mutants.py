@@ -387,6 +387,17 @@ MUTANTS = [
     ("quartz-wire", "src/frames.rs", 'let asked = self.pending.take() == Some(caller);', 'let asked = true;'),
     ("quartz-wire", "src/frames.rs", '            [STATUS_OK, len, more @ (0 | 1), 0] => match frame_len(len) {\n                Some(len) => Ok(Some((len, more == 1))),\n                None => Err(Error::Malformed),\n            },', '            [STATUS_OK, len, more @ (0 | 1), 0] => Ok(Some((len as usize, more == 1))),'),
     ("quartz-wire", "src/registry.rs", 'if layout.within(registers) {', 'if true {'),
+    # Les réclamations comptées (0.49.0) : jamais refusées ; une de plus ; fenêtre qui ne
+    # finit pas, ou un instant trop tard ; compte d'un autre droit ; compte pris à un
+    # autre ; heure qui recule ; compte oublié à l'échec.
+    ("quartz-wire", "src/registry.rs", 'if tally.claims >= CLAIMS_MAX {', 'if false {'),
+    ("quartz-wire", "src/registry.rs", 'if tally.claims >= CLAIMS_MAX {', 'if tally.claims > CLAIMS_MAX {'),
+    ("quartz-wire", "src/registry.rs", 'self.claims != 0 && now.saturating_sub(self.since) < CLAIMS_NS', 'self.claims != 0'),
+    ("quartz-wire", "src/registry.rs", 'self.claims != 0 && now.saturating_sub(self.since) < CLAIMS_NS', 'self.claims != 0 && now.saturating_sub(self.since) <= CLAIMS_NS'),
+    ("quartz-wire", "src/registry.rs", '.position(|tally| tally.live(now) && tally.right == label)', '.position(|tally| tally.live(now))'),
+    ("quartz-wire", "src/registry.rs", '.or_else(|| tallies.iter().position(|tally| !tally.live(now)));', '.or(Some(0));'),
+    ("quartz-wire", "src/registry.rs", 'self.now = self.now.max(now.unwrap_or(0));', 'self.now = now.unwrap_or(0);'),
+    ("quartz-wire", "src/registry.rs", '            entry.claimed = false;\n            entry.ready = false;', '            entry.claimed = false;\n            entry.tallies = [Tally::FREE; TALLIES];\n            entry.ready = false;'),
     ("quartz-wire", "src/registry.rs", 'if !region.within(claim.registers) || (part != Part::Notify && extra != 0) {', 'if part != Part::Notify && extra != 0 {'),
     ("quartz-wire", "src/registry.rs", '                match self.held(right, address) {\n                    None => refuse(STATUS_DENIED),\n                    Some((_, entry)) => entry', '                match self.entries.iter().flatten().find(|e| u64::from(e.function.address) == address).map(|e| (0, *e)) {\n                    None => refuse(STATUS_DENIED),\n                    Some((_, entry)) => entry'),
     ("quartz-wire", "src/lib.rs", 'bytes: u16::from_le_bytes([low, high & 1]),', 'bytes: u16::from_le_bytes([low, 0]),'),
@@ -791,6 +802,8 @@ MUTANTS = [
     ("quartz-iwlwifi", "src/ident.rs", '    set_bits(host, CSR_RESET, RESET_SW_RESET);\n', ''),
     ("quartz-iwlwifi", "src/ident.rs", '    clear_bits(host, CSR_GP_CNTRL, GP_CNTRL_INIT_DONE);\n    if stopped {', '    if stopped {'),
     ("quartz-iwlwifi", "src/ident.rs", '    clear_bits(host, CSR_DBG_LINK_PWR_MGMT_REG, LINK_PWR_MGMT_DISABLED);\n    host.pause(LEAVE_SETTLE_US)?;', '    host.pause(LEAVE_SETTLE_US)?;'),
+    ("quartz-wire", "src/delay.rs", 'if at == u64::MAX { u64::MAX - 1 } else { at }', 'at'),
+    ("quartz-wire", "src/delay.rs", '        None => 0,\n    }\n}', '        None => u64::MAX,\n    }\n}'),
     ("quartz-wire", "src/delay.rs", '    if ns <= SLEEP_FROM_NS {', '    if ns <= SPIN_MAX_NS {'),
     ("quartz-wire", "src/delay.rs", '    if ns > PAUSE_MAX_NS {', '    if false {'),
     # Un blob que son client peut confier (0.42.0).
@@ -1423,6 +1436,15 @@ MUTANTS = [
     ('quartz-igd', 'src/takeover/loan.rs', 'let pages = if wipe.zeros == self.words {', 'let pages = if true {'),
     ('quartz-igd', 'src/takeover.rs', 'start.saturating_add(from.saturating_mul(8))', 'start'),
     ('quartz-igd', 'src/takeover/tenure.rs', 'Event::Erased(self.attempt.erase(board, from, count))', 'Event::Erased(count)'),
+    # Le compte des effacements d'un essai (0.49.0)
+    ('quartz-igd', 'src/takeover/cover.rs', 'from != self.next || ', ''),
+    ('quartz-igd', 'src/takeover/cover.rs', ' || count == 0', ''),
+    ('quartz-igd', 'src/takeover/cover.rs', ' || count != expected', ''),
+    ('quartz-igd', 'src/takeover/cover.rs', 'self.odd |= ', 'self.odd = '),
+    ('quartz-igd', 'src/takeover/cover.rs', '        if !self.open {\n', '        if !self.open || from == 0 {\n'),
+    ('quartz-igd', 'src/takeover/cover.rs', '        self.open = false;\n', ''),
+    ('quartz-igd', 'src/takeover/cover.rs', 'self.zeros.checked_add(1) == Some(self.words)', 'self.zeros != self.words'),
+    ('quartz-igd', 'src/takeover/cover.rs', 'self.irregular = self.irregular.saturating_add(1);', 'self.whole = self.whole.saturating_add(1);'),
     ('quartz-igd', 'src/takeover/loan.rs', '(Pages::Revoked, Ok(())) => return self.erase(debt, home, Wipe::START),', '(Pages::Revoked, Ok(())) => (State::Scanned(debt), Order::Restore),'),
     ('quartz-igd', 'src/takeover/loan.rs', '            return self.end(shown, Doubt::Clock, now);\n        }\n        // Pendant', '            let _ = shown;\n        }\n        // Pendant'),
     ('quartz-igd', 'src/takeover/loan.rs', 'self.watch(debt, !spaced, now)', 'self.watch(debt, false, now)'),

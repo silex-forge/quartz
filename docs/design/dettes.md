@@ -160,16 +160,27 @@ Ce qui reste, **bloquant avant tout branchement au bureau** :
   500 ms pour compter les rafraîchissements, l'effacement et la pose ; à chaque image, des
   milliers de lectures sans cache puis un rafraîchissement, ou un **budget** de 250 ms ; à la fin,
   la reprise des images, dont **un pilote hostile choisit la durée** dans son quota (4 096
-  projections au plus, sans échéance ni abandon), puis leur effacement relu en entier. Un fil à
+  projections au plus), puis leur effacement relu en entier. Un fil à
   part du gestionnaire s'en charge, à son propre point d'appel ; les demandes d'écran n'existent
   plus ailleurs. Sous QEMU, le pilote projetant 129 fois les images et demandant sans pause, un
   tiers attend 1 à 7 ms pendant des demandes de 100 ms, et 20 ms au plus pendant 250 à 360 ms de
   reprise comme pendant 53 à 61 ms d'effacement ; sur un seul cœur, 40 ms, deux tranches de
-  processeur. Avant : 100 et 245 ms. **Ce qui reste** : ce fil prend sa part des processeurs ;
-  rien ne borne la durée d'une reprise, pendant laquelle le retour de l'écran, s'il a échoué une
-  fois, attend ; un pilote qui réclame sa carte sans cesse occupe toujours le fil principal, comme
-  tout pilote ; la pile du fil, 64 Kio pour 4 832 octets calculés sur le désassemblage, est à
-  mesurer en marche avant d'ouvrir le verrou ; un mot qui ne garde pas le zéro coûte dix effacements entiers au plus. Aucune de
+  processeur. Avant : 100 et 245 ms.
+  **Une reprise est attendue deux secondes au plus par essai** (0.49.0, `protocoles.md`) : le noyau ne
+  l'abandonne pas, un troisième fil fait l'appel. À 1 601 projections, elle dure 4,4 s sous QEMU ;
+  l'écran l'abandonne deux fois et la voit finie à la troisième, un tiers attendant 20 ms au plus.
+  Au dixième essai, la dette est dite et rien n'est reprêté : les images restent au pilote.
+  **Seize réclamations par fonction, par droit et par fenêtre de 10 s** (0.49.0) : au-delà, refusées
+  sans toucher à la carte. **Bloquant avant d'ouvrir le verrou** : un prêt abandonné n'est jamais
+  effacé, même si la reprise finit ensuite ; d'ici là, le pilote écrit encore dans l'image que
+  l'écran montre peut-être, puis elle y reste. Il faudra l'effacer à cette fin tardive, sans rien
+  reprêter. **Ce qui reste** : ces fils prennent leur part des processeurs, et une
+  reprise que l'écran n'attend plus continue d'en prendre dans le noyau ; prendre, couper
+  la maîtrise du bus et épingler (`OP_TAKE`, `OP_QUIESCE`, `OP_PIN`) ne sont ni comptés ni mesurés,
+  et occupent le fil principal à chaque demande : un pilote hostile peut encore l'affamer par
+  elles, l'épingle de 8 192 pages la première ; la pile du fil, 64 Kio, a
+  servi sur 2 472 octets dans `igd-revocation`, où l'écran est feint : les 4 832 octets du chemin
+  Intel ne sont que calculés sur le désassemblage, à mesurer avant d'ouvrir le verrou ; un mot qui ne garde pas le zéro coûte dix effacements entiers au plus. Aucune de
   ces durées n'est mesurée sur une vraie carte, où une relecture sans cache peut prendre des
   secondes.
 

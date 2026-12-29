@@ -43,6 +43,18 @@ essai-emprunt = ["essai-revocation"]
 # Le même, qui fait mourir le gestionnaire pendant le prêt : scénario
 # `igd-relance`. Demande `quartz-devmgr/essai-relance`. Jamais livré.
 essai-relance = ["essai-revocation"]
+# Le même, qui réclame sa carte sans cesse et n'emprunte rien : scénario
+# `igd-insistance`. Jamais livré.
+essai-insistance = ["essai-revocation"]
+# Le même, qui projette la mémoire prêtée tant qu'il peut, pour que la reprise dure
+# des secondes : scénario `igd-projections`. Jamais livré.
+essai-projections = ["essai-revocation"]
+# Le même, dont le premier emprunt est refusé et qui le redemande : scénario
+# `igd-refus`. Jamais livré.
+essai-refus = ["essai-revocation"]
+# Le même, qui ne projette la mémoire que deux fois : la reprise est courte. Scénario
+# `igd-tache`. Jamais livré.
+essai-tache = ["essai-revocation"]
 
 [dependencies]
 basalte-manifest = { path = "../../target/basalte/lib/manifest" }

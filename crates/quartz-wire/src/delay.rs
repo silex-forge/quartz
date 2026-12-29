@@ -30,6 +30,20 @@ pub const PAUSE_MAX_NS: u64 = 60_000_000_000;
 /// tenue pour arrêtée.
 pub const STALLED_WAKES: u32 = 16;
 
+/// L'échéance d'une attente de `ns` à partir de `now`, pour un appel au noyau, à qui
+/// `u64::MAX` veut dire « jamais » : elle ne vaut jamais cela. Sans heure, 0 : ne pas
+/// attendre.
+#[must_use]
+pub const fn deadline(now: Option<u64>, ns: u64) -> u64 {
+    match now {
+        Some(now) => {
+            let at = now.saturating_add(ns);
+            if at == u64::MAX { u64::MAX - 1 } else { at }
+        }
+        None => 0,
+    }
+}
+
 /// Pourquoi une attente n'a pas été faite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error<E> {

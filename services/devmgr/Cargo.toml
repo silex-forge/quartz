@@ -47,6 +47,15 @@ essai-relance = ["essai-revocation"]
 # La même, qui retient une demande admise jusqu'à ce que la carte soit réclamée de
 # nouveau : scénarios `igd-reclamation` et `igd-emprunt`. Jamais livré.
 essai-engagement = ["essai-revocation"]
+# La même, où la reprise de la mémoire prêtée ne finit jamais : scénario
+# `igd-enlisement`. Jamais livré.
+essai-enlisement = ["essai-revocation"]
+# La même, où un mot de la mémoire reprise ne se relit jamais à zéro : scénario
+# `igd-tache`. Jamais livré.
+essai-tache = ["essai-revocation"]
+# La même, qui demande d'abord au noyau ce qu'il refuse, un double de trop de droits,
+# puis une reprise sans droit de reprendre : scénario `igd-refus`. Jamais livré.
+essai-refus = ["essai-revocation"]
 
 [dependencies]
 basalte-acpi = { path = "../../target/basalte/lib/acpi" }
