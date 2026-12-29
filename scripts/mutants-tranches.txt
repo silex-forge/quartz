@@ -111,4 +111,4 @@ mesure 9 1043
 9 quartz-usb
 9 quartz-fb
 9 quartz-80211
-9 quartz-igd src/gate.rs src/plan.rs src/regs.rs src/takeover/cover.rs
+9 quartz-igd src/gate.rs src/plan.rs src/regs.rs src/takeover/cover.rs src/takeover/rehearsal.rs

@@ -73,6 +73,17 @@ pub fn stolen(card: &mut impl Registers) -> Result<Stolen, Abstain> {
         .ok_or(Abstain::StolenUnknown)
 }
 
+/// [`stolen`], pour une carte dont rien n'est encore connu : d'une autre version que celle
+/// que l'on comprend, rien de plus n'est lu.
+///
+/// # Errors
+///
+/// [`Abstain::Unreachable`], [`Abstain::Version`], et celles de [`stolen`].
+pub fn situate(card: &mut impl Registers) -> Result<Stolen, Abstain> {
+    crate::screen::known(card)?;
+    stolen(card)
+}
+
 impl Stolen {
     /// Le décalage dans la mémoire volée utilisable que désigne une entrée
     /// de table ; `None` : absente, ou ailleurs.

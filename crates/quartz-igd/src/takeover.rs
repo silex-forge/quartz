@@ -47,6 +47,8 @@ mod eye;
 mod hour;
 mod layout;
 mod loan;
+#[cfg(feature = "essai-repetition")]
+mod rehearsal;
 mod swap;
 mod tenure;
 
@@ -58,6 +60,8 @@ pub use loan::{
     Wipe, decision, granted,
 };
 pub use quartz_wire::registry::Want;
+#[cfg(feature = "essai-repetition")]
+pub use rehearsal::{Rehearsal, Shadow, rehearsable};
 pub use swap::{Canvas, Lender, RENEW_NS, Swap, pixel};
 pub use tenure::Tenure;
 
@@ -75,10 +79,9 @@ pub trait Entries {
     fn entry(&mut self, index: u32) -> u64;
 }
 
-/// La table d'adresses et la mémoire volée, par mots de 64 bits.
-pub trait Memory: Entries {
-    /// Écrit l'entrée `index` de la table.
-    fn set_entry(&mut self, index: u32, value: u64);
+/// La mémoire des deux images, par mots de 64 bits, à leur décalage dans la mémoire
+/// volée.
+pub trait Pixels {
     /// Le mot à `offset` de la mémoire volée.
     fn load(&mut self, offset: u64) -> u64;
     /// Écrit le mot à `offset` de la mémoire volée.
@@ -90,6 +93,12 @@ pub trait Memory: Entries {
     /// rien ne lui est prêté. Se redemande sans dommage. `linger` : attendre un
     /// moment, borné, que la reprise finisse ; sinon, faux aussitôt si elle dure.
     fn revoke(&mut self, linger: bool) -> bool;
+}
+
+/// La table d'adresses et la mémoire volée.
+pub trait Memory: Entries + Pixels {
+    /// Écrit l'entrée `index` de la table.
+    fn set_entry(&mut self, index: u32, value: u64);
 }
 
 /// Ce que le gestionnaire a à dire du prêt.
@@ -155,6 +164,18 @@ pub fn judge(board: &mut (impl Registers + Entries)) -> Result<Judged, Abstain> 
         .holds(board)
         .then_some(judged)
         .ok_or(Abstain::Changed)
+}
+
+/// L'empreinte qui passe entre les deux services : la décision, et si celui qui la dit est
+/// construit pour la répétition à blanc. Dépareillés, ils n'ont jamais la même.
+#[must_use]
+pub const fn paired(decision: u64, rehearsal: bool) -> u64 {
+    // « blanc ».
+    if rehearsal {
+        decision ^ 0x62_6C61_6E63
+    } else {
+        decision
+    }
 }
 
 /// Pourquoi l'image n'est pas, ou plus, montrée.
@@ -256,7 +277,7 @@ fn words(start: u64, words: u64) -> impl Iterator<Item = u64> {
 }
 
 /// Met à zéro `count` mots à partir de `start`.
-fn clear(board: &mut impl Memory, start: u64, count: u64) {
+fn clear(board: &mut impl Pixels, start: u64, count: u64) {
     for at in words(start, count) {
         board.store(at, 0);
     }
@@ -265,7 +286,7 @@ fn clear(board: &mut impl Memory, start: u64, count: u64) {
 
 /// Met à zéro `count` mots de la mémoire volée à partir de `start`, puis les
 /// relit tous : combien sont à zéro.
-pub fn wipe(board: &mut impl Memory, start: u64, count: u64) -> u64 {
+pub fn wipe(board: &mut impl Pixels, start: u64, count: u64) -> u64 {
     clear(board, start, count);
     words(start, count)
         .map(|at| u64::from(board.load(at) == 0))

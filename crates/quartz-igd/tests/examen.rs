@@ -15,7 +15,9 @@ use std::collections::BTreeSet;
 
 use commun::{Card, HOME};
 use quartz_essai::campaign;
-use quartz_igd::{Abstain, Pipe, Reading, Refreshed, WATCH_NS, dump, examine, regs, survey};
+use quartz_igd::{
+    Abstain, Pipe, Reading, Refreshed, WATCH_NS, dump, examine, regs, situate, stolen, survey,
+};
 use quartz_wire::registry::{DISPLAY_PLANE, DISPLAY_RUNS};
 
 #[test]
@@ -360,6 +362,26 @@ fn un_tuyau_allume_dit_ses_plans_un_tuyau_eteint_non() {
     // Le puits commun coupé : aucun tuyau.
     card.set(regs::PWR_WELL_CTL1, 1 << 10);
     assert_eq!(readings(&mut card).len(), regs::COMMON.len());
+}
+
+/// Le gestionnaire ne cherche la mémoire volée que d'une carte connue : d'une autre,
+/// seule la version est lue.
+#[test]
+fn la_memoire_volee_ne_se_cherche_que_d_une_carte_connue() {
+    for (version, why) in [
+        (u32::MAX, Abstain::Unreachable),
+        (20 << 22, Abstain::Version),
+        (14 << 22 | 1 << 14, Abstain::Version),
+    ] {
+        let mut card = Card::new();
+        card.set(regs::GMD_ID_DISPLAY, version);
+        assert_eq!(situate(&mut card), Err(why));
+        assert_eq!(card.reads, [regs::GMD_ID_DISPLAY]);
+    }
+    let mut card = Card::new();
+    let place = situate(&mut card);
+    assert_eq!(place, stolen(&mut Card::new()));
+    assert!(place.is_ok());
 }
 
 /// D'une carte muette ou d'une autre version, seule la version est lue.

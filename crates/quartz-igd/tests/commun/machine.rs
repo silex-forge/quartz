@@ -22,7 +22,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use super::commun::Card;
 use quartz_igd::takeover::{
-    Canvas, Doubt, Entries, First, Journal, Lender, Memory, Report, Surface, Swap, Tenure, Want,
+    Canvas, Doubt, Entries, First, Journal, Lender, Memory, Pixels, Report, Surface, Swap, Tenure,
+    Want,
 };
 use quartz_igd::{Abstain, Clock, Gate, Pipe, Registers, Stolen, regs, stolen};
 use quartz_wire::registry::DISPLAY_RUNS;
@@ -270,7 +271,7 @@ impl Machine {
     /// La même, telle que livrée.
     pub fn shipped_gate(&mut self, first: Option<First>) -> Result<Gate, Abstain> {
         let projected = self.stolen;
-        Gate::find(self, &projected, first)
+        Gate::find(self, &projected, first, 0x7D55)
     }
 
     /// Les deux images ne gardent rien.
@@ -594,7 +595,9 @@ impl Memory for Machine {
             self.table[(FIRST + shaken) as usize] = 7;
         }
     }
+}
 
+impl Pixels for Machine {
     fn load(&mut self, offset: u64) -> u64 {
         if !self.unsettled[0] {
             self.unread.remove(&offset);

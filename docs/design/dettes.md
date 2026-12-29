@@ -69,6 +69,11 @@ qui n'est sûr à lire que moteur média réveillé ; le pilote ne le lit pas. C
 pages contenaient n'est ni gardé ni rendu : elles sont effacées avant le prêt, puis par
 le pilote quand il quitte l'écran.
 
+**Depuis la 0.51.0**, la preuve ne vaudra que pour ce qui aura été relevé : une ligne `Measured` (puce,
+place de l'image du micrologiciel, taille d'une image, mémoire volée utilisable), sans laquelle rien ne
+s'ouvre, le verrou même ouvert. La construction `essai-repetition` dit cette place au journal, sans
+rien écrire dans la carte.
+
 **Bloquant** : `PAGES_PROVEN_FREE`, dans `crates/quartz-igd/src/gate.rs`, est faux, et
 le gestionnaire refuse toute écriture. **Ne le passer à vrai que dans un commit à part,
 relu pour lui seul**, après le relevé de `MTL_GSCPSMI_BASEADDR` sous Linux et sa
@@ -96,6 +101,12 @@ sont joués par le protocole (`tests/fil.rs`) ; restent les boucles des deux ser
 d'appels au noyau, que l'hôte ne sait pas jouer : l'ordre « répondre, puis interroger le
 gestionnaire » n'y est vérifié que par relecture (`un_doute_se_dit_avant_de_quitter` montre
 seulement que `Swap` le permet).
+
+**En partie levée en 0.51.0** : le scénario `igd-repetition` joue les deux services en entier, prêt,
+bascules, retour, reprise et effacement par le vrai noyau, sur une carte dont registres et table sont
+calculés ; la même construction, sans la carte feinte, se joue sur une vraie carte. **Restent sans
+exécution** : les projections en écriture de la table, du plan et de la mémoire volée (`map_writing`,
+les écritures de `Board`), et `essai-bascule`.
 
 Ce que la carte simulée ne joue pas : une mort entre deux pixels d'une même moitié de
 ligne, le gestionnaire interrompu en pleine réponse, une trame répétée (l'essai des vingt

@@ -155,6 +155,9 @@ services() {
         "quartz-devmgr/essai-adoption quartz-igdd/essai-ecriture" \
         "quartz-devmgr/essai-adoption quartz-devmgr/essai-reprise quartz-igdd/essai-reprise" \
         "quartz-devmgr/essai-reprise quartz-igdd/essai-reprise" \
+        "quartz-devmgr/essai-repetition quartz-igdd/essai-repetition" \
+        "quartz-devmgr/essai-adoption quartz-devmgr/essai-repetition quartz-igdd/essai-repetition" \
+        "quartz-devmgr/essai-carte-feinte quartz-igdd/essai-carte-feinte" \
         "quartz-devmgr/essai-revocation quartz-igdd/essai-revocation quartz-inventory/essai-revocation" \
         "quartz-devmgr/essai-engagement quartz-igdd/essai-reclamation quartz-inventory/essai-revocation" \
         "quartz-devmgr/essai-engagement quartz-igdd/essai-emprunt quartz-inventory/essai-revocation" \

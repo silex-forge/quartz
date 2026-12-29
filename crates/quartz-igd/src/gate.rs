@@ -6,6 +6,8 @@
 use crate::takeover::{
     Doubt, Entries, First, Journal, Judged, Kept, Memory, Surface, Tenure, judge,
 };
+#[cfg(feature = "essai-repetition")]
+use crate::takeover::{Pixels, Rehearsal};
 use crate::{Abstain, Clock, PAGE, Pipe, Plan, Registers, Stolen};
 
 /// Les pages de mémoire volée où une image se dessinerait sont-elles
@@ -16,6 +18,38 @@ use crate::{Abstain, Clock, PAGE, Pipe, Plan, Registers, Stolen};
 /// le relevé de `MTL_GSCPSMI_BASEADDR` sur la machine et sa comparaison avec
 /// la place des images (`docs/design/dettes.md`, D8).
 pub const PAGES_PROVEN_FREE: bool = false;
+
+/// Une place relevée sur une vraie carte, écran allumé, et prouvée libre. La preuve ne
+/// vaut que là : autre puce, autre mémoire volée ou image du micrologiciel ailleurs,
+/// et rien ne s'ouvre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Measured {
+    /// La puce, d'après sa configuration.
+    pub device: u16,
+    /// Le décalage de l'image du micrologiciel dans la mémoire volée ; les nôtres la
+    /// suivent.
+    pub home: u64,
+    /// Pages d'une image.
+    pub pages: u32,
+    /// Octets utilisables de la mémoire volée ([`Stolen::bytes`]).
+    pub stolen: u64,
+}
+
+/// Les places relevées. Une ligne ne s'ajoute que dans le commit relu à part que
+/// demande [`PAGES_PROVEN_FREE`].
+const MEASURED: &[Measured] = &[];
+
+impl Measured {
+    const fn of(device: u16, judged: &Judged) -> Self {
+        let layout = &judged.layout;
+        Self {
+            device,
+            home: layout.home.offset,
+            pages: layout.plan.pages,
+            stolen: layout.stolen().bytes,
+        }
+    }
+}
 
 /// Entrées de la table d'adresses.
 const ENTRIES: u64 = 1 << 20;
@@ -57,6 +91,9 @@ impl Gate {
     /// fois. Relancé, ou à une seconde réclamation, il prendrait notre image
     /// pour celle du micrologiciel.
     ///
+    /// `device` : la puce. Les écritures ne s'ouvrent que sur une place relevée pour
+    /// elle ([`Measured`]).
+    ///
     /// # Errors
     ///
     /// [`Abstain::Again`] ; ou l'écran, la mémoire volée, la table ou la place
@@ -65,8 +102,30 @@ impl Gate {
         board: &mut (impl Registers + Entries),
         projected: &Stolen,
         first: Option<First>,
+        device: u16,
     ) -> Result<Self, Abstain> {
-        Self::judged(board, projected, first, PAGES_PROVEN_FREE)
+        let places = if PAGES_PROVEN_FREE { MEASURED } else { &[] };
+        Self::judged(board, projected, first, |judged| {
+            places.contains(&Measured::of(device, judged))
+        })
+    }
+
+    /// La même, pour la carte simulée : seule la place `measured` y est libre.
+    ///
+    /// # Errors
+    ///
+    /// Comme [`Self::find`].
+    #[cfg(feature = "simulation")]
+    pub fn supposing_measured(
+        board: &mut (impl Registers + Entries),
+        projected: &Stolen,
+        first: Option<First>,
+        device: u16,
+        measured: Measured,
+    ) -> Result<Self, Abstain> {
+        Self::judged(board, projected, first, |judged| {
+            measured == Measured::of(device, judged)
+        })
     }
 
     /// La même, pages supposées libres : pour la carte simulée.
@@ -80,14 +139,14 @@ impl Gate {
         projected: &Stolen,
         first: Option<First>,
     ) -> Result<Self, Abstain> {
-        Self::judged(board, projected, first, true)
+        Self::judged(board, projected, first, |_| true)
     }
 
     fn judged(
         board: &mut (impl Registers + Entries),
         projected: &Stolen,
         first: Option<First>,
-        writes: bool,
+        writes: impl FnOnce(&Judged) -> bool,
     ) -> Result<Self, Abstain> {
         let First { .. } = first.ok_or(Abstain::Again)?;
         let judged = judge(board)?;
@@ -104,7 +163,10 @@ impl Gate {
         images
             .into_iter()
             .all(whole)
-            .then_some(Self { judged, writes })
+            .then(|| Self {
+                writes: writes(&judged),
+                judged,
+            })
             .ok_or(Abstain::Room)
     }
 
@@ -142,6 +204,38 @@ impl Gate {
             base: layout.stolen().data.saturating_add(layout.image(0)),
             bytes: layout.lent(),
         }
+    }
+
+    /// La place à prouver libre pour que les écritures s'ouvrent.
+    #[cfg(feature = "essai-repetition")]
+    #[must_use]
+    pub const fn place(&self, device: u16) -> Measured {
+        Measured::of(device, &self.judged)
+    }
+
+    /// L'adresse graphique de l'image du micrologiciel, et la première entrée de table
+    /// visée.
+    #[cfg(feature = "essai-repetition")]
+    pub(crate) const fn stage(&self) -> (Pipe, u32, u32) {
+        let judged = &self.judged;
+        (
+            judged.firmware.pipe,
+            judged.firmware.surface,
+            judged.layout.plan.first,
+        )
+    }
+
+    /// [`Self::open`] à blanc : pages pas prouvées libres comprises, puisque `board`
+    /// n'écrit rien de la carte, et que son type ne le permet pas.
+    #[cfg(feature = "essai-repetition")]
+    pub fn rehearse<'k, C: Registers + Entries + Pixels + Clock + Journal>(
+        &self,
+        board: &mut Rehearsal<'_, C>,
+        decision: u64,
+        confined: impl FnOnce() -> bool,
+        kept: &'k Kept,
+    ) -> Option<(Tenure<'k>, Result<(), Doubt>)> {
+        (decision == self.decision() && confined()).then(|| Tenure::begin(self.judged, board, kept))
     }
 
     /// Efface les deux images et pose leurs entrées de table, avant de prêter

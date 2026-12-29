@@ -331,9 +331,9 @@ mod tests {
                 }
             }
         }
-        // Le passage à blanc, les essais de reprise et de révocation, et celui des
-        // projections.
-        assert_eq!(found, 4);
+        // Le passage à blanc, les essais de reprise, de répétition et de révocation, et
+        // celui des projections.
+        assert_eq!(found, 5);
     }
 
     /// Le passage à blanc : le service `igd` livré n'a pas de quoi écrire

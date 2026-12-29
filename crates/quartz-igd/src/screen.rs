@@ -100,6 +100,15 @@ pub(crate) const fn is_known(version: u32) -> bool {
     version >> 22 == 14 && version >> 14 & 0xFF == 0
 }
 
+/// La carte répond, et son affichage est de la version que l'on connaît.
+pub(crate) fn known(card: &mut impl Registers) -> Result<(), Abstain> {
+    match card.read(regs::GMD_ID_DISPLAY) {
+        u32::MAX => Err(Abstain::Unreachable),
+        version if is_known(version) => Ok(()),
+        _ => Err(Abstain::Version),
+    }
+}
+
 /// Les puits d'alimentation d'un affichage connu : tout à un n'est pas un
 /// état, et une carte qui peut s'endormir ne tient pas le sien.
 pub(crate) fn wells(card: &mut impl Registers) -> Result<u32, Abstain> {
@@ -116,13 +125,7 @@ pub(crate) fn wells(card: &mut impl Registers) -> Result<u32, Abstain> {
 
 /// Le seul tuyau allumé, d'un affichage que l'on connaît et qui répond.
 fn lit(card: &mut impl Registers) -> Result<Pipe, Abstain> {
-    let version = card.read(regs::GMD_ID_DISPLAY);
-    if version == u32::MAX {
-        return Err(Abstain::Unreachable);
-    }
-    if !is_known(version) {
-        return Err(Abstain::Version);
-    }
+    known(card)?;
     let wells = wells(card)?;
     if wells & regs::PWR_WELL_COMMON == 0 {
         return Err(Abstain::NoPipe);

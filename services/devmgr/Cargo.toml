@@ -35,6 +35,13 @@ essai-adoption = ["quartz-pci/essai-leurre"]
 # La table d'adresses et l'adresse montrée restent au gestionnaire, qui reprend
 # l'écran si le pilote se tait. Jamais livré.
 essai-reprise = ["dep:quartz-igd"]
+# Le même chemin à blanc : la carte n'est que lue, et tout ce qui s'écrirait va dans de
+# la mémoire ordinaire, prêtée au pilote à la place des images. Demande
+# `quartz-igdd/essai-repetition` et le manifeste `igd-repetition`. Jamais livré.
+essai-repetition = ["essai-reprise", "quartz-igd/essai-repetition"]
+# La même, sur une carte Intel feinte à la place de la carte VGA de QEMU : scénario
+# `igd-repetition`. Toute autre carte d'affichage est refusée. Jamais livré.
+essai-carte-feinte = ["essai-adoption", "essai-repetition", "quartz-igd/essai-carte-feinte"]
 # Pour le scénario `igd-revocation` seulement : prête la
 # mémoire de la carte VGA de QEMU à un pilote qui y écrit sans cesse, puis la
 # reprend, l'efface et la relit, l'écran feint. Toute autre carte d'affichage,

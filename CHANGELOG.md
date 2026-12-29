@@ -3,6 +3,37 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.51.0 — 2026-12-29 · « Répétition générale »
+
+**Sujet sensible** : gestionnaire de périphériques, carte d'affichage allumée. Aucune construction n'écrit
+dans une vraie carte Intel (`PAGES_PROVEN_FREE` reste faux). Rien n'a encore tourné sur une vraie carte.
+
+- **La reprise de l'écran se joue à blanc** (constructions d'essai `quartz-devmgr/essai-repetition` et
+  `quartz-igdd/essai-repetition`, manifeste `igd-repetition`) : le vrai chemin, du prêt au retour, dix secondes
+  de mire comprises. Ce qui se lit vient de la carte, dont le balayage donne le rythme ; la table et
+  l'adresse montrée vont dans une copie, les pixels dans de la mémoire ordinaire. La carte n'est projetée
+  qu'en lecture, et le code qui y écrirait n'est pas compilé dans cette construction. L'écran ne change pas.
+- **Ce qu'elle mesure, au journal** : la place des images dans la mémoire volée, à comparer à la
+  réservation de la carte (dette D8) ; la durée du jugement, de la préparation, de la plus longue bascule et
+  du retour ; la lecture de la mémoire volée ; la pile servie du fil de l'écran. Les deux lignes de fin du
+  prêt se disent aussi dans `essai-reprise`. **Les durées de préparation et de retour de la répétition sont
+  prises en mémoire vive ordinaire** : elles ne valent pas pour la mémoire volée, plus lente, et le journal
+  le dit.
+- **Une seule carte se répète** : 8086:7d55. Toute autre, 8086:7d51 comprise, est refusée avant que ses
+  registres soient projetés ou prêtés (scénario `igd-repetition-refus`).
+- **Un pilote et un gestionnaire dépareillés se refusent** : l'un construit pour la répétition, l'autre pour
+  la reprise, ils n'ont pas la même empreinte, et rien n'est prêté.
+- **La mémoire volée ne se cherche que d'une carte connue** : le gestionnaire lit la version de l'affichage
+  avant tout autre registre, et s'arrête là si ce n'est pas la bonne.
+- **Le verrou devra nommer ce qui a été prouvé** : même vrai, `PAGES_PROVEN_FREE` n'ouvre que la puce, la
+  place et les tailles d'une ligne `Measured`. Il n'y en a aucune.
+- **Joué sous QEMU** : `igd-repetition`, sur une carte Intel feinte, registres et table calculés
+  (`essai-carte-feinte`) : les boucles des deux services dépassent pour la première fois leur abstention.
+  Le scénario a trouvé un défaut de la répétition elle-même : le noyau ne dérive la mémoire ordinaire qu'avec
+  le cache d'ordinaire.
+- **Non prouvé** : que la carte suive une table écrite, que la mémoire volée garde ce qu'on y écrit, et à
+  quelle vitesse. Aucune durée relevée sous QEMU ne vaut pour une vraie carte.
+
 ## 0.50.0 — 2026-12-29 · « Tant qu'il est dû »
 
 **Sujet sensible** : mémoire reprise à un pilote, gestionnaire de périphériques. Aucune construction

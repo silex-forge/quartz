@@ -153,7 +153,7 @@ tranche 13 900 1080
 
 # Le reste de quartz-igd (0.46.0), 233 s ici (41 %).
 tranche 14 570 1080
-14 quartz-igd lib doc examen fil passes plan porte releve
+14 quartz-igd lib doc examen fil passes plan porte releve repetition
 # 0.47.0 : la tranche 4 a pris 577 s ici, au-delà de son plafond local, aucun essai en
 # défaut ; trois fichiers de quartz-wire en sortent : 463 s (81 %), et 343 s
 # (60 %) pour celle-ci.

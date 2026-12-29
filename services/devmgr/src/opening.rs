@@ -29,6 +29,10 @@
 //! pilote choisit la durée dans son quota, attendue deux secondes au plus par essai
 //! ([`recall`]). Un fil à part s'en charge ([`desk`]) : les
 //! autres clients du gestionnaire sont servis pendant ce temps.
+//!
+//! La construction `essai-repetition` joue ce même chemin **à blanc**
+//! ([`rehearsal`]) : elle n'a ni projection en écriture d'une mémoire de la carte, ni
+//! code pour y écrire.
 #![cfg_attr(feature = "essai-revocation", allow(dead_code))] // l'écran y est feint
 
 // L'entrée du fil et sa page de messages.
@@ -37,6 +41,8 @@ mod desk;
 // L'entrée du fil.
 #[allow(unsafe_code)]
 mod recall;
+#[cfg(feature = "essai-repetition")]
+mod rehearsal;
 #[cfg(feature = "essai-revocation")]
 mod revocation;
 
@@ -44,19 +50,25 @@ pub use desk::Desk;
 
 use core::sync::atomic::AtomicU64;
 
+#[cfg(not(feature = "essai-repetition"))]
+use basalte_sys::CACHE_WRITE_COMBINING;
 use basalte_sys::{
-    ACCESS_READ, ACCESS_WRITE, CACHE_UNCACHED, CACHE_WRITE_COMBINING, Rights, clock_now,
-    handle_close, handle_duplicate, memory_derive, thread_yield,
+    ACCESS_READ, ACCESS_WRITE, CACHE_UNCACHED, Rights, clock_now, handle_close, handle_duplicate,
+    memory_derive, thread_yield,
 };
-use quartz_igd::takeover::{Entries, First, Journal, Kept, Memory, Report, State, Surface, Tenure};
+use quartz_igd::takeover::{Entries, First, Journal, Kept, Pixels, Report, State, Tenure, paired};
+#[cfg(not(feature = "essai-repetition"))]
+use quartz_igd::takeover::{Memory, Surface};
 use quartz_igd::{
-    Abstain, Clock, Gate, Lent, Pipe, Registers, Stolen, TABLE_BYTES, register_page, regs, stolen,
+    Abstain, Clock, Gate, Lent, Pipe, Registers, Stolen, TABLE_BYTES, register_page, situate,
 };
-use quartz_pci::Address;
+use quartz_pci::{Address, Segment};
 use quartz_rt::device::{Functions, PAGE, Region, drain};
 use quartz_rt::{Line, Say, pause, place, rights};
 use quartz_wire::delay::REST_YIELDS;
-use quartz_wire::registry::{DISPLAY_PLANE, DISPLAY_RUNS, STATUS_DEVICE, STATUS_OWED, Want};
+#[cfg(not(feature = "essai-repetition"))]
+use quartz_wire::registry::DISPLAY_PLANE;
+use quartz_wire::registry::{DISPLAY_RUNS, STATUS_DEVICE, STATUS_OWED, Want};
 
 /// Marque lue dans l'image de démarrage : cette construction n'est pas
 /// livrable.
@@ -64,6 +76,7 @@ use quartz_wire::registry::{DISPLAY_PLANE, DISPLAY_RUNS, STATUS_DEVICE, STATUS_O
 static TEST_BUILD: [u8; 40] = *b"QUARTZ-TEST-BUILD: devmgr essai-reprise\n";
 
 /// La page du plan, en écriture.
+#[cfg(not(feature = "essai-repetition"))]
 const PLANE_VA: u64 = 348 << 30;
 /// Les registres lus, chaque suite à son décalage.
 const REGISTERS_VA: u64 = 349 << 30;
@@ -154,6 +167,9 @@ impl Board {
 
     /// Projette la table d'adresses ; faux si le noyau refuse.
     fn map_table(&mut self, place: &Stolen, access: u64) -> bool {
+        if cfg!(feature = "essai-carte-feinte") {
+            return true;
+        }
         let lent = Lent {
             base: place.table,
             bytes: TABLE_BYTES,
@@ -164,6 +180,7 @@ impl Board {
 
     /// Projette de quoi écrire : la page du plan, la table, les images. Faux
     /// si le noyau en refuse une.
+    #[cfg(not(feature = "essai-repetition"))]
     fn map_writing(&mut self, card: &Card, gate: &Gate) -> bool {
         let access = ACCESS_READ | ACCESS_WRITE;
         let (place, images, pipe) = (gate.stolen(), gate.images(), gate.pipe());
@@ -187,8 +204,18 @@ impl Board {
     fn share(&mut self, images: Lent, kept: Rights) -> Option<u64> {
         let given = rights(kept.union(Rights::TRANSFER));
         let own = rights(Rights::DUPLICATE.union(Rights::REVOKE)) | given;
-        let (at, pages) = (images.base / PAGE, images.bytes / PAGE);
-        let lent = memory_derive(self.root, at, pages, own, CACHE_WRITE_COMBINING).ok()?;
+        #[cfg(not(feature = "essai-repetition"))]
+        let (root, at, cache) = (self.root, images.base / PAGE, CACHE_WRITE_COMBINING);
+        // La mémoire ordinaire qui tient lieu des images, depuis son début ; le noyau n'en
+        // dérive qu'avec le cache d'ordinaire.
+        #[cfg(feature = "essai-repetition")]
+        let (root, at, cache) = (
+            self.images.as_ref()?.0.handle,
+            0,
+            basalte_sys::CACHE_DEFAULT,
+        );
+        let pages = images.bytes / PAGE;
+        let lent = memory_derive(root, at, pages, own, cache).ok()?;
         self.lent = Some(lent);
         #[cfg(feature = "essai-refus")]
         let given = given | revocation::too_much();
@@ -222,6 +249,10 @@ impl Board {
 
 impl Registers for Board {
     fn read(&mut self, offset: u32) -> u32 {
+        #[cfg(feature = "essai-carte-feinte")]
+        if self.runs.iter().all(Option::is_some) {
+            return quartz_igd::feigned::Feigned(clock_now(0).unwrap_or(0)).read(offset);
+        }
         self.runs
             .iter()
             .zip(DISPLAY_RUNS)
@@ -253,6 +284,10 @@ impl Clock for Board {
 
 impl Entries for Board {
     fn entry(&mut self, index: u32) -> u64 {
+        #[cfg(feature = "essai-carte-feinte")]
+        if self.runs.iter().all(Option::is_some) {
+            return quartz_igd::feigned::Feigned(0).entry(index);
+        }
         let at = u64::from(index).saturating_mul(8);
         self.table
             .as_ref()
@@ -260,6 +295,7 @@ impl Entries for Board {
     }
 }
 
+#[cfg(not(feature = "essai-repetition"))]
 impl Memory for Board {
     fn set_entry(&mut self, index: u32, value: u64) {
         if let Some(table) = &self.table {
@@ -267,7 +303,9 @@ impl Memory for Board {
             table.region.write64(at, value);
         }
     }
+}
 
+impl Pixels for Board {
     fn load(&mut self, offset: u64) -> u64 {
         self.images
             .as_ref()
@@ -305,6 +343,7 @@ impl Memory for Board {
     }
 }
 
+#[cfg(not(feature = "essai-repetition"))]
 impl Surface for Board {
     /// Écrit l'adresse de l'image dans le plan du tuyau jugé, et la relit.
     fn show(&mut self, pipe: Pipe, address: u32) -> bool {
@@ -312,7 +351,7 @@ impl Surface for Board {
         let Some((plane, _)) = self.plane.as_ref().filter(|(_, of)| *of == pipe) else {
             return false;
         };
-        let within = u64::from(regs::PLANE_SURF & 0xFFF);
+        let within = u64::from(quartz_igd::regs::PLANE_SURF & 0xFFF);
         plane.region.write32(within, address);
         plane.region.read32(within) == address
     }
@@ -327,17 +366,57 @@ pub struct Opened {
     gate: Gate,
 }
 
+/// Ce que le prêt lit et écrit : la carte ; à blanc, elle est lue seulement.
+#[cfg(not(feature = "essai-repetition"))]
+type Stage = Board;
+#[cfg(feature = "essai-repetition")]
+type Stage = quartz_igd::takeover::Rehearsal<'static, Board>;
+
+/// Cette construction joue-t-elle à blanc ?
+const REHEARSAL: bool = cfg!(feature = "essai-repetition");
+
 /// Un écran pris, et de quoi le rendre sans le pilote.
 pub struct Screen {
-    board: Board,
+    board: Stage,
     tenure: Tenure<'static>,
+    times: Times,
+}
+
+/// Ce que le prêt a duré, en microsecondes, dit à sa fin.
+#[derive(Default)]
+struct Times {
+    /// Effacer les images et poser la table, vérifications comprises.
+    ready: u64,
+    /// Les images montrées, et la plus longue à l'être.
+    shown: u64,
+    longest: u64,
+    /// L'heure de la première demande de retour, ou de la fin sans lui.
+    leaving: Option<u64>,
+}
+
+/// Des microsecondes ; zéro sans heure.
+fn micros() -> u64 {
+    clock_now(0).unwrap_or(0) / 1_000
 }
 
 /// Le noyau dit-il, à cet instant, que toutes les requêtes DMA de la carte à
 /// `address` sont traduites ?
 fn confined(address: u16, functions: &Functions) -> bool {
+    // La machine du scénario n'a pas toujours d'IOMMU, et rien n'est écrit.
+    if cfg!(feature = "essai-carte-feinte") {
+        return true;
+    }
     let [bus, low] = address.to_be_bytes();
     Address::new(bus, low >> 3, low & 7).is_some_and(|at| functions.confined(at))
+}
+
+/// La puce à `address` ; zéro si elle ne se lit pas.
+fn chip(address: u16, functions: &mut Functions) -> u16 {
+    let [bus, low] = address.to_be_bytes();
+    let [_, _, a, b] = Address::new(bus, low >> 3, low & 7)
+        .map_or(0, |at| functions.read(at, 0))
+        .to_le_bytes();
+    u16::from_le_bytes([a, b])
 }
 
 /// La porte de `device`, si la carte peut être ouverte ; sinon la raison au
@@ -346,14 +425,22 @@ pub fn find(root: u64, card: &Card, functions: &mut Functions, restarts: u64) ->
     let line = || place(Line::new().text(b"devmgr: "), card.address);
     let judged = if confined(card.address, functions) {
         let mut board = Board::new(root, card);
-        let judged = stolen(&mut board).map_err(Abstain::why).and_then(|place| {
+        let device = chip(card.address, functions);
+        let begun = micros();
+        let judged = situate(&mut board).map_err(Abstain::why).and_then(|place| {
             if !board.map_table(&place, ACCESS_READ) {
                 return Err(b"address table refused by the kernel" as &[u8]);
             }
-            Gate::find(&mut board, &place, First::new(restarts))
+            Gate::find(&mut board, &place, First::new(restarts), device)
                 .map(|gate| Opened { gate })
                 .map_err(Abstain::why)
         });
+        #[cfg(feature = "essai-repetition")]
+        if let Ok(opened) = &judged {
+            rehearsal::measure(&board, &opened.gate, device, micros().saturating_sub(begun));
+        }
+        #[cfg(not(feature = "essai-repetition"))]
+        let _ = begun;
         board.release();
         judged
     } else {
@@ -362,7 +449,9 @@ pub fn find(root: u64, card: &Card, functions: &mut Functions, restarts: u64) ->
     match judged {
         Ok(opened) => {
             line()
-                .text(if opened.gate.writes() {
+                .text(if REHEARSAL {
+                    b" judged, trial build: REHEARSAL, card only read, nothing written to it"
+                } else if opened.gate.writes() {
                     b" OPENED FOR WRITING, trial build: two images lent, address table kept here"
                         as &[u8]
                 } else {
@@ -386,7 +475,11 @@ impl Journal for Board {
     fn note(&mut self, report: Report) {
         let (what, why) = report.words();
         let line = place(Line::new().text(b"devmgr: "), self.address)
-            .text(b" ")
+            .text(if REHEARSAL {
+                b" rehearsal: " as &[u8]
+            } else {
+                b" "
+            })
             .text(what);
         match why {
             Some(why) => line.text(b" (").text(why).text(b")").alone(),
@@ -417,32 +510,49 @@ pub fn lend(
     if screen.is_some() {
         return refused(b"lent before");
     }
-    if !opened.gate.writes() {
+    if !opened.gate.writes() && !REHEARSAL {
         return refused(b"stolen memory pages not proven free");
     }
     if !allowed() {
         return refused(b"its DMA is not confined");
     }
+    let decision = paired(decision, REHEARSAL);
     if decision != opened.gate.decision() {
-        return refused(b"the driver did not understand the same screen or memory");
+        return refused(b"driver built otherwise, or saw another screen or memory");
     }
-    let mut board = Board::new(root, card);
-    if !board.map_writing(card, &opened.gate) {
-        board.release();
+    let mut held = Board::new(root, card);
+    #[cfg(not(feature = "essai-repetition"))]
+    let mapped = held.map_writing(card, &opened.gate);
+    #[cfg(feature = "essai-repetition")]
+    let mapped = held.map_rehearsal(&opened.gate);
+    if !mapped {
+        held.release();
         return refused(b"display memory refused by the kernel");
     }
-    let Some((tenure, ready)) = opened.gate.open(&mut board, decision, allowed, &KEPT) else {
-        board.release();
+    let begun = micros();
+    #[cfg(not(feature = "essai-repetition"))]
+    let (mut board, open) = (held, Gate::open);
+    #[cfg(feature = "essai-repetition")]
+    let (mut board, open) = (rehearsal::stage(held, &opened.gate), Gate::rehearse);
+    let Some((tenure, ready)) = open(&opened.gate, &mut board, decision, allowed, &KEPT) else {
+        card_of(&mut board).release();
         return refused(b"closed");
     };
     let images = opened.gate.images();
-    let taken = screen.insert(Screen { board, tenure });
+    let taken = screen.insert(Screen {
+        board,
+        tenure,
+        times: Times {
+            ready: micros().saturating_sub(begun),
+            ..Times::default()
+        },
+    });
     if let Err(doubt) = ready {
         taken.settled();
         return refused(doubt.why()).or(Err(taken.refusal()));
     }
     let kept = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
-    let Some(handle) = taken.board.share(images, kept) else {
+    let Some(handle) = card_of(&mut taken.board).share(images, kept) else {
         taken.gone();
         return refused(b"refused by the kernel").or(Err(taken.refusal()));
     };
@@ -450,12 +560,34 @@ pub fn lend(
     Ok((handle, kept, images.bytes))
 }
 
+/// La carte telle que projetée ici.
+#[cfg(not(feature = "essai-repetition"))]
+const fn card_of(stage: &mut Stage) -> &mut Board {
+    stage
+}
+#[cfg(feature = "essai-repetition")]
+const fn card_of(stage: &mut Stage) -> &mut Board {
+    &mut stage.card
+}
+
 impl Screen {
     /// Le pilote demande `want` au titre de `decision`.
     pub fn ask(&mut self, functions: &Functions, decision: u64, want: Want) -> bool {
-        let address = self.board.address;
+        let address = card_of(&mut self.board).address;
         let allowed = || confined(address, functions);
+        let decision = paired(decision, REHEARSAL);
+        let lent = |state| matches!(state, State::Posed { .. } | State::Shown { .. });
+        let (begun, before) = (micros(), lent(self.tenure.state()));
         let granted = self.tenure.ask(&mut self.board, decision, want, allowed);
+        if granted && matches!(want, Want::Show(_)) {
+            let times = &mut self.times;
+            times.shown = times.shown.saturating_add(1);
+            times.longest = times.longest.max(micros().saturating_sub(begun));
+        }
+        // Seulement si le retour a commencé : une demande refusée ne le dit pas.
+        if want == Want::Return && before && !lent(self.tenure.state()) {
+            self.times.leaving.get_or_insert(begun);
+        }
         self.settled();
         granted
     }
@@ -463,6 +595,7 @@ impl Screen {
     /// Le pilote n'est plus là : la carte est réclamée de nouveau, ou les images
     /// n'ont pas pu lui être remises.
     pub fn gone(&mut self) {
+        self.times.leaving.get_or_insert(micros());
         self.tenure.gone(&mut self.board);
         self.settled();
     }
@@ -477,8 +610,44 @@ impl Screen {
 
     /// Tout est rendu, ou abandonné : plus rien ne sera lu ni écrit.
     fn settled(&mut self) {
-        if self.tenure.deadline().is_none() {
-            self.board.release();
+        let board = card_of(&mut self.board);
+        // Projetées jusque-là : une seule fois.
+        if self.tenure.deadline().is_none() && board.images.is_some() {
+            board.release();
+            self.tell();
+        }
+    }
+
+    /// Ce que le prêt a duré, et ce que la pile de ce fil a servi.
+    fn tell(&self) {
+        let times = &self.times;
+        let line = || Line::new().text(b"devmgr: takeover: ");
+        line()
+            .text(b"images ready in ")
+            .decimal(times.ready)
+            .text(b" us, ")
+            .decimal(times.shown)
+            .text(b" shown, longest ")
+            .decimal(times.longest)
+            .text(b" us")
+            .alone();
+        let line = match times.leaving {
+            Some(at) => line()
+                .text(b"given back in ")
+                .decimal(micros().saturating_sub(at))
+                .text(b" us"),
+            None => line().text(b"driver silent, given back without it"),
+        }
+        .text(b"; screen thread stack, ");
+        match desk::depth::used() {
+            Some(used) => line.decimal(used).text(b" bytes used"),
+            None => line.text(b"unknown"),
+        }
+        .alone();
+        if REHEARSAL {
+            Line::new()
+                .text(b"devmgr: rehearsal: ready and given back timed in ordinary memory, NOT stolen memory")
+                .alone();
         }
     }
 }

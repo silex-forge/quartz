@@ -10,11 +10,16 @@
 //!
 //! `essai-reprise` : dix secondes d'une mire dont une barre se déplace à
 //! chaque rafraîchissement (une déchirure la briserait), puis tout est rendu.
+//! `essai-repetition` : la même mire, à blanc. Le gestionnaire prête de la mémoire
+//! ordinaire et n'écrit rien de la carte ; l'écran ne change pas, et ce pilote lit
+//! l'adresse montrée comme si nos demandes l'avaient changée ([`Shadow`]).
 //! `essai-bascule` : les images du compositeur, par le protocole de la carte
 //! graphique (`quartz_wire::gpu`), sans curseur matériel.
 
 use basalte_sys::{ACCESS_READ, ACCESS_REVOCABLE, ACCESS_WRITE, handle_close, memory_create};
-use quartz_igd::takeover::{Canvas, Doubt, Lender, Swap, Want};
+#[cfg(feature = "essai-repetition")]
+use quartz_igd::takeover::Shadow;
+use quartz_igd::takeover::{Canvas, Doubt, Lender, Swap, Want, paired};
 use quartz_igd::{Clock, Outcome as Survey, Registers};
 use quartz_rt::device::{PAGE, Region, drain};
 use quartz_rt::{Line, Say, ScreenLink, say};
@@ -26,6 +31,18 @@ use crate::Card;
 /// livrable.
 #[used]
 static TEST_BUILD: [u8; 37] = *b"QUARTZ-TEST-BUILD: igd essai-reprise\n";
+
+/// La même, pour la répétition à blanc.
+#[cfg(feature = "essai-repetition")]
+#[used]
+static TEST_REHEARSAL: [u8; 40] = *b"QUARTZ-TEST-BUILD: igd essai-repetition\n";
+/// La même, pour la carte feinte.
+#[cfg(feature = "essai-carte-feinte")]
+#[used]
+static TEST_FEIGNED: [u8; 42] = *b"QUARTZ-TEST-BUILD: igd essai-carte-feinte\n";
+
+/// Cette construction joue-t-elle à blanc ? Le gestionnaire doit l'être aussi.
+const REHEARSAL: bool = cfg!(feature = "essai-repetition");
 
 const IMAGES_VA: u64 = 377 << 30;
 const CANVAS_VA: u64 = 378 << 30;
@@ -63,10 +80,16 @@ struct Board<'l, 'b> {
     card: Card,
     images: Held,
     canvas: Held,
+    /// L'adresse montrée à blanc, et celles de nos deux images.
+    #[cfg(feature = "essai-repetition")]
+    shadow: (Shadow, [u32; 2]),
 }
 
 impl Registers for Board<'_, '_> {
     fn read(&mut self, offset: u32) -> u32 {
+        #[cfg(feature = "essai-repetition")]
+        return self.shadow.0.read(&mut self.card, offset);
+        #[cfg(not(feature = "essai-repetition"))]
         self.card.read(offset)
     }
 }
@@ -89,14 +112,22 @@ struct Manager<'a, 'b> {
 
 impl Lender for Manager<'_, '_> {
     fn ask(&mut self, decision: u64, want: Want) -> bool {
-        registry::ask(self.link, self.claim, decision, want).is_ok()
+        registry::ask(self.link, self.claim, paired(decision, REHEARSAL), want).is_ok()
     }
 }
 
 impl Lender for Board<'_, '_> {
     fn ask(&mut self, decision: u64, want: Want) -> bool {
         let (link, claim) = (&mut *self.link, &self.claim);
-        Manager { link, claim }.ask(decision, want)
+        let granted = Manager { link, claim }.ask(decision, want);
+        #[cfg(feature = "essai-repetition")]
+        if let (true, Want::Show(rank)) = (granted, want)
+            && let Some(&image) = self.shadow.1.get(usize::from(rank))
+        {
+            // Accordé : le gestionnaire l'a vue balayée, à blanc lui aussi.
+            self.shadow.0.taken(image);
+        }
+        granted
     }
 }
 
@@ -148,7 +179,7 @@ fn take(
         .ok()
         .and_then(|handle| Held::map(handle, CANVAS_VA, swap.canvas()))
         .ok_or_else(|| untried(b"no memory for the image (quota?)"))?;
-    let images = match registry::borrow(link, claim, swap.decision()) {
+    let images = match registry::borrow(link, claim, paired(swap.decision(), REHEARSAL)) {
         Ok(images) if images.bytes == swap.images() => {
             Held::map(images.handle, IMAGES_VA, images.bytes)
                 .ok_or(Refusal::Useless(b"images not mapped (quota?)"))
@@ -200,6 +231,14 @@ fn start<'l, 'b>(
                 card,
                 images,
                 canvas,
+                #[cfg(feature = "essai-repetition")]
+                shadow: {
+                    let firmware = swap.firmware();
+                    (
+                        Shadow::new(firmware.pipe, firmware.surface),
+                        survey.verdict.map_or([0; 2], |plan| plan.images),
+                    )
+                },
             };
             return Ok((board, swap));
         }
@@ -227,6 +266,7 @@ fn leave<'l, 'b>(board: Board<'l, 'b>, swap: &mut Swap) -> (&'l mut ScreenLink<'
         card,
         images,
         canvas,
+        ..
     } = board;
     images.release();
     canvas.release();
@@ -283,6 +323,8 @@ mod trial {
         let width = swap.firmware().width;
         for x in (0..width).step_by(BAR as usize) {
             columns(board, swap, x, false);
+            // Les images sont déjà prêtées : dessiner lentement n'est pas se taire.
+            swap.tend(board)?;
         }
         let end = board.now().ok_or(Doubt::Clock)?.saturating_add(HOLD_NS);
         let (mut frames, mut x) = (0_u64, 0);
@@ -302,12 +344,20 @@ mod trial {
     /// Joue la mire, puis rend l'écran.
     pub fn run(link: &mut ScreenLink<'_>, claim: Claim, card: Card, survey: &Survey) -> ! {
         if let Ok((mut board, mut swap)) = start(link, claim, card, survey) {
-            say(b"igd: takeover: trial, a black bar crossing eight others for 10 s\n");
+            say(if cfg!(feature = "essai-repetition") {
+                b"igd: takeover: REHEARSAL, nothing shown, screen unchanged for 10 s\n" as &[u8]
+            } else {
+                b"igd: takeover: trial, a black bar crossing eight others for 10 s\n"
+            });
             match play(&mut board, &mut swap) {
                 Ok(frames) => Line::new()
                     .text(b"igd: takeover: ")
                     .decimal(frames)
-                    .text(b" images scanned, no fault seen in the card's registers, pixels NOT checked")
+                    .text(if cfg!(feature = "essai-repetition") {
+                        b" images rehearsed, card read and never written" as &[u8]
+                    } else {
+                        b" images scanned, no fault seen in the card's registers, pixels NOT checked"
+                    })
                     .say(),
                 Err(doubt) => quit(doubt),
             }

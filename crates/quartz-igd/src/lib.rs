@@ -27,6 +27,13 @@
 #[used]
 static TEST_BUILD: [u8; 41] = *b"QUARTZ-TEST-BUILD: quartz-igd simulation\n";
 
+/// La même, pour la répétition à blanc.
+#[cfg(feature = "essai-repetition")]
+#[used]
+static TEST_REHEARSAL: [u8; 47] = *b"QUARTZ-TEST-BUILD: quartz-igd essai-repetition\n";
+
+#[cfg(feature = "essai-carte-feinte")]
+pub mod feigned;
 mod gate;
 mod plan;
 pub mod regs;
@@ -35,10 +42,10 @@ mod stolen;
 mod survey;
 pub mod takeover;
 
-pub use gate::{Gate, Lent, PAGES_PROVEN_FREE, register_page};
+pub use gate::{Gate, Lent, Measured, PAGES_PROVEN_FREE, register_page};
 pub use plan::{ENTRIES_MAX, GUARD_PAGES, Plan};
 pub use screen::{Firmware, Pipe, examine};
-pub use stolen::{Stolen, TABLE_BYTES, stolen};
+pub use stolen::{Stolen, TABLE_BYTES, situate, stolen};
 pub use survey::{Clock, Outcome, Reading, Refreshed, Tape, WATCH_NS, dump, survey};
 
 /// Taille d'une page, de la mémoire comme de la table d'adresses.

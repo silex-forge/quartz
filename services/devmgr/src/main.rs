@@ -146,7 +146,7 @@ mod trial {
 
     /// La carte VGA de QEMU, inscrite à l'inventaire comme la carte Intel : le
     /// registre n'ouvre rien d'une autre.
-    #[cfg(feature = "essai-revocation")]
+    #[cfg(any(feature = "essai-revocation", feature = "essai-carte-feinte"))]
     pub fn disguised(mut function: super::registry::Function) -> super::registry::Function {
         if (function.vendor, function.device) == (0x1234, 0x1111) {
             (function.vendor, function.device) = (0x8086, 0x7D55);
@@ -162,7 +162,10 @@ mod trial {
         listed: super::Identity,
         named: bool,
     ) -> super::Charge {
-        let only = cfg!(feature = "essai-revocation");
+        let only = cfg!(any(
+            feature = "essai-revocation",
+            feature = "essai-carte-feinte"
+        ));
         quartz_pci::decoy::adopting(functions, at, listed, named, only)
     }
 }
@@ -458,6 +461,14 @@ fn charge(
     let decided = listed.map_or(Charge::Refuse(Refusal::Changed), |listed| {
         decide(functions, at, listed, named)
     });
+    // Avant toute projection, et avant que le pilote ne reçoive un seul registre.
+    #[cfg(feature = "essai-repetition")]
+    if matches!(decided, Charge::Adopt(_))
+        && !listed.is_some_and(|it| quartz_igd::takeover::rehearsable(it.vendor, it.device))
+    {
+        refuse(address, b"rehearsal is for card 8086:7d55 only");
+        return None;
+    }
     match decided {
         Charge::BringUp(permit) => bring_up(roots, functions, address, permit),
         Charge::Adopt(base) => take_lit(address, base),
@@ -874,7 +885,7 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
                 vendor: found.header.vendor,
                 device: found.header.device,
             };
-            #[cfg(feature = "essai-revocation")]
+            #[cfg(any(feature = "essai-revocation", feature = "essai-carte-feinte"))]
             let function = trial::disguised(function);
             if registry.push(function) {
                 count = count.saturating_add(1);

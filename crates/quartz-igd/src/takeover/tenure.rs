@@ -3,8 +3,8 @@
 
 use super::hour::Hour;
 use super::{
-    Attempt, Doubt, Event, Journal, Judged, Kept, Loan, Memory, Order, RETRY_NS, State, Surface,
-    Want, granted,
+    Attempt, Doubt, Event, Journal, Judged, Kept, Loan, Memory, Order, Pixels, RETRY_NS, State,
+    Surface, Want, granted,
 };
 use crate::survey::watch;
 use crate::{Clock, Registers};

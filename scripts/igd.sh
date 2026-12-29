@@ -15,7 +15,7 @@ mkdir -p "$work"
 export QUARTZ_ESSAI_DELAI="${QUARTZ_ESSAI_DELAI:-150}"
 
 wanted=("$@")
-[[ ${#wanted[@]} -gt 0 ]] || wanted=(igd-absente igd-leurre igd-adoption igd-reprise
+[[ ${#wanted[@]} -gt 0 ]] || wanted=(igd-absente igd-leurre igd-adoption igd-reprise igd-repetition igd-repetition-refus
     igd-revocation igd-revocation-refus igd-reclamation igd-emprunt igd-relance igd-insistance igd-projections igd-enlisement
     igd-tache igd-refus igd-demandes)
 
@@ -28,6 +28,8 @@ image() {
     igd-leurre) echo 1 igd ;;
     igd-adoption) echo 1 igd quartz-devmgr/essai-adoption quartz-igdd/essai-ecriture ;;
     igd-reprise) echo 1 igd-reprise quartz-devmgr/essai-adoption quartz-devmgr/essai-reprise quartz-igdd/essai-reprise ;;
+    igd-repetition) echo 0 igd-repetition quartz-devmgr/essai-carte-feinte quartz-igdd/essai-carte-feinte ;;
+    igd-repetition-refus) echo 1 igd-repetition quartz-devmgr/essai-adoption quartz-devmgr/essai-repetition quartz-igdd/essai-repetition ;;
     igd-revocation | igd-revocation-refus) echo 0 "$lent" quartz-igdd/essai-revocation ;;
     igd-reclamation) echo 0 "$lent" quartz-igdd/essai-revocation quartz-devmgr/essai-engagement quartz-igdd/essai-reclamation ;;
     igd-emprunt) echo 0 "$lent" quartz-igdd/essai-revocation quartz-devmgr/essai-engagement quartz-igdd/essai-emprunt ;;

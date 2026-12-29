@@ -4,7 +4,7 @@
 //! savoir s'en passer. Ici, une seule lecture perdue, où qu'elle tombe, les rend
 //! toutes vides : personne ne l'absorbe, et la fin de la demande la voit.
 
-use super::{Canvas, Doubt, Entries, Journal, Lender, Memory, Report, Surface, Want};
+use super::{Canvas, Doubt, Entries, Journal, Lender, Memory, Pixels, Report, Surface, Want};
 use crate::{Clock, Pipe, Registers};
 
 /// La carte `board`, le temps d'une demande.
@@ -70,7 +70,9 @@ impl<B: Memory> Memory for Hour<'_, B> {
     fn set_entry(&mut self, index: u32, value: u64) {
         self.board.set_entry(index, value);
     }
+}
 
+impl<B: Pixels> Pixels for Hour<'_, B> {
     fn load(&mut self, offset: u64) -> u64 {
         self.board.load(offset)
     }

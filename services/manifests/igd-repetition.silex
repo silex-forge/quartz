@@ -1,0 +1,34 @@
+# La reprise de l'ecran d'une carte Intel integree, jouee a blanc : la carte n'est
+# que lue, et les deux images sont de la memoire ordinaire du gestionnaire, d'ou son
+# quota (deux images de 3840 x 2160 au plus). Construction d'essai seulement
+# (`quartz-devmgr/essai-repetition`, `quartz-igdd/essai-repetition`), et scenario
+# `igd-repetition`, sur une carte feinte. Jamais livre.
+
+[system]
+reserve = 112M
+
+[fb]
+source = boot:quartz-fbd
+caps = [receive, framebuffer, log]
+quota = 1M
+priority = service
+restart = 5/30s
+
+[devmgr]
+source = boot:quartz-devmgr
+caps = [receive, acpi, device-root, dma, irq-root, log, boot-entry:chip_rights]
+quota = 69M
+priority = service
+restart = 5/30s
+
+# Le droit de sa puce et le journal, rien d'autre. Jamais relance : un second
+# processus ne saurait pas ce que le premier a pris, ni meme si c'etait a ce
+# demarrage. S'il meurt image montree, le gestionnaire rend l'ecran en deux
+# secondes. Le quota paie l'image qu'il compose (3840 x 2160 au plus).
+[igd]
+source = boot:quartz-igdd
+after = [devmgr]
+caps = [registry:0x02030000, log]
+quota = 40M
+priority = service
+restart = never

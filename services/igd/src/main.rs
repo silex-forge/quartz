@@ -74,6 +74,9 @@ impl Registers for Card {
     /// Un registre d'une page qui n'est pas prêtée se lit tout à un, sans
     /// que la carte soit touchée.
     fn read(&mut self, offset: u32) -> u32 {
+        #[cfg(feature = "essai-carte-feinte")]
+        return quartz_igd::feigned::Feigned(clock_now(0).unwrap_or(0)).read(offset);
+        #[cfg(not(feature = "essai-carte-feinte"))]
         self.0
             .iter()
             .flatten()

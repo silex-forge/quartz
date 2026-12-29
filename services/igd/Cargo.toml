@@ -27,6 +27,12 @@ essai-adresses = []
 # Demande `quartz-devmgr/essai-reprise` et le manifeste `igd-reprise`. Jamais
 # livré tant qu'aucune vraie carte n'a été reprise.
 essai-reprise = ["dep:quartz-fb"]
+# La même mire à blanc : ce pilote dessine dans de la mémoire ordinaire et se conduit
+# comme si la carte montrait ses images. Demande `quartz-devmgr/essai-repetition`.
+# Jamais livré.
+essai-repetition = ["essai-reprise", "quartz-igd/essai-repetition"]
+# La même, d'après une carte Intel feinte : scénario `igd-repetition`. Jamais livré.
+essai-carte-feinte = ["essai-repetition", "quartz-igd/essai-carte-feinte"]
 # La même reprise, pour les images du compositeur : `caps = [receive,
 # registry:0x02030000, log]`. Jamais livré non plus.
 essai-bascule = ["essai-reprise"]

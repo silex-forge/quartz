@@ -24,7 +24,7 @@ use basalte_sys::{
 use basalte_sys::{Error, handle_close, handle_duplicate};
 use quartz_igd::Clock;
 use quartz_igd::takeover::{
-    Cover, Doubt, Event, First, Loan, Memory, Order, Pages, RETRY_NS, Report, State, Want, granted,
+    Cover, Doubt, Event, First, Loan, Order, Pages, Pixels, RETRY_NS, Report, State, Want, granted,
     wipe,
 };
 use quartz_pci::{Address, decoy};

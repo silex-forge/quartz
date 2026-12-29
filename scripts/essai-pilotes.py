@@ -1218,6 +1218,9 @@ def check_intel_display(esp: pathlib.Path, work: pathlib.Path, name: str) -> int
     version de l'affichage ; puis le service tente d'écrire dans un registre
     par la projection de l'examen lui-même, et la faute de page l'arrête.
 
+    `igd-repetition-refus` (manifeste `igd-repetition`, répétition sans la carte feinte) : une
+    carte adoptée qui n'est pas 8086:7d55 est refusée avant que quiconque en reçoive un registre.
+
     `igd-reprise` (manifeste et construction d'essai `igd-reprise`, même
     adoption) : la carte de QEMU n'est pas d'Intel. Le
     gestionnaire ne lance pas le fil de l'écran, le dit, et le pilote d'essai s'abstient
@@ -1244,6 +1247,10 @@ def check_intel_display(esp: pathlib.Path, work: pathlib.Path, name: str) -> int
             r"^igd: verdict: would abstain \(.+\)$",
             r"^igd: dry run finished, card not written by this driver$",
             r"^igd: trial: writing a register through the lent mapping$",
+        ],
+        "igd-repetition-refus": [
+            r"^devmgr: 00:01\.0 refused \(rehearsal is for card 8086:7d55 only\)$",
+            r"^igd: card not examined \(refused by the device manager\)$",
         ],
         "igd-reprise": [
             r"^devmgr: 00:01\.0 given to class 03\.00\.00, no interrupt$",
@@ -1291,6 +1298,54 @@ def check_intel_display(esp: pathlib.Path, work: pathlib.Path, name: str) -> int
         print(f"{name} : l'examen se termine, l'écran {after[0]}x{after[1]} du micrologiciel est "
               "inchangé, aucune écriture dans la configuration de la carte "
               f"({early} par le micrologiciel, avant)")
+        return 0
+    finally:
+        machine.close()
+
+
+def check_rehearsal(esp: pathlib.Path, work: pathlib.Path) -> int:
+    """`igd-repetition` (manifeste du même nom, `essai-carte-feinte` au gestionnaire et au
+    pilote) : la reprise à blanc jouée en entier par les deux vrais services, sur une carte
+    Intel feinte : ses registres et sa table sont calculés d'après l'heure.
+
+    **Vrai** : les deux programmes, leurs messages, la mémoire prêtée puis reprise par le
+    noyau et effacée, la pile. **Feint** : la carte, et son DMA dit confiné. Les durées
+    d'un rafraîchissement sont celles de la carte feinte ; aucune ne vaut pour une vraie."""
+    machine = Machine(esp, work, extra=("-vga", "std"))
+    try:
+        machine.refused = ["FAILED", "panic", "OPENED FOR WRITING", "not opened", "NOT given back",
+                           "images not lent", "abandon", "driver silent"]
+        last = None
+        for line in (
+            r"^devmgr: rehearsal: place to prove: chip 0x1111, 109051904 usable bytes of stolen memory$",
+            r"^devmgr: rehearsal: firmware image at 0 in stolen memory, 2250 pages; judged in \d+ us$",
+            r"^devmgr: rehearsal: stolen memory not read, feigned card$",
+            r"^devmgr: 00:01\.0 judged, trial build: REHEARSAL, card only read, nothing written to it$",
+            r"^igd: verdict: registers allow a takeover \(address table not read\)$",
+            r"^devmgr: two images lent, erased$",
+            r"^igd: takeover: REHEARSAL, nothing shown, screen unchanged for 10 s$",
+        ):
+            last = machine.expect(line)
+        played = machine.expect(r"^igd: takeover: (\d+) images rehearsed, card read and never written$", last.end())
+        machine.expect(r"^devmgr: 00:01\.0 rehearsal: screen and address table given back, "
+                       r"images taken back and erased$")
+        times = machine.expect(r"^devmgr: takeover: images ready in (\d+) us, (\d+) shown, longest (\d+) us$")
+        stack = machine.expect(r"^devmgr: takeover: given back in (\d+) us; screen thread stack, (\d+) bytes used$")
+        machine.expect(r"^devmgr: rehearsal: ready and given back timed in ordinary memory, NOT stolen memory$")
+        machine.expect(r"^igd: takeover: screen given back$")
+        machine.expect(r"^init: igd ended$")
+        images = int(played.group(1))
+        ready, shown, longest = map(int, times.groups())
+        if not (ready and longest and int(stack.group(1))):
+            raise SystemExit("igd-repetition : une durée nulle")
+        # Dix secondes à soixante images par seconde au plus. Sans KVM, leur nombre ne dit
+        # que la vitesse de l'hôte : les deux images montrées suffisent.
+        if images != shown or not (20 if machine.kvm else 2) <= images <= 620:
+            raise SystemExit(f"igd-repetition : {images} images au pilote, {shown} au gestionnaire")
+        if not 1024 < int(stack.group(2)) < 32 << 10:
+            raise SystemExit(f"igd-repetition : pile de {stack.group(2)} octets")
+        print(f"igd-repetition : {images} images à blanc, la plus longue {longest} us, rendu en "
+              f"{stack.group(1)} us, pile {stack.group(2)} octets")
         return 0
     finally:
         machine.close()
@@ -3364,7 +3419,7 @@ def check_gpu_death(esp: pathlib.Path, work: pathlib.Path) -> int:
 # refusé : chaque scénario dit ce qu'il attend.
 IOMMU_DMA = {
     **{variant: (0, 0) for variant in (
-        "ecran", "entrees", "igd-absente", "igd-leurre", "igd-adoption", "igd-reprise", "igd-revocation", "igd-revocation-refus",
+        "ecran", "entrees", "igd-absente", "igd-leurre", "igd-adoption", "igd-reprise", "igd-repetition", "igd-repetition-refus", "igd-revocation", "igd-revocation-refus",
              "igd-reclamation", "igd-emprunt", "igd-relance", "igd-insistance", "igd-projections",
              "igd-enlisement", "igd-tache", "igd-refus", "gestionnaire-mort", "gestionnaire-muet", "gestionnaire-muet-gpu",
         "gestionnaire-muet-wifi", "gpu-absente",
@@ -3490,7 +3545,7 @@ def run() -> int:
     work = pathlib.Path(sys.argv[2])
     variant = sys.argv[3] if len(sys.argv) > 3 else "entrees"
     known = ("entrees", "mort", "ecran", "sans-controleur", "livre", "reseau", "reseau-mort", "reseau-refus", "wifi",
-             "igd-absente", "igd-leurre", "igd-adoption", "igd-reprise", "igd-revocation", "igd-revocation-refus",
+             "igd-absente", "igd-leurre", "igd-adoption", "igd-reprise", "igd-repetition", "igd-repetition-refus", "igd-revocation", "igd-revocation-refus",
              "igd-reclamation", "igd-emprunt", "igd-relance", "igd-insistance", "igd-projections", "igd-enlisement", "igd-demandes", "igd-tache",
              "igd-refus",
              "wifi-absente", "wifi-config", "wifi-intel-absente", "wifi-intel-leurre", "wifi-intel-quota",
@@ -3509,8 +3564,10 @@ def run() -> int:
         return check_silent(pathlib.Path(sys.argv[1]), work, variant)
     if variant in PARTITION_VARIANTS:
         return check_partition(pathlib.Path(sys.argv[1]), work, variant)
-    if variant in ("igd-absente", "igd-leurre", "igd-adoption", "igd-reprise"):
+    if variant in ("igd-absente", "igd-leurre", "igd-adoption", "igd-reprise", "igd-repetition-refus"):
         return check_intel_display(pathlib.Path(sys.argv[1]), work, variant)
+    if variant == "igd-repetition":
+        return check_rehearsal(pathlib.Path(sys.argv[1]), work)
     if variant == "igd-revocation":
         return check_revocation(pathlib.Path(sys.argv[1]), work)
     if variant == "igd-revocation-refus":

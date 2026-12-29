@@ -885,6 +885,12 @@ revient au tampon du micrologiciel (`quartz_wire::screen`) et continue d'y
 composer ; le pilote relancé offre une autre génération, que le
 compositeur reprend (`… gpu-mort`).
 
+**Répétition à blanc** (0.51.0, constructions d'essai) : l'empreinte de la décision y est marquée ; un
+pilote et un gestionnaire dont un seul est construit pour elle ne s'accordent pas. La carte n'y est que
+lue, mais qui le garantit diffère. Le pilote ne reçoit que des poignées sans droit d'écriture : le noyau
+l'arrête. Pour le gestionnaire, cela **tient à son code** : il a `device-root`, et rien dans le noyau ne
+l'empêcherait de dériver une poignée qui écrit ; ce code n'est pas compilé dans cette construction.
+
 **Écran perdu** (`STATUS_LOST`, 9, 0.45.0 ; `quartz-igdd` d'essai seulement) : le
 gestionnaire n'a pas confirmé le retour au tampon du micrologiciel ; la carte montre peut-être
 encore une image du pilote, ou, si les images prêtées n'ont pas pu lui servir, un balayage que
@@ -1008,6 +1014,8 @@ autrement que le pilote. Le témoin, programme d'essai, n'a pas `log`.
 | reprise plus longue que le gestionnaire ne l'attend : 1 601 projections du pilote, attente bornée à 2 s, rejouée jusqu'à la fin, puis effacement (0.49.0) | `… igd-projections` (manifeste du même nom ; `quartz-igdd/essai-projections`) |
 | reprise qui finit après l'abandon (retard injecté, 0.50.0) : dix attentes, prêt abandonné, rien d'effacé sous le pilote qui écrit toujours ; puis sa faute de page, la mémoire à zéro vue de QEMU ; l'emprunt redemandé par la porte d'origine, refusé pendant la dette et pendant l'effacement, d'après le compte du prêteur (l'effacement attend le second refus, 30 s au plus) ; mot qui reçoit autre chose que zéro (injecté) : dix effacements entiers, prêt abandonné, rien de reprêté (0.49.0) | `crates/quartz-igd/tests/passes.rs` (le compte des effacements) ; `… igd-enlisement` (`essai-enlisement` de `quartz-devmgr` et `quartz-igdd`), `… igd-tache` (`essai-tache` de `quartz-devmgr` et `quartz-igdd`) |
 | deux refus du noyau, provoqués : un double de trop de droits, la dérivée est fermée et le prêt se redemande, une fois ; une reprise sans le droit de reprendre, dont l'erreur suit le chemin ordinaire : essai manqué aussitôt, puis reprise faite (0.49.0) | `… igd-refus` (`essai-refus` de `quartz-devmgr` et `quartz-igdd`) |
+| reprise de l'écran jouée à blanc par les deux services : mémoire ordinaire prêtée, dix secondes de bascules, retour, reprise et effacement, aucune projection en écriture de la carte ; carte feinte sous QEMU (0.51.0) | `crates/quartz-igd/tests/repetition.rs` ; `… igd-repetition` (manifeste du même nom ; `essai-carte-feinte` de `quartz-devmgr` et `quartz-igdd`) |
+| répétition refusée à toute carte adoptée autre que 8086:7d55, avant tout prêt (0.51.0) | `une_seule_puce_se_repete` ; `… igd-repetition-refus` (manifeste `igd-repetition`, `essai-adoption` et `essai-repetition` de `quartz-devmgr`, `essai-repetition` de `quartz-igdd`) |
 | cette construction ne prête que la mémoire de la carte VGA de QEMU : une vraie carte Intel refusée, une mémoire trop petite aussi (0.47.0) | `crates/quartz-pci/tests/leurre.rs` ; `… igd-revocation-refus` |
 | sans carte virtio-gpu, pilote en vie, « aucune capacité » au témoin | `… gpu-absente` |
 | curseur matériel : la forme que QEMU tient hors de l'image (vue par VNC) est, pixel à pixel, celle du témoin ; déplacé par la souris PS/2, gardé dans l'image ; capture de la carte sans trace du curseur | `… gpu-curseur` (0.31.0), sous KVM et sans KVM |

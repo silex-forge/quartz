@@ -14,13 +14,19 @@ publish.workspace = true
 # `Gate::supposing_free`, pour la carte simulée des essais. Aucun service ne
 # la demande ; un binaire qui l'active porte `QUARTZ-TEST-BUILD`.
 simulation = []
+# La reprise jouée à blanc sur une vraie carte : tout ce qui s'écrirait va dans une
+# copie. Jamais livré ; un binaire qui l'active porte `QUARTZ-TEST-BUILD`.
+essai-repetition = []
+# Une carte Intel feinte, registres et table calculés, pour jouer cette répétition sous
+# QEMU (scénario `igd-repetition`). Jamais livré.
+essai-carte-feinte = ["essai-repetition"]
 
 [dependencies]
 quartz-fb.workspace = true
 quartz-wire.workspace = true
 
 [dev-dependencies]
-quartz-igd = { path = ".", features = ["simulation"] }
+quartz-igd = { path = ".", features = ["simulation", "essai-carte-feinte"] }
 quartz-essai.workspace = true
 
 [lints]

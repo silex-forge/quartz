@@ -10,7 +10,8 @@ use commun::DATA;
 use machine::{HOME_AT, IMAGES, IMAGES_AT, Machine, PAGES};
 use quartz_igd::takeover::{Doubt, First, Kept, Report, decision};
 use quartz_igd::{
-    Abstain, ENTRIES_MAX, Firmware, Plan, Stolen, TABLE_BYTES, examine, register_page, regs, stolen,
+    Abstain, ENTRIES_MAX, Firmware, Gate, Measured, PAGES_PROVEN_FREE, Plan, Stolen, TABLE_BYTES,
+    examine, register_page, regs, stolen,
 };
 use std::sync::atomic::AtomicU64;
 
@@ -23,6 +24,7 @@ fn kept() -> Box<Kept> {
 /// la porte livrée n'ouvre rien, et rien n'est écrit.
 #[test]
 fn tant_que_les_pages_ne_sont_pas_prouvees_libres_rien_ne_s_ecrit() {
+    assert!(!std::hint::black_box(PAGES_PROVEN_FREE));
     let mut machine = Machine::new();
     let gate = machine.shipped_gate(First::new(0)).unwrap();
     assert!(!gate.writes());
@@ -31,6 +33,41 @@ fn tant_que_les_pages_ne_sont_pas_prouvees_libres_rien_ne_s_ecrit() {
             .is_none()
     );
     assert_eq!(machine.writes, 0);
+}
+
+/// Une preuve ne vaut que pour la puce et la place où elle a été faite.
+#[test]
+fn seule_la_place_relevee_s_ouvre() {
+    let mut machine = Machine::new();
+    let there = Measured {
+        device: 0x7D55,
+        home: HOME_AT,
+        pages: PAGES,
+        stolen: machine.stolen.bytes,
+    };
+    let mut opens = |device, measured| {
+        let projected = machine.stolen;
+        Gate::supposing_measured(&mut machine, &projected, First::new(0), device, measured)
+            .unwrap()
+            .writes()
+    };
+    assert!(opens(0x7D55, there));
+    assert!(!opens(0x7D51, there));
+    let (home, stolen) = (there.home + 4096, there.stolen + 4096);
+    for other in [
+        Measured {
+            device: 0x7D51,
+            ..there
+        },
+        Measured { home, ..there },
+        Measured {
+            pages: PAGES + 1,
+            ..there
+        },
+        Measured { stolen, ..there },
+    ] {
+        assert!(!opens(0x7D55, other), "{other:?}");
+    }
 }
 
 #[test]

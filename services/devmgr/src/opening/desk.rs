@@ -89,7 +89,6 @@ impl Desk {
             notification_bind(bell, endpoint)?;
             let (_, messages) = taken.messages.insert(memory(MESSAGES_VA, 1)?);
             taken.stack = Some(memory(STACK_VA, STACK_PAGES)?);
-            #[cfg(feature = "essai-revocation")]
             taken.stack.iter().for_each(depth::fill);
             let (first, pages) = card.registers;
             let address = u64::from(card.address);
@@ -159,7 +158,6 @@ impl Taken {
 
 /// La plus grande profondeur atteinte par la pile du fil, pour les essais : elle est
 /// remplie d'un motif avant le lancement, et ce qui n'est plus le motif a servi.
-#[cfg(feature = "essai-revocation")]
 pub mod depth {
     use super::{ACCESS_READ, AtomicU64, Ordering, Region, STACK_PAGES};
 
