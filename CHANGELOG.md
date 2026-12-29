@@ -3,6 +3,52 @@
 Format : `## X.Y.Z — AAAA-MM-JJ · « titre »`, la version la plus récente en
 tête. Chaque commit est une version.
 
+## 0.50.0 — 2026-12-29 · « Tant qu'il est dû »
+
+**Sujet sensible** : mémoire reprise à un pilote, gestionnaire de périphériques. Aucune construction
+n'écrit dans une vraie carte Intel (`PAGES_PROVEN_FREE` reste faux).
+
+- **Un prêt abandonné n'est plus oublié** (construction d'essai). Après dix essais, rien n'est reprêté,
+  comme avant ; mais les images restent dues : le fil de l'écran les redemande, à 200 ms au moins
+  d'une demande à l'autre, sans fin et sans attendre leur reprise. Faite, elles sont effacées et relues ; si
+  l'écran du micrologiciel était revenu et l'est encore, la table est rendue aussi, sinon l'écran est
+  perdu. Jusque-là l'ancien détenteur y écrit encore, et le journal dit qu'elles ne sont pas reprises.
+- **Deux essais ne se suivent plus de trop près quand l'attente manque** : sans horloge, et si le noyau
+  refuse aussi d'attendre, l'essai n'a pas lieu et n'est pas compté. Le premier est toujours fait ; aucun
+  autre avant que l'heure ou l'attente reviennent, l'heure seule suffisant.
+- **Livré : prendre, couper la maîtrise du bus et épingler sont bornés** : 256, 16 et 64 fois par
+  fonction, par droit et par fenêtre de 10 s, celle des réclamations, ouverte à la première demande comptée. Au-delà,
+  l'état 4, sans rien changer. **Conséquence** : `quartz-gpud` épingle à chaque changement de définition ;
+  passé 64 épingles en 10 s, image de départ et curseur compris, il reste sans image jusqu'au suivant.
+- **Prouvé sous QEMU** : `igd-enlisement`, reprise retardée de 32 s, finie dix secondes après l'abandon :
+  mémoire pleine à l'abandon, faute de page du pilote, puis mémoire à zéro, lue de l'extérieur.
+  Le pilote redemande la mémoire par sa première porte ; le prêteur compte ses refus, pendant la dette et
+  pendant l'effacement, que cet essai suspend jusqu'au premier : l'effacement joué n'est donc pas à sa
+  vitesse. `igd-demandes` (nouveau) : jusqu'au refus, chaque demande est servie exactement autant que
+  promis, seule puis avec les autres, et une fenêtre ne se rouvre qu'à 10 s de la précédente ; ce contrôle
+  a son propre essai (`essai-pilotes.py essais`). Un tiers, à 101 000 réponses par seconde quand il est seul, en gardait 207
+  pendant des épingles sans fin, il en garde 52 000 ; pour la mémoire DMA, 9 500 puis 57 000 ; pour la
+  coupure du bus, 17 700 puis 57 000 ; pour les registres, 57 000 avant comme après.
+- **Le refus du noyau a son mutant** : pris pour une reprise faite, il rend `igd-refus` rouge
+  (`scripts/mutants-services.py`). Cette liste ne se jouait plus, un de ses textes étant devenu
+  double ; corrigé, et une partie de la liste ne joue plus que ses propres scénarios intacts. Seuls ses
+  mutants 53 et 75 à 77 ont été rejoués ; les deux derniers, nouveaux, rendent `igd-enlisement` rouge.
+- **`igd-revocation` rouge une fois sur quatre sans KVM sur deux cœurs : cause trouvée**, dans le
+  scénario. Après une attente abandonnée, la reprise peut finir entre deux essais ; la faute du
+  pilote précède alors la ligne du gestionnaire, et le scénario ne l'admettait pas.
+- **Les scénarios jugent moins la vitesse de la machine** : une reprise trop courte pour mesurer l'attente
+  du tiers le dit et n'est plus une erreur (`igd-revocation`, `igd-projections`) ; un tiers non mesuré en
+  est une (`igd-demandes`).
+- **Reste de la dette D11** : une demande refusée, ou qui ne coûte qu'une réponse, n'a pas de borne de
+  nombre ; sous QEMU, elles ont pris près de la moitié du fil. Les bornes valent par fonction et par droit
+  (2,2 s par fenêtre aux durées mesurées les plus longues), en nombre fini, sans budget commun. Un prêt
+  abandonné n'est pas redit au journal, et confirmer l'écran Intel peut retenir son fil 250 ms à chaque
+  nouvelle demande ; une reprise longue *dans* le noyau une fois
+  le prêt abandonné n'est pas jouée ; sous
+  l'IOMMU, une série d'épingles a fait attendre un tiers 186 ms, cause non cherchée ; rien n'est mesuré
+  sur une vraie carte ; un gestionnaire mort avant la reprise n'efface rien. L'absence de
+  fuite après de nombreux refus du noyau n'est pas éprouvée.
+
 ## 0.49.1 — 2026-12-29 · « Deux façons de le tracer »
 
 Outillage seulement ; aucun service ne change. **La 0.49.0 n'a pas été étiquetée** : son nouveau

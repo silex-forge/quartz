@@ -86,6 +86,8 @@ versions() {
     # Les tranches des mutants : de même.
     python3 -I scripts/mutants.py tranches essais
     python3 -I scripts/mutants.py tranches verifie
+    # Le contrôle des fenêtres du registre, sur des suites raccourcies.
+    python3 -I scripts/essai-pilotes.py essais
     echo "version $version partout (manifestes, journal, README, manuel) ; liens des documents résolus"
 }
 
@@ -159,7 +161,8 @@ services() {
         "quartz-devmgr/essai-relance quartz-igdd/essai-relance quartz-inventory/essai-revocation" \
         "quartz-devmgr/essai-revocation quartz-igdd/essai-insistance quartz-inventory/essai-revocation" \
         "quartz-devmgr/essai-revocation quartz-igdd/essai-projections quartz-inventory/essai-revocation" \
-        "quartz-devmgr/essai-enlisement quartz-igdd/essai-revocation quartz-inventory/essai-revocation" \
+        "quartz-devmgr/essai-enlisement quartz-igdd/essai-enlisement quartz-inventory/essai-revocation" \
+        "quartz-devmgr/essai-revocation quartz-inventory/essai-demandes" \
         "quartz-devmgr/essai-tache quartz-igdd/essai-tache quartz-inventory/essai-revocation" \
         "quartz-devmgr/essai-refus quartz-igdd/essai-refus quartz-inventory/essai-revocation" \
         "quartz-devmgr/essai-reprise quartz-igdd/essai-bascule" \

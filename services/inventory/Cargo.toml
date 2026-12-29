@@ -18,6 +18,9 @@ bench = false
 # Pour le scénario `igd-revocation` seulement : interroge sans cesse le
 # gestionnaire, lui reprend les registres d'une autre carte, et dit ses attentes. Jamais livré.
 essai-revocation = []
+# Le même, lancé une seconde fois avec le droit de la carte virtio-gpu : il la tient et
+# demande sans cesse ce qui coûte au gestionnaire. Scénario `igd-demandes`. Jamais livré.
+essai-demandes = ["essai-revocation"]
 
 [dependencies]
 basalte-manifest = { path = "../../target/basalte/lib/manifest" }

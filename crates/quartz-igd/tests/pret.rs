@@ -51,7 +51,7 @@ const fn stranger(want: Want) -> Event {
     }
 }
 
-const EVENTS: [Event; 28] = [
+const EVENTS: [Event; 29] = [
     Event::Posed,
     Event::Unposed,
     Event::Untouched,
@@ -69,6 +69,7 @@ const EVENTS: [Event; 28] = [
     Event::Checked(Err(DOUBT)),
     Event::Taken(Ok(())),
     Event::Taken(Err(DOUBT)),
+    Event::Unrested,
     Event::Scanned(Ok(())),
     Event::Scanned(Err(STUCK)),
     Event::Revoked(true),
@@ -123,8 +124,11 @@ const fn kept(on: Option<usize>) -> State {
 
 fn failed(owed: Debt, why: Stuck, now: Option<u64>) -> After {
     let tries = owed.tries + u32::from(now.is_some() && !owed.untimed);
-    if tries == TRIES {
-        return lost(why, owed.pages);
+    if tries >= TRIES {
+        let (state, order, report) = lost(why, owed.pages, now);
+        // L'abandon ne se dit qu'une fois.
+        let again = owed.pages == Pages::Lent && owed.tries == TRIES;
+        return (state, order, report.filter(|_| !again));
     }
     let state = State::Returning {
         debt: at(debt(owed.shown, tries, true), owed.pages),
@@ -133,9 +137,30 @@ fn failed(owed: Debt, why: Stuck, now: Option<u64>) -> After {
     (state, DONE, (!owed.told).then_some(Report::Stuck(why)))
 }
 
-const fn lost(why: Stuck, pages: Pages) -> After {
-    let report = Report::Lost(why, pages);
-    (State::Lost(pages), DONE, Some(report))
+/// Rien n'a été fait, faute d'attente : à refaire, sans compter ni rien dire.
+fn postponed(owed: Debt, why: Stuck, now: Option<u64>) -> After {
+    let at = now.map(|now| now + RETRY_NS);
+    if owed.tries == TRIES {
+        return (State::Owing { why, at }, DONE, None);
+    }
+    let untimed = false;
+    let debt = Debt { untimed, ..owed };
+    (State::Returning { debt, at }, DONE, None)
+}
+
+/// Abandonné ; des images que le pilote tient encore se redemandent, sans fin.
+fn lost(why: Stuck, pages: Pages, now: Option<u64>) -> After {
+    let at = now.map(|now| now + RETRY_NS);
+    let state = match pages {
+        Pages::Lent => State::Owing { why, at },
+        _ => State::Lost(pages),
+    };
+    (state, DONE, Some(Report::Lost(why, pages)))
+}
+
+/// Après l'abandon, au titre du dernier essai.
+const fn overdue(pages: Pages) -> Debt {
+    at(debt(false, TRIES, true), pages)
 }
 
 /// La première tranche s'efface.
@@ -151,9 +176,18 @@ const fn erasing(debt: Debt, home: Result<(), Stuck>) -> After {
 fn cleared(owed: Debt, home: Result<(), Stuck>, now: Option<u64>) -> After {
     let (debt, pages) = (owed, owed.pages);
     match (pages, home) {
-        (Pages::Lent, _) => (State::Revoking { debt, home }, Order::Revoke, None),
+        (Pages::Lent, _) => (
+            State::Revoking { debt, home },
+            Order::Revoke {
+                wait: false,
+                linger: owed.tries != TRIES,
+            },
+            None,
+        ),
         // Le dernier essai, s'il compte, efface encore ce que l'écran garde.
-        (Pages::Revoked, Err(_)) if owed.tries == TRIES - 1 && now.is_some() && !owed.untimed => {
+        (Pages::Revoked, Err(_))
+            if owed.tries == TRIES || owed.tries == TRIES - 1 && now.is_some() && !owed.untimed =>
+        {
             erasing(debt, home)
         }
         (_, Err(why)) => failed(owed, why, now),
@@ -194,6 +228,7 @@ fn states() -> Vec<State> {
             states.extend(nexts.map(|next| State::Checking { on, next, until }));
         }
         let at = Some(until);
+        states.extend([STUCK, Stuck::Lent].map(|why| State::Owing { why, at }));
         states.extend(debts.iter().map(|&debt| State::Returning { debt, at }));
     }
     states.extend(
@@ -201,6 +236,15 @@ fn states() -> Vec<State> {
             .iter()
             .map(|&debt| State::Returning { debt, at: None }),
     );
+    states.extend([STUCK, Stuck::Lent].map(|why| State::Owing { why, at: None }));
+    for home in [Ok(()), Err(STUCK)] {
+        let debt = overdue(Pages::Revoked);
+        states.extend(WIPES.map(|wipe| State::Erasing { debt, home, wipe }));
+        let debt = overdue(Pages::Lent);
+        states.push(State::Revoking { debt, home });
+    }
+    states.push(State::Watching(overdue(Pages::Lent)));
+    states.push(State::Scanned(overdue(Pages::Erased)));
     for debt in debts {
         states.push(State::Watching(debt));
         // Chacun de ceux-ci n'existe que pour une étape des images.
@@ -313,16 +357,21 @@ fn expected(state: State, event: Event, now: Option<u64>) -> After {
             let again = event == Event::Tick || wanted == Some(Want::Return);
             match (again, at, now) {
                 (true, Some(at), Some(now)) if at <= now => watching(owed, false, None),
-                (true, None, _) | (true, _, None) => watching(blind(owed), true, None),
+                (true, None, _) | (true, _, None) => {
+                    // Seul un premier essai n'en suit aucun.
+                    watching(blind(owed), owed.told, None)
+                }
                 _ => (state, DONE, None),
             }
         }
         State::Watching(owed) => match event {
             Event::Scanned(home) => cleared(blind(owed), home, now),
+            Event::Unrested => postponed(owed, Stuck::Lent, now),
             _ => cleared(blind(owed), Err(Stuck::Unconfirmed), now),
         },
         State::Revoking { debt: owed, home } => match event {
             Event::Revoked(true) => cleared(blind(at(owed, Pages::Revoked)), home, now),
+            Event::Unrested => postponed(owed, home.err().unwrap_or(Stuck::Lent), now),
             _ => failed(blind(owed), home.err().unwrap_or(Stuck::Lent), now),
         },
         State::Erasing {
@@ -365,6 +414,23 @@ fn expected(state: State, event: Event, now: Option<u64>) -> After {
             Event::Restored(Err(why)) => failed(owed, why, now),
             _ => failed(owed, Stuck::TableKept, now),
         },
+        State::Owing { why, at } => {
+            let wait = match (event, at, now) {
+                (Event::Tick, Some(at), Some(now)) if at <= now => false,
+                (Event::Tick, None, _) | (Event::Tick, _, None) => true,
+                _ => return (state, DONE, None),
+            };
+            let (debt, home) = (overdue(Pages::Lent), Err(why));
+            if why == Stuck::Lent {
+                return watching(blind(debt), wait, None);
+            }
+            let linger = false;
+            (
+                State::Revoking { debt, home },
+                Order::Revoke { wait, linger },
+                None,
+            )
+        }
         State::Returned | State::Lost(_) => (state, DONE, None),
     }
 }
@@ -433,7 +499,7 @@ fn l_heure_de_revenir_suit_l_etat() {
     for state in states() {
         let due = match state {
             State::Posed { until } | State::Shown { until, .. } => Some(until),
-            State::Returning { at, .. } => Some(at.unwrap_or(0)),
+            State::Returning { at, .. } | State::Owing { at, .. } => Some(at.unwrap_or(0)),
             State::Erasing { .. } => Some(0),
             _ => None,
         };
@@ -469,12 +535,15 @@ const fn age(state: State) -> u8 {
         | State::Shown { .. }
         | State::Checking { .. }
         | State::Asked { .. } => 1,
+        State::Watching(debt) | State::Revoking { debt, .. } if debt.tries >= TRIES => 3,
+        State::Erasing { debt, .. } | State::Scanned(debt) if debt.tries >= TRIES => 4,
         State::Returning { .. }
         | State::Watching(_)
         | State::Revoking { .. }
         | State::Erasing { .. }
         | State::Scanned(_) => 2,
-        State::Returned | State::Lost(_) => 3,
+        State::Owing { .. } => 3,
+        State::Returned | State::Lost(_) => 5,
     }
 }
 
@@ -486,6 +555,7 @@ const fn tries_of(state: State) -> u32 {
         | State::Revoking { debt, .. }
         | State::Erasing { debt, .. }
         | State::Scanned(debt) => debt.tries,
+        State::Owing { .. } => TRIES,
         _ => 0,
     }
 }
@@ -502,12 +572,12 @@ const fn tries_of(state: State) -> u32 {
 ///
 /// Et les images : reprises au pilote dès le premier essai de retour, effacées
 /// une fois reprises et jamais avant, la table rendue ensuite seulement. Un
-/// prêt fini ne les laisse accessibles que si le noyau a refusé jusqu'au bout,
-/// et le dit.
+/// prêt abandonné ne les laisse accessibles que tant que le noyau refuse ; il les
+/// redemande à la même cadence, et les efface dès qu'il les a, l'écran perdu.
 #[test]
 #[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
 fn fuzz_une_reponse_favorable_dit_ce_qui_vient_d_etre_prouve() {
-    let mut told = [0_u32; 9];
+    let mut told = [0_u32; 11];
     campaign("igd-pret", |source| {
         let mut loan = Loan::new(MINE, WORDS);
         let mut now = 0;
@@ -518,8 +588,11 @@ fn fuzz_une_reponse_favorable_dit_ce_qui_vient_d_etre_prouve() {
         // Une tranche garde un mot du pilote, ou n'en garde plus.
         let mut kept = [true; 3];
         let (mut began, mut home, mut untimed) = (0, false, false);
-        // Un noyau qui refuse toujours, un mot qui ne s'efface jamais.
-        let deaf = source.below(4) == 0;
+        // Un noyau qui refuse longtemps ou toujours, un mot qui ne s'efface jamais.
+        let mut deaf = [0, 0, TRIES + source.below(3) as u32, u32::MAX][source.index(4)];
+        // Un écran qui revient rarement, ou toujours.
+        let foreign = [8, 8, 8, 1][source.index(4)];
+        let (mut owing, mut asked_at) = (false, None);
         let broken = (source.below(4) == 0).then(|| source.index(kept.len()));
         for turn in 0..source.below(120) {
             let first = if turn == 0 {
@@ -553,16 +626,20 @@ fn fuzz_une_reponse_favorable_dit_ce_qui_vient_d_etre_prouve() {
                 let what = format!("{before:?} {event:?} {clock:?} {after:?}");
                 // Un essai de plus de compté : il a commencé et fini à l'heure,
                 // effacement compris.
-                let lost = age(before) != 3 && matches!(after, State::Lost(_));
+                let lost = age(before) == 2 && matches!(after, State::Lost(_));
                 if tries_of(after) > tries_of(before) || lost {
                     assert!(clock.is_some() && !untimed, "{what}");
                     counted.push(began);
                 }
                 assert!(age(after) >= age(before), "{what}");
-                assert!(age(before) != 3 || after == before, "{what}");
-                ends += u32::from(matches!(report, Some(Report::Returned | Report::Lost(..))));
+                assert!(age(before) != 5 || after == before, "{what}");
+                owing |= age(after) == 3;
+                let over = matches!(report, Some(Report::Returned | Report::Lost(..)));
+                ends += u32::from(over);
                 stuck += u32::from(matches!(report, Some(Report::Stuck(_))));
-                assert!(stuck <= 1 && (ends == 1) == (age(after) == 3), "{what}");
+                // Un abandon se dit, puis ce que les images sont devenues.
+                let told = u32::from(age(after) >= 3) + u32::from(owing && age(after) == 5);
+                assert!(stuck <= 1 && ends == told, "{what}");
                 let good = source.below(6) != 0;
                 event = match order {
                     Order::Done => break,
@@ -572,18 +649,38 @@ fn fuzz_une_reponse_favorable_dit_ce_qui_vient_d_etre_prouve() {
                         assert_eq!(event, Event::Checked(Ok(())), "{what}");
                         Event::Taken(good.then_some(()).ok_or(DOUBT))
                     }
-                    Order::Home { wait, .. } => {
+                    // L'attente manque quelquefois : l'essai n'a pas lieu.
+                    Order::Home { wait: true, .. } | Order::Revoke { wait: true, .. }
+                        if source.below(4) == 0 =>
+                    {
+                        Event::Unrested
+                    }
+                    Order::Home { wait, shown } => {
                         if wait {
                             now += RETRY_NS;
                         }
+                        // Abandonné, l'écran ne s'écrit plus.
+                        assert!(age(before) != 3 || !shown, "{what}");
                         (began, untimed) = (now, absent);
-                        home = source.below(8) == 0;
+                        home = source.below(foreign) == 0;
                         Event::Scanned(home.then_some(()).ok_or(STUCK))
                     }
-                    Order::Revoke => {
+                    Order::Revoke { wait, linger } => {
+                        assert_eq!(linger, age(before) != 3, "{what}");
                         assert_eq!(pages, Pages::Lent, "{what}");
-                        assert!(matches!(event, Event::Scanned(_)), "{what}");
-                        let done = !deaf && good;
+                        let again = age(before) == 3 && event == Event::Tick;
+                        assert!(again || matches!(event, Event::Scanned(_)), "{what}");
+                        if wait {
+                            assert!(again, "{what}");
+                            now += RETRY_NS;
+                        }
+                        if age(before) == 3 {
+                            let apart = asked_at.is_none_or(|asked| now - asked >= RETRY_NS);
+                            assert!(apart, "{what}");
+                        }
+                        asked_at = Some(now);
+                        let done = deaf == 0 && good;
+                        deaf -= u32::from(deaf != 0);
                         if done {
                             pages = Pages::Revoked;
                         }
@@ -660,8 +757,10 @@ fn fuzz_une_reponse_favorable_dit_ce_qui_vient_d_etre_prouve() {
         told[4] += u32::from(loan.state() == State::Lost(Pages::Erased));
         told[5] += u32::from(stuck > 0);
         told[6] += u32::from(loan.state() == State::Lost(Pages::Revoked));
-        told[7] += u32::from(loan.state() == State::Lost(Pages::Lent));
+        told[7] += u32::from(matches!(loan.state(), State::Owing { .. }));
+        told[9] += u32::from(owing && loan.state() == State::Lost(Pages::Erased));
         told[8] += u32::from(loan.state() == State::Returned);
+        told[10] += u32::from(owing && loan.state() == State::Returned);
     });
     assert!(told.iter().all(|&count| count > 0), "{told:?}");
 }

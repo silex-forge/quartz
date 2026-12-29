@@ -75,10 +75,12 @@ tranche 9 1680 1800
 # La 6, comptée depuis la 0.46.0, a pris 1 584 s ici (94 %) et 1 607 s sur la CI de 7aa288f
 # (89 %) ; la 5, avec gate.rs en plus, 1 649 s. Leurs crates et fichiers se jouent donc en
 # trois tranches, la 9 en plus ; passes entières des trois ci-dessous.
+# 0.50.0 : tranche 1, 1 449 s à 146 mutants ; tranche 3, 1 585 s à 157, dont 73 de loan.rs ;
+# passes entières.
 # À relire au prochain run de la CI.
-mesure 1 1364
+mesure 1 1449
 mesure 2 1232
-mesure 3 1374
+mesure 3 1585
 mesure 4 1324
 mesure 5 1127
 mesure 6 1015

@@ -15,7 +15,8 @@
 //! `essai-projections` projette la mémoire bien plus de fois : la reprise dure plus que
 //! le gestionnaire ne l'attend, et le refus ne dit alors plus qu'elle est faite ;
 //! `essai-refus` redemande un premier emprunt refusé ; `essai-tache` ne change que le
-//! nombre des projections, deux en tout, comme `essai-refus` : la reprise est courte.
+//! nombre des projections, deux en tout, comme `essai-refus` : la reprise est courte ;
+//! `essai-enlisement` attend, comme `essai-projections`, une reprise faite après un refus.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -51,6 +52,9 @@ static TEST_INSIST: [u8; 40] = *b"QUARTZ-TEST-BUILD: igd essai-insistance\n";
 #[cfg(feature = "essai-refus")]
 #[used]
 static TEST_REFUSED: [u8; 35] = *b"QUARTZ-TEST-BUILD: igd essai-refus\n";
+#[cfg(feature = "essai-enlisement")]
+#[used]
+static TEST_BOGGED: [u8; 40] = *b"QUARTZ-TEST-BUILD: igd essai-enlisement\n";
 #[cfg(feature = "essai-tache")]
 #[used]
 static TEST_STAIN: [u8; 35] = *b"QUARTZ-TEST-BUILD: igd essai-tache\n";
@@ -387,6 +391,20 @@ fn insist(link: &mut ScreenLink<'_>, manager: u64, claim: &Claim) -> ! {
     process_exit(0)
 }
 
+/// Redemande la mémoire tant que `going`, toutes les `pace` ns : toujours refusée, sans
+/// poignée. S'arrête, vrai, au premier refus pendant l'effacement ([`STATUS_BUSY`]).
+fn beg(link: &mut ScreenLink<'_>, claim: &Claim, going: impl Fn() -> bool, pace: u64) -> bool {
+    while going() {
+        match registry::borrow(link, claim, 1) {
+            Err(registry::Error::Refused(STATUS_DEVICE)) => {}
+            Err(registry::Error::Refused(STATUS_BUSY)) => return true,
+            _ => fail(b"memory lent twice, or no answer"),
+        }
+        let _ = pause(pace);
+    }
+    false
+}
+
 /// Fait mourir le gestionnaire pendant le prêt, la mémoire pleine.
 fn kill(link: &mut ScreenLink<'_>, claim: &Claim) -> ! {
     say(b"igd: revocation trial: memory filled, killing the device manager\n");
@@ -454,6 +472,10 @@ pub fn run(link: &mut ScreenLink<'_>, manager: u64, claim: &Claim) -> ! {
     };
     say(b"igd: revocation trial: memory filled, writing on without a word\n");
     let end = now().saturating_add(PATIENCE_NS);
+    // La même porte, la même décision : la mémoire est déjà prêtée, puis due.
+    let writing = || !STOPPED.load(Ordering::Acquire) && now() < end;
+    let bogged = cfg!(feature = "essai-enlisement");
+    let erasing = bogged && beg(link, claim, writing, 100_000_000);
     if wait(ended, end).is_err() {
         fail(b"memory never taken back")
     }
@@ -465,9 +487,17 @@ pub fn run(link: &mut ScreenLink<'_>, manager: u64, claim: &Claim) -> ! {
         _ => fail(b"page fault before the end of the loan"),
     }
     say(b"igd: revocation trial: page fault there, loan over, touching it again\n");
+    if bogged && !erasing {
+        // Jusqu'à l'effacement, qui attend ce refus.
+        beg(link, claim, || now() < end, 1_000_000);
+    }
     // Par une autre projection que le fil arrêté : elles sont toutes défaites. Si la
     // reprise dure plus que le gestionnaire ne l'attend, elles le seront.
-    let late = cfg!(any(feature = "essai-projections", feature = "essai-refus"));
+    let late = cfg!(any(
+        feature = "essai-projections",
+        feature = "essai-refus",
+        feature = "essai-enlisement"
+    ));
     while late && now() < end {
         store(more(MORE - 1), 1);
     }

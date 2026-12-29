@@ -21,6 +21,15 @@ impl<'b, B> Hour<'b, B> {
         }
     }
 
+    /// L'heure de la carte, même après une heure manquée : pour un essai qui n'a pas
+    /// eu lieu, d'où le suivant se compte.
+    pub fn fresh(&mut self) -> Option<u64>
+    where
+        B: Clock,
+    {
+        self.board.now()
+    }
+
     /// `done`, sauf si l'heure a manqué.
     pub fn judge<T>(&self, done: Result<T, Doubt>) -> Result<T, Doubt> {
         if self.missed {
@@ -74,8 +83,8 @@ impl<B: Memory> Memory for Hour<'_, B> {
         self.board.settle();
     }
 
-    fn revoke(&mut self) -> bool {
-        self.board.revoke()
+    fn revoke(&mut self, linger: bool) -> bool {
+        self.board.revoke(linger)
     }
 }
 

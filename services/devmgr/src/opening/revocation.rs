@@ -24,14 +24,15 @@ use basalte_sys::{
 use basalte_sys::{Error, handle_close, handle_duplicate};
 use quartz_igd::Clock;
 use quartz_igd::takeover::{
-    Cover, Doubt, Event, First, Loan, Memory, Order, RETRY_NS, State, Want, granted, wipe,
+    Cover, Doubt, Event, First, Loan, Memory, Order, Pages, RETRY_NS, Report, State, Want, granted,
+    wipe,
 };
 use quartz_pci::{Address, decoy};
 use quartz_rt::device::{Functions, PAGE};
 #[cfg(feature = "essai-refus")]
 use quartz_rt::rights;
 use quartz_rt::{Line, Say};
-use quartz_wire::registry::{DISPLAY_RUNS, STATUS_DEVICE};
+use quartz_wire::registry::{DISPLAY_RUNS, STATUS_BUSY, STATUS_DEVICE};
 
 use super::desk::claimed_again;
 use super::{Board, Card, Held, IMAGES_VA, Lent, TABLE_VA};
@@ -81,6 +82,9 @@ const WITNESS: u64 = 0x656e_6761_6765_6421;
 /// bien au-delà des 16 ms d'ordinaire et dans le budget de 250 ms du vrai.
 const REFRESH_NS: u64 = 100_000_000;
 
+/// Ce que l'effacement attend au plus un emprunt à refuser (`essai-enlisement`).
+const REFUSED_NS: u64 = 30_000_000_000;
+
 /// Les registres de la page de contrôle de la carte VGA de QEMU.
 const DISPI_ID: u64 = 0x500;
 const DISPI_BLOCKS: u64 = 0x514;
@@ -128,6 +132,10 @@ pub struct Screen {
     words: u64,
     wiping: Wiping,
     cover: Cover,
+    /// `essai-enlisement` : les emprunts refusés, les images dues, puis en cours
+    /// d'effacement ; et jusqu'à quand l'effacement attend le premier de ceux-ci.
+    refused: (u64, u64),
+    held: Option<u64>,
 }
 
 /// Un effacement en cours, tranche après tranche ; des microsecondes.
@@ -152,8 +160,8 @@ pub fn lend(
     _: &Functions,
     screen: &mut Option<Screen>,
 ) -> Result<(u64, Rights, u64), u64> {
-    if screen.is_some() {
-        return Err(STATUS_DEVICE);
+    if let Some(lent) = screen {
+        return Err(lent.refuse());
     }
     let mut board = Board::new(root, card);
     let access = ACCESS_READ | ACCESS_WRITE;
@@ -174,6 +182,8 @@ pub fn lend(
         words,
         wiping: Wiping::default(),
         cover: Cover::new(words),
+        refused: (0, 0),
+        held: None,
     });
     taken.run(Event::Posed);
     if cfg!(feature = "essai-engagement") {
@@ -235,6 +245,34 @@ impl Screen {
             .alone();
     }
 
+    /// Un emprunt de plus, la mémoire déjà prêtée : refusé, et compté selon où en est le
+    /// prêt. Pendant l'effacement, [`STATUS_BUSY`] : le pilote sait qu'il peut s'arrêter.
+    fn refuse(&mut self) -> u64 {
+        if cfg!(feature = "essai-enlisement") {
+            match self.loan.state() {
+                State::Owing { .. } => self.refused.0 = self.refused.0.saturating_add(1),
+                State::Erasing { .. } => {
+                    self.refused.1 = self.refused.1.saturating_add(1);
+                    return STATUS_BUSY;
+                }
+                _ => {}
+            }
+        }
+        STATUS_DEVICE
+    }
+
+    /// `essai-enlisement` : l'effacement commencé attend, entre deux tranches, qu'un
+    /// emprunt soit refusé, [`REFUSED_NS`] au plus. Rend quand y revenir.
+    fn suspended(&mut self) -> Option<u64> {
+        let erasing = matches!(self.loan.state(), State::Erasing { .. });
+        if !cfg!(feature = "essai-enlisement") || !erasing || self.refused.1 > 0 {
+            return None;
+        }
+        let now = self.board.now()?;
+        let end = *self.held.get_or_insert(now.saturating_add(REFUSED_NS));
+        (now < end).then(|| now.saturating_add(1_000_000))
+    }
+
     /// Le pilote n'est plus là.
     pub fn gone(&mut self) {
         self.run(Event::Gone);
@@ -253,19 +291,22 @@ impl Screen {
         let kind = self.loan.kind(event);
         loop {
             let step = self.loan.on(event, self.board.now());
+            if let Some(Report::Lost(_, Pages::Lent)) = step.report {
+                tell(b"devmgr: revocation trial: loan ABANDONED, images owed, asked for again");
+            }
             event = match step.order {
                 Order::Done => break,
                 Order::Check { next: None, .. } => Event::Checked(self.refreshed()),
                 Order::Check { .. } => Event::Checked(Ok(())),
                 Order::Show(_) => Event::Taken(self.refreshed()),
-                Order::Home { wait, .. } => {
-                    if wait {
-                        self.board.pause(RETRY_NS);
-                    }
-                    Event::Scanned(Ok(()))
+                Order::Home { wait: true, .. } | Order::Revoke { wait: true, .. }
+                    if !self.board.pause(RETRY_NS) =>
+                {
+                    Event::Unrested
                 }
-                Order::Revoke => {
-                    let (done, (began, end)) = timed(|| self.board.revoke());
+                Order::Home { .. } => Event::Scanned(Ok(())),
+                Order::Revoke { linger, .. } => {
+                    let (done, (began, end)) = timed(|| self.board.revoke(linger));
                     Line::new()
                         .text(if done {
                             b"devmgr: revocation trial: memory taken back in " as &[u8]
@@ -359,10 +400,23 @@ impl Screen {
             .decimal(super::desk::depth::used().unwrap_or(u64::MAX))
             .text(b" bytes used")
             .alone();
-        tell(if self.loan.state() == State::Returned {
-            b"devmgr: revocation trial: loan over, memory taken back and erased" as &[u8]
-        } else {
-            b"devmgr: revocation trial: loan ABANDONED, images owed"
+        if cfg!(feature = "essai-enlisement") {
+            Line::new()
+                .text(b"devmgr: revocation trial: loan asked again and refused, ")
+                .decimal(self.refused.0)
+                .text(b" times owed, ")
+                .decimal(self.refused.1)
+                .text(b" times being erased")
+                .alone();
+        }
+        tell(match self.loan.state() {
+            State::Returned => {
+                b"devmgr: revocation trial: loan over, memory taken back and erased" as &[u8]
+            }
+            State::Lost(Pages::Erased) => {
+                b"devmgr: revocation trial: memory taken back and erased after the loan was abandoned"
+            }
+            _ => b"devmgr: revocation trial: loan ABANDONED, images owed",
         });
     }
 }
@@ -379,14 +433,17 @@ fn timed<T>(work: impl FnOnce() -> T) -> (T, (u64, u64)) {
     (done, (start / 1_000, end / 1_000))
 }
 
-/// Une reprise qui ne finit jamais (`essai-enlisement`) : le noyau n'est pas même
-/// appelé, et la mémoire reste au pilote.
+/// Ce que dure la reprise de plus : le prêt est abandonné après 22 s.
+#[cfg(feature = "essai-enlisement")]
+const BOGGED_NS: u64 = 32_000_000_000;
+
+/// Une reprise qui finit après l'abandon (`essai-enlisement`) : le noyau n'est appelé
+/// que [`BOGGED_NS`] plus tard, et d'ici là la mémoire reste au pilote.
 #[cfg(feature = "essai-enlisement")]
 pub fn bogged() {
-    tell(b"devmgr: revocation trial: recall bogged down, never to end");
-    loop {
-        let _ = quartz_rt::pause(1_000_000_000);
-    }
+    tell(b"devmgr: revocation trial: recall bogged down");
+    let _ = quartz_rt::pause(BOGGED_NS);
+    tell(b"devmgr: revocation trial: recall under way at last");
 }
 
 /// Au premier partage, un droit que la dérivée n'a pas : le noyau refuse le double.
@@ -434,6 +491,9 @@ pub fn memory_revoke(lent: u64) -> Result<(), Error> {
 pub fn wake(screen: &mut Option<Screen>) -> Option<u64> {
     let screen = screen.as_mut()?;
     screen.loan.deadline()?;
+    if let Some(later) = screen.suspended() {
+        return Some(later);
+    }
     screen.run(Event::Tick);
     screen.loan.deadline()
 }

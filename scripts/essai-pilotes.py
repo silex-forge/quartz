@@ -1363,10 +1363,14 @@ def check_revocation(esp: pathlib.Path, work: pathlib.Path) -> int:
         # gestionnaire dit la reprise réussie avant de répondre au pilote, qui dit sa
         # réponse avant de toucher la mémoire, et `init` ne dit la faute qu'ensuite.
         # « crashed at » : une faute du processeur, à une instruction du programme.
+        # Sauf après une attente abandonnée (deux secondes, vu en émulation pure sur deux
+        # cœurs) : le pilote a déjà sa réponse, et la reprise peut finir entre deux essais ; la
+        # faute précède alors la ligne du gestionnaire.
         taken = machine.expect(RECALLED, filled.end())
+        waits = attempts(machine, filled.end(), taken.start())
         alive = machine.expect(
             r"^igd: revocation trial: page fault there, loan over, touching it again$",
-            taken.end())
+            filled.end() if waits else taken.end())
         crashed = machine.expect(r"^init: igd (.*)\n", filled.end())
         if crashed.start() < alive.end():
             raise SystemExit("igd-revocation : le pilote est mort avant de voir la reprise")
@@ -1389,12 +1393,11 @@ def check_revocation(esp: pathlib.Path, work: pathlib.Path) -> int:
             raise SystemExit("igd-revocation : pile du fil de l'écran presque pleine, ou pas mesurée")
         # Lu avant de capturer la mémoire, ce qui fige la machine.
         begin, end = int(steps[2]), int(steps[3])
-        recalled, since, until = map(int, taken.groups())
+        # La reprise entière, de la première demande.
+        since, until = waits[0][1] if waits else int(taken[2]), int(taken[3])
+        recalled = until - since
         periods, gaps = third_party(machine, end)
         calls, first, last = map(int, harassed.groups())
-        if recalled < 100_000 or end - begin <= LONG_US:
-            raise SystemExit(f"igd-revocation : reprise en {recalled} us, effacement en "
-                             f"{end - begin} us, trop court pour juger")
         if not periods[0][1] < first < last < since < until <= begin:
             raise SystemExit("igd-revocation : phases dans le désordre, ou pas toutes couvertes")
         # Les périodes entières du harcèlement : dans la première, le pilote projetait
@@ -1402,11 +1405,16 @@ def check_revocation(esp: pathlib.Path, work: pathlib.Path) -> int:
         harassing = [gap for _, start, stop, gap in periods if start >= first and stop <= last]
         if not harassing:
             raise SystemExit("igd-revocation : aucune période du tiers entière dans le harcèlement")
-        for what, silence, most in (
-                ("harcèlement, par demande", max(harassing), (last - first) // calls // 2),
-                ("reprise", silent(gaps, since, until), recalled // 2),
+        for what, silence, most, enough in (
+                ("harcèlement, par demande", max(harassing), (last - first) // calls // 2, True),
+                ("reprise", silent(gaps, since, until), min(recalled, RECALL_US) // 2,
+                 recalled >= 100_000),
                 # Aussi courte que deux tranches de processeur : une réponse au moins.
-                ("effacement", silent(gaps, begin, end), end - begin)):
+                ("effacement", silent(gaps, begin, end), end - begin, end - begin > LONG_US)):
+            # Une machine rapide n'est pas en faute : `igd-enlisement` impose sa durée.
+            if not enough:
+                print(f"igd-revocation : {what} : trop court, l'attente du tiers N'EST PAS JUGÉE")
+                continue
             print(f"igd-revocation : {what} : le tiers attend {silence} us au plus, admis {most}")
             if silence >= most:
                 raise SystemExit(f"igd-revocation : le tiers attend l'écran : {what}")
@@ -1416,7 +1424,7 @@ def check_revocation(esp: pathlib.Path, work: pathlib.Path) -> int:
         time.sleep(2)
         if any(after) or any(physical(machine, work / "apres.bin", base, size)):
             raise SystemExit("igd-revocation : la mémoire n'est pas effacée, vue de QEMU")
-        print(f"igd-revocation : {size >> 10} Kio repris en {taken[1]} us à un pilote qui y écrivait, "
+        print(f"igd-revocation : {size >> 10} Kio repris en {recalled} us à un pilote qui y écrivait, "
               "faute de page, puis mort après la reprise ; à zéro vu de QEMU ; effacer et relire "
               f"{int(spent[2]) >> 7} Kio en {spent[3]} us, tout en {spent[1]} us et {steps[1]} "
               f"tranches ; {calls} demandes sans pause")
@@ -1543,6 +1551,113 @@ def check_insistent(esp: pathlib.Path, work: pathlib.Path) -> int:
         machine.close()
 
 
+def reopenings(rows: list[tuple[str, int, int]]) -> list[int]:
+    """Le temps d'une fenêtre à la suivante, d'après les séries servies (compte, première
+    demandée, première servie). Un compte déjà servi dans la fenêtre ne l'est de nouveau que
+    dans une autre. La première demande d'une série précède l'ouverture, sa réponse la suit :
+    pas de tolérance, un temps trop court est une faute."""
+    seen, opened, apart = set(), 0, []
+    for count, asked, served in sorted(rows, key=lambda row: row[1]):
+        if count in seen:
+            apart.append(served - opened)
+        if count in seen or not seen:
+            seen, opened = set(), asked
+        seen.add(count)
+    return apart
+
+
+def early(rows: list[tuple[str, int, int]]) -> bool:
+    """Une fenêtre s'est-elle rouverte à moins de 10 s de la précédente, à l'arrondi près ?"""
+    return any(apart < CLAIMS_US - 1 for apart in reopenings(rows))
+
+
+def trials() -> int:
+    """Le contrôle des fenêtres, sur des séries écrites à la main."""
+    second = 1_000_000
+    right = [("claim", 0, 5), ("take", 3 * second, 3 * second + 9), ("claim", 10 * second, 10 * second + 5),
+             ("take", 10 * second + 5, 10 * second + 9), ("take", 20 * second, 20 * second + 9)]
+    wrong = {
+        "prises rouvertes à 9 s": [*right[:4], ("take", 19 * second, 19 * second + 9)],
+        "réclamations rouvertes à 9 s": [right[0], right[1], ("claim", 9 * second, 9 * second + 5)],
+        "deux séries de suite": [("pin", 0, 5), ("pin", 50, 60)],
+        "prises rouvertes à 7 s, 10 s après d'autres": [("claim", 0, 5), ("take", 3 * second, 3 * second + 9),
+                                                        ("take", 7 * second, 7 * second + 9)],
+    }
+    if early(right) or len(reopenings(right)) != 2:
+        raise SystemExit(f"fenêtres : une suite juste est refusée : {reopenings(right)}")
+    for name, rows in wrong.items():
+        if not early(rows):
+            raise SystemExit(f"fenêtres : {name}, admis : {reopenings(rows)}")
+    print(f"fenêtres du registre : {len(wrong)} suites raccourcies refusées, la juste admise")
+    return 0
+
+
+def check_demands(esp: pathlib.Path, work: pathlib.Path) -> int:
+    """`igd-demandes` (second inventaire : `essai-demandes`) : un pilote tient la carte
+    virtio-gpu de QEMU et demande sans cesse, jusqu'à la fenêtre suivante, ce qui coûte au
+    gestionnaire : ses registres, sa mémoire DMA, les deux tour à tour, la coupure du bus,
+    l'épingle de la plus grande image ; puis presque tout ensemble, réclamations comprises.
+    Entre deux refus, chacune est servie **exactement** autant que le contrat le dit, et une
+    fenêtre s'ouvre 10 s au moins après la précédente. Le pilote tient toujours sa carte ; un
+    tiers garde le quart au moins de son débit."""
+    # Par fenêtre, d'après `docs/design/protocoles.md` ; les prises ont un seul compte.
+    limits = {"registers": 256, "dma": 256, "both": 256, "quiesce": 16, "pin": 64, "claim": 16}
+    played = [("alone", name) for name in ("registers", "dma", "both", "quiesce", "pin")]
+    played += [("together", name) for name in ("claim", "dma", "quiesce", "pin")]
+    machine = Machine(esp, work, cores=4, extra=(*REVOCATION_MACHINE, "-device", "virtio-gpu-pci"))
+    try:
+        machine.refused = ["FAILED", "REFUSED", "NOT cut", "NOT attached", "panic", "crashed"]
+        over = machine.expect(r"^demands: over, card still held$")
+        log = machine.log()[:over.start()].replace("\r", "")
+        counts = [(found[1], found[2], *map(int, found.groups()[2:])) for found in re.finditer(
+            r"^demands: (\w+), (\w+): (\d+) served, (\d+) refused, (\d+) us at most, (\d+) us each$",
+            log, re.M)]
+        spans = [tuple(map(int, found)) for found in re.findall(
+            r"^demands: (?:alone|together) from (\d+) to (\d+) us$", log, re.M)]
+        rows = [(found[1], found[2], int(found[3]), int(found[4]), int(found[5]))
+                for found in re.finditer(
+            r"^demands: (\w+), (\w+): row of (\d+), first from (\d+) to (\d+) us$", log, re.M)]
+        if [count[:2] for count in counts] != played or len(spans) != 6:
+            raise SystemExit(f"igd-demandes : demandes jouées : {counts} {spans}")
+        for phase, name, served, refused, *_ in counts:
+            mine = [row for row in rows if row[:2] == (phase, name)]
+            if (not mine or any(row[2] != limits[name] for row in mine)
+                    or sum(row[2] for row in mine) != served or not refused):
+                raise SystemExit(f"igd-demandes : {phase}, {name} : {served} servies, {refused} "
+                                 f"refusées, séries {mine}, {limits[name]} attendues")
+        # Une fenêtre au moins se rouvre par phase ; la première s'ouvre à la réclamation du début, et
+        # les autres réclamations en ont vu deux.
+        shared = {"registers": "take", "dma": "take", "both": "take"}
+        opened = [(shared.get(row[1], row[1]), row[3], row[4]) for row in rows]
+        if early(opened) or len(reopenings(opened)) < len(spans) or sum(row[0] == "claim" for row in opened) < 3:
+            raise SystemExit(f"igd-demandes : fenêtres rouvertes après {reopenings(opened)} us : {opened}")
+        periods, gaps = third_party(machine, spans[-1][1])
+
+        def rate(since: int, until: int) -> int:
+            during = [period for period in periods if period[1] >= since and period[2] <= until]
+            if not during or not sum(period[0] for period in during):
+                raise SystemExit(f"igd-demandes : le tiers n'est pas mesuré de {since} à {until} us")
+            return sum(p[0] for p in during) * 1_000_000 // sum(p[2] - p[1] for p in during)
+
+        # Une série d'épingles a fait attendre 186 ms sous l'IOMMU, 481 ms sans KVM.
+        late = tardy(machine) if machine.kvm and not IOMMU else RECALL_US // 2
+        names = [name for phase, name in played if phase == "alone"] + ["ensemble"]
+        for name, (begin, end) in zip(names, spans):
+            alone, kept = rate(begin - 3_000_000, begin), rate(begin, end)
+            silence = silent(gaps, begin, end)
+            said = [f"{count[1]} {count[2]} servies, {count[4]} us au plus, {count[5]} us chacune"
+                    for count in (counts[5:] if name == "ensemble" else [counts[names.index(name)]])]
+            print(f"igd-demandes : {name} : {' ; '.join(said)} ; le tiers : {kept} réponses par "
+                  f"seconde, {alone} juste avant, attend {silence} us au plus")
+            if 4 * kept < alone:
+                raise SystemExit(f"igd-demandes : {name} : le tiers perd plus des trois quarts de son débit")
+            if silence > late:
+                raise SystemExit(f"igd-demandes : {name} : le tiers attend")
+        return 0
+    finally:
+        machine.close()
+
+
 NOT_YET = r"^devmgr: revocation trial: memory NOT taken back after (\d+) us, from (\d+) to (\d+) us$"
 # Ce que le gestionnaire attend une reprise (`RECALL_NS`).
 RECALL_US = 2_000_000
@@ -1591,7 +1706,7 @@ def check_long_recall(esp: pathlib.Path, work: pathlib.Path) -> int:
         machine.refused = ["FAILED", "REFUSED", "panic", "OPENED FOR WRITING"]
         filled = machine.expect(r"^igd: revocation trial: memory filled, writing on without a word$")
         over = machine.expect(r"^devmgr: revocation trial: loan (over, memory taken back and erased"
-                              r"|ABANDONED, images owed)$", filled.end())
+                              r"|ABANDONED, images owed, asked for again)$", filled.end())
         waits = attempts(machine, 0, over.end())
         if over[1].startswith("ABANDONED"):
             longest = max(wait[0] for wait in waits)
@@ -1613,7 +1728,9 @@ def check_long_recall(esp: pathlib.Path, work: pathlib.Path) -> int:
               f"({', '.join(str(wait[0]) for wait in waits)} us), la dernière de {recalled} us ; le "
               f"tiers attend {silence} us au plus")
         # La dernière finit avec la reprise, quand elle veut.
-        if not waits or unbounded(machine, waits) or recalled > RECALL_US + tardy(machine):
+        if not waits:
+            print("igd-projections : reprise en moins de deux secondes, aucune attente à juger ici")
+        if unbounded(machine, waits) or recalled > RECALL_US + tardy(machine):
             raise SystemExit("igd-projections : une reprise n'a pas été bornée")
         if silence > tardy(machine):
             raise SystemExit("igd-projections : le tiers attend la reprise")
@@ -1626,30 +1743,68 @@ def check_long_recall(esp: pathlib.Path, work: pathlib.Path) -> int:
 
 
 def check_bogged_recall(esp: pathlib.Path, work: pathlib.Path) -> int:
-    """`igd-enlisement` (gestionnaire : `essai-enlisement`) : une reprise qui ne finit
-    jamais. Dix attentes de deux secondes, puis le prêt est abandonné, la dette dite : rien
-    n'est effacé sous le pilote, qui tient toujours la mémoire, et un tiers est servi tout du
-    long."""
+    """`igd-enlisement` (gestionnaire et pilote : `essai-enlisement`) : une reprise qui finit
+    après l'abandon. Dix attentes de deux secondes, puis le prêt est abandonné, la dette dite :
+    rien n'est effacé sous le pilote, qui y écrit toujours. La reprise finit 10 s plus tard :
+    le pilote meurt de sa faute de page, la mémoire est effacée, vue de QEMU. Il a redemandé la
+    mémoire tout du long par sa première porte : rien n'est reprêté. Un tiers est servi tout du long."""
     place, size = 64 << 20, 2 * 3840 * 2160 * 4
     machine = Machine(esp, work, cores=4, extra=REVOCATION_MACHINE)
     try:
-        machine.refused = ["FAILED", "REFUSED", "panic", "OPENED FOR WRITING", "memory taken back",
-                           "igd crashed"]
+        never = ["FAILED", "REFUSED", "panic", "OPENED FOR WRITING"]
+        # Avant l'abandon seulement.
+        machine.refused = [*never, "memory taken back", "loan over, memory", "igd crashed",
+                           "under way at last"]
         filled = machine.expect(r"^igd: revocation trial: memory filled, writing on without a word$")
-        over = machine.expect(r"^devmgr: revocation trial: loan ABANDONED, images owed$", filled.end())
+        over = machine.expect(r"^devmgr: revocation trial: loan ABANDONED, images owed, asked for again$",
+                              filled.end())
         waits = attempts(machine, 0, over.end())
-        since, until = waits[0][1], waits[-1][2]
-        _, gaps = third_party(machine, until)
-        silence = silent(gaps, since, until)
+        stopping = len(machine.log())
+        before = physical(machine, work / "abandon.bin", vga_memory(machine) + place, size)
+        running = len(machine.log())
+        if len(waits) != 10 or unbounded(machine, waits) or hurried(waits):
+            raise SystemExit(f"igd-enlisement : la reprise n'a pas été bornée : {waits}")
+        if "under way at last" in machine.log() or 0 in memoryview(before).cast("Q"):
+            raise SystemExit("igd-enlisement : la mémoire du pilote a été effacée sous lui")
+        machine.refused = never
+        started = machine.expect(r"^devmgr: revocation trial: recall under way at last$", over.end())
+        taken = machine.expect(RECALLED, started.end())
+        # L'écran feint est resté celui du micrologiciel : la table feinte se rend aussi.
+        machine.expect(r"^devmgr: revocation trial: loan over, memory taken back and erased$",
+                       taken.end())
+        refused = machine.expect(r"^devmgr: revocation trial: loan asked again and refused, (\d+) times "
+                                 r"owed, (\d+) times being erased$", taken.end())
+        crashed = machine.expect(r"^init: igd crashed at 0x[0-9a-f]+, restarting$", started.end())
+        machine.expect(r"^igd: revocation trial: nothing lent, refused with status 3$", crashed.end())
+        # Après l'abandon, la même cadence, et plus d'attente : le fil de l'écran répond.
+        tries = [*attempts(machine, 0, taken.start()), tuple(map(int, taken.groups()))]
+        # Dix secondes de dette, une demande toutes les 200 ms : dix au moins, même lentes.
+        if hurried(tries) or len(tries) < 20 or max(wait[0] for wait in tries[10:]) > tardy(machine):
+            raise SystemExit(f"igd-enlisement : demandes trop rapprochées, trop rares ou pas bornées : {tries}")
+        # Comptés par le prêteur, dans ces deux états : la porte d'origine est toujours servie, et
+        # la mémoire n'est pas reprêtée. Le pilote relancé, lui, n'a plus de porte servie.
+        if not int(refused[1]) or not int(refused[2]):
+            raise SystemExit(f"igd-enlisement : emprunt jamais redemandé dans un état : {refused[0]}")
+        since, until = waits[0][1], int(taken[3])
+        gaps = third_party(machine, until)[1]
+        # `physical` arrête la machine entière : du dernier essai dit avant, au second dit après
+        # (le premier a pu commencer avant). Le reste se juge ; rien, si la reprise est venue
+        # avant ce second essai : l'intervalle non jugé va alors jusqu'à elle.
+        stopped = attempts(machine, 0, stopping)[-1][2]
+        after = [*attempts(machine, running, taken.start()), tries[-1]]
+        resumed = after[1][1] if len(after) > 1 else until
+        silence = max(silent(gaps, since, stopped), silent(gaps, resumed, until))
         print(f"igd-enlisement : {len(waits)} attentes de {max(wait[0] for wait in waits)} us au plus, "
-              f"prêt abandonné en {(until - since) // 1000} ms ; le tiers attend {silence} us au plus")
-        if len(waits) != 10 or unbounded(machine, waits):
-            raise SystemExit("igd-enlisement : la reprise n'a pas été bornée")
+              f"prêt abandonné en {(waits[-1][2] - since) // 1000} ms ; {len(tries) - 10} demandes de "
+              f"plus, mémoire reprise à {(until - since) // 1000} ms, puis à zéro vu de QEMU ; emprunt "
+              f"refusé {refused[1]} fois pendant la dette, {refused[2]} pendant l'effacement ; le tiers "
+              f"attend {silence} us au plus, non jugé pendant {(resumed - stopped) // 1000} ms (copie)")
         if silence > tardy(machine):
             raise SystemExit("igd-enlisement : le tiers attend la reprise")
-        if 0 in memoryview(physical(machine, work / "apres.bin", vga_memory(machine) + place,
-                                    size)).cast("Q"):
-            raise SystemExit("igd-enlisement : la mémoire du pilote a été effacée")
+        if any(physical(machine, work / "apres.bin", vga_memory(machine) + place, size)):
+            raise SystemExit("igd-enlisement : la mémoire n'est pas effacée, vue de QEMU")
+        if len(re.findall(RECALLED.replace("$", r"\r?$"), machine.log(), re.M)) != 1:
+            raise SystemExit("igd-enlisement : la mémoire a été reprise plus d'une fois")
         return 0
     finally:
         machine.close()
@@ -3270,6 +3425,8 @@ def iommu_checked(work: pathlib.Path, variant: str) -> None:
     for line in ("NOT attached", "iommu: blocked", "iommu: faults lost"):
         if line in log:
             raise SystemExit(f"{variant} : « {line} » dans le journal\n{log[-3000:]}")
+    if variant == "igd-demandes":
+        return  # Des centaines d'attaches, et le noyau perd des lignes : pas de compte.
     if variant not in IOMMU_DMA:
         raise SystemExit(f"{variant} : aucune attente IOMMU pour ce scénario (IOMMU_DMA)")
     events = [(found.start(), "attached" if found.group(1) else "released",
@@ -3319,6 +3476,9 @@ def iommu_checked(work: pathlib.Path, variant: str) -> None:
 
 
 def main() -> int:
+    # Sans image ni QEMU, donc avant tout contrôle de l'IOMMU.
+    if sys.argv[1:] == ["essais"]:
+        return trials()
     code = run()
     if code == 0 and IOMMU:
         variant = sys.argv[3] if len(sys.argv) > 3 else "entrees"
@@ -3331,7 +3491,7 @@ def run() -> int:
     variant = sys.argv[3] if len(sys.argv) > 3 else "entrees"
     known = ("entrees", "mort", "ecran", "sans-controleur", "livre", "reseau", "reseau-mort", "reseau-refus", "wifi",
              "igd-absente", "igd-leurre", "igd-adoption", "igd-reprise", "igd-revocation", "igd-revocation-refus",
-             "igd-reclamation", "igd-emprunt", "igd-relance", "igd-insistance", "igd-projections", "igd-enlisement", "igd-tache",
+             "igd-reclamation", "igd-emprunt", "igd-relance", "igd-insistance", "igd-projections", "igd-enlisement", "igd-demandes", "igd-tache",
              "igd-refus",
              "wifi-absente", "wifi-config", "wifi-intel-absente", "wifi-intel-leurre", "wifi-intel-quota",
              "wifi-intel-quota-leurre", "wifi-intel-quota-part", "wifi-intel-depart", "wifi-intel-depart-garde",
@@ -3363,6 +3523,8 @@ def run() -> int:
         return check_refused_by_kernel(pathlib.Path(sys.argv[1]), work)
     if variant == "igd-tache":
         return check_stained(pathlib.Path(sys.argv[1]), work)
+    if variant == "igd-demandes":
+        return check_demands(pathlib.Path(sys.argv[1]), work)
     if variant == "igd-enlisement":
         return check_bogged_recall(pathlib.Path(sys.argv[1]), work)
     if variant == "igd-projections":

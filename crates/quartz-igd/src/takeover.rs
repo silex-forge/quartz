@@ -87,8 +87,9 @@ pub trait Memory: Entries {
     fn settle(&mut self);
     /// Reprend au pilote les images prêtées. Vrai : plus aucun processeur ne
     /// les lit ni ne les écrit pour lui, et il ne peut plus les projeter ; ou
-    /// rien ne lui est prêté. Se redemande sans dommage.
-    fn revoke(&mut self) -> bool;
+    /// rien ne lui est prêté. Se redemande sans dommage. `linger` : attendre un
+    /// moment, borné, que la reprise finisse ; sinon, faux aussitôt si elle dure.
+    fn revoke(&mut self, linger: bool) -> bool;
 }
 
 /// Ce que le gestionnaire a à dire du prêt.

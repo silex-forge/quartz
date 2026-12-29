@@ -296,8 +296,8 @@ impl Memory for Board {
 
     /// La reprise dure ce que durent les projections du pilote, bornées par son
     /// quota seulement : faux si elle n'a pas fini à temps ([`recall`]).
-    fn revoke(&mut self) -> bool {
-        let done = self.lent.is_none_or(recall::recall);
+    fn revoke(&mut self, linger: bool) -> bool {
+        let done = self.lent.is_none_or(|lent| recall::recall(lent, linger));
         if done {
             self.lent = None;
         }

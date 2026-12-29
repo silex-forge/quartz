@@ -268,8 +268,9 @@ pub const STATUS_NONE: u64 = 2;
 /// État : le droit du demandeur ne permet pas cette demande, ou il ne
 /// tient pas cette fonction.
 pub const STATUS_DENIED: u64 = 3;
-/// État : arène DMA épuisée, part déjà fixée à une autre taille, ou fonction
-/// réclamée plus de [`CLAIMS_MAX`] fois en [`CLAIMS_NS`].
+/// État : arène DMA épuisée, part déjà fixée à une autre taille, ou demande
+/// faite trop souvent en [`CLAIMS_NS`] ([`CLAIMS_MAX`], [`TAKES_MAX`], [`QUIESCES_MAX`],
+/// [`PINNINGS_MAX`]) ; rien n'a changé.
 pub const STATUS_BUSY: u64 = 4;
 /// État : la fonction n'a pas pu être mise en service.
 pub const STATUS_DEVICE: u64 = 5;
@@ -282,10 +283,17 @@ pub const FUNCTIONS: usize = 64;
 /// Réclamations d'une fonction servies au plus à un droit, par fenêtre de
 /// [`CLAIMS_NS`] ouverte par la première : chacune remet la carte en service, sur le fil qui répond à tous.
 pub const CLAIMS_MAX: u32 = 16;
-/// Droits dont les réclamations d'une même fonction se comptent en même temps ; un
+/// Droits dont les demandes sur une même fonction se comptent en même temps ; un
 /// droit de plus est refusé jusqu'à ce que la fenêtre de l'un d'eux finisse.
 pub const TALLIES: usize = 4;
-/// La fenêtre de ce compte : 10 s.
+/// Prises ([`OP_TAKE`]) d'une fonction servies au plus à un droit, par la même fenêtre :
+/// seize pour chaque réclamation, plus que tout ce qu'une carte confie.
+pub const TAKES_MAX: u32 = 256;
+/// Coupures de la maîtrise du bus ([`OP_QUIESCE`]), de même : une par réclamation.
+pub const QUIESCES_MAX: u32 = 16;
+/// Épingles ([`OP_PIN`]), de même, tous rangs confondus : chacune lit chaque trame.
+pub const PINNINGS_MAX: u32 = 64;
+/// La fenêtre de ces comptes : 10 s.
 pub const CLAIMS_NS: u64 = 10_000_000_000;
 /// Tables ACPI qu'un registre nomme, au plus.
 pub const TABLES: usize = 64;
@@ -611,18 +619,39 @@ struct Entry {
     lit: bool,
     /// La porte de son écran peut être prise.
     open: bool,
-    /// Les réclamations servies, par droit. Rien ne les oublie avant la fin de leur
+    /// Ce qui a été servi, par droit. Rien ne les oublie avant la fin de leur
     /// fenêtre.
     tallies: [Tally; TALLIES],
 }
 
-/// Les réclamations d'une fonction servies à un droit dans sa fenêtre en cours.
+/// Une demande qui coûte au gestionnaire, et qui se compte.
+#[derive(Clone, Copy)]
+enum Costly {
+    Claim,
+    Take,
+    Quiesce,
+    Pin,
+}
+
+impl Costly {
+    /// Combien en sont servies par fenêtre.
+    const fn most(self) -> u32 {
+        match self {
+            Self::Claim => CLAIMS_MAX,
+            Self::Take => TAKES_MAX,
+            Self::Quiesce => QUIESCES_MAX,
+            Self::Pin => PINNINGS_MAX,
+        }
+    }
+}
+
+/// Les demandes d'une fonction servies à un droit dans sa fenêtre en cours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Tally {
     /// L'étiquette du droit.
     right: u32,
-    /// Leur nombre ; 0 : compte libre.
-    claims: u32,
+    /// Leur nombre, par sorte ([`Costly`]) ; tous à 0 : compte libre.
+    served: [u32; 4],
     /// L'heure de la première.
     since: u64,
 }
@@ -630,12 +659,37 @@ struct Tally {
 impl Tally {
     const FREE: Self = Self {
         right: 0,
-        claims: 0,
+        served: [0; 4],
         since: 0,
     };
 
-    const fn live(&self, now: u64) -> bool {
-        self.claims != 0 && now.saturating_sub(self.since) < CLAIMS_NS
+    fn live(&self, now: u64) -> bool {
+        self.served != [0; 4] && now.saturating_sub(self.since) < CLAIMS_NS
+    }
+
+    /// Le compte de `right` parmi `tallies`, neuf si sa fenêtre est finie. `None` : tous
+    /// sont pris par d'autres.
+    fn of(tallies: &mut [Self; TALLIES], right: u32, now: u64) -> Option<&mut Self> {
+        let at = tallies
+            .iter()
+            .position(|tally| tally.live(now) && tally.right == right)
+            .or_else(|| tallies.iter().position(|tally| !tally.live(now)))?;
+        let tally = tallies.get_mut(at)?;
+        if !tally.live(now) {
+            *tally = Self {
+                right,
+                since: now,
+                ..Self::FREE
+            };
+        }
+        Some(tally)
+    }
+
+    /// La place du compte de `what`, s'il en reste à servir.
+    fn left(&mut self, what: Costly) -> Option<&mut u32> {
+        self.served
+            .get_mut(what as usize)
+            .filter(|served| **served < what.most())
     }
 }
 
@@ -923,6 +977,7 @@ impl Registry {
                     {
                         refuse(STATUS_NONE)
                     }
+                    Some((slot, _)) if !self.serves(slot, Costly::Take) => refuse(STATUS_BUSY),
                     Some((slot, entry)) => {
                         // La fenêtre ne se prend qu'une fois par
                         // réclamation : une seule poignée en dérive des
@@ -957,6 +1012,7 @@ impl Registry {
             }
             [OP_QUIESCE, address, 0, 0] => match self.held(right, address) {
                 None => refuse(STATUS_DENIED),
+                Some((slot, _)) if !self.serves(slot, Costly::Quiesce) => refuse(STATUS_BUSY),
                 Some((slot, entry)) => Action::Quiesce {
                     slot,
                     address: entry.function.address,
@@ -971,6 +1027,7 @@ impl Registry {
                     .is_some_and(|class| PIN_CLASSES.contains(&class));
                 match self.held(right, address).filter(|_| pins) {
                     None => refuse(STATUS_DENIED),
+                    Some((slot, _)) if !self.serves(slot, Costly::Pin) => refuse(STATUS_BUSY),
                     Some((slot, entry)) => Action::Pin {
                         slot,
                         address: entry.function.address,
@@ -1031,6 +1088,22 @@ impl Registry {
         })
     }
 
+    /// Compte une demande de plus de qui tient la fonction de la case `slot`. `false` :
+    /// trop dans cette fenêtre, rien n'a changé.
+    fn serves(&mut self, slot: usize, what: Costly) -> bool {
+        let now = self.now;
+        let Some(Some(entry)) = self.entries.get_mut(slot) else {
+            return false;
+        };
+        let Some(served) =
+            Tally::of(&mut entry.tallies, entry.owner, now).and_then(|tally| tally.left(what))
+        else {
+            return false;
+        };
+        *served = served.saturating_add(1);
+        true
+    }
+
     fn claim(&mut self, right: Right, class: u64, index: u64, pages: u64) -> Action {
         let refuse = |refusal| Action::Reply(status(refusal));
         let (Ok(class), Ok(pages)) = (u32::try_from(class), u32::try_from(pages)) else {
@@ -1064,25 +1137,11 @@ impl Registry {
             return refuse(STATUS_DENIED);
         }
         // Trop souvent : refusée sans rien changer.
-        let (label, now) = (right.label(), self.now);
-        let tallies = &mut entry.tallies;
-        let at = tallies
-            .iter()
-            .position(|tally| tally.live(now) && tally.right == label)
-            .or_else(|| tallies.iter().position(|tally| !tally.live(now)));
-        let Some(tally) = at.and_then(|at| tallies.get_mut(at)) else {
+        let Some(served) = Tally::of(&mut entry.tallies, right.label(), self.now)
+            .and_then(|tally| tally.left(Costly::Claim))
+        else {
             return refuse(STATUS_BUSY);
         };
-        if !tally.live(now) {
-            *tally = Tally {
-                right: label,
-                claims: 0,
-                since: now,
-            };
-        }
-        if tally.claims >= CLAIMS_MAX {
-            return refuse(STATUS_BUSY);
-        }
         if !entry.placed {
             // Première réclamation : une part neuve de l'arène, qui reste
             // à cette fonction, vide pour un pilote sans DMA.
@@ -1101,7 +1160,7 @@ impl Registry {
         } else if entry.pages != pages {
             return refuse(STATUS_BUSY);
         }
-        tally.claims = tally.claims.saturating_add(1);
+        *served = served.saturating_add(1);
         entry.claimed = true;
         entry.owner = right.label();
         entry.ready = false;

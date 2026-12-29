@@ -770,8 +770,8 @@ fn la_premiere_image_relit_tout() {
 }
 
 /// I5 : sans heure, trente demandes de rendre devant une carte dérangée
-/// n'usent aucun essai, et chacune attend ; l'heure et la carte revenues, tout
-/// se rend.
+/// n'usent aucun essai, et la première seule relit la carte : l'attente entre deux
+/// ne peut pas se faire. L'heure et la carte revenues, tout se rend.
 #[test]
 #[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
 fn sans_heure_les_essais_ne_s_usent_pas() {
@@ -781,11 +781,12 @@ fn sans_heure_les_essais_ne_s_usent_pas() {
         let stride = rig.machine.card.registers[&regs::PLANE_STRIDE];
         rig.machine.card.set(regs::PLANE_STRIDE, 5);
         assert!(!rig.want(Want::Renew));
+        assert!(!rig.want(Want::Return));
+        let once = rig.machine.reads.len();
         for _ in 0..3 * TRIES {
-            let before = rig.machine.now;
             assert!(!rig.want(Want::Return));
-            assert!(rig.machine.now - before >= RETRY_NS);
         }
+        assert_eq!(rig.machine.reads.len(), once);
         rig.machine.card.set(regs::PLANE_STRIDE, stride);
         rig.machine.faults.clockless = false;
         rig.wait(3 * RETRY_NS);
@@ -878,6 +879,7 @@ fn une_heure_manquee_ne_compte_pas_l_essai() {
         |machine| machine.faults.unrevoked = u32::MAX,
         |machine| machine.faults.lost = Some((IMAGES_AT[0] + 8, IMAGES_AT[0] + 16)),
     ];
+    let over = |state| matches!(state, State::Lost(_) | State::Owing { .. });
     for (rank, change) in breaks.into_iter().enumerate() {
         let play = |gap: Option<u32>| {
             opened(&mut Machine::new(), |rig, swap| {
@@ -894,12 +896,12 @@ fn une_heure_manquee_ne_compte_pas_l_essai() {
                 rig.machine.pause(RETRY_NS);
                 assert!(!rig.want(Want::Return));
                 let end = rig.tenure.state();
-                assert!(matches!(end, State::Lost(_)), "{rank} {gap:?} : {end:?}");
+                assert!(over(end), "{rank} {gap:?} : {end:?}");
                 (state, asked)
             })
         };
         let (state, questions) = play(None);
-        assert!(matches!(state, State::Lost(_)), "{rank} : {state:?}");
+        assert!(over(state), "{rank} : {state:?}");
         for gap in 0..questions {
             let (state, _) = play(Some(gap));
             let kept = matches!(state, State::Returning { debt, .. } if debt.tries == TRIES - 1);
@@ -1061,35 +1063,120 @@ fn une_copie_reprise_apres_le_retour_n_ecrit_rien() {
 }
 
 /// Un noyau qui refuse un temps de reprendre les images : la table attend, rien
-/// n'est effacé ni dit rendu. S'il refuse jusqu'au bout, tout en reste là, et le
-/// journal le dit.
+/// n'est effacé ni dit rendu. S'il refuse dix fois, le prêt est abandonné, et le
+/// journal le dit ; les images se redemandent quand même, sans plus attendre
+/// qu'elles soient reprises, et s'effacent dès qu'elles le sont, une minute après
+/// ici. L'écran revu entre-temps, la table se rend aussi ; perdu, rien d'autre n'est
+/// écrit.
 #[test]
 #[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
 fn sans_reprise_rien_n_est_rendu_ni_efface() {
-    for heals in [true, false] {
+    for (refusals, deaf) in [(3, false), (u32::MAX, false), (u32::MAX, true)] {
         let mut machine = Machine::new();
+        let what = format!("{refusals} refus, sourde {deaf}");
         opened(&mut machine, |rig, swap| {
             present(rig, swap, 8).unwrap();
-            rig.machine.faults.unrevoked = if heals { 3 } else { u32::MAX };
+            rig.machine.faults.unrevoked = refusals;
+            rig.machine.faults.deaf = deaf;
+            let stuck = [Stuck::Lent, Stuck::Unconfirmed][usize::from(deaf)];
             assert!(!swap.leave(rig));
-            assert_eq!(rig.last(), Report::Stuck(Stuck::Lent));
+            assert_eq!(rig.last(), Report::Stuck(stuck));
             let kept = rig.machine.peek(IMAGES_AT[0]);
             assert_eq!(kept, 0x8_0000_0008);
             // L'écran, lui, est rendu.
-            assert_eq!(rig.machine.picture(), Picture::Firmware);
+            assert_eq!(rig.machine.picture() == Picture::Firmware, !deaf);
             assert_eq!(rig.machine.posed(), machine::COUNT);
-            rig.wait(u64::from(TRIES) * (RETRY_NS + 2 * CONFIRM_NS));
-            assert_eq!(rig.tenure.deadline(), None);
-            assert_eq!(swap.ask_back(rig), heals);
-            if !heals {
-                assert_eq!(rig.last(), Report::Lost(Stuck::Lent, Pages::Lent));
-                assert_eq!(rig.machine.peek(IMAGES_AT[0]), kept);
-                assert_eq!(rig.machine.posed(), machine::COUNT);
+            rig.wait(u64::from(TRIES) * (RETRY_NS + 6 * CONFIRM_NS));
+            if refusals == 3 {
+                assert!(rig.tenure.deadline().is_none() && swap.ask_back(rig));
+                return;
             }
+            let lost = Report::Lost(stuck, Pages::Lent);
+            assert_eq!(rig.last(), lost);
+            assert!(!swap.ask_back(rig));
+            let shown = rig.machine.armed();
+            let before = rig.machine.asked_back.len();
+            rig.wait(60_000_000_000);
+            assert_eq!(rig.last(), lost);
+            assert_eq!(rig.machine.peek(IMAGES_AT[0]), kept);
+            assert_eq!(rig.machine.posed(), machine::COUNT);
+            let asked = &rig.machine.asked_back;
+            assert!(asked.len() > before + 100, "{}", asked.len());
+            // Dix essais attendent la fin ; les demandes d'après, non.
+            let lingers = asked.iter().filter(|(_, linger)| *linger).count();
+            assert_eq!(lingers, TRIES as usize);
+            assert!(asked.windows(2).all(|two| two[1].0 - two[0].0 >= RETRY_NS));
+            rig.machine.faults.unrevoked = 0;
+            rig.wait(2 * RETRY_NS + 6 * CONFIRM_NS);
+            assert_eq!(rig.tenure.deadline(), None);
+            assert_eq!(rig.machine.armed(), shown);
+            if deaf {
+                assert_eq!(rig.last(), Report::Lost(stuck, Pages::Erased));
+                assert_eq!(rig.tenure.state(), State::Lost(Pages::Erased));
+                assert_eq!(rig.machine.posed(), machine::COUNT);
+            } else {
+                assert_eq!(rig.last(), Report::Returned);
+            }
+            assert_eq!(swap.ask_back(rig), !deaf);
         });
-        if heals {
-            machine.assert_given_back("noyau revenu");
-            machine.assert_erased("noyau revenu");
+        machine.assert_erased(&what);
+        if !deaf {
+            machine.assert_given_back(&what);
+        }
+    }
+}
+
+/// Ni horloge ni attente : un premier essai, puis plus une seule demande, car rien ne
+/// dirait que la précédente est assez loin. L'heure revenue, elles reprennent, à
+/// 200 ms au moins, même si toute attente est encore refusée : une reprise finie se
+/// voit. L'écran, lui, ne se confirme qu'en attendant.
+#[test]
+#[cfg_attr(miri, ignore = "trop long, et la crate interdit `unsafe`")]
+fn sans_heure_ni_attente_rien_ne_se_redemande() {
+    for (abandoned, sleepless) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut machine = Machine::new();
+        let what = format!("abandonné {abandoned}, attente refusée {sleepless}");
+        opened(&mut machine, |rig, swap| {
+            present(rig, swap, 8).unwrap();
+            rig.machine.faults.unrevoked = u32::MAX;
+            if abandoned {
+                swap.leave(rig);
+                rig.wait(u64::from(TRIES) * (RETRY_NS + 2 * CONFIRM_NS));
+                assert!(matches!(rig.tenure.state(), State::Owing { .. }));
+            }
+            let before = rig.machine.asked_back.len();
+            rig.machine.faults.clockless = true;
+            rig.machine.faults.sleepless = true;
+            for _ in 0..1_000 {
+                rig.tenure.tick(rig.machine);
+            }
+            let first = usize::from(!abandoned);
+            assert_eq!(rig.machine.asked_back.len(), before + first, "{what}");
+            assert!(rig.tenure.deadline().is_some());
+            rig.machine.faults.clockless = false;
+            rig.machine.faults.sleepless = sleepless;
+            let wait = |rig: &mut machine::Rig<'_>, ns: u64| {
+                for _ in 0..ns / FRAME {
+                    rig.machine.pass(FRAME);
+                    rig.tenure.tick(rig.machine);
+                }
+            };
+            wait(rig, 5 * RETRY_NS);
+            let asked = &rig.machine.asked_back;
+            assert!(asked.len() > before + first + 1, "{what} : {asked:?}");
+            assert!(asked.windows(2).all(|two| two[1].0 - two[0].0 >= RETRY_NS));
+            rig.machine.faults.unrevoked = 0;
+            wait(rig, u64::from(TRIES) * (RETRY_NS + 2 * CONFIRM_NS));
+            assert!(rig.machine.revoked, "{what}");
+            // Pas abandonné : ces essais ne comptent pas, et tout se rend dès qu'attendre
+            // se peut. Abandonné : c'est la fin, images effacées, écran non confirmé.
+            rig.machine.faults.sleepless = false;
+            wait(rig, 2 * (RETRY_NS + 2 * CONFIRM_NS));
+            assert_eq!(rig.tenure.deadline(), None, "{what}");
+        });
+        machine.assert_erased(&what);
+        if !(abandoned && sleepless) {
+            machine.assert_given_back(&what);
         }
     }
 }

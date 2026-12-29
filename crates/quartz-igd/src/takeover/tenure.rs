@@ -103,7 +103,13 @@ impl<'k> Tenure<'k> {
         let board = &mut Hour::new(board);
         let kind = self.loan.kind(event);
         loop {
-            let step = self.loan.on(event, board.now());
+            // Rien n'a été fait : l'attente refusée n'est pas une heure manquée.
+            let now = if event == Event::Unrested {
+                board.fresh()
+            } else {
+                board.now()
+            };
+            let step = self.loan.on(event, now);
             if let Some(report) = step.report {
                 board.note(report);
             }
@@ -112,13 +118,14 @@ impl<'k> Tenure<'k> {
                 Order::Check { .. } if !confined() => Event::Checked(Err(Doubt::Refused)),
                 Order::Check { on, next } => Event::Checked(self.attempt.check(board, on, next)),
                 Order::Show(rank) => Event::Taken(self.attempt.show(board, rank)),
-                Order::Home { shown, wait } => {
-                    if wait {
-                        board.pause(RETRY_NS);
-                    }
-                    Event::Scanned(self.attempt.home(board, shown))
+                // Sans l'attente demandée, rien : la fois d'avant est peut-être trop près.
+                Order::Home { wait: true, .. } | Order::Revoke { wait: true, .. }
+                    if !board.pause(RETRY_NS) =>
+                {
+                    Event::Unrested
                 }
-                Order::Revoke => Event::Revoked(board.revoke()),
+                Order::Home { shown, .. } => Event::Scanned(self.attempt.home(board, shown)),
+                Order::Revoke { linger, .. } => Event::Revoked(board.revoke(linger)),
                 Order::Erase { from, count } => {
                     Event::Erased(self.attempt.erase(board, from, count))
                 }

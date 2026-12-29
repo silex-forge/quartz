@@ -55,6 +55,9 @@ essai-refus = ["essai-revocation"]
 # Le même, qui ne projette la mémoire que deux fois : la reprise est courte. Scénario
 # `igd-tache`. Jamais livré.
 essai-tache = ["essai-revocation"]
+# Le même, qui touche à la mémoire jusqu'à ce qu'elle lui soit reprise, même après un
+# refus. Scénario `igd-enlisement`. Jamais livré.
+essai-enlisement = ["essai-revocation"]
 
 [dependencies]
 basalte-manifest = { path = "../../target/basalte/lib/manifest" }

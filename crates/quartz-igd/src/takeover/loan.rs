@@ -12,10 +12,11 @@
 //! | [`State::Asked`] : image commandée, à voir prise | vue : `Shown` ; sinon : `Returning` |
 //! | [`State::Returning`] : retour dû à cette heure | l'heure passée : `Watching` |
 //! | [`State::Watching`] : balayage du micrologiciel à confirmer | confirmé ou non : `Revoking` d'abord ; reprises : `Erasing`, ou `Scanned` déjà effacées ; non confirmé : `Returning`, ou la fin au dernier essai |
-//! | [`State::Revoking`] : images à reprendre au pilote | reprises : la suite de `Watching` ; refusé : `Returning`, ou `Lost` au dernier essai |
+//! | [`State::Revoking`] : images à reprendre au pilote | reprises : la suite de `Watching` ; refusé : `Returning`, ou `Owing` au dernier essai |
 //! | [`State::Erasing`] : images reprises, à effacer par tranches | une tranche faite, il en reste : le même état, à reprendre aussitôt ; la dernière, écran revenu et chaque mot relu à zéro : `Scanned` ; sinon l'essai est manqué : `Returning`, ou `Lost` au dernier |
 //! | [`State::Scanned`] : balayage confirmé, images effacées, table à rendre | rendue : `Returned` ; sinon `Returning`, ou la fin |
 //! | [`State::Returned`] : balayage confirmé, images effacées, table rendue | rien |
+//! | [`State::Owing`] : abandonné, images encore au pilote, à redemander à cette heure | l'heure passée : `Watching` si elles seules manquaient, sinon `Revoking` |
 //! | [`State::Lost`] : abandonné, on ne sait pas ce que l'écran montre | rien |
 //!
 //! « La fin » : `Lost`, en passant par `Erasing` si les images sont reprises et
@@ -24,8 +25,9 @@
 //!
 //! **Les images ne survivent pas au prêt** ([`Pages`]) : reprises dès le premier
 //! essai de retour, réussi ou non, effacées une fois reprises, et la table n'est
-//! rendue qu'après, chaque mot relu. Un noyau qui refuse de les reprendre mène à
-//! `Lost(Pages::Lent)`, jamais à `Returned`.
+//! rendue qu'après, chaque mot relu. Un noyau qui ne les reprend pas en dix essais
+//! mène à `Owing`, dit [`Report::Lost`] avec [`Pages::Lent`]. `Returned` peut encore
+//! venir ensuite : les images enfin reprises, l'écran confirmé de nouveau, tout effacé.
 //!
 //! **L'effacement rend la main** entre deux tranches de [`SLICE`] mots : relire
 //! deux images entières sans cache peut durer, et le gestionnaire sert d'autres
@@ -160,8 +162,19 @@ pub enum State {
     Scanned(Debt),
     /// Balayage confirmé, images reprises et effacées, table rendue.
     Returned,
+    /// Abandonné, mais le pilote atteint peut-être encore les images : elles se
+    /// redemandent à cette heure, sans fin, et s'effacent dès qu'elles sont reprises.
+    /// Si rien d'autre ne manquait ([`Stuck::Lent`]), l'écran se relit à chaque fois, et
+    /// la table se rend à la fin ; au premier doute, l'écran est perdu et rien d'autre
+    /// ne sera écrit.
+    Owing {
+        /// Ce qui manquait au dernier essai.
+        why: Stuck,
+        /// L'heure de la demande suivante ; `None` : sans heure, après une attente.
+        at: Option<u64>,
+    },
     /// Abandonné : ce que l'écran montre n'est pas établi, pour toujours. Les
-    /// images en sont restées là.
+    /// images, que le pilote n'atteint plus, en sont restées là.
     Lost(Pages),
 }
 
@@ -190,6 +203,8 @@ pub enum Event {
     Checked(Result<(), Doubt>),
     /// Issue de [`Order::Show`] : la carte a pris l'image, et avance.
     Taken(Result<(), Doubt>),
+    /// L'attente que l'ordre demandait d'abord n'a pas eu lieu : rien n'a été fait.
+    Unrested,
     /// Issue de [`Order::Home`].
     Scanned(Result<(), Stuck>),
     /// Issue de [`Order::Revoke`] : le noyau l'a-t-il fait ?
@@ -221,11 +236,17 @@ pub enum Order {
     Home {
         /// Une des nôtres a pu être montrée.
         shown: bool,
-        /// Attendre [`RETRY_NS`] d'abord : l'heure n'a pas pu le faire.
+        /// Attendre [`RETRY_NS`] d'abord : l'heure n'a pas pu le faire. Si cette
+        /// attente manque aussi, ne rien faire ([`Event::Unrested`]).
         wait: bool,
     },
     /// Reprendre au pilote tout accès aux deux images.
-    Revoke,
+    Revoke {
+        /// Comme celui de [`Self::Home`].
+        wait: bool,
+        /// Attendre un moment que la reprise finisse ; sinon, dire où elle en est.
+        linger: bool,
+    },
     /// Mettre à zéro `count` mots des deux images à partir du mot `from`, et
     /// relire chacun.
     Erase {
@@ -249,7 +270,9 @@ pub enum Report {
     Stuck(Stuck),
     /// Tout est rendu.
     Returned,
-    /// Le dernier essai a échoué ; les images en restent là.
+    /// Le dernier essai a échoué ; les images en sont là. [`Pages::Lent`] : elles
+    /// se redemandent encore, et ce rapport se refait, une fois, quand elles sont
+    /// reprises.
     Lost(Stuck, Pages),
 }
 
@@ -265,10 +288,14 @@ impl Report {
                 b"screen and address table given back, images taken back and erased",
                 None,
             ),
+            Self::Lost(stuck @ Stuck::Lent, Pages::Lent) => (
+                b"images NOT taken back YET, address table kept, asking again without end",
+                Some(stuck.why()),
+            ),
             Self::Lost(stuck, pages) => (
                 match pages {
                     Pages::Lent => {
-                        b"screen NOT given back, images NOT taken back, GIVING UP, power the machine off"
+                        b"screen NOT given back, images NOT taken back YET, GIVING UP, power the machine off"
                     }
                     Pages::Revoked => {
                         b"screen NOT given back, images NOT erased, GIVING UP, power the machine off"
@@ -412,6 +439,15 @@ fn after(now: Option<u64>, ns: u64) -> Option<u64> {
     now?.checked_add(ns)
 }
 
+/// Ce qui est à refaire à `at` l'est-il ? Vrai dedans : après une attente, car sans
+/// l'une des deux heures, rien ne dit que la fois d'avant est assez loin.
+fn due(at: Option<u64>, now: Option<u64>) -> Option<bool> {
+    match (at, now) {
+        (Some(at), Some(now)) => (at <= now).then_some(false),
+        _ => Some(true),
+    }
+}
+
 /// Les essais manqués, celui-ci compris s'il compte : l'heure n'a manqué à
 /// aucune de ses étapes, la première et la dernière comprises.
 fn tried(debt: Debt) -> u32 {
@@ -465,7 +501,7 @@ impl Loan {
     pub fn deadline(&self) -> Option<u64> {
         match self.state {
             State::Posed { until } | State::Shown { until, .. } => Some(until),
-            State::Returning { at, .. } => Some(at.unwrap_or(0)),
+            State::Returning { at, .. } | State::Owing { at, .. } => Some(at.unwrap_or(0)),
             State::Erasing { .. } => Some(0),
             _ => None,
         }
@@ -533,16 +569,32 @@ impl Loan {
             },
             State::Returning { debt, at } => {
                 let again = event == Event::Tick || kind == Kind::Return;
-                let spaced = at.is_some() && now.is_some();
-                if !again || spaced && at > now {
-                    return done(None);
+                match due(at, now) {
+                    // Le premier essai ne suit rien : il n'attend pas.
+                    Some(wait) if again => self.watch(debt, wait && debt.told, now),
+                    _ => done(None),
                 }
-                // Sans l'une des deux heures, rien ne dit que l'essai d'avant
-                // est assez loin : on attend.
-                self.watch(debt, !spaced, now)
             }
+            State::Owing { why, at } => match (event, due(at, now)) {
+                (Event::Tick, Some(wait)) => {
+                    // Au titre du dernier essai : aucun autre ne suivra.
+                    let debt = Debt {
+                        tries: TRIES,
+                        told: true,
+                        ..Debt::new(false)
+                    };
+                    if why == Stuck::Lent {
+                        return self.watch(debt, wait, now);
+                    }
+                    let (home, linger) = (Err(why), false);
+                    self.state = State::Revoking { debt, home };
+                    order(Order::Revoke { wait, linger })
+                }
+                _ => done(None),
+            },
             State::Watching(debt) => match event {
                 Event::Scanned(home) => self.clear(debt, home, now),
+                Event::Unrested => self.postpone(debt, Stuck::Lent, now),
                 _ => self.clear(debt, Err(Stuck::Unconfirmed), now),
             },
             State::Revoking { debt, home } => {
@@ -550,7 +602,11 @@ impl Loan {
                     let pages = Pages::Revoked;
                     return self.clear(Debt { pages, ..debt }, home, now);
                 }
-                self.fail(debt, home.err().unwrap_or(Stuck::Lent), now)
+                let why = home.err().unwrap_or(Stuck::Lent);
+                if event == Event::Unrested {
+                    return self.postpone(debt, why, now);
+                }
+                self.fail(debt, why, now)
             }
             State::Erasing { debt, home, wipe } => {
                 let count = self.slice(wipe.done);
@@ -668,7 +724,13 @@ impl Loan {
     /// s'effacent que s'il l'est, et la table ne se rend qu'ensuite.
     fn clear(&mut self, debt: Debt, home: Result<(), Stuck>, now: Option<u64>) -> Step {
         let (state, next) = match (debt.pages, home) {
-            (Pages::Lent, _) => (State::Revoking { debt, home }, Order::Revoke),
+            (Pages::Lent, _) => {
+                let (wait, linger) = (false, debt.tries < TRIES);
+                (
+                    State::Revoking { debt, home },
+                    Order::Revoke { wait, linger },
+                )
+            }
             (_, Err(why)) => return self.fail(debt, why, now),
             (Pages::Revoked, Ok(())) => return self.erase(debt, home, Wipe::START),
             (Pages::Erased, Ok(())) => (State::Scanned(debt), Order::Restore),
@@ -702,19 +764,39 @@ impl Loan {
     /// Le retour s'essaiera de nouveau, ou c'est la fin.
     fn retry(&mut self, debt: Debt, why: Stuck, now: Option<u64>) -> Step {
         let tries = tried(debt);
-        if tries >= TRIES {
+        let lost = tries >= TRIES;
+        if lost && debt.pages != Pages::Lent {
             self.state = State::Lost(debt.pages);
             return done(Some(Report::Lost(why, debt.pages)));
         }
-        self.state = State::Returning {
-            debt: Debt {
+        let told = true;
+        self.postpone(
+            Debt {
                 tries,
-                untimed: false,
-                told: true,
+                told,
                 ..debt
             },
-            at: after(now, RETRY_NS),
+            why,
+            now,
+        );
+        done(if lost {
+            // L'abandon est déjà dit si les images se redemandaient.
+            (debt.tries < TRIES).then_some(Report::Lost(why, Pages::Lent))
+        } else {
+            (!debt.told).then_some(Report::Stuck(why))
+        })
+    }
+
+    /// Ce qui est dû se redemandera, pas avant [`RETRY_NS`].
+    fn postpone(&mut self, debt: Debt, why: Stuck, now: Option<u64>) -> Step {
+        let at = after(now, RETRY_NS);
+        let untimed = false;
+        self.state = if debt.tries >= TRIES {
+            State::Owing { why, at }
+        } else {
+            let debt = Debt { untimed, ..debt };
+            State::Returning { debt, at }
         };
-        done((!debt.told).then_some(Report::Stuck(why)))
+        done(None)
     }
 }

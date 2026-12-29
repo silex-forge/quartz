@@ -29,6 +29,8 @@ PS2 = "services/ps2/src/main.rs"
 XHCI = "services/xhci/src/main.rs"
 RT = "services/rt/src/lib.rs"
 DEVMGR = "services/devmgr/src/main.rs"
+RECALL = "services/devmgr/src/opening/recall.rs"
+LOAN = "services/devmgr/src/opening/revocation.rs"
 INVENTORY = "services/inventory/src/main.rs"
 REGISTRY = "crates/quartz-wire/src/registry.rs"
 NVME = "services/nvme/src/main.rs"
@@ -40,9 +42,10 @@ NET = "services/net/src/main.rs"
 # Le scénario qui doit voir le défaut d'un fichier.
 VARIANTS = {PS2: "entrees", XHCI: "usb", RT: "livre", DEVMGR: "usb", REGISTRY: "usb", INVENTORY: "entrees",
             NVME: "disque", DISK: "disque", BLOCK: "disque", PARTITION: "partition", GPU: "gpu-repos",
-            NET: "reseau-mort"}
+            NET: "reseau-mort", RECALL: "igd-refus", LOAN: "igd-enlisement"}
 # Les mutants qu'un autre scénario que celui de leur fichier doit voir.
 OTHER = {
+    "reprise : attendue même une fois le prêt abandonné": "igd-enlisement",
     "gestionnaire : carte filaire confiée au droit du Wi-Fi": "reseau",
     "gestionnaire : fabricant d'une fonction faux dans la liste": "entrees",
     "gestionnaire : tables ACPI jamais inscrites": "entrees",
@@ -89,18 +92,25 @@ SETUPS = {
     "gpu-2d@iommu": ("gpu", ["quartz-witness/gpu"]),
     "gpu-2d": ("gpu", ["quartz-witness/gpu"]),
     "reseau-mort": ("reseau", ["quartz-witness/reseau", "quartz-netd/essai-mort"]),
+    # Comme `scripts/igd.sh` les construit.
+    "igd-refus": ("igd-revocation", ["quartz-inventory/essai-revocation", "quartz-devmgr/essai-refus",
+                                     "quartz-igdd/essai-refus"]),
+    "igd-enlisement": ("igd-revocation", ["quartz-inventory/essai-revocation",
+                                          "quartz-igdd/essai-revocation",
+                                          "quartz-devmgr/essai-enlisement",
+                                          "quartz-igdd/essai-enlisement"]),
 }
 INTACT = ("entrees", "usb", "livre", "reseau", "disque", "disque-mort", "disque-ecrit", "partition",
           "partition-mort", "partition-autre-type", "partition-chevauche", "partition-client-mort",
           "gestionnaire-muet", "gestionnaire-mort", "disque-muet", "usb-mort@iommu", "gpu-repos",
-          "gpu-2d@iommu", "gpu-2d", "reseau-mort")
+          "gpu-2d@iommu", "gpu-2d", "reseau-mort", "igd-refus", "igd-enlisement")
 # Borne d'un scénario qui échoue par silence, en secondes.
 DEADLINE_S = "40"
 # Scénarios dont l'issue verte passe elle-même par des échéances : le
 # pilote muet coûte 10 s (DRIVER_TIMEOUT_NS) à chaque appel des deux
 # relais, quatre fois de suite avant la dernière ligne du témoin.
 # `gpu-repos` compte quatre fenêtres de 10 s après le démarrage.
-DEADLINES = {"disque-muet": "90", "gpu-repos": "90"}
+DEADLINES = {"disque-muet": "90", "gpu-repos": "90", "igd-refus": "90", "igd-enlisement": "150"}
 
 # (nom, fichier, texte d'origine, texte du mutant)
 MUTANTS = [
@@ -274,8 +284,8 @@ MUTANTS = [
      "LOG.store(u64::from(log), Ordering::Relaxed);",
      "let _ = log;"),
     ("journal de service : ligne jamais écrite", RT,
-     "let _ = log_write(log, line);",
-     "let _ = (log, line);"),
+     "journal.feed(text, &mut |line| {\n        let _ = log_write(log, line);",
+     "journal.feed(text, &mut |line| {\n        let _ = (log, line);"),
     ("journal de service : ligne en cours oubliée entre deux morceaux", RT,
      "PENDING_LEN.store(rest.len(), Ordering::Relaxed);",
      "PENDING_LEN.store(0, Ordering::Relaxed);"),
@@ -353,6 +363,13 @@ MUTANTS = [
     ("blocs : décalage dans la fenêtre ignoré", BLOCK,
      "at: u64::from(span.offset).saturating_add(u64::from(done).saturating_mul(block)),",
      "at: u64::from(done).saturating_mul(block),"),
+    ("reprise : le refus du noyau pris pour une reprise faite", RECALL,
+     "            Err(_) => REFUSED,", "            Err(_) => DONE,"),
+    # Après l'abandon d'un prêt (0.50.0).
+    ("reprise : attendue même une fois le prêt abandonné", RECALL,
+     "let end = if linger {", "let end = if true {"),
+    ("prêt : la mémoire due se reprête par la porte d'origine", LOAN,
+     "    if let Some(lent) = screen {", "    if let Some(lent) = screen.as_mut().filter(|_| false) {"),
 ]
 
 
@@ -412,7 +429,10 @@ def main() -> int:
     last = int(os.environ.get("QUARTZ_MUTANT_DERNIER", str(len(MUTANTS))))
     COPY.mkdir(parents=True, exist_ok=True)
     copy()
-    for variant in INTACT:
+    # Une partie de la liste : ses seuls scénarios.
+    needed = {OTHER.get(name, VARIANTS[path]) for name, path, *_ in MUTANTS[first - 1:last]}
+    whole = (first, last) == (1, len(MUTANTS))
+    for variant in (variant for variant in INTACT if whole or variant in needed):
         if not scenario(COPY / f"intact-{variant}.log", variant):
             print(f"la copie intacte ne passe pas : {COPY / f'intact-{variant}.log'}")
             return 1

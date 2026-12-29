@@ -17,7 +17,7 @@ export QUARTZ_ESSAI_DELAI="${QUARTZ_ESSAI_DELAI:-150}"
 wanted=("$@")
 [[ ${#wanted[@]} -gt 0 ]] || wanted=(igd-absente igd-leurre igd-adoption igd-reprise
     igd-revocation igd-revocation-refus igd-reclamation igd-emprunt igd-relance igd-insistance igd-projections igd-enlisement
-    igd-tache igd-refus)
+    igd-tache igd-refus igd-demandes)
 
 # L'image de chaque scénario : le leurre de la table des puces (0 ou 1), le
 # manifeste, les fonctionnalités.
@@ -32,9 +32,10 @@ image() {
     igd-reclamation) echo 0 "$lent" quartz-igdd/essai-revocation quartz-devmgr/essai-engagement quartz-igdd/essai-reclamation ;;
     igd-emprunt) echo 0 "$lent" quartz-igdd/essai-revocation quartz-devmgr/essai-engagement quartz-igdd/essai-emprunt ;;
     igd-relance) echo 0 "$lent" quartz-igdd/essai-revocation quartz-devmgr/essai-relance quartz-igdd/essai-relance ;;
-    igd-enlisement) echo 0 "$lent" quartz-igdd/essai-revocation quartz-devmgr/essai-enlisement ;;
+    igd-enlisement) echo 0 "$lent" quartz-igdd/essai-revocation quartz-devmgr/essai-enlisement quartz-igdd/essai-enlisement ;;
     igd-tache) echo 0 "$lent" quartz-igdd/essai-revocation quartz-devmgr/essai-tache quartz-igdd/essai-tache ;;
     igd-refus) echo 0 "$lent" quartz-igdd/essai-revocation quartz-devmgr/essai-refus quartz-igdd/essai-refus ;;
+    igd-demandes) echo 0 "${lent/igd-revocation/igd-demandes}" quartz-inventory/essai-demandes ;;
     igd-insistance) echo 0 "$lent" quartz-igdd/essai-revocation quartz-igdd/essai-insistance ;;
     igd-projections) echo 0 "${lent/igd-revocation/igd-projections}" quartz-igdd/essai-revocation quartz-igdd/essai-projections ;;
     *)

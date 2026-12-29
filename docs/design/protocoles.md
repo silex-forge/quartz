@@ -437,12 +437,31 @@ fonction et du droit : qui tient plusieurs fonctions a seize réclamations pour 
 droits par puce qui nomment la même puce, seul cas où deux droits voient une même fonction, ne
 s'épuisent pas l'un l'autre. Quatre droits au plus sont comptés en même temps (`TALLIES`) ; un
 cinquième est refusé jusqu'à la fin d'une fenêtre. Une mise en service qui échoue compte aussi ;
-un refus, non. La fenêtre s'ouvre à la première réclamation servie, elle ne glisse pas : au plus
+un refus, non. La fenêtre s'ouvre à la première demande comptée, quelle que soit sa sorte (0.50.0),
+elle ne glisse pas : au plus
 trente-deux de suite, à cheval sur deux. Sans horloge, elle ne finit pas. Un pilote réclame une
 fois par démarrage, et les manifestes de ce dépôt n'en permettent pas plus de cinq en 30 s : aucun
 n'approche la borne. Un manifeste où plus de quatre droits nommeraient la même puce y perdrait :
-le cinquième serait refusé sans avoir rien réclamé. Les autres demandes, prendre, couper la maîtrise du bus, épingler, ne sont ni
-bornées ni mesurées (dette D11).
+le cinquième serait refusé sans avoir rien réclamé. 
+
+**Prendre, couper la maîtrise du bus et épingler se comptent dans la même fenêtre** (0.50.0) : au plus
+256 prises, toutes sortes confondues (`TAKES_MAX`), 16 coupures (`QUIESCES_MAX`) et 64 épingles, tous
+rangs confondus (`PINNINGS_MAX`), par fonction et par droit ; au-delà, l'état 4, sans rien changer :
+l'épingle d'avant reste, la fenêtre de l'hôte n'est pas perdue. Seule une demande que le registre
+accepte compte ; réclamer de nouveau ne rend rien. Une carte confie moins de seize choses par
+réclamation, et un pilote ne coupe qu'une fois. **Limite** : le pilote virtio-gpu épingle à chaque
+changement de définition ; les 64 comptent aussi l'image de départ et celle du curseur, donc le refus
+peut venir avant le soixante-cinquième changement en 10 s ; il reste alors sans image jusqu'au suivant.
+Mesuré sous QEMU, l'appel vu du pilote, sans puis avec IOMMU : prendre les registres 21 et 22 us, la
+mémoire DMA 205 us et 2,4 ms, couper le bus 72 et 77 us, épingler 8 192 pages 4,8 et 17,7 ms.
+**La somme** : à ces durées, sous l'IOMMU, une fonction coûte au plus 256 × 2,4 + 64 × 17,7 + 16 × 0,08 ms,
+soit 1,75 s par droit et par fenêtre de 10 s, plus seize réclamations (2,2 s aux durées de la passe la
+plus lente) ; les comptes de deux fenêtres
+peuvent se dépenser l'un juste après l'autre. Les fonctions (64) et les droits comptés par fonction (4)
+sont en nombre fini, donc la somme aussi, mais aucun budget commun ne la limite. **Ne sont pas
+bornés** : les demandes refusées et celles qui ne coûtent qu'une réponse (compter, demander où sont les
+structures virtio). Sous QEMU, un pilote qui en fait sans cesse laisse à un tiers un peu plus de la moitié
+de son débit ; ce n'est qu'une observation, rien ne garantit cette part.
 
 En réclamant, le gestionnaire valide le décodage de la mémoire et la
 maîtrise du bus de la fonction, coupe sa ligne héritée, crée un vecteur et
@@ -504,7 +523,7 @@ carte est réclamée de nouveau, ou si les images n'ont pas pu être remises, le
 commence à rendre : remontrer l'image du micrologiciel si l'une des nôtres a pu l'être, la
 voir balayée **dans tous les cas**, reprendre les deux images au pilote (`memory_revoke`, tenté dès
 le premier essai, réussi ou non), les effacer et relire chaque mot (par tranches de 256 Kio : refusé tant qu'il en reste, « rendre » se redemande), puis rendre la table ; dix essais comptés au plus, à 200 ms
-au moins l'un de l'autre, quoi que le pilote redemande (sans horloge, ils ne sont pas comptés, et cet écart n'est pas garanti : dette D11).
+au moins l'un de l'autre, quoi que le pilote redemande (sans horloge, ils ne sont pas comptés, et c'est l'attente du noyau qui fait l'écart : si elle manque aussi, rien n'est redemandé).
 Si l'écran n'est pas revenu au dernier, il efface quand même les images, si elles sont reprises (dette D12 : ce qui peut en rester). « Rendre » n'est accordé qu'une fois tout cela fait ; abandonné, il est refusé pour
 toujours. « Montrer » l'est quand le gestionnaire a vu la carte prendre l'image et son compteur
 avancer (un rafraîchissement d'attente, sinon un budget de 250 ms) ; « garder », si le compteur a
@@ -527,15 +546,24 @@ qui ne fait que cela ; celui de l'écran attend sa fin, deux secondes au plus. S
 suite est celle d'avant. Sinon l'essai est manqué, comme si le noyau avait refusé : rien n'est
 effacé, la table n'est pas rendue, rien n'est reprêté. L'essai suivant remontre d'abord l'image
 du micrologiciel, puis attend **la même reprise**, jamais une seconde. Au dixième, le prêt est
-abandonné (`Lost(Pages::Lent)`) et le journal le dit : c'est une dette, collante jusqu'au
-redémarrage. La reprise peut finir plus tard ; personne n'en tire plus rien, et les images ne
-sont pas effacées. Jusque-là, l'ancien détenteur garde les projections que le noyau n'a pas encore
-défaites, sans pouvoir en faire d'autres. **À corriger avant d'ouvrir le verrou** (dette D11). La poignée d'une reprise en cours n'est jamais rendue.
+abandonné et le journal le dit : rien n'est reprêté jusqu'au redémarrage.
+**Les images, elles, restent dues** (0.50.0, `State::Owing`) : le fil de l'écran les redemande, à
+200 ms au moins d'une demande à l'autre, sans fin, et sans attendre la reprise : il regarde si elle est
+finie. Si elle seule manquait, il confirme d'abord l'écran à chaque fois, ce qui peut le retenir jusqu'à
+250 ms, le budget de la carte ; et rien ne redit la dette au journal d'ici la fin. Finie, elles sont effacées et relues, tranche par tranche, et le journal le dit. Si la reprise
+seule manquait, l'écran du micrologiciel est relu à chaque fois sans jamais être réécrit, et la table est
+rendue à la fin, journal compris ; si l'écran n'était pas confirmé, ou ne l'est plus, il est perdu et ni lui
+ni la table ne sont plus touchés. Jusque-là, l'ancien détenteur garde les projections que le noyau n'a
+pas encore défaites, sans pouvoir en faire d'autres. Si le gestionnaire meurt avant, personne
+n'efface plus, et son successeur ne prête rien. La poignée d'une reprise en cours n'est jamais rendue.
 
 Le fil de l'écran, donc le retour du micrologiciel, n'est jamais retenu plus de deux secondes par
 une reprise. L'ensemble l'est par dix essais : 20 s d'attente, 2 s d'écart, et dix budgets de
 la carte. Sans horloge, rien ne mesure ces deux secondes : la reprise n'est pas attendue, elle est
-seulement regardée à chaque essai.
+seulement regardée à chaque essai. Si l'attente de 200 ms entre deux essais manque elle aussi, l'essai
+n'a pas lieu et n'est pas compté (`Event::Unrested`) : le premier est toujours fait, aucun autre
+ne l'est avant que l'heure ou l'attente reviennent. L'heure revenue seule, le suivant se compte
+200 ms après elle ; l'écran, lui, ne se confirme pas sans attendre.
 
 ```rust
 let claim = registry::claim(&mut link, 0x0C_03_30, 0, PAGES)?;   // Ok(None) : aucun
@@ -976,8 +1004,9 @@ autrement que le pilote. Le témoin, programme d'essai, n'a pas `log`.
 | carte réclamée pendant un prêt, une demande engagée : accordée sans attendre la reprise, demande engagée et deux portes refusées (0.48.0) | `… igd-reclamation`, et `igd-emprunt` quand la demande est l'emprunt (même manifeste ; `quartz-devmgr/essai-engagement`, et `quartz-igdd/essai-reclamation` ou `essai-emprunt`) |
 | gestionnaire mort pendant un prêt, puis relancé : la mémoire, encore pleine, n'est pas reprêtée (0.48.0) | `… igd-relance` (même manifeste ; `essai-relance` de `quartz-devmgr` et `quartz-igdd`) |
 | fonction réclamée sans cesse : seize fois servie par fenêtre de 10 s, comptées sur trois fenêtres, puis refusée sans rien changer ; le pilote tient toujours sa carte, un tiers est servi (0.49.0) | `crates/quartz-wire/tests/{registre,puce}.rs` ; `… igd-insistance` (`quartz-igdd/essai-insistance`) |
+| prendre, couper le bus, épingler, demandés sans cesse par qui tient la carte, un par un puis ensemble : servis exactement 256, 16 et 64 fois entre deux refus, réclamations 16 ; un tiers garde le quart au moins de son débit (0.50.0) | `crates/quartz-wire/tests/registre.rs` ; `… igd-demandes`, avec et sans IOMMU (manifeste du même nom ; `quartz-inventory/essai-demandes`, sur la carte virtio-gpu de QEMU) |
 | reprise plus longue que le gestionnaire ne l'attend : 1 601 projections du pilote, attente bornée à 2 s, rejouée jusqu'à la fin, puis effacement (0.49.0) | `… igd-projections` (manifeste du même nom ; `quartz-igdd/essai-projections`) |
-| reprise qui ne finit jamais (injectée) : dix attentes, prêt abandonné ; mot qui reçoit autre chose que zéro (injecté) : dix effacements entiers, prêt abandonné, rien de reprêté (0.49.0) | `crates/quartz-igd/tests/passes.rs` (le compte des effacements) ; `… igd-enlisement` (`quartz-devmgr/essai-enlisement`), `… igd-tache` (`essai-tache` de `quartz-devmgr` et `quartz-igdd`) |
+| reprise qui finit après l'abandon (retard injecté, 0.50.0) : dix attentes, prêt abandonné, rien d'effacé sous le pilote qui écrit toujours ; puis sa faute de page, la mémoire à zéro vue de QEMU ; l'emprunt redemandé par la porte d'origine, refusé pendant la dette et pendant l'effacement, d'après le compte du prêteur (l'effacement attend le second refus, 30 s au plus) ; mot qui reçoit autre chose que zéro (injecté) : dix effacements entiers, prêt abandonné, rien de reprêté (0.49.0) | `crates/quartz-igd/tests/passes.rs` (le compte des effacements) ; `… igd-enlisement` (`essai-enlisement` de `quartz-devmgr` et `quartz-igdd`), `… igd-tache` (`essai-tache` de `quartz-devmgr` et `quartz-igdd`) |
 | deux refus du noyau, provoqués : un double de trop de droits, la dérivée est fermée et le prêt se redemande, une fois ; une reprise sans le droit de reprendre, dont l'erreur suit le chemin ordinaire : essai manqué aussitôt, puis reprise faite (0.49.0) | `… igd-refus` (`essai-refus` de `quartz-devmgr` et `quartz-igdd`) |
 | cette construction ne prête que la mémoire de la carte VGA de QEMU : une vraie carte Intel refusée, une mémoire trop petite aussi (0.47.0) | `crates/quartz-pci/tests/leurre.rs` ; `… igd-revocation-refus` |
 | sans carte virtio-gpu, pilote en vie, « aucune capacité » au témoin | `… gpu-absente` |

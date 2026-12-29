@@ -28,6 +28,9 @@
 #![no_std]
 #![no_main]
 
+#[cfg(feature = "essai-demandes")]
+mod demands;
+
 use core::arch::x86_64::__cpuid;
 
 use basalte_manifest::Cap;
@@ -198,6 +201,8 @@ mod trial {
     /// Un temps sans réponse plus long qu'une tranche de processeur est dit, avec
     /// ses bornes.
     const LONG_NS: u64 = 20_000_000;
+    /// Entre deux prises des registres : le gestionnaire les compte (`TAKES_MAX`).
+    const TAKES_NS: u64 = 50_000_000;
     /// Où sont projetés les registres d'une autre carte.
     const REGISTERS_VA: u64 = 360 << 30;
     /// Une carte réseau de QEMU, à qui personne d'autre ne parle.
@@ -216,8 +221,8 @@ mod trial {
         }
     }
 
-    /// Une demande après l'autre, à `lister` puis à `cards` : le nombre de
-    /// processeurs, et les registres d'une autre carte, que le gestionnaire dérive et
+    /// Une demande après l'autre, à `lister` et, toutes les [`TAKES_NS`], à `cards` : le
+    /// nombre de processeurs, ou les registres d'une autre carte, que le gestionnaire dérive et
     /// que ce processus projette puis rend : une réponse compte une fois cela fait.
     /// Chaque seconde, combien ont eu leur
     /// réponse, le plus long temps entre deux réponses, et les bornes de chacun de
@@ -232,16 +237,18 @@ mod trial {
         };
         let now = || clock_now(0).unwrap_or_else(|_| super::fail(b"clock"));
         let mut last = now();
+        let mut taken_at = 0u64;
         for _ in 0..SECONDS {
             let (start, mut answers, mut longest) = (last, 0u64, 0);
             let (mut gaps, mut long) = ([(0, 0); 50], 0u64);
             while last.saturating_sub(start) < SECOND_NS {
-                if answers.is_multiple_of(2) {
+                if last.saturating_sub(taken_at) < TAKES_NS {
                     link.endpoint = lister;
                     if registry::processors(&mut link).is_err() {
                         super::fail(b"registry (trial)");
                     }
                 } else {
+                    taken_at = last;
                     link.endpoint = cards;
                     let taken = registry::take(&mut link, &claim, What::Registers);
                     let pages = claim.registers / PAGE;
@@ -342,6 +349,13 @@ extern "C" fn basalte_main(word: u64, _: u64) -> ! {
         .find(|cap| matches!(cap, Cap::Registry(..)))
         .and_then(|grant| grant.handle)
         .map(u64::from);
+    #[cfg(feature = "essai-demandes")]
+    if let Some(manager) = block
+        .find(|cap| matches!(cap, Cap::Registry(_, demands::CLASS)))
+        .and_then(|grant| grant.handle)
+    {
+        demands::run(u64::from(manager), &mut buffer);
+    }
     #[cfg(feature = "essai-revocation")]
     {
         // La seconde capacité `registry` : la classe d'une autre carte.

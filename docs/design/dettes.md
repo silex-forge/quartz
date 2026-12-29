@@ -171,14 +171,22 @@ Ce qui reste, **bloquant avant tout branchement au bureau** :
   l'écran l'abandonne deux fois et la voit finie à la troisième, un tiers attendant 20 ms au plus.
   Au dixième essai, la dette est dite et rien n'est reprêté : les images restent au pilote.
   **Seize réclamations par fonction, par droit et par fenêtre de 10 s** (0.49.0) : au-delà, refusées
-  sans toucher à la carte. **Bloquant avant d'ouvrir le verrou** : un prêt abandonné n'est jamais
-  effacé, même si la reprise finit ensuite ; d'ici là, le pilote écrit encore dans l'image que
-  l'écran montre peut-être, puis elle y reste. Il faudra l'effacer à cette fin tardive, sans rien
-  reprêter. **Ce qui reste** : ces fils prennent leur part des processeurs, et une
-  reprise que l'écran n'attend plus continue d'en prendre dans le noyau ; prendre, couper
-  la maîtrise du bus et épingler (`OP_TAKE`, `OP_QUIESCE`, `OP_PIN`) ne sont ni comptés ni mesurés,
-  et occupent le fil principal à chaque demande : un pilote hostile peut encore l'affamer par
-  elles, l'épingle de 8 192 pages la première ; la pile du fil, 64 Kio, a
+  sans toucher à la carte. **Un prêt abandonné se redemande encore** (0.50.0,
+  `State::Owing`) : à 200 ms au moins d'une demande à l'autre, sans fin ni attente, sur le fil de
+  l'écran ; la reprise enfin faite, les images sont effacées et relues, la table rendue si l'écran du
+  micrologiciel est confirmé, rien n'est reprêté. **D'ici là**, le pilote écrit
+  encore dans l'image que l'écran montre peut-être : rien ne peut l'en empêcher avant le noyau. **Ce qui reste** : ces fils prennent leur part des processeurs, et une
+  reprise que l'écran n'attend plus continue d'en prendre dans le noyau ; prendre, couper la maîtrise
+  du bus et épingler occupent toujours le fil principal, mais un nombre borné de fois (0.50.0,
+  `protocoles.md`) : sous QEMU, un pilote qui épinglait 8 192 pages sans cesse laissait à un tiers 207
+  réponses par seconde sur 101 000, il lui en laisse 52 000 ; sous l'IOMMU, 47 000 au lieu de 52, mais
+  une série d'épingles de 18 ms l'a encore fait attendre 186 ms d'affilée ; une demande refusée coûte
+  un échange, et rien n'en borne le nombre : qui demande sans cesse a pris près de la moitié du fil sous QEMU, sans borne possible ici (équité
+  par appelant, à demander au noyau) ; les bornes valent par fonction et par droit, en nombre fini, sans budget
+  commun (`protocoles.md`) ; la dette n'est pas redite au journal, et la confirmation de l'écran Intel peut
+  retenir le fil 250 ms à chaque nouvelle demande ;
+  une reprise qui dure *dans* le noyau pendant que les images sont dues n'est pas jouée : le retard
+  d'`igd-enlisement` est mis avant l'appel ; la pile du fil, 64 Kio, a
   servi sur 2 472 octets dans `igd-revocation`, où l'écran est feint : les 4 832 octets du chemin
   Intel ne sont que calculés sur le désassemblage, à mesurer avant d'ouvrir le verrou ; un mot qui ne garde pas le zéro coûte dix effacements entiers au plus. Aucune de
   ces durées n'est mesurée sur une vraie carte, où une relecture sans cache peut prendre des

@@ -64,16 +64,20 @@ pub fn start() -> bool {
 }
 
 /// Reprend `handle` à qui l'a reçue. Vrai si plus personne d'autre ne l'atteint ;
-/// faux si le noyau a refusé, ou n'a pas fini en [`RECALL_NS`] : à redemander.
-/// Une seule poignée par processus.
-pub fn recall(handle: u64) -> bool {
+/// faux si le noyau a refusé, ou n'a pas fini en [`RECALL_NS`], aussitôt sans `linger` :
+/// à redemander. Une seule poignée par processus.
+pub fn recall(handle: u64, linger: bool) -> bool {
     if STATE.load(Ordering::Acquire) == IDLE {
         HANDLE.store(handle, Ordering::Relaxed);
         STATE.store(ASKED, Ordering::Release);
         let _ = futex_wake(&STATE, 1);
     }
     // Sans horloge, rien ne se mesure : on regarde, sans attendre.
-    let end = deadline(clock_now(0).ok(), RECALL_NS);
+    let end = if linger {
+        deadline(clock_now(0).ok(), RECALL_NS)
+    } else {
+        0
+    };
     loop {
         match STATE.load(Ordering::Acquire) {
             ASKED => match futex_wait(&STATE, ASKED, end) {

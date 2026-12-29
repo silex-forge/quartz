@@ -1,0 +1,38 @@
+# Silex : un pilote qui demande sans cesse au gestionnaire ce qui lui coute, scenario
+# `igd-demandes` seulement (construction d'essai `quartz-inventory/essai-demandes`,
+# `quartz-devmgr/essai-revocation`). Jamais livre.
+
+[system]
+reserve = 44M
+
+[fb]
+source = boot:quartz-fbd
+caps = [receive, framebuffer, log]
+quota = 1M
+priority = service
+restart = 5/30s
+
+[devmgr]
+source = boot:quartz-devmgr
+caps = [receive, acpi, device-root, dma, irq-root, log, boot-entry:chip_rights]
+quota = 1M
+priority = service
+restart = 5/30s
+
+# Le tiers, comme dans `igd-revocation.silex`.
+[inventory]
+source = boot:quartz-inventory
+after = [devmgr]
+caps = [receive, registry:0x1000000, registry:0x020000, log]
+quota = 1M
+priority = service
+restart = never
+
+# Le pilote hostile, qui tient la carte virtio-gpu de QEMU.
+[demands]
+source = boot:quartz-inventory
+after = [devmgr]
+caps = [receive, registry:0x038000, log]
+quota = 40M
+priority = service
+restart = never

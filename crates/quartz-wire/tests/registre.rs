@@ -13,9 +13,10 @@ use quartz_essai::campaign;
 use quartz_wire::registry::{
     Action, CLAIMS_MAX, CLAIMS_NS, Claim, DMA_PAGES_MAX, Error, FUNCTIONS, Function, Granted,
     Interrupt, LABEL, Lend, Link, OP_CLAIM, OP_LIST, OP_PIN, OP_QUIESCE, OP_TAKE, PIN_PAGES_MAX,
-    PIN_TABLES_MAX, PINS, PROCESSORS_MAX, REGISTERS_MAX, RIGHT_LIST, Registry, STATUS_BAD_REQUEST,
-    STATUS_BUSY, STATUS_DENIED, STATUS_DEVICE, STATUS_NONE, STATUS_OK, TABLES, What, claim,
-    granted, pin, pin_fits, pin_tables, quiesce, status, take,
+    PIN_TABLES_MAX, PINNINGS_MAX, PINS, PROCESSORS_MAX, QUIESCES_MAX, REGISTERS_MAX, RIGHT_LIST,
+    Registry, STATUS_BAD_REQUEST, STATUS_BUSY, STATUS_DENIED, STATUS_DEVICE, STATUS_NONE,
+    STATUS_OK, TABLES, TAKES_MAX, What, claim, granted, pin, pin_fits, pin_tables, quiesce, status,
+    take,
 };
 use quartz_wire::{Call, Words};
 
@@ -1803,4 +1804,146 @@ fn a_failed_claim_gives_its_fresh_pages_back() {
         claim(&mut registry, NVME, 6),
         Action::Claim { slot: 1, .. }
     ));
+}
+
+/// Les bornes que `docs/design/protocoles.md` promet : les changer est une décision.
+#[test]
+fn the_bounds_are_the_ones_promised() {
+    assert_eq!(
+        (CLAIMS_MAX, TAKES_MAX, QUIESCES_MAX, PINNINGS_MAX),
+        (16, 256, 16, 64)
+    );
+    assert_eq!(CLAIMS_NS, 10_000_000_000);
+}
+
+/// Les deux sortes de prises ont un seul compte.
+#[test]
+fn every_kind_of_take_spends_the_same_count() {
+    let mut registry = machine();
+    let claim = call(SERIAL, [OP_CLAIM, u64::from(XHCI), 0, 8]);
+    assert!(matches!(registry.decide(&claim), Action::Claim { .. }));
+    registry.claimed(0, Interrupt::Msi, 0x1000);
+    let take = |what: What| call(SERIAL, [OP_TAKE, 0x18, what as u64, 0]);
+    assert_eq!(served(&mut registry, &take(What::Registers), 100), 100);
+    assert_eq!(served(&mut registry, &take(What::Dma), 200), 156);
+    assert_eq!(served(&mut registry, &take(What::Registers), 1), 0);
+}
+
+/// Un pilote d'affichage qui tient sa carte, et ses demandes qui coûtent.
+fn costly(now: u64) -> (Registry, [(Call, u32); 3]) {
+    const DISPLAY: u32 = 0x03_80_00;
+    let mut registry = Registry::new(1024);
+    assert!(registry.push(function(0x0018, DISPLAY)));
+    registry.at(Some(now));
+    assert_eq!(claims(&mut registry, u64::from(DISPLAY), DISPLAY, 0, 1), 1);
+    registry.claimed(0, Interrupt::Msi, 0x1000);
+    let holder = u64::from(DISPLAY);
+    let pin = Call {
+        handles: 1,
+        ..call(holder, [OP_PIN, 0x18, 1, 0])
+    };
+    let take = call(holder, [OP_TAKE, 0x18, What::Registers as u64, 0]);
+    let quiesce = call(holder, [OP_QUIESCE, 0x18, 0, 0]);
+    let asked = [(take, 256), (quiesce, 16), (pin, 64)];
+    (registry, asked)
+}
+
+/// Combien des `count` demandes sont servies ; les autres sont refusées, occupé.
+fn served(registry: &mut Registry, asked: &Call, count: u32) -> u32 {
+    let mut served = 0;
+    for _ in 0..count {
+        match registry.decide(asked) {
+            Action::Take { .. } | Action::Quiesce { .. } | Action::Pin { .. } => served += 1,
+            other => assert_eq!(other, refused(STATUS_BUSY)),
+        }
+    }
+    served
+}
+
+#[test]
+fn what_costs_the_manager_is_served_a_bounded_number_of_times() {
+    let start = CLAIMS_NS / 2;
+    let (mut registry, asked) = costly(start);
+    // Chacune a son compte, que les autres n'entament pas.
+    for (asked, most) in &asked {
+        assert_eq!(served(&mut registry, asked, 2 * most), *most);
+    }
+    // La fenêtre est celle de la réclamation ; rien d'autre ne se perd.
+    registry.at(Some(start + CLAIMS_NS - 1));
+    for (asked, _) in &asked {
+        assert_eq!(served(&mut registry, asked, 1), 0);
+    }
+    assert_eq!(registry.owner(0x0018), Some(0x03_80_00));
+    registry.at(Some(start + CLAIMS_NS));
+    for (asked, most) in &asked {
+        assert_eq!(served(&mut registry, asked, 2 * most), *most);
+    }
+    // Sans réclamation, la première demande a ouvert cette fenêtre-ci.
+    registry.at(Some(start + 2 * CLAIMS_NS - 1));
+    assert_eq!(served(&mut registry, &asked[0].0, 1), 0);
+    registry.at(Some(start + 2 * CLAIMS_NS));
+    assert_eq!(served(&mut registry, &asked[0].0, 1), 1);
+}
+
+/// La réclamation a ouvert la fenêtre de son détenteur : prendre plus tard n'en ouvre
+/// pas une autre.
+#[test]
+fn what_is_served_spends_the_window_of_the_claim() {
+    let (mut registry, asked) = costly(0);
+    registry.at(Some(CLAIMS_NS / 2));
+    for (asked, most) in &asked {
+        assert_eq!(served(&mut registry, asked, 2 * most), *most);
+    }
+    registry.at(Some(CLAIMS_NS - 1));
+    for (asked, _) in &asked {
+        assert_eq!(served(&mut registry, asked, 1), 0);
+    }
+    registry.at(Some(CLAIMS_NS));
+    for (asked, most) in &asked {
+        assert_eq!(served(&mut registry, asked, *most), *most);
+    }
+}
+
+#[test]
+fn claiming_again_does_not_give_back_what_was_served() {
+    let (mut registry, asked) = costly(0);
+    for (asked, most) in &asked {
+        assert_eq!(served(&mut registry, asked, *most), *most);
+    }
+    assert_eq!(claims(&mut registry, 0x03_80_00, 0x03_80_00, 0, 1), 1);
+    registry.claimed(0, Interrupt::Msi, 0x1000);
+    for (asked, _) in &asked {
+        assert_eq!(served(&mut registry, asked, 1), 0);
+    }
+}
+
+#[test]
+fn a_demand_refused_for_another_reason_is_not_counted() {
+    let (mut registry, asked) = costly(0);
+    let holder = 0x03_80_00;
+    // Aucune page DMA, aucune fenêtre : rien à prendre.
+    for what in [What::Dma, What::HostWindow, What::Screen] {
+        let take = call(holder, [OP_TAKE, 0x18, what as u64, 0]);
+        assert_eq!(registry.decide(&take), refused(STATUS_NONE));
+    }
+    for (asked, most) in &asked {
+        let stranger = Call {
+            caller: u64::from(XHCI),
+            ..*asked
+        };
+        assert_eq!(registry.decide(&stranger), refused(STATUS_DENIED));
+        assert_eq!(served(&mut registry, asked, *most), *most);
+    }
+}
+
+#[test]
+fn a_host_window_refused_for_being_asked_too_often_is_not_lost() {
+    let (mut registry, asked) = costly(0);
+    assert!(registry.window(0, 4096));
+    let (take, most) = &asked[0];
+    assert_eq!(served(&mut registry, take, *most), *most);
+    let window = call(0x03_80_00, [OP_TAKE, 0x18, What::HostWindow as u64, 0]);
+    assert_eq!(registry.decide(&window), refused(STATUS_BUSY));
+    registry.at(Some(CLAIMS_NS));
+    assert!(matches!(registry.decide(&window), Action::Take { .. }));
 }

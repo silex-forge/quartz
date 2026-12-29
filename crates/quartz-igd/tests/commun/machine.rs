@@ -119,6 +119,8 @@ pub struct Faults {
     pub stall: Option<(usize, u64)>,
     /// Refus du noyau de reprendre les images, avant d'accepter.
     pub unrevoked: u32,
+    /// Toute attente est refusée aussitôt : le temps ne passe pas.
+    pub sleepless: bool,
 }
 
 /// Ce qu'un autre écrit dans une entrée.
@@ -158,6 +160,8 @@ pub struct Machine {
     asked: bool,
     /// Le noyau a repris les images au pilote : y toucher le tue.
     pub revoked: bool,
+    /// L'heure de chaque demande de reprise, et si elle attendait la fin.
+    pub asked_back: Vec<(u64, bool)>,
     /// Ce dont dépendait le dernier balayage jugé.
     scanned: Option<(u32, u32, Vec<u64>, [u64; PAGES as usize])>,
     poked: bool,
@@ -226,6 +230,7 @@ impl Machine {
             back: None,
             asked: false,
             revoked: false,
+            asked_back: Vec::new(),
             scanned: None,
             poked: false,
             known: BTreeSet::new(),
@@ -627,8 +632,9 @@ impl Memory for Machine {
         self.unsettled = [false; 2];
     }
 
-    fn revoke(&mut self) -> bool {
+    fn revoke(&mut self, linger: bool) -> bool {
         assert!(!self.revoked, "reprise une seconde fois");
+        self.asked_back.push((self.now, linger));
         let refused = self.faults.unrevoked > 0;
         self.faults.unrevoked -= u32::from(refused);
         self.revoked |= !refused;
@@ -652,6 +658,9 @@ impl Clock for Machine {
 
     /// Lit l'heure avant et après, comme la vraie attente.
     fn pause(&mut self, ns: u64) -> bool {
+        if self.faults.sleepless {
+            return false;
+        }
         let start = self.now();
         self.pass(ns);
         self.now().is_some() && start.is_some()
@@ -660,7 +669,7 @@ impl Clock for Machine {
 
 impl Machine {
     /// Le temps passe, sans que personne ne lise l'heure.
-    fn pass(&mut self, ns: u64) {
+    pub fn pass(&mut self, ns: u64) {
         self.pauses += 1;
         assert!(self.pauses < 20_000, "attente sans fin");
         let before = self.now / self.period;
